@@ -116,6 +116,12 @@ uint32_t LoadBe32(const uint8_t* base, uint32_t address) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
+// [input-port] 2026-11-25 Split screen: only the keyboard player's clientActive_t takes the host's mouse; the
+// keyboard is player 1, local client 0. CL_GetMouseMovement's caller passes *(0x842F366C) + lc * stride.
+// [waw-decomp/checkins] 2026-11-25 read in the 360 binary's code (the generated caller, CL_MouseMove 0x822C91A0 at
+// 0x822C91B8..0x822C91E0): the stride 0x304224 and the base word at 0x842F366C; r3 = lc x 0x304224 + *(0x842F366C).
+bool KeyboardClient(const uint8_t* base, uint32_t cl) { return cl == LoadBe32(base, 0x842F366Cu); }
+
 void StoreBe32(uint8_t* base, uint32_t address, uint32_t value) {
   uint8_t* p = base + address;
   p[0] = uint8_t(value >> 24);
@@ -223,6 +229,10 @@ REX_EXTERN(__imp__sub_822C9068);
 REX_HOOK_RAW(sub_822C9068) {
   g_last_read_ns.store(NowNs(), std::memory_order_relaxed);
   const uint32_t cl = ctx.r3.u32;
+  if (!KeyboardClient(base, cl)) {  // another local client's pad turns it; queued motion waits for player 1
+    __imp__sub_822C9068(ctx, base);
+    return;
+  }
   const uint32_t mx_ptr = ctx.r4.u32;
   const uint32_t my_ptr = ctx.r5.u32;
   const uint32_t sp = ctx.r1.u32;

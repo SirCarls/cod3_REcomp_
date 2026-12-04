@@ -4,7 +4,7 @@ How the campaign program (`default.xex`, the supported USA build) plays sound: i
 files, Treyarch's sound library "NSL", the FMOD Ex sound engine under it, and the game code that
 drives them. Read from the game's own code (the Ghidra decompile in `dev/waw-decomp/cod3/`, the
 disassembly) and checked against the retail bank files. Started 2026-10-16 (owner: "keep mapping
-shit out"), after the voice language work in [X360_FAMILY.md](X360_FAMILY.md).
+[it] out"), after the voice language work in [X360_FAMILY.md](X360_FAMILY.md).
 
 Everything here is facts about the program (addresses, layouts, behaviour). Function names are
 candidates for the project's names list, with their evidence, in the private
@@ -247,7 +247,7 @@ game's 5.1 frames and its XMA calls, and a recorder took what reached the output
   0, 0, called at 0x8211AF8C), so the center slot stays silent. On the console a receiver's
   subwoofer filter, or the console's stereo downmix, keeps the LFE slot from being heard. The
   port passes all six channels to a 6-channel output, and one that folds LFE into its speakers (a
-  virtual 5.1 device under PipeWire, which mixes LFE in by default; the owner's "GoXLRMini Game")
+  virtual 5.1 device under PipeWire, which mixes LFE in by default)
   played every rear sound a second time from the middle. The port now drops the slot for 6-channel
   outputs too, as the SDK's stereo fold already did (`cod3_audio_lfe`, off; on only to compare).
 - **The ends of sounds replayed:** the XMA output-valid bit above. SDK patch 0061 clears it only

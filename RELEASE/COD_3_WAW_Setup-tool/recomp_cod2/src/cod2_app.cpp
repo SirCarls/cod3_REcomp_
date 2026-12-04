@@ -29,6 +29,10 @@
 #include "cod2_f2.h"  // [f2-menus] the F2 settings window
 #include "cod2_pc_input.h"  // [f2-menus] the PC copy's keys and mouse
 #include "game/debug_shots.h"
+// [acct2-main] 2026-11-28 only with the shared window (COD2_HAVE_F2, cod2_f2.h): a build without it stopped here
+#if defined(COD2_HAVE_F2)
+#include "f2/f2_screenshot.h"  // [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
+#endif
 #include "game/frame_rate.h"
 #include "game/front_end.h"
 #include "game/native_compare.h"  // [waw-decomp] 2026-11-11 the native renderer's live A/B compare
@@ -164,6 +168,14 @@ void Cod2App::OnPostSetup() {
     auto* presenter = graphics ? graphics->presenter() : nullptr;
     return presenter && presenter->CaptureGuestOutput(image);
   });
+#if defined(COD2_HAVE_F2)  // [acct2-main] 2026-11-28
+  // [menus-native] 2026-11-25 the player's screenshots (F2 > CONSOLE > Logs, Call of Duty 3's row), read the same way.
+  f2::shot::Start(userdata_dir_ / "logs" / "screenshots", [this](rex::ui::RawImage& image) {
+    auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+    auto* presenter = graphics ? graphics->presenter() : nullptr;
+    return presenter && presenter->CaptureGuestOutput(image);
+  });
+#endif
   // [waw-decomp] 2026-11-11: the native renderer's live A/B compare (game/native_compare.h; cod2_native_compare,
   // Ctrl+Home; off by default): a drawer on the presenter, under ImGui's, and its keys, before the PC copy's (only
   // Ctrl+Home, and Ctrl+arrows while the compare is on, are taken); never while the F2 window has the input.
@@ -208,5 +220,8 @@ void Cod2App::OnShutdown() {
   cod2::f2ui::Detach();  // [f2-menus] saves what changed; before the ImGui drawer goes
   cod2::native::SideStop();  // [waw-decomp] 2026-11-10
   cod2::compare::Detach(window());  // [waw-decomp] 2026-11-11: before the presenter goes
+#if defined(COD2_HAVE_F2)  // [acct2-main] 2026-11-28
+  f2::shot::Stop();  // [menus-native] before the presenter goes
+#endif
   cod2::shots::Stop();
 }

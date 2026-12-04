@@ -31,6 +31,9 @@ int bro_settings_set(const char *key, const char *value);
  * through a temporary file and a rename. 0, or -1 when it can't be written. */
 int bro_settings_save(void);
 
+/* [waw-decomp/bro1] 2026-11-25 The settings file that was read (its path), or "" when none was. */
+const char *bro_settings_path(void);
+
 /* [f2-menus] Every setting whose key starts with prefix ("cvars."): fn(the rest of its key, its value, user). The ones
  * changed this run first, then the file's. */
 void bro_settings_each(const char *prefix, void (*fn)(const char *name, const char *value, void *user), void *user);

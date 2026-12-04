@@ -41,7 +41,20 @@
 
 #include "recomp_types.h"
 #include "xbox_memory_layout.h"     /* xbox_HeapAlloc, XBOX_PTR: guest memory */
+#include "bro_settings.h"         /* [waw-decomp/bro1] display.hd_textures */
 #include "ngl_texture_load.h"
+
+#if defined(BRO_HAVE_SDL3)
+#include <SDL3/SDL.h>       /* [waw-decomp/bro1] SDL_LoadPNG, for BRO_HD_TEXTURES */
+#endif
+#if defined(BRO_HAVE_SDL3) && SDL_VERSION_ATLEAST(3, 4, 0)
+#define HD_TEXTURES_READ_PNG 1
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
 
 #define NGL_DEFAULT_TEXTURE   0x009026F8u   /* ngl_defaultTexture: what nglLoadTexture returns when loading fails */
 
@@ -82,7 +95,7 @@ static uint32_t file_sizes[MAX_TEXTURES];
 
 static uint64_t hash_bytes(const uint8_t *bytes, size_t count)
 {
-    uint64_t hash = 1469598103934665603ull;     /* FNV-1a */
+    uint64_t hash = 14695981039346656037ull;    /* FNV-1a; [waw-decomp/bro1] 2026-11-24: was a digit short */
     size_t i;
 
     for (i = 0; i < count; i++)
@@ -225,7 +238,10 @@ static int decode_rows(const uint8_t *src, size_t bytes, uint32_t width, uint32_
         case 4:     put(o, widen4((v >> 8) & 0xF), widen4((v >> 4) & 0xF), widen4(v & 0xF), widen4(v >> 12)); break;
         case 0:     put(o, (uint8_t)v, (uint8_t)v, (uint8_t)v, 255); break;
         case 0x19:  put(o, 255, 255, 255, (uint8_t)v); break;
-        case 1:     put(o, widen4(v & 0xF), widen4(v & 0xF), widen4(v & 0xF), widen4(v >> 4)); break;
+        /* [acct2-bro] 2026-11-28 bro1128 F6: Xbox format 1 is D3DFMT_AL8 (the NV2A's SZ_AY8): the one byte is the
+         * luminance and the alpha both, as nglLoadDDS (0x0006B070) hands it the 8-bit luminance+alpha files; it was
+         * read as A4L4 (no SP texture uses it: 0 of 2866) */
+        case 1:     put(o, (uint8_t)v, (uint8_t)v, (uint8_t)v, (uint8_t)v); break;
         case 0x0B:
             if (palette)
                 memcpy(o, palette + v * 4, 4);
@@ -332,6 +348,266 @@ static void decode_smaller_levels(struct ngl_loaded_texture *t, const uint8_t *p
         keep_coverage(t);
 }
 
+/* [waw-decomp/bro1] 2026-11-24 HD textures: BRO_HD_TEXTURES=<folder> replaces a texture's picture with a PNG from
+ * the folder (setup-layout's pack layout), found by keys: <namekey>_<filekey>.png first, else <namekey>.png.
+ * namekey is FNV-1a 64 over the NGL name's lower-case string (the bytes after its 4-byte hash, up to the first NUL),
+ * filekey FNV-1a 64 over the whole DDS file as the game read it, each written as 16 lower-case hex digits; the file
+ * key tells apart one name loaded with several files ("texload", every mission's loading-screen map). The folder is
+ * listed once. A hit becomes level 0 at the PNG's own size, with smaller levels box-filtered from it down to 1 x 1;
+ * the nglTexture's own size fields keep the disc's numbers, so the game's code sees what it always saw. Cube maps
+ * are never decoded, so never replaced. BRO_HD_TEXTURES_LOG=1 prints each name with both keys and hit or miss.
+ * PNGs are read with SDL3's SDL_LoadPNG (SDL 3.4 and later); without it the setting is reported once and ignored. */
+#define HD_MAX_FILES 65536u
+/* [waw-decomp/bro1] 2026-11-25 several folders, in load order: display.hd_textures (bro.toml) or BRO_HD_TEXTURES,
+ * folders separated by ';'. A texture found in two takes the first folder's picture (a pack listed first wins). */
+#define HD_MAX_FOLDERS 16u
+
+static struct hd_file { uint64_t name, file; unsigned folder; } *hd_files;      /* file 0: <namekey>.png */
+static unsigned hd_count;
+static const char *hd_folder;           /* the first folder (set while any is in use) */
+static char hd_folder_list[HD_MAX_FOLDERS][1024];
+static unsigned hd_folder_count, hd_adding;
+static int hd_listed, hd_log;
+
+static uint64_t name_key(const uint8_t key[NAME_BYTES])
+{
+    size_t n = 0;
+
+    while (n < NAME_BYTES - NAME_HASH_BYTES && key[NAME_HASH_BYTES + n])
+        n++;
+    return hash_bytes(key + NAME_HASH_BYTES, n);
+}
+
+static int hex16(const char *s, uint64_t *out)
+{
+    uint64_t v = 0;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        char c = s[i];
+
+        if (c >= '0' && c <= '9')
+            v = v << 4 | (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            v = v << 4 | (uint64_t)(c - 'a' + 10);
+        else
+            return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int same_text_nocase(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if ((*a >= 'A' && *a <= 'Z' ? *a + 32 : *a) != *b)
+            return 0;
+    return !*a && !*b;
+}
+
+/* One folder entry: "<16 hex>.png" or "<16 hex>_<16 hex>.png" (others are left alone). */
+static void hd_add(const char *entry)
+{
+    struct hd_file f = { 0, 0 };
+    size_t length = strlen(entry);
+
+    if (hd_count == HD_MAX_FILES || !hex16(entry, &f.name))
+        return;
+    if (length == 20 && same_text_nocase(entry + 16, ".png"))
+        f.file = 0;
+    else if (length == 37 && entry[16] == '_' && hex16(entry + 17, &f.file) && same_text_nocase(entry + 33, ".png"))
+        ;
+    else
+        return;
+    f.folder = hd_adding;
+    hd_files[hd_count++] = f;
+}
+
+static void hd_list(void)
+{
+    hd_listed = 1;
+    hd_folder = bro_setting_text("display.hd_textures", "BRO_HD_TEXTURES");  /* [waw-decomp/bro1] also bro.toml */
+    hd_log = getenv("BRO_HD_TEXTURES_LOG") && atoi(getenv("BRO_HD_TEXTURES_LOG")) != 0;
+    if (!hd_folder || !hd_folder[0]) {
+        hd_folder = NULL;
+        return;
+    }
+#if !defined(HD_TEXTURES_READ_PNG)
+    fprintf(stderr, "[ngl] BRO_HD_TEXTURES: this build reads no PNG files (it needs SDL 3.4 or later); ignored\n");
+    hd_folder = NULL;
+    return;
+#else
+    if (!(hd_files = malloc(HD_MAX_FILES * sizeof *hd_files))) {
+        hd_folder = NULL;
+        return;
+    }
+    {   /* [waw-decomp/bro1] each folder of the list in turn */
+        const char *at = hd_folder;
+
+        while (*at && hd_folder_count < HD_MAX_FOLDERS) {
+            const char *end = strchr(at, ';');
+            size_t length = end ? (size_t)(end - at) : strlen(at);
+            const unsigned before = hd_count;
+
+            if (length && length < sizeof hd_folder_list[0]) {
+                memcpy(hd_folder_list[hd_folder_count], at, length);
+                hd_folder_list[hd_folder_count][length] = '\0';
+                hd_adding = hd_folder_count;
+                {
+#if defined(_WIN32)
+                    char pattern[1100];
+                    WIN32_FIND_DATAA found;
+                    HANDLE h;
+
+                    snprintf(pattern, sizeof pattern, "%s\\*.png", hd_folder_list[hd_folder_count]);
+                    if ((h = FindFirstFileA(pattern, &found)) != INVALID_HANDLE_VALUE) {
+                        do
+                            hd_add(found.cFileName);
+                        while (FindNextFileA(h, &found));
+                        FindClose(h);
+                    }
+#else
+                    DIR *dir = opendir(hd_folder_list[hd_folder_count]);
+                    struct dirent *entry;
+
+                    if (dir) {
+                        while ((entry = readdir(dir)) != NULL)
+                            hd_add(entry->d_name);
+                        closedir(dir);
+                    }
+#endif
+                }
+                fprintf(stderr, "[ngl] HD textures: %u picture(s) in %s (folder %u)\n", hd_count - before,
+                        hd_folder_list[hd_folder_count], hd_folder_count + 1);
+                hd_folder_count++;
+            }
+            if (!end)
+                break;
+            at = end + 1;
+        }
+    }
+#endif
+}
+
+/* [waw-decomp/bro1] the first folder (in load order) that has it, + 1; 0: none */
+static unsigned hd_has(uint64_t name, uint64_t file)
+{
+    unsigned i, best = 0;
+
+    for (i = 0; i < hd_count; i++)
+        if (hd_files[i].name == name && hd_files[i].file == file && (!best || hd_files[i].folder + 1 < best))
+            best = hd_files[i].folder + 1;
+    return best;
+}
+
+#if defined(HD_TEXTURES_READ_PNG)
+/* Level 0 from the PNG at path, as blue, green, red, alpha (SDL's ARGB8888 on a little-endian machine). */
+static uint8_t *hd_read(const char *path, uint32_t *width, uint32_t *height)
+{
+    SDL_Surface *png = SDL_LoadPNG(path), *argb;
+    uint8_t *out = NULL;
+    int y;
+
+    if (!png)
+        return NULL;
+    argb = SDL_ConvertSurface(png, SDL_PIXELFORMAT_ARGB8888);
+    SDL_DestroySurface(png);
+    if (!argb)
+        return NULL;
+    if (argb->w > 0 && argb->h > 0 && argb->w <= (int)MAX_SIDE && argb->h <= (int)MAX_SIDE &&
+        (out = malloc((size_t)argb->w * (size_t)argb->h * 4)) != NULL) {
+        for (y = 0; y < argb->h; y++)
+            memcpy(out + (size_t)y * (size_t)argb->w * 4, (const uint8_t *)argb->pixels + (size_t)y * argb->pitch,
+                   (size_t)argb->w * 4);
+        *width = (uint32_t)argb->w;
+        *height = (uint32_t)argb->h;
+    }
+    SDL_DestroySurface(argb);
+    return out;
+}
+#endif
+
+/* The levels below level 0, each the 2 x 2 average of the one above (an odd edge repeats its last texel). */
+static void hd_box_levels(struct ngl_loaded_texture *t)
+{
+    uint32_t level, w = t->width, h = t->height;
+
+    t->levels[0] = t->pixels;
+    t->level_count = 1;
+    for (level = 1; level < NGL_MAX_LEVELS && (w > 1 || h > 1); level++) {
+        uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1, x, y, c;
+        const uint8_t *src = t->levels[level - 1];
+        uint8_t *out = malloc((size_t)nw * nh * 4);
+
+        if (!out)
+            break;
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++) {
+                uint32_t x0 = x * 2 < w ? x * 2 : w - 1, x1 = x * 2 + 1 < w ? x * 2 + 1 : w - 1;
+                uint32_t y0 = y * 2 < h ? y * 2 : h - 1, y1 = y * 2 + 1 < h ? y * 2 + 1 : h - 1;
+
+                for (c = 0; c < 4; c++)
+                    out[((size_t)y * nw + x) * 4 + c] = (uint8_t)((src[((size_t)y0 * w + x0) * 4 + c] +
+                        src[((size_t)y0 * w + x1) * 4 + c] + src[((size_t)y1 * w + x0) * 4 + c] +
+                        src[((size_t)y1 * w + x1) * 4 + c] + 2) / 4);
+            }
+        t->levels[level] = out;
+        t->level_count++;
+        w = nw;
+        h = nh;
+    }
+}
+
+/* Replace t's picture from the HD folder when it holds one for this name and file; 1 when it did. */
+static int hd_replace(struct ngl_loaded_texture *t, const uint8_t key[NAME_BYTES], uint64_t file_key, int format)
+{
+    uint64_t n;
+    unsigned with_file, without_file;
+    int hit = 0;
+
+    if (!hd_listed)
+        hd_list();
+    if (!hd_folder)
+        return 0;
+    n = name_key(key);
+    with_file = hd_has(n, file_key);
+    without_file = with_file ? 0 : hd_has(n, 0);
+    if (with_file || without_file) {
+#if defined(HD_TEXTURES_READ_PNG)
+        char path[1024];
+        uint32_t width = 0, height = 0, level, binary_alpha = 0;
+        uint8_t *pixels;
+        size_t i;
+
+        if (with_file)
+            snprintf(path, sizeof path, "%s/%016llx_%016llx.png", hd_folder_list[with_file - 1],
+                     (unsigned long long)n, (unsigned long long)file_key);
+        else
+            snprintf(path, sizeof path, "%s/%016llx.png", hd_folder_list[without_file - 1], (unsigned long long)n);
+        if ((pixels = hd_read(path, &width, &height)) != NULL) {
+            if (format == 0x0C || format == 2)      /* one-bit alpha on the disc: keep cut-outs from thinning */
+                for (i = 0; i < (size_t)width * height && !binary_alpha; i++)
+                    binary_alpha = pixels[i * 4 + 3] == 0;
+            for (level = 1; level < t->level_count; level++)
+                free(t->levels[level]);
+            free(t->pixels);
+            t->pixels = pixels;
+            t->width = width;
+            t->height = height;
+            hd_box_levels(t);
+            if (binary_alpha && t->level_count > 1)
+                keep_coverage(t);
+            hit = 1;
+        }
+#endif
+    }
+    if (hd_log)
+        fprintf(stderr, "[ngl] hd texture \"%.28s\" name %016llx file %016llx: %s\n",
+                (const char *)key + NAME_HASH_BYTES, (unsigned long long)n, (unsigned long long)file_key,
+                hit ? (with_file ? "hit (name and file)" : "hit (name)") : "miss");
+    return hit;
+}
+
 /* nglLoadDDS's format number for the file's pixel format, or -1 for one it doesn't take. */
 static int dds_format(const uint8_t *dds)
 {
@@ -356,7 +632,34 @@ static int dds_format(const uint8_t *dds)
     return -1;
 }
 
-static void dump(unsigned n, const struct ngl_loaded_texture *t, const uint8_t *name, int format)
+/* [waw-decomp/bro1] 2026-11-24 BRO_TEX_DUMP_DIR also keeps each file as the game read it, alpha and levels included:
+ * <name>__<filekey>.dds (the NGL name's string, any character a file name can't hold as '_'; filekey as for
+ * BRO_HD_TEXTURES), written only when not there yet, so two files under one name both stay and a rerun only adds. */
+static void dump_file(const char *folder, const uint8_t *name, const uint8_t *dds, uint32_t size, uint64_t file_key)
+{
+    char path[1024], plain[NAME_BYTES - NAME_HASH_BYTES + 1];
+    FILE *out;
+    unsigned i;
+
+    for (i = 0; i < NAME_BYTES - NAME_HASH_BYTES && name[NAME_HASH_BYTES + i]; i++) {
+        char c = (char)name[NAME_HASH_BYTES + i];
+
+        plain[i] = c > 0x20 && c < 0x7F && !strchr("/\\:*?\"<>|", c) ? c : '_';
+    }
+    plain[i] = '\0';
+    snprintf(path, sizeof path, "%s/%s__%016llx.dds", folder, plain, (unsigned long long)file_key);
+    if ((out = fopen(path, "rb")) != NULL) {
+        fclose(out);
+        return;
+    }
+    if ((out = fopen(path, "wb")) != NULL) {
+        fwrite(dds, 1, size, out);
+        fclose(out);
+    }
+}
+
+static void dump(unsigned n, const struct ngl_loaded_texture *t, const uint8_t *name, int format,
+                 const uint8_t *dds, uint32_t size, uint64_t file_key)  /* [waw-decomp/bro1] dds, size, file_key */
 {
     const char *folder = getenv("BRO_TEX_DUMP_DIR");
     char path[1024], printable[NAME_BYTES + 1];
@@ -368,6 +671,8 @@ static void dump(unsigned n, const struct ngl_loaded_texture *t, const uint8_t *
     printable[NAME_BYTES] = '\0';
     fprintf(stderr, "[ngl] texture %u: 0x%08X \"%s\" %ux%u format 0x%02X, %u levels\n", n, t->texture, printable,
             t->width, t->height, format, t->level_count);
+    if (folder && dds)                          /* [waw-decomp/bro1] */
+        dump_file(folder, name, dds, size, file_key);   /* [waw-decomp/bro1] */
     if (!folder || !t->pixels)
         return;
     snprintf(path, sizeof path, "%s/%u.ppm", folder, n);
@@ -531,7 +836,9 @@ uint32_t ngl_texture_load(uint32_t name, uint32_t type, uint32_t data, uint32_t 
             decode_smaller_levels(t, dds + DDS_HEADER_BYTES, pixel_bytes, (uint32_t)format, levels);
         }
     }
-    dump(texture_count, t, key, format);
+    if (t->pixels)                                                          /* [waw-decomp/bro1] */
+        hd_replace(t, key, file_hashes[texture_count - 1], format);         /* [waw-decomp/bro1] */
+    dump(texture_count, t, key, format, dds, size, file_hashes[texture_count - 1]);   /* [waw-decomp/bro1] */
     return texture;
 }
 

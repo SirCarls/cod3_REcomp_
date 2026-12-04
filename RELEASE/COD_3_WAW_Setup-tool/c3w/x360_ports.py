@@ -108,7 +108,11 @@ COD2 = Port("cod2", "Call of Duty 2", "recomp_cod2", (
     Program("cod2mp", "default_mp.xex", "5c9672b2f3a9178192a6fab533ecd0d513ec3280", "Multiplayer"),
 ), disc_size=5_600_000_000, settings_prefix="cod2", skip_films="cod2_skip_intro_movies", max_fps="cod2_max_fps",
     fov="cod2_fov", fov_whole=True,   # [f2-menus] 2026-11-10 the port has cod2_fov; the Play page had no row for it
-    max_fps_default=60)
+    max_fps_default=60,
+    # [acct2-main] 2026-11-28 its F2 window (and the PC keys and mouse look, cod2_pc_input.cpp) is built from Call of
+    # Duty 3's recomp/src/f2 as World at War's and Call of Duty 4's are: without the folder the work copy built no F2
+    # window at all, and since 11-25 stopped at f2/f2_screenshot.h on both systems
+    uses_cod3_src=True)
 
 WAW = Port("waw", "Call of Duty: World at War", "recomp_waw", (
     Program("waw", "default.xex", "9972cdb7c1bf2f54c6ef7d58c9eb3b6d4a724708", "Campaign"),

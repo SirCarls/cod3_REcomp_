@@ -68,5 +68,9 @@ bool SeatLayout(int seat, pad::Layout* layout, std::string* layout_text);
 // [acct2-main] 2026-11-21 F2 > CONTROLS > Controller (any thread): the controller (guest user 0-3) seat 0-3 played with
 // at its last sync (the game's own choice; in the campaign the first); -1 before that seat's first sync.
 int SeatPad(int seat);
+// [acct2-main] 2026-11-27 F2 > CONTROLS > Controller (any thread): true while seat 0-3 plays on the GameCube defaults
+// (its cod3_binds_pad_pN empty and a GameCube controller in its hands: the layout's LB, BACK and stick clicks on the
+// D-pad), with `set` the buttons in effect, so F2 shows them as they are and a change keeps them.
+bool SeatDefaults(int seat, pad::PadSet* set);
 
 }  // namespace cod3::binds::padbinds

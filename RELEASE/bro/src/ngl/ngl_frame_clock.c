@@ -77,6 +77,7 @@
 #include "ngl_mesh.h"
 #include "ngl_quad_batch.h"
 #include "ngl_movie.h"
+#include "ngl_log.h"              /* [waw-decomp/bro1] bro_server_step_restore */
 
 /* The game's code and data (the campaign program). */
 #define NGL_VBLANK_CALLBACK  0x000643E0u    /* the callback nglInit registers for every vblank */
@@ -94,7 +95,8 @@
  * 0x0032D890 reads it (one reference, 0x0032D8CA): a loop that adds it to its time and draws two frames per step
  * until 0x008D2090 (0.3 s) has gone by. At the Xbox's 30 frames a second a step takes 2/30 s and adds 1/30. */
 #define FE_FADE_STEP         0x008D208Cu
-#define FADE_STEP_MIN        (1.0 / 480.0)  /* the step's bounds: a frame rate from 480 down to 10 a second */
+#define FADE_STEP_MIN        (1.0 / 4000.0) /* [waw-decomp/bro1] 2026-11-25 the step's bounds: 4000 down to 10 fps
+                                             * (was 1/480: uncapped runs of 400-720 fps had shorter fades) */
 #define FADE_STEP_MAX        0.1
 
 #define NS_PER_SECOND        1000000000ull
@@ -396,6 +398,7 @@ void ngl_frame_clock_end_frame(void)
     uint32_t interval = MEM32(NGL_FRAME_INTERVAL);
     uint64_t vblank, due;
 
+    bro_server_step_restore();      /* [waw-decomp/bro1] 2026-11-25 drawn: the server's entities back (G1) */
     if (!clock_start) {
         read_frame_limit();
         clock_start = now;

@@ -125,7 +125,7 @@ void LogSunShadowmap(const uint8_t* base) {
 
 }  // namespace
 
-// The scene setup 0x82403400, at 0x824039C0 (`cmplwi cr6, r9, 0`): r9 has just been loaded with sm_sunEnable's
+// The scene setup 0x82403400, at 0x824039C0 (r9's compare with 0): r9 has just been loaded with sm_sunEnable's
 // value (its dvar at 0x84E4AF74, the value byte at +0xC). When it is 0 the game skips the sun shadow for this frame,
 // exactly as with `sm_sunEnable 0` typed in the console. Not a branch target.
 void waw_sun_shadows_hook(PPCContext& ctx, uint8_t* base) {

@@ -377,7 +377,7 @@ SETTINGS: List[Setting] = [
     # "also add rainbow option"): was the cod3_glyph_colors checkbox (off: the gold key-cap style).
     Setting("cod3_glyph_color_mode", "Button colors",
             "The colors of the prompts' button pictures: like the controller's own (the key caps in the game's "
-            "gold), your own colors (set in the game's F2 > Game > Prompts), slowly round the rainbow, stepping "
+            "gold), your own colors (set in the game's F2 > Interface > Prompts), slowly round the rainbow, stepping "
             "through World at War's ^ colors like its rainbow names, or the gold key-cap style for controller "
             "buttons too.",
             "choice", (("original", "Original (like the controller's own)"), ("custom", "Custom (set in F2)"),

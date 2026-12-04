@@ -41,7 +41,9 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
+#include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the page and subtab names every game shares
 #include "f2/f2_pad.h"
+#include "f2/f2_page.h"    // [acct2-main] 2026-11-28 PageContext, SubTab, DrawSubTabs
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 #include "fh_f2_store.h"
@@ -55,14 +57,8 @@ extern "C" {
 #include "fh_settings.h"
 }
 
-namespace f2 {
-// What a page's rows tell the window: the other games' f2_window.h has the same, but that file is built on the
-// rexglue SDK's dialog, so Finest Hour has its own copy of this one struct (as Big Red One does).
-struct PageContext {
-  bool dirty = false;    // something changed since the last save
-  bool restart = false;  // a change takes effect at the next start
-};
-}  // namespace f2
+// [acct2-main] 2026-11-28 f2::PageContext, SubTab and DrawSubTabs from f2/f2_page.h (it was copied here: f2_window.h
+// is built on the rexglue SDK's dialog), the page and subtab names from f2/f2_layout.h, as every other game's window.
 
 namespace {
 
@@ -211,126 +207,144 @@ void DrawVideo(f2::PageContext& c) {
     }
   }
 
-  Section("Display");
-  {
-    const char* v[] = {"window", "borderless", "exclusive"};
-    const char* n[] = {"Windowed", "Borderless full screen", "Exclusive full screen"};
-    c.dirty |= f2::Choice("Display mode", "display.mode", v, n, 3, Applies::kAtOnce, &c.restart);
-    Help("Borderless fills the screen at the desktop's own size and refresh rate. Exclusive switches the monitor to "
-         "the size and refresh rate below.");
-  }
-  MonitorRow(c);
-  const bool exclusive = f2::Get("display.mode") == "exclusive";
-  ImGui::BeginDisabled(!exclusive);
-  FullscreenSizeRow(c);
-  RefreshRateRow(c);
-  ImGui::EndDisabled();
-  if (!exclusive) Help("The full-screen size and refresh rate are for exclusive full screen.");
-  {
-    const char* v[] = {"640x480",   "960x720",   "1280x960",  "1600x1200", "1920x1440", "2560x1920",
-                       "1280x720",  "1600x900",  "1920x1080", "2560x1440", "3840x2160", "1280x800",
-                       "1680x1050", "1920x1200", "2560x1080", "3440x1440", "5120x1440"};
-    const char* n[] = {"640 x 480 (the Xbox's)", "960 x 720", "1280 x 960", "1600 x 1200", "1920 x 1440",
-                       "2560 x 1920", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160",
-                       "1280 x 800", "1680 x 1050", "1920 x 1200", "2560 x 1080", "3440 x 1440", "5120 x 1440"};
-    c.dirty |= f2::Choice("Window size", "display.window_size", v, n, static_cast<int>(std::size(v)),
-                          Applies::kAtOnce, &c.restart);
-    c.dirty |= f2::TextRow("Window size (any)", "display.window_size", &c.restart);
-    Help("<width>x<height>; the window can also be dragged to any size.");
-  }
-  {
-    const char* v[] = {"true", "false", "immediate"};
-    const char* n[] = {"On (in step with the display)", "Off (the newest frame; no tearing where offered)",
-                       "Off, immediate (the least wait, may tear)"};
-    c.dirty |= f2::Choice("V-Sync", "display.vsync", v, n, 3, Applies::kAtOnce, &c.restart);
-  }
-  {
-    // [acct2-fh] 11-14: the frame limit (fh_frame_pace.c, FRAMERATE-AUDIT.md); any number from 1 to 1000 below
-    const char* v[] = {"console", "30", "60", "120", "144", "165", "240", "360", "500", "1000", "0"};
-    const char* n[] = {"The console's (60, held to the game's own pace)", "30", "60", "120", "144", "165", "240", "360",
-                       "500", "1000", "None"};
-    c.dirty |= f2::Choice("Frame limit", "display.max_fps", v, n, static_cast<int>(std::size(v)), Applies::kAtOnce,
-                          &c.restart);
-    c.dirty |= f2::TextRow("Frame limit (any)", "display.max_fps", &c.restart);
-    Help("Frames a second at most. The game moves by the time between frames, so its speed stays the same; with "
-         "V-Sync on the display's refresh rate is the most. What can still differ above 60 is in the frame-rate "
-         "audit.");
-  }
-  {
-    const char* v[] = {"smooth", "sharp", "integer", "cas", "fsr"};
-    const char* n[] = {"Smooth (filtered)", "Sharp (each pixel kept)", "Whole multiples (sharp, black around)",
-                       "AMD FidelityFX CAS (filtered, sharpened)", "AMD FidelityFX FSR 1 (upscaled, sharpened)"};
-    c.dirty |= f2::Choice("Scaling to the window", "display.scaling", v, n, static_cast<int>(std::size(v)),
-                          Applies::kAtOnce, &c.restart);
-    Help("How the picture is fitted into the window when the two sizes differ. FSR 1 is for a picture drawn smaller "
-         "than the window (render scale below 100%); it is CAS when the picture isn't scaled up.");
-  }
-  // [acct2-fh] stage 5b: Call of Duty 3's "CAS sharpness" and "FSR sharpness" as percents, and FSR's passes
-  if (f2::Get("display.scaling") == "cas") {
-    double sharpness = f2::GetDouble("display.cas_sharpness", 0.0) * 100.0;
-    sharpness = sharpness < 0.0 ? 0.0 : sharpness > 100.0 ? 100.0 : sharpness;
-    float shown = static_cast<float>(sharpness);
-    if (ImGui::SliderFloat("CAS sharpness", &shown, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-      rex::cvar::SetFlagByName("display.cas_sharpness", Number(shown / 100.0f));
-      c.dirty = true;
-    }
-  }
-  if (f2::Get("display.scaling") == "fsr") {
-    // shown as Call of Duty 3 shows it: 100% the sharpest (0 stops less sharp), 0% two stops less sharp
-    double sharpness = (1.0 - f2::GetDouble("display.fsr_sharpness_reduction", 0.2) / 2.0) * 100.0;
-    sharpness = sharpness < 0.0 ? 0.0 : sharpness > 100.0 ? 100.0 : sharpness;
-    float shown = static_cast<float>(sharpness);
-    if (ImGui::SliderFloat("FSR sharpness", &shown, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-      rex::cvar::SetFlagByName("display.fsr_sharpness_reduction", Number((1.0f - shown / 100.0f) * 2.0f));
-      c.dirty = true;
-    }
-    c.dirty |= f2::SliderInt("FSR passes at most", "display.fsr_passes", 1, 8, "%d", Applies::kAtOnce, &c.restart);
-    Help("Each EASU pass doubles the size, the last one goes the rest of the way.");
-  }
+  // [acct2-main] 2026-11-28 Call of Duty 3's VIDEO subtabs (f2/f2_layout.h; owner 09:01 "Consider Cod3 the "MASTER""):
+  // the same rows, in Display, Resolution (with the picture's shape, as Call of Duty 3's Aspect ratio), Frame rate and
+  // Quality (the scaling to the window, Call of Duty 3's "Anti-aliasing & scaling").
+  namespace video = f2::layout::video;
+  f2::DrawSubTabs("##video_views", c, {
+      {video::kDisplay, [](f2::PageContext& c) {
+        Section("Display");
+        {
+          const char* v[] = {"window", "borderless", "exclusive"};
+          const char* n[] = {"Windowed", "Borderless full screen", "Exclusive full screen"};
+          c.dirty |= f2::Choice("Display mode", "display.mode", v, n, 3, Applies::kAtOnce, &c.restart);
+          Help("Borderless fills the screen at the desktop's own size and refresh rate. Exclusive switches the monitor to "
+               "the size and refresh rate below.");
+        }
+        MonitorRow(c);
+        const bool exclusive = f2::Get("display.mode") == "exclusive";
+        ImGui::BeginDisabled(!exclusive);
+        FullscreenSizeRow(c);
+        RefreshRateRow(c);
+        ImGui::EndDisabled();
+        if (!exclusive) Help("The full-screen size and refresh rate are for exclusive full screen.");
+        {
+          const char* v[] = {"640x480",   "960x720",   "1280x960",  "1600x1200", "1920x1440", "2560x1920",
+                             "1280x720",  "1600x900",  "1920x1080", "2560x1440", "3840x2160", "1280x800",
+                             "1680x1050", "1920x1200", "2560x1080", "3440x1440", "5120x1440"};
+          const char* n[] = {"640 x 480 (the Xbox's)", "960 x 720", "1280 x 960", "1600 x 1200", "1920 x 1440",
+                             "2560 x 1920", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160",
+                             "1280 x 800", "1680 x 1050", "1920 x 1200", "2560 x 1080", "3440 x 1440", "5120 x 1440"};
+          c.dirty |= f2::Choice("Window size", "display.window_size", v, n, static_cast<int>(std::size(v)),
+                                Applies::kAtOnce, &c.restart);
+          c.dirty |= f2::TextRow("Window size (any)", "display.window_size", &c.restart);
+          Help("<width>x<height>; the window can also be dragged to any size.");
+        }
+        {
+          const char* v[] = {"true", "false", "immediate"};
+          const char* n[] = {"On (in step with the display)", "Off (the newest frame; no tearing where offered)",
+                             "Off, immediate (the least wait, may tear)"};
+          c.dirty |= f2::Choice("V-Sync", "display.vsync", v, n, 3, Applies::kAtOnce, &c.restart);
+          // [acct2-main] 2026-11-28 what each choice does (fh_present.c: ngl_vk's present mode 0 FIFO, 1 mailbox, 2
+          // immediate); it had no help
+          Help("On: each picture waits for the monitor's refresh, no tearing, and no more frames a second than the refresh "
+               "rate. Off: the newest picture at each refresh, no tearing where the graphics driver offers it. Immediate: "
+               "pictures shown at once, the least delay, but they can tear.");
+        }
+       }},
+      {video::kResolution, [](f2::PageContext& c) {
+        Section("Resolution");
+        {
+          const char* v[] = {"auto", "original", "480p", "720p", "1080p", "1440p", "2160p", "2880p", "4320p"};
+          const char* n[] = {"The window's size (automatic)",  "640 x 480 (the Xbox's)", "480p (854 x 480)",
+                             "720p",  "1080p", "1440p", "2160p (4K)", "2880p (5K)", "4320p (8K)"};
+          c.dirty |= f2::Choice("Render resolution", "display.render_resolution", v, n, static_cast<int>(std::size(v)),
+                                Applies::kAtOnce, &c.restart);
+          c.dirty |= f2::TextRow("Render resolution (any)", "display.render_resolution", &c.restart);
+          Help("What the game is drawn at, apart from the window: any <width>x<height> from 64x48 to the graphics card's "
+               "largest (16384 a side on most). Bigger than the window is shrunk to fit it (supersampling).");
+        }
+        c.dirty |= f2::SliderInt("Render scale", "display.render_percent", static_cast<int>(FH_MIN_PERCENT),
+                                 static_cast<int>(FH_MAX_PERCENT), "%d%%", Applies::kAtOnce, &c.restart);
+        Help("Each side times this: 50% draws a quarter of the pixels, 200% four times as many. Not for 640 x 480.");
+        {
+          const char* v[] = {"bars", "stretch"};
+          const char* n[] = {"Keep the shape (black bars)", "Stretch to the window"};
+          c.dirty |= f2::Choice("Fit", "display.fit", v, n, 2, Applies::kAtOnce, &c.restart);
+        }
+        c.dirty |= f2::Check("Change it while playing", "display.live_resolution", Applies::kAtOnce, &c.restart);
+        Help("A new size (a setting here, the window resized) is made at once; off keeps the size the game started with.");
 
-  Section("Resolution");
-  {
-    const char* v[] = {"auto", "original", "480p", "720p", "1080p", "1440p", "2160p", "2880p", "4320p"};
-    const char* n[] = {"The window's size (automatic)",  "640 x 480 (the Xbox's)", "480p (854 x 480)",
-                       "720p",  "1080p", "1440p", "2160p (4K)", "2880p (5K)", "4320p (8K)"};
-    c.dirty |= f2::Choice("Render resolution", "display.render_resolution", v, n, static_cast<int>(std::size(v)),
-                          Applies::kAtOnce, &c.restart);
-    c.dirty |= f2::TextRow("Render resolution (any)", "display.render_resolution", &c.restart);
-    Help("What the game is drawn at, apart from the window: any <width>x<height> from 64x48 to the graphics card's "
-         "largest (16384 a side on most). Bigger than the window is shrunk to fit it (supersampling).");
-  }
-  c.dirty |= f2::SliderInt("Render scale", "display.render_percent", static_cast<int>(FH_MIN_PERCENT),
-                           static_cast<int>(FH_MAX_PERCENT), "%d%%", Applies::kAtOnce, &c.restart);
-  Help("Each side times this: 50% draws a quarter of the pixels, 200% four times as many. Not for 640 x 480.");
-  {
-    const char* v[] = {"bars", "stretch"};
-    const char* n[] = {"Keep the shape (black bars)", "Stretch to the window"};
-    c.dirty |= f2::Choice("Fit", "display.fit", v, n, 2, Applies::kAtOnce, &c.restart);
-  }
-  c.dirty |= f2::Check("Change it while playing", "display.live_resolution", Applies::kAtOnce, &c.restart);
-  Help("A new size (a setting here, the window resized) is made at once; off keeps the size the game started with.");
+        Section("Picture shape");
+        {
+          const char* v[] = {"auto", "game", "resolution", "5:4", "16:10", "16:9", "21:9", "32:9", "3:4", "9:16"};
+          const char* n[] = {"The window's shape (automatic)", "4:3 (the game's own)", "The render resolution's",
+                             "5:4", "16:10", "16:9", "21:9", "32:9", "3:4 (taller than wide)", "9:16"};
+          c.dirty |= f2::Choice("Aspect ratio", "display.aspect_ratio", v, n, static_cast<int>(std::size(v)),
+                                Applies::kAtOnce, &c.restart);
+          c.dirty |= f2::TextRow("Aspect ratio (any)", "display.aspect_ratio", &c.restart);
+          Help("Wider shows more of the world at the sides, narrower less; the view up and down stays the game's. Any "
+               "\"W:H\", \"WxH\" or number from 1:4 to 8:1. The HUD, the menus and the films stay 4:3 in the middle.");
+        }
+       }},
+      {video::kFrameRate, [](f2::PageContext& c) {
+         Section("Frame rate");
+        {
+          // [acct2-fh] 11-14: the frame limit (fh_frame_pace.c, FRAMERATE-AUDIT.md); any number from 1 to 1000 below
+          const char* v[] = {"console", "30", "60", "120", "144", "165", "240", "360", "500", "1000", "0"};
+          const char* n[] = {"The console's (60, held to the game's own pace)", "30", "60", "120", "144", "165", "240", "360",
+                             "500", "1000", "None"};
+          c.dirty |= f2::Choice("Frame limit", "display.max_fps", v, n, static_cast<int>(std::size(v)), Applies::kAtOnce,
+                                &c.restart);
+          c.dirty |= f2::TextRow("Frame limit (any)", "display.max_fps", &c.restart);
+          Help("Frames a second at most. The game moves by the time between frames, so its speed stays the same; with "
+               "V-Sync on the display's refresh rate is the most. What can still differ above 60 is in the frame-rate "
+               "audit.");
+        }
+       }},
+      {video::kQuality, [](f2::PageContext& c) {
+         Section("Scaling");
+        {
+          const char* v[] = {"smooth", "sharp", "integer", "cas", "fsr"};
+          const char* n[] = {"Smooth (filtered)", "Sharp (each pixel kept)", "Whole multiples (sharp, black around)",
+                             "AMD FidelityFX CAS (filtered, sharpened)", "AMD FidelityFX FSR 1 (upscaled, sharpened)"};
+          c.dirty |= f2::Choice("Scaling to the window", "display.scaling", v, n, static_cast<int>(std::size(v)),
+                                Applies::kAtOnce, &c.restart);
+          Help("How the picture is fitted into the window when the two sizes differ. FSR 1 is for a picture drawn smaller "
+               "than the window (render scale below 100%); it is CAS when the picture isn't scaled up.");
+        }
+        // [acct2-fh] stage 5b: Call of Duty 3's "CAS sharpness" and "FSR sharpness" as percents, and FSR's passes
+        if (f2::Get("display.scaling") == "cas") {
+          double sharpness = f2::GetDouble("display.cas_sharpness", 0.0) * 100.0;
+          sharpness = sharpness < 0.0 ? 0.0 : sharpness > 100.0 ? 100.0 : sharpness;
+          float shown = static_cast<float>(sharpness);
+          if (ImGui::SliderFloat("CAS sharpness", &shown, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+            rex::cvar::SetFlagByName("display.cas_sharpness", Number(shown / 100.0f));
+            c.dirty = true;
+          }
+        }
+        if (f2::Get("display.scaling") == "fsr") {
+          // shown as Call of Duty 3 shows it: 100% the sharpest (0 stops less sharp), 0% two stops less sharp
+          double sharpness = (1.0 - f2::GetDouble("display.fsr_sharpness_reduction", 0.2) / 2.0) * 100.0;
+          sharpness = sharpness < 0.0 ? 0.0 : sharpness > 100.0 ? 100.0 : sharpness;
+          float shown = static_cast<float>(sharpness);
+          if (ImGui::SliderFloat("FSR sharpness", &shown, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+            rex::cvar::SetFlagByName("display.fsr_sharpness_reduction", Number((1.0f - shown / 100.0f) * 2.0f));
+            c.dirty = true;
+          }
+          c.dirty |= f2::SliderInt("FSR passes at most", "display.fsr_passes", 1, 8, "%d", Applies::kAtOnce, &c.restart);
+          Help("Each EASU pass doubles the size, the last one goes the rest of the way.");
+        }
 
-  Section("Picture shape");
-  {
-    const char* v[] = {"auto", "game", "resolution", "5:4", "16:10", "16:9", "21:9", "32:9", "3:4", "9:16"};
-    const char* n[] = {"The window's shape (automatic)", "4:3 (the game's own)", "The render resolution's",
-                       "5:4", "16:10", "16:9", "21:9", "32:9", "3:4 (taller than wide)", "9:16"};
-    c.dirty |= f2::Choice("Aspect ratio", "display.aspect_ratio", v, n, static_cast<int>(std::size(v)),
-                          Applies::kAtOnce, &c.restart);
-    c.dirty |= f2::TextRow("Aspect ratio (any)", "display.aspect_ratio", &c.restart);
-    Help("Wider shows more of the world at the sides, narrower less; the view up and down stays the game's. Any "
-         "\"W:H\", \"WxH\" or number from 1:4 to 8:1. The HUD, the menus and the films stay 4:3 in the middle.");
-  }
+       }},
+  });
 }
 
 // [acct2-fh] 11-14: the game's own settings. The console's language is read by the game once, at its start
 // (XGetLanguage, 0x001320BE; main.c), so a change here is for the next start.
-void DrawGame(f2::PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-    c.restart |= f2::ResetSettings({"game.language", "game.fine_frame_clock", "game.frame_clocks_by_time"});
-    c.dirty = true;
-  }
-  Section("Language");
+// [acct2-main] 2026-11-28 LANGUAGE > Console language (was GAME's Language section), as Call of Duty 3's.
+void DrawLanguage(f2::PageContext& c) {
+  f2::DrawSubTabs("##language_views", c, {{f2::layout::language::kConsoleLanguage, [](f2::PageContext& c) {
   {
     const char* v[] = {"english", "french", "italian", "spanish"};
     const char* n[] = {"English", "French", "Italian", "Spanish"};
@@ -339,6 +353,15 @@ void DrawGame(f2::PageContext& c) {
     Help("What the console tells the game at its start: its menus, voices and the films that have their own language "
          "follow it. These are the four this disc has.");
   }
+  }}});
+}
+
+void DrawGame(f2::PageContext& c) {
+  if (f2::ResetButton("reset_game", "game settings")) {
+    c.restart |= f2::ResetSettings({"game.fine_frame_clock", "game.frame_clocks_by_time"});
+    c.dirty = true;
+  }
+  f2::DrawSubTabs("##game_views", c, {{f2::layout::game::kOptions, [](f2::PageContext& c) {
   // [acct2-fh] 11-14: the game's frame timer (fh_frame_clock.c), read again whenever a setting changes
   Section("Timing");
   c.dirty |= f2::Check("Time between frames to the microsecond", "game.fine_frame_clock", Applies::kAtOnce, &c.restart);
@@ -350,6 +373,7 @@ void DrawGame(f2::PageContext& c) {
        "wobble, and the shake's own frame time, which the game works out once, at the first shake. Above 60 frames a "
        "second the shakes wobble too fast and end too soon (4 times at 240); on, both follow the time the frames "
        "took.");
+  }}});
 }
 
 // [input-port] 2026-11-24 (owner 15:55: port what we can of Call of Duty 3's F2 menu to the other games; the menus
@@ -361,10 +385,13 @@ void DrawControls(f2::PageContext& c) {
     c.restart |= f2::ResetSettings({"input.binds_kbm", "input.dead_zone"});
     c.dirty = true;
   }
+  namespace controls = f2::layout::controls;  // [acct2-main] 2026-11-28 Call of Duty 3's subtabs
+  f2::DrawSubTabs("##controls_views", c, {{controls::kController, [](f2::PageContext& c) {
   Section("Controller");
   c.dirty |= f2::SliderDouble("Stick dead zone", "input.dead_zone", 0.0, 0.9, "%.2f", Applies::kAtOnce, &c.restart);
   Help("A push smaller than this part of a full push counts as none, and the rest of the stick's travel is stretched "
        "over the whole range, so a worn stick doesn't drift. Both sticks; 0 (the default) leaves them as they are.");
+  }}, {controls::kKeyBindings, [](f2::PageContext& c) {
   Section("Keyboard");
   c.dirty |= f2::TextRow("Keys", "input.binds_kbm", &c.restart);
   Help("Empty: the defaults (W A S D the left stick, I J K L the right stick, the arrow keys the d-pad, Enter start, "
@@ -372,6 +399,7 @@ void DrawControls(f2::PageContext& c) {
        "them as action=KEY,KEY separated by ; (for example a=SPACE;rt=X,MOUSE1), with Call of Duty 3's key names. "
        "The actions are the pad's: up down left right start back lthumb rthumb a b x y black white lt rt "
        "move_forward move_back move_left move_right look_up look_down look_left look_right. Escape is always back.");
+  }}});
 }
 
 void DrawInterface(f2::PageContext& c) {
@@ -380,6 +408,7 @@ void DrawInterface(f2::PageContext& c) {
     c.restart |= f2::ResetSettings({look.theme_name, look.text_size_name, look.opacity_name, "interface.pad_shortcut"});
     c.dirty = true;
   }
+  f2::DrawSubTabs("##interface_views", c, {{f2::layout::ui::kThisWindow, [&look](f2::PageContext& c) {
   Section("This window");
   size_t count = 0;
   const f2::Theme* themes = f2::Themes(&count);
@@ -404,8 +433,11 @@ void DrawInterface(f2::PageContext& c) {
   }
   c.dirty |= f2::SliderDouble("Window opacity", look.opacity_name, 0.6, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
   Help("Lower it to see the game behind this window while you change settings.");
-  c.dirty |= f2::Check("Back + Start opens this window", "interface.pad_shortcut", Applies::kAtOnce, &c.restart);
-  Help("Held for a second on a controller, so a player without a keyboard can reach the settings.");
+  Section("Opening it");  // [acct2-main] 2026-11-28 every game's label for it
+  c.dirty |= f2::Check("Back + Start held 1 second opens these settings", "interface.pad_shortcut", Applies::kAtOnce,
+                       &c.restart);
+  Help("Any controller, so a player without a keyboard can reach the settings. F2 opens and closes it too.");
+  }}});
 }
 
 // ------------------------------------------------------------------------------------------------ CONSOLE
@@ -542,9 +574,11 @@ struct Page {
   void (*draw)(f2::PageContext&);
 };
 // [input-port] 2026-11-24 CONTROLS after GAME, as in Call of Duty 3's window.
-const Page kPages[] = {{"VIDEO", DrawVideo},         {"GAME", DrawGame},       {"CONTROLS", DrawControls},
-                       {"INTERFACE", DrawInterface}, {"CONSOLE", DrawConsole}};
-constexpr int kConsolePage = 4;
+// [acct2-main] 2026-11-28 the shared names and order (f2/f2_layout.h), LANGUAGE (the console's language) its own page.
+const Page kPages[] = {{f2::layout::kVideo, DrawVideo},         {f2::layout::kLanguage, DrawLanguage},
+                       {f2::layout::kGame, DrawGame},           {f2::layout::kControls, DrawControls},
+                       {f2::layout::kInterface, DrawInterface}, {f2::layout::kConsole, DrawConsole}};
+constexpr int kConsolePage = static_cast<int>(std::size(kPages)) - 1;
 
 // ------------------------------------------------------------------------------------------------ the window
 void Save() {

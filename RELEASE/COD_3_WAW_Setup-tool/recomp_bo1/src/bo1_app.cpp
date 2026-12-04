@@ -26,6 +26,7 @@
 #endif
 #include "bo1_f2.h"  // [menus-native] the F2 settings window
 #include "bo1_shots.h"
+#include "f2/f2_screenshot.h"  // [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
 #include "test_input.h"  // Call of Duty 3's scripted test pad (../recomp/src), built here as well
 
 REXCVAR_DEFINE_BOOL(bo1_no_gpu, false, "bo1",
@@ -185,6 +186,12 @@ void Bo1App::OnPostSetup() {
     auto* presenter = graphics ? graphics->presenter() : nullptr;
     return presenter && presenter->CaptureGuestOutput(image);
   });
+  // [menus-native] 2026-11-25 the player's screenshots (F2 > CONSOLE > Logs, Call of Duty 3's row), read the same way.
+  f2::shot::Start(user_dir / "logs" / "screenshots", [this](rex::ui::RawImage& image) {
+    auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+    auto* presenter = graphics ? graphics->presenter() : nullptr;
+    return presenter && presenter->CaptureGuestOutput(image);
+  });
 
   // [menus-native] While the F2 settings window is open the game gets no input: no keys, mouse or controller.
   if (auto* input = static_cast<rex::input::InputSystem*>(runtime() ? runtime()->input_system() : nullptr))
@@ -206,5 +213,6 @@ void Bo1App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
 
 void Bo1App::OnShutdown() {
   bo1::f2ui::Detach();  // [menus-native] saves what changed; before the ImGui drawer goes
+  f2::shot::Stop();  // [menus-native] before the presenter goes
   bo1::shots::Stop();  // before the GPU emulation's presenter goes
 }

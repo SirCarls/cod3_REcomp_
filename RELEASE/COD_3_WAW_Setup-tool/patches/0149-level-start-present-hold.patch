@@ -36,7 +36,7 @@ held at a level's start" lines with =true, none with =false, none during play. E
 between the first two frames shown; the level appears about one slow frame later than the loading screen
 would otherwise have been replaced (the same moment the slow frame would have been shown).
 
-Bases (rexglue-sdk as in COD3-rea-work/build, the owner's build of 2026-10-27):
+Bases (rexglue-sdk as in the work folder's build, the owner's build of 2026-10-27):
   include/rex/graphics/gpu_stats.h            3eba20e27072ecad29191dc8fbcf88f5
   src/core/gpu_stats.cpp                      648147be27e2b751384e106f2edd1199
   src/graphics/vulkan/command_processor.cpp   dd12339da8ce3dfb19ad8c2762003826

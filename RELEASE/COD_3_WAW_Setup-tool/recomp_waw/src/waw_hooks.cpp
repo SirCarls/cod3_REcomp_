@@ -91,11 +91,12 @@ REXCVAR_DEFINE_INT32(waw_native_skin, 0, "waw",
 
 DECLARE_REX_FUNC(sub_82238978);  // Cbuf_AddText(local client r3, text r4)
 
-// A `bctr` that is a call through a table of function pointers, not a switch. The codegen took these for jump tables
-// (`lis/addi/lwzx/mtctr/bctr` is also how a switch looks) and wrote a switch with one or two wrong cases, which
-// trapped ("Switch case out of range") on the fastfile thread at the first fastfile. The hook stands before the
-// `bctr`, when CTR already holds the target: it calls the target the way an ordinary indirect tail call does, and the
-// config's `return = true` leaves the translated function right after, so the bad switch is never reached.
+// An indirect jump that is a call through a table of function pointers, not a switch. The codegen took these for jump
+// tables (a table's address, an indexed load from it and a jump through the count register is also how a switch looks)
+// and wrote a switch with one or two wrong cases, which trapped ("Switch case out of range") on the fastfile thread at
+// the first fastfile. The hook stands before the jump, when CTR already holds the target: it calls the target the way
+// an ordinary indirect tail call does, and the config's `return = true` leaves the translated function right after, so
+// the bad switch is never reached.
 void waw_ctr_tail_call(PPCContext& ctx, uint8_t* base) {
   REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
 }
@@ -116,8 +117,8 @@ float ReadGuestFloat(const uint8_t* base, uint32_t address) {
   return value;
 }
 
-// The sound code's table of per-processor state: its address is stored at 0x84A81EB0 (`lis r11,-31576`, `lwz
-// r8,7856(r11)` in sub_823B1CD8), and processor N's two words are at +12 + N * 8. The game fills only the slots of
+// The sound code's table of per-processor state: its address is stored at 0x84A81EB0 (read in sub_823B1CD8),
+// and processor N's two words are at +12 + N * 8. The game fills only the slots of
 // the processor its sound engine was made for (processor 4 on this disc, 2026-11-07).
 constexpr uint32_t kSoundProcessorTablePointer = 0x84A81EB0;
 constexpr uint32_t kSoundProcessorSlots = 12;
@@ -797,7 +798,8 @@ void waw_count_pmove_step(PPCContext& ctx, uint8_t* base) {
 // server's ClientThink_real and the client's CG_PredictPlayerState_Internal, so the two stay in agreement.
 //   - at 0x820E9C40, r31 holds the command's time: it is moved up to the next multiple of the step, so every move
 //     ends on the step grid (a command that ends inside the step already moved runs no step at all);
-//   - at 0x820E9C88, after `add r11,r10,r11` (r10 the step's start, r11 its end): no step is longer than one.
+//   - at 0x820E9C88, after the step's end is summed into r11 (r10 the step's start, r11 its end): no step is longer
+//     than one.
 // Off (0), both hooks return at once.
 namespace {
 int32_t MoveStepMs() {
@@ -849,7 +851,7 @@ void waw_move_step(PPCContext& ctx, uint8_t* base) {
 // the step comes from waw_move_step's record when its end is this player's commandTime, else the game's cut runs.
 // The server's moves and the client's prediction use the same times, so the two agree. Returns true to skip the cut.
 namespace {
-constexpr uint32_t kSnapReturnAddress = 0x820E9BBC;  // after PmoveSingle's `bl 0x822A30B0`
+constexpr uint32_t kSnapReturnAddress = 0x820E9BBC;  // after PmoveSingle's call of 0x822A30B0
 
 int64_t FloorDiv(int64_t value, int64_t divisor) {
   const int64_t quotient = value / divisor;
@@ -1113,7 +1115,7 @@ void waw_native_draw_tess(PPCContext& ctx, uint8_t* base) {
 // the frame and logs the audit's counters every waw_log_clocks seconds; logs the ragdoll pool every waw_log_ragdolls
 // seconds.
 // `waw_fov`: cg_fov's dvar (its pointer at 0x844C9C04, set by CG_RegisterDvars 0x822EBC40) keeps its current value
-// as a float at +0x0C (`lfs f28,12(r11)` in 0x820F6EA0). Levels set cg_fov themselves (pel1a set 65 at its start in
+// as a float at +0x0C (read there in 0x820F6EA0). Levels set cg_fov themselves (pel1a set 65 at its start in
 // jmp_off2, 11-07 22:07, after the console's `set cg_fov 100`), so the value is written once a frame instead.
 namespace {
 void HoldFov(uint8_t* base) {

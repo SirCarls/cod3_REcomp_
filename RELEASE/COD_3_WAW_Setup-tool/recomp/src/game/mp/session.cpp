@@ -352,7 +352,7 @@ void OnNotice(uint8_t* base, uint32_t listener, uint32_t pair, uint32_t message)
   }
   // [mp-exploits] 2026-11-24 A notice whose sender can't be told is dropped (it used to be taken from any console of
   // the session): the match rules then stay at the match defaults on this console, which is safe, while taking them
-  // let any guest set them whenever the list misread. The two-seat test (COD3-rea-work/mpx/mt2) checks that honest
+  // let any guest set them whenever the list misread. The two-seat test (<work>/mpx/mt2) checks that honest
   // play never reaches this: the joiner gets the host's rules and logs no "can't be read".
   if (!from.readable) {
     return drop("its sender can't be read");

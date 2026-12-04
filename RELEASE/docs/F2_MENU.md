@@ -18,10 +18,17 @@ How the window works:
   player picker or one row per player chooses whose. Owner rule 2026-11-07: every setting a player picks for
   themselves is per player (BOARD.md, at the top of the claims).
 - Programs: *SP* the campaign only, *MP* multiplayer only; unmarked rows are in both.
+- **Every game has this layout** ([acct2-main] 2026-11-28, owner 11-28 09:01: Call of Duty 3 is the master). The
+  pages and subtabs below, in this order, are in `recomp/src/f2/f2_layout.h`; World at War, Call of Duty 4, Call
+  of Duty 2, Black Ops, Big Red One and Finest Hour build their windows with it and leave out what they have nothing
+  for. Before 11-28 there were SYSTEM, PERFORMANCE and EMULATION pages (their rows are under VIDEO now) and LOGS
+  and DVARS pages (CONSOLE subtabs now); a test script's `page` step still takes those names.
+- **Low-end PC settings...** (next to VIDEO's Reset) lists the costliest options on every VIDEO subtab and changes
+  them on Apply.
 
 ## VIDEO
 
-Reset puts every video page back (resolution, display mode, frame rate limit, colors, quality).
+Reset puts every video subtab back, Renderer, GPU speed-ups and Native code too.
 
 ### Display
 
@@ -31,7 +38,7 @@ Reset puts every video page back (resolution, display mode, frame rate limit, co
 | Display mode | Window, or borderless fullscreen. At once. | `fullscreen` |
 | Display | Which monitor, kept by its name. At once. | `monitor_name` |
 | Refresh rate (fullscreen) | The monitor's refresh rate in fullscreen; "Desktop's own" keeps the desktop's. | `cod3_refresh_rate` |
-| V-Sync (no tearing) | Shows each picture on a new refresh. Not a frame cap. After a restart. | `vulkan_allow_present_mode_immediate` / `d3d12_allow_variable_refresh_rate_and_tearing` |
+| V-Sync (no tearing) | Shows each picture on a new refresh. Not capped with Direct3D 12 or Vulkan's mailbox mode; without mailbox, Vulkan holds the frame rate to the refresh rate. After a restart. | `vulkan_allow_present_mode_immediate` / `d3d12_allow_variable_refresh_rate_and_tearing` |
 | Black bars instead of stretching | Keeps the picture's shape when the window has another shape. | `present_letterbox` |
 
 ### Resolution
@@ -40,8 +47,8 @@ Reset puts every video page back (resolution, display mode, frame rate limit, co
 |---|---|---|
 | Render resolution | How many pixels the game draws: native (the game's own up to 1920x1080), match the screen, or a size; a custom size can be typed ("Use this size"). | `cod3_render_resolution` |
 | How it is drawn | The method used for the render resolution. | `cod3_render_method` |
-| Resolution scale | Draws at a percentage of the resolution. | `cod3_render_percent` |
-| Change the resolution without restarting | On: a new resolution applies between two frames. | `cod3_live_resolution` |
+| Resolution scale | 25-200%: below 100 fewer pixels, stretched (for speed); above 100 more, shrunk (smoother edges). Greyed with the native renderer, which always draws the window's size. | `cod3_render_percent` |
+| Change the resolution without restarting | On: a new resolution, way of drawing, scale or aspect ratio applies between two frames; off, at the next start. | `cod3_live_resolution` |
 | Aspect ratio | The picture's shape (custom shapes can be typed: "Use this shape"); the view up and down stays the game's. | `cod3_aspect_ratio` |
 
 ### Frame rate
@@ -50,6 +57,8 @@ Reset puts every video page back (resolution, display mode, frame rate limit, co
 |---|---|---|
 | Frame rate limit (com_maxfps) | The most frames a second (a cap, not a target). At once. | `com_maxfps` (`cod3_max_fps`) |
 | Show FPS (cg_drawFPS) | A frame rate counter top right: off, rate, range, frame times. | `cg_drawFPS` |
+| Show what each frame costs | A readout under the frame rate: the game thread, the GPU emulation, what limits the frame rate. | `cod3_perf_overlay`, `cod3_perf_log` |
+| Threads and this PC | Each thread's CPU use and waits. | `cod3_threads` |
 
 ### Colors
 
@@ -73,6 +82,34 @@ Reset puts every video page back (resolution, display mode, frame rate limit, co
 | Motion blur | The screen trails at some moments. At once. | `cod3_motion_blur` |
 | HD textures (waifu2x) | The game's textures at twice the detail (made by the setup tool). After a restart. | `cod3_hd_textures` |
 
+### Renderer
+
+Who draws the game, and how the Xbox 360's GPU is emulated (the defaults are the tested ones).
+
+- **Native renderer (Vulkan):** the port's own renderer instead of the GPU emulation (`cod3_native_vulkan`; after
+  a restart). With it on, the emulation rows below and GPU speed-ups do nothing.
+- **Render memory:** render target path (`render_target_path_vulkan`, `_d3d12`; after a restart), "Draw the
+  game's 2x MSAA as real 2x" (`native_2x_msaa`; after a restart).
+- **Resolve readback:** `readback_resolve` (CoD3 starts on Fast: the lens-flare fix) and its three switches
+  (`readback_resolve_cpu_reads_only`, `_cpu_pages_only`, `_full_deferred`); read at each copy, so at once.
+- **Memory updates:** "Re-send all memory the game wrote, every frame" (`clear_memory_page_state`; CoD3 starts
+  with it off; at once).
+
+### GPU speed-ups
+
+`vulkan_reuse_draw_state`, `vulkan_skip_unchanged_fetch_constants`, `vulkan_sampler_cache`,
+`vulkan_reuse_texture_descriptors`, `vulkan_dynamic_constant_offsets`, `vulkan_resolve_into_textures`,
+`vulkan_vertex_refetch`, `vulkan_texture_memo`, `texture_replacement_async`; shader build threads,
+`async_shader_compilation`, `store_shaders`. Each was checked to draw the same picture.
+
+### Native code
+
+(Was SYSTEM, before that EMULATION > Native code.)
+
+- **CPU:** `cod3_job_wait_sleeps`, `cod3_gpu_wait_sleeps` (waiting threads sleep instead of spinning).
+- **Native code:** memory and text (`cod3_native_crt`), math (`cod3_native_math`), text formatting
+  (`cod3_native_printf`), numbers from text (`cod3_native_strtol`), level file unpacking (`cod3_native_lzo`).
+
 ## SOUND
 
 | row | what it does | setting |
@@ -80,13 +117,22 @@ Reset puts every video page back (resolution, display mode, frame rate limit, co
 | Master volume | Everything the game plays (music, effects and voices have their own sliders in the game's Options > Sound). | `cod3_volume` (`snd_volume`) |
 | Sound output | Which device plays the game's sound; saved at once. | `audio_device` |
 | Speakers | What the 5.1 mix is for: automatic, stereo, 5.1, 7.1, headphones (`game/` speaker layout, acct2-decomp). | `audio_output_layout` |
-| Voices | The language the soldiers speak (`game/voice_language.cpp`); saved at once. | `cod3_voice_language` |
+
+**Audio engine** (was EMULATION > Sound): native reverb, mixing and resampling (`cod3_native_fmod`,
+`cod3_native_fmod_mix`, `cod3_native_resampler`), `xma_restart_without_reopen`, `audio_pace_callbacks`.
+
+## LANGUAGE
+
+| subtab | what it does | setting |
+|---|---|---|
 | Text | The language of every text on screen, 17 languages (`game/text_language.cpp`); "Text by kind" picks it for menus, subtitles, objectives, loading screens, prompts, credits and film title cards on their own. Saved at once. | `cod3_text_language`, `cod3_text_menus`, `cod3_text_subtitles`, `cod3_text_objectives`, `cod3_text_loading`, `cod3_text_prompts`, `cod3_text_credits`, `cod3_text_film_cards` |
+| Voices | The language the soldiers speak (`game/voice_language.cpp`); saved at once. | `cod3_voice_language` |
+| Console language | The language the emulated console reports to the game. | `user_language` |
 
 ## GAME
 
-Reset puts back the field of view (65 in the campaign, 80 in multiplayer), aim assist, the weapon position,
-the prompts, the cutscene rows and the split-screen players' own fields of view.
+Reset puts back the field of view (65 in the campaign, 80 in multiplayer), aim assist, the weapon position and
+the split-screen players' own fields of view. (The prompts and cutscene rows are INTERFACE > Prompts since 11-28.)
 
 ### View
 
@@ -104,26 +150,6 @@ the prompts, the cutscene rows and the split-screen players' own fields of view.
 | Preset, Forward / Right / Up | Where the weapon sits on screen, Counter-Strike 2's way (aiming down the sights never moves). | `cod3_viewmodel_presetpos`, `cod3_viewmodel_offset_x` / `_y` / `_z` |
 | Left-handed weapon (mirrored) | Mirrors the weapon and hands. A key can flip it too. | `cod3_viewmodel_flip` |
 | Player 2 to 4: left-handed weapon (*MP*, *per player*) | Each split-screen player's own. | `cod3_viewmodel_flip_2` .. `_4` |
-
-### Prompts
-
-| row | what it does | setting |
-|---|---|---|
-| Show keys in button prompts | With the keyboard and mouse the prompts show keys ([R]) instead of buttons. | `cod3_key_prompts` |
-| Keys as key caps | Keys as key caps, mouse buttons as a small mouse, other pads' buttons as pictures. | `cod3_key_caps` |
-| Key cap size | How big the caps and button pictures are. | `cod3_key_cap_scale` |
-| Button style | Each controller's own buttons, or one style for everyone. | `cod3_glyph_style` |
-| Colors (original, custom, rainbow) and Each button's color | The caps' and buttons' colors. | `cod3_glyph_color_mode` and the color rows |
-| Use: The game's hold (250 ms) / Hold Use for | How long Use is held to pick up, man a gun or enter a vehicle; 0 = a press. | `cod3_use_hold_ms` |
-
-### Cutscenes (*SP*)
-
-| row | what it does | setting |
-|---|---|---|
-| Skip cutscenes automatically | Skips the logos, briefing films and level intros as soon as the game allows. | `cod3_skip_movies` |
-| Black bars in in-game cutscenes | The bars during the levels' scripted scenes. | `cod3_letterbox` |
-| Show the skip prompt, its corner | "SPACE Skip" while a briefing can be skipped. | `cod3_skip_prompt`, `cod3_skip_prompt_position` |
-| Hold to skip | How long the skip key is held; 0 = a press. | `cod3_skip_hold_ms` |
 
 ### Aim (*SP*)
 
@@ -151,7 +177,6 @@ docs/PC_SERVER.md have the rules.
 |---|---|---|
 | Player name | Your name in the game (up to 15 characters, ^ colors as in World at War); read at the start. | `user_name` |
 | Players 2 to 4 (*per player*) | The split-screen players' names in multiplayer (up to 14 characters). | `user_name_2` .. `_4` |
-| Controller order | Which player each controller plays as in split screen; "Reset to connection order". The keyboard and mouse are always player 1. | |
 
 ## CROSSHAIR
 
@@ -173,7 +198,7 @@ work; owner rule: to become per player).
 | row | what it does | setting |
 |---|---|---|
 | Keyboard & mouse | Play with the keyboard and mouse (a controller keeps working). | `mnk_mode` |
-| Mouse aim | Raw input (World at War's), right-stick emulation, or off. | `cod3_raw_mouse`, `mnk_mouse` |
+| Mouse aim | Raw input (World at War's), right-stick emulation, or off. Both on at once (a hand-edited file) turns the view twice: the tab says so and offers "Turn it off". | `cod3_raw_mouse`, `mnk_mouse` |
 | Sensitivity (WaW scale) | World at War's sensitivity number (default 5). | `cod3_sensitivity` |
 | ADS sensitivity multiplier | Extra factor while aiming down the sights. | `cod3_zoom_sensitivity` |
 | Invert vertical | The mouse inverted (the game's Invert Aim flips it too). | `cod3_invert_mouse` |
@@ -193,6 +218,10 @@ The mouse and keyboard are player 1's.
 | Stick dead zone (joy_threshold) | How far a stick moves before it counts, every controller (25 of 128 is the game's). | `joy_threshold` |
 | Own dead zone (*per player*) | A player's own, in place of the shared one. | `cod3_deadzone_p1` .. `_p4` |
 | Stick sensitivity | With Mouse aim on right-stick emulation: how far the mouse pushes the stick. | `mnk_sensitivity` |
+| Vibrate while using keyboard and mouse | Lets the first controller vibrate while you play with the keyboard and mouse. | `cod3_rumble_with_keys` |
+| Buttons (*per player*) | What each button does, up to three actions; "Layout" gives one back the game's. | `cod3_binds_pad_p1` .. `_p4` |
+| Hold Use for (*per player* in MP) | How long Use is held to pick up, man a gun or enter a vehicle; 0 = a press (was GAME > Prompts). | `cod3_use_hold_ms` (`_p2`..`_p4`) |
+| Controllers (*MP*) | Which player each controller plays as in split screen; "Reset to connection order". The keyboard and mouse are always player 1 (was GAME > Player). | `input_player_order` |
 
 The stick and button layouts and Sticky Aim are the game's own rows (Options > Controls / Gameplay;
 multiplayer: Pause > OPTIONS > CONTROLLER). The game's pause menu has a CONTROLLER page too (sensitivity limit,
@@ -215,53 +244,55 @@ elsewhere or when F2 closes. Settings: `cod3_binds_actions`, `cod3_binds_kbm_p1`
 
 ## INTERFACE
 
+### Prompts
+
+(Was GAME > Prompts and GAME > Cutscenes, owner 11-28: GAME and INTERFACE overlapped.)
+
+#### Button prompts
+
+| row | what it does | setting |
+|---|---|---|
+| Show keys in button prompts | With the keyboard and mouse the prompts show keys ([R]) instead of buttons. | `cod3_key_prompts` |
+| Keys as key caps | Keys as key caps, mouse buttons as a small mouse, other pads' buttons as pictures. | `cod3_key_caps` |
+| Key cap size | How big the caps and button pictures are. | `cod3_key_cap_scale` |
+| Button style | Each controller's own buttons, or one style for everyone. | `cod3_glyph_style` |
+| Colors (original, custom, rainbow) and Each button's color | The caps' and buttons' colors. | `cod3_glyph_color_mode` and the color rows |
+
+#### Cutscene skipping (*SP*)
+
+| row | what it does | setting |
+|---|---|---|
+| Skip cutscenes automatically | Skips the logos, briefing films and level intros as soon as the game allows. | `cod3_skip_movies` |
+| Black bars in in-game cutscenes | The bars during the levels' scripted scenes. | `cod3_letterbox` |
+| Show the skip prompt, its corner | "SPACE Skip" while a briefing can be skipped. | `cod3_skip_prompt`, `cod3_skip_prompt_position` |
+| Hold to skip | How long the skip key is held; 0 = a press. | `cod3_skip_hold_ms` |
+
+### On screen
+
+| row | what it does | setting |
+|---|---|---|
+| Show the version number (top right) | The setup tool's version, small and faint. | `cod3_show_version` |
+
+### This window
+
 | row | what it does | setting |
 |---|---|---|
 | Theme | The window's colors. | `cod3_ui_theme` |
 | Text size | The size of this window's text (the game's menus don't change). | `cod3_ui_text_size` |
 | Window opacity | Lower it to see the game behind the window. | `cod3_ui_opacity` |
-| Show the version number (top right) | The setup tool's version, small and faint. | `cod3_show_version` |
-
-## PERFORMANCE
-
-| row | what it does | setting |
-|---|---|---|
-| Use low-end PC settings... | Lists the costliest options (Video, EMULATION, this page) and changes them on Apply. | |
-| Log detail | How much goes into `userdata/logs/cod3.log`: normal, verbose, debug. | `cod3_log_detail` |
-| Write a report | `userdata/logs/report-<date>-<time>.txt` for a bug report (also `cod3_report`). | |
-| Take a screenshot | The game's own picture into `userdata/logs/screenshots/` (also `screenshot`). | |
-| Compare HD textures (*SP*) | Two screenshots, with and without the HD textures (also `cod3_hd_compare`). | |
-| Debug screenshots | With Log detail on Debug: the picture now and then, when stuck and with reports. | `cod3_debug_screenshots` |
-| Show what each frame costs | A readout under the frame rate: the game thread, the GPU emulation, what limits the frame rate. | `cod3_perf_overlay`, `cod3_perf_log` |
-| Threads and this PC | Each thread's CPU use and waits. | `cod3_threads` |
-
-## EMULATION
-
-How the Xbox 360 is emulated and which parts run as native PC code; the defaults are the tested, fastest
-choices. Most apply after a restart.
-
-- **GPU:** the native renderer switch (not ready yet), render target path, "Draw the game's 2x MSAA as real
-  2x" (`native_2x_msaa`), resolve readback (`readback_resolve_cpu_reads_only`,
-  `readback_resolve_cpu_pages_only`, `readback_resolve_full_deferred`), "Re-send all memory every frame"
-  (`clear_memory_page_state`).
-- **Speedups:** `vulkan_reuse_draw_state`, `vulkan_skip_unchanged_fetch_constants`, `vulkan_sampler_cache`,
-  `vulkan_reuse_texture_descriptors`, `vulkan_dynamic_constant_offsets`, `vulkan_resolve_into_textures`,
-  `vulkan_vertex_refetch`, `vulkan_texture_memo`, `texture_replacement_async`; shader threads,
-  `async_shader_compilation`, `store_shaders`.
-- **Native code:** memory and text (`cod3_native_crt`), math (`cod3_native_math`), text formatting
-  (`cod3_native_printf`), numbers from text (`cod3_native_strtol`), level file unpacking (`cod3_native_lzo`);
-  waiting: `cod3_job_wait_sleeps`, `cod3_gpu_wait_sleeps`.
-- **Sound:** native reverb, mixing and resampling (`cod3_native_fmod`, `cod3_native_fmod_mix`,
-  `cod3_native_resampler`), `xma_restart_without_reopen`, `audio_pace_callbacks`.
 
 ## CONSOLE
 
 - **Console:** the ~ console in the window (World at War style: completion, history, `condump`).
 - **Problems:** warnings and errors since the start.
+- **Logs and reports** (was PERFORMANCE): Log detail (`cod3_log_detail`: normal, verbose, debug), Write a report
+  (`userdata/logs/report-<date>-<time>.txt`, also `cod3_report`), Take a screenshot (also `screenshot`), Compare
+  HD textures (*SP*, also `cod3_hd_compare`), Debug screenshots (`cod3_debug_screenshots`).
 - **Saved settings:** what the console keeps in `cod3_config.cfg` (seta lines, `com_maxfps`, `cg_drawFPS`, your
   `cg_fov` / `cg_fovScale`); Reset empties it and puts the game's defaults back.
 
 ## Keeping this page right
 
-A new F2 row gets a line here (its label, what it does, its setting, *SP* / *MP*, *per player*). The labels
+A new F2 row goes on the page and subtab `f2/f2_layout.h` names for it, in every game that has the setting, and
+gets a line here (its label, what it does, its setting, *SP* / *MP*, *per player*). The labels
 are the ones in `ui/hud_overlay.cpp`; the settings and their ranges are in docs/DVARS.md.

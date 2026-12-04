@@ -113,7 +113,7 @@ class SettingsWindow : public rex::ui::ImGuiDialog {
   void DrawLanguage();
   void DrawConsoleLanguage();
   void DrawGame();
-  void DrawGamePrompts();  // [claude-9b-think] Game > Prompts
+  void DrawInterfacePrompts();  // [claude-9b-think] Game > Prompts; [acct2-main] 2026-11-28 INTERFACE > Prompts
   void DrawSoundOutput();
   void DrawSpeakerLayout();  // [acct2-decomp] what the sound is mixed for (SDK patch 0180)
   void DrawCrosshair();
@@ -124,7 +124,11 @@ class SettingsWindow : public rex::ui::ImGuiDialog {
   void DrawControlsPerWeapon();
   void DrawControlsKeys();
   void DrawInterface();
-  void DrawPerformance();  // [acct2-bro] 2026-11-21 the SYSTEM tab (was PERFORMANCE)
+  void DrawInterfaceWindow();  // [acct2-main] 2026-11-28 INTERFACE > This window
+  void DrawUseHold();          // [acct2-main] 2026-11-28 CONTROLS > Controller (was Game > Prompts)
+  void DrawControllerOrder();  // [acct2-main] 2026-11-28 CONTROLS > Controller (was Game > Player)
+  void DrawVideoNativeCode();  // [acct2-main] 2026-11-28 VIDEO > Native code (was the SYSTEM tab, DrawPerformance)
+  void DrawLowEndSetup();      // [acct2-main] 2026-11-28 the low-end PC button on VIDEO (was SYSTEM > Quick setup)
   void DrawFrameCost();       // [acct2-bro] 2026-11-21 VIDEO > Frame rate's Frame cost (was on PERFORMANCE)
   void DrawLogsAndReports();  // [acct2-bro] 2026-11-21 CONSOLE > Logs and reports (was on PERFORMANCE)
   // [claude-9b] 2026-10-27 EMULATION and its subtabs. [acct2-bro] 2026-11-21 the tab is gone; its pages are drawn

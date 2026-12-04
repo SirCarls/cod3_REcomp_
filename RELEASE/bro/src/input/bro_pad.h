@@ -23,3 +23,12 @@ void bro_pad_text_drawn(const char *text);
 /* [f2-menus] 2026-11-11 A control setting changed in the F2 window: the next poll reads them all again (any
  * thread may call it; bro/src/f2/bro_f2_store.cpp does). */
 void bro_pad_reload(void);
+
+/* [waw-decomp/coord2] 2026-11-24 CL_FinishMove 0x002ABB30, done natively (the stand-in table's "native" row): the
+ * mounted-gun drift fix, on unless BRO_MOUNTED_GUN_FIX=0. See bro_pad.c. */
+void bro_cl_finish_move(void);
+
+/* [waw-decomp/coord2] 2026-11-24 +sprint 0x002ABEC0 / -sprint 0x002ABEB0, done natively: hold to sprint (the retail
+ * commands are empty). See bro_pad.c. */
+void bro_sprint_down(void);
+void bro_sprint_up(void);

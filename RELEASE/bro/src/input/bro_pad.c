@@ -46,9 +46,12 @@
 
 #include "recomp_types.h"
 #include "bro_binds.h"
+#include "inputkit/stick.h"
+#include "inputkit/inputkit.h"  /* [input-port] 2026-11-24 the mouse motion queue (input.mouse_resample) */
 #include "bro_pad.h"
 #include "bro_settings.h"
 #include "ngl_mesh.h"          /* ngl_mesh_world_fov */
+#include "../runtime/bro_relaunch.h"   /* [acct2-bro] 2026-11-28 bro_relaunch_page */
 
 #if defined(BRO_HAVE_SDL3)
 #include <SDL3/SDL.h>
@@ -275,6 +278,7 @@ static struct {
     float scale_x, scale_y;         /* input.mouse_scale_x / _y, the y one negative with input.invert_y */
     int stick_speed;                /* input.mouse_speed: stick per pixel when raw_mouse is off */
     float zoom_sensitivity;         /* input.zoom_sensitivity: on top of the zoom's own slowdown (CoD3's) */
+    int mouse_resample;             /* input.mouse_resample: even turning at high frame rates (motion_watch) */
 } binds;
 
 static void read_key_list(const char *list, int out[MAX_KEYS_A_BIND], const char *what)
@@ -334,6 +338,7 @@ static void read_binds(void)
     if (binds.dead_zone < 0.0f || binds.dead_zone > 0.9f)
         binds.dead_zone = 0.0f;
     binds.raw_mouse = bro_setting_bool("input.raw_mouse", "BRO_RAW_MOUSE", 1);
+    binds.mouse_resample = bro_setting_bool("input.mouse_resample", "BRO_MOUSE_RESAMPLE", 1);  /* [input-port] */
     binds.sensitivity = (float)bro_setting_number("input.mouse_sensitivity", "BRO_MOUSE_SENSITIVITY", 5.0);
     if (binds.sensitivity <= 0.0f || binds.sensitivity > 100.0f)
         binds.sensitivity = 5.0f;
@@ -438,22 +443,11 @@ static int16_t clamp_thumb(int value)
 }
 
 /* input.dead_zone on one stick: inside it the stick is at rest, outside it the rest of its travel is stretched back
- * over the whole range (radial, so diagonals keep their direction). */
+ * over the whole range (radial, so diagonals keep their direction). [input-port] 2026-11-24: the shared inputkit's
+ * copy of this function (inputkit/include/inputkit/stick.h), the same steps, so Finest Hour's sticks match. */
 static void apply_dead_zone(int *x, int *y)
 {
-    float fx = (float)*x / 32767.0f, fy = (float)*y / 32767.0f;
-    float length = sqrtf(fx * fx + fy * fy), travel, scale;
-
-    if (binds.dead_zone <= 0.0f)
-        return;
-    if (length <= binds.dead_zone) {
-        *x = *y = 0;
-        return;
-    }
-    travel = length > 1.0f ? 1.0f : length;
-    scale = (travel - binds.dead_zone) / (1.0f - binds.dead_zone) / length;
-    *x = (int)(fx * scale * 32767.0f);
-    *y = (int)(fy * scale * 32767.0f);
+    inputkit_radial_dead_zone(x, y, binds.dead_zone);
 }
 
 /* [acct2-bro-game] Raw mouse: the mouse's motion turns the view itself, by how far the mouse moves and never by the
@@ -519,6 +513,48 @@ static float zoom_ratio(int aiming)
 #if defined(BRO_HAVE_F2)
 void bro_f2_mouse(float *dx, float *dy);    /* [f2-menus] bro_f2.h */
 #endif
+
+/* [input-port] 2026-11-24 (owner: "every game needs to be able to function properly regardless of FPS"; CoD3's
+ * cod3_mouse_resample, and WaW's, CoD4's and CoD2's): SDL hands the mouse's motion over in batches (about one per
+ * millisecond to eight, as the mouse and the system send them), and a poll used to take whatever had arrived since
+ * the last one. Above a few hundred frames a second that is uneven: one poll gets a batch, the next none, and the
+ * view turns in jerks though the total is right. With input.mouse_resample (on by default) each batch is noted with
+ * its arrival time and spread over the time since the batch before (inputkit's MotionQueue, the same code as the
+ * other games), so each poll turns by its share: every count still arrives, at most a few milliseconds later.
+ * Off: the poll takes SDL's own sum, as before. The watch runs where SDL queues events; the queue has a lock. */
+static ik_motion *motion;
+static atomic_int motion_watching;
+
+static bool SDLCALL motion_watch(void *userdata, SDL_Event *event)
+{
+    (void)userdata;
+    if (event->type == SDL_EVENT_MOUSE_MOTION && motion)
+        ik_motion_add(motion, event->motion.xrel, event->motion.yrel, (int64_t)event->motion.timestamp, 1);
+    return true;
+}
+
+/* The motion for this poll: the queue's share when resampling, else SDL's sum since the last poll. SDL's own sum is
+ * read (and so emptied) either way, so turning the setting on or off never hands old motion over twice. */
+static void mouse_motion(int captured, float *dx, float *dy)
+{
+    float sdl_dx = 0.0f, sdl_dy = 0.0f;
+
+    if (!atomic_exchange(&motion_watching, 1)) {
+        motion = ik_motion_new();
+        SDL_AddEventWatch(motion_watch, NULL);
+    }
+    if (captured)
+        SDL_GetRelativeMouseState(&sdl_dx, &sdl_dy);
+    *dx = *dy = 0.0f;
+    if (!captured || !binds.mouse_resample || !motion) {
+        if (motion)
+            ik_motion_clear(motion);  /* nothing waits to be handed over later (a menu, the setting off) */
+        *dx = sdl_dx;
+        *dy = sdl_dy;
+        return;
+    }
+    ik_motion_take(motion, (int64_t)SDL_GetTicksNS(), dx, dy);
+}
 
 static void raw_mouse(float dx, float dy, int aiming)
 {
@@ -627,8 +663,21 @@ static void real_pad(uint16_t *digital, uint8_t *analog, uint8_t analog_values[8
 
             if (binds.pad_button[i] >= 0)
                 value = SDL_GetGamepadButton(controller, (SDL_GamepadButton)binds.pad_button[i]) ? 0xFF : 0;
-            else if (binds.pad_axis[i] >= 0)
+            else if (binds.pad_axis[i] >= 0) {
+                /* [waw-decomp/bro1] 2026-11-25 input.trigger_threshold (BRO_TRIGGER_THRESHOLD, 0: the game's own):
+                 * a trigger pressed less than that share of the way counts as not pressed (a worn or light trigger
+                 * that rests above zero no longer fires or aims) */
+                static int threshold = -1;
+
+                if (threshold < 0) {
+                    double share = bro_setting_number("input.trigger_threshold", "BRO_TRIGGER_THRESHOLD", 0.0);
+
+                    threshold = share > 0.0 && share < 1.0 ? (int)(share * 255.0 + 0.5) : 0;
+                }
                 value = SDL_GetGamepadAxis(controller, (SDL_GamepadAxis)binds.pad_axis[i]) / 128;
+                if (value < threshold)
+                    value = 0;
+            }
             if (!value)
                 continue;
             if (button_names[i].analog < 0) {
@@ -670,8 +719,8 @@ static void real_pad(uint16_t *digital, uint8_t *analog, uint8_t analog_values[8
     {
         float dx = 0.0f, dy = 0.0f;
 
-        if (focus && SDL_GetWindowRelativeMouseMode(focus))  /* captured (ngl_present.c): its motion since the last poll */
-            SDL_GetRelativeMouseState(&dx, &dy);
+        /* captured (ngl_present.c): its motion since the last poll, spread evenly with input.mouse_resample */
+        mouse_motion(focus && SDL_GetWindowRelativeMouseMode(focus), &dx, &dy);  /* [input-port] 2026-11-24 */
         if (binds.raw_mouse) {
 #if defined(BRO_HAVE_F2)
             bro_f2_mouse(&dx, &dy);     /* [f2-menus] 2026-11-11 the in-game acceleration and sensitivity randomizer */
@@ -816,16 +865,59 @@ uint32_t bro_pad_set_state(uint32_t handle, uint32_t feedback)
  * names Sys_ReadLaunchInfo itself uses for the chapters: prologue, oran, kasserine, liberator, gela, piano_lupo,
  * troina, omaha_beach, mons1, eilendorf, buchholz, dragons_teeth. Without it the game wasn't launched by anything,
  * which is what XGetLaunchInfo answers here (no launch data page), and the buffer is left as it is. Either way the
- * three flags the original clears first are cleared. */
+ * three flags the original clears first are cleared.
+ * [acct2-bro] 2026-11-28 With a launch data page (the game's own reboot handed one on, bro_relaunch.c, or
+ * RECOMP_CMDLINE) and no BRO_DEVMAP, the page is read as the original reads XGetLaunchInfo's answer (type at +0, the
+ * data at +0x400): type 3, the data is the command line; type 0 (a title's launch: its reboot), the 0xE9 dwords go
+ * back to 0x008DCE30, and unless their reload flag (0x008DD1CC) is set the chapter (0x008DCE44) becomes
+ * "+devmap <its map>" with 0x0095EE01 set; then 0x0095EE09 is set and the reload flag cleared. */
+static void launch_from_page(uint32_t page, uint32_t line)     /* [acct2-bro] 2026-11-28 */
+{
+    static const char *const chapters[14] = { "prologue", "oran", "Tunisia", "kasserine_pass", "kasserine",
+                                              "liberator", "gela", "piano_lupo", "troina", "omaha_beach", "mons1",
+                                              "eilendorf", "buchholz", "dragons_teeth" };
+    uint32_t type = MEM32(page), data = page + 0x400u, i;
+    char text[1024];
+
+    text[0] = '\0';
+    fprintf(stderr, "[launch] Launch type : %u (dashboard=2, debugger=3)\n", type);
+    if (type == 3) {
+        for (i = 0; i < sizeof text - 1 && MEM8(data + i); i++)
+            text[i] = (char)MEM8(data + i);
+        text[i] = '\0';
+    } else if (type == 0) {
+        for (i = 0; i < 0xE9u * 4u; i++)
+            MEM8(0x008DCE30u + i) = MEM8(data + i);
+        if (MEM8(0x008DD1CCu) == 0) {
+            uint32_t chapter = MEM32(0x008DCE44u);
+
+            if (chapter < 14)
+                snprintf(text, sizeof text, "+devmap %s", chapters[chapter]);
+            MEM8(0x0095EE01u) = 1;
+        }
+        MEM8(0x0095EE09u) = 1;
+        MEM8(0x008DD1CCu) = 0;
+    }
+    for (i = 0; i < sizeof text; i++) {
+        MEM8(line + i) = (uint8_t)text[i];
+        if (!text[i])
+            break;
+    }
+    fprintf(stderr, "[launch] command line \"%s\" (launch data page 0x%08X)\n", text, page);
+}
+
 void bro_launch_info(void)
 {
     uint32_t line = MEM32(g_esp + 4);
     const char *map = getenv("BRO_DEVMAP");
+    uint32_t page = bro_relaunch_page();     /* [acct2-bro] 2026-11-28 */
 
     MEM8(0x0095EE01u) = 0;
     MEM8(0x0095EE09u) = 0;
     MEM8(0x008DD1CFu) = 0;
-    if (map && *map && line) {
+    if (page && line && !(map && *map)) {
+        launch_from_page(page, line);       /* [acct2-bro] 2026-11-28 */
+    } else if (map && *map && line) {
         char text[64];
         size_t i;
 
@@ -839,4 +931,88 @@ void bro_launch_info(void)
     }
     g_eax = 0;
     g_esp += 4u;    /* ret */
+}
+
+/* [waw-decomp/coord2] 2026-11-24 CL_FinishMove 0x002ABB30, done natively (the stand-in table's "native" row) so the
+ * view angles can be rounded. The original packs cl.viewangles (0x00961798: pitch, yaw, roll) into the command's
+ * 16-bit units as (int)(angle x 65536/360 + 0.5) with cvttss2si, which truncates toward zero: a negative angle rounds
+ * up, so while the game turns the view back to the packed value each command (mounted guns, vehicles), the aim creeps
+ * down and left, faster the more commands a second. On by default (owner 2026-11-24: every game works at any frame
+ * rate) it rounds to nearest (floor of x + 0.5); BRO_MOUNTED_GUN_FIX=0 (input.mounted_gun_fix) packs as the original.
+ * Argument: the usercmd in edx. */
+#define CL_SERVER_TIME      0x009606B0u     /* cmd +0x00 */
+#define CL_WEAPON           0x00961768u     /* cmd +0x06 (byte) */
+#define CL_MOVE_FLOATS      0x00961784u     /* five floats into cmd +0x18 */
+#define CL_ANGLE_SCALE      0x0083EBD8u     /* float: 65536 / 360 */
+#define CL_ANGLE_HALF       0x0083EB24u     /* float: 0.5 */
+#define CL_FORCED_BYTES     0x009622B0u     /* nonzero: copy +4/+8/+0xC's low bytes into cmd +4..+6, then clear */
+
+static int32_t truncate_like_cvttss2si(float v)
+{
+    return v > -2147483648.0f && v < 2147483648.0f ? (int32_t)v : INT32_MIN;
+}
+
+void bro_cl_finish_move(void)
+{
+    static int round_angles = -1;
+    uint32_t cmd = g_edx, i;
+    float scale = mem_float(CL_ANGLE_SCALE), half = mem_float(CL_ANGLE_HALF);
+
+    if (round_angles < 0)
+        round_angles = bro_setting_bool("input.mounted_gun_fix", "BRO_MOUNTED_GUN_FIX", 1);
+    MEM8(cmd + 6u) = MEM8(CL_WEAPON);
+    MEM32(cmd) = MEM32(CL_SERVER_TIME);
+    for (i = 0; i < 3u; i++) {
+        float v = mem_float(CL_VIEW_PITCH + 4u * i) * scale + half;
+        int32_t packed = round_angles && isfinite(v) && fabsf(v) < 2147483520.0f ? (int32_t)floorf(v)
+                                                                                  : truncate_like_cvttss2si(v);
+
+        MEM32(cmd + 8u + 4u * i) = (uint32_t)packed & 0xFFFFu;
+    }
+    for (i = 0; i < 5u; i++)
+        MEM32(cmd + 0x18u + 4u * i) = MEM32(CL_MOVE_FLOATS + 4u * i);
+    g_ecx = cmd + 0x14u;                                    /* as the original leaves them */
+    g_eax = MEM32(CL_FORCED_BYTES);
+    if (g_eax) {
+        MEM8(cmd + 4u) = MEM8(CL_FORCED_BYTES + 4u);
+        g_ecx = (g_ecx & 0xFFFFFF00u) | MEM8(CL_FORCED_BYTES + 8u);
+        MEM8(cmd + 5u) = (uint8_t)g_ecx;
+        g_eax = (g_eax & 0xFFFFFF00u) | MEM8(CL_FORCED_BYTES + 0xCu);
+        MEM8(cmd + 6u) = (uint8_t)g_eax;
+        MEM32(CL_FORCED_BYTES) = 0;
+    }
+    g_esp += 4u;    /* ret */
+}
+
+/* [waw-decomp/coord2] 2026-11-24 +sprint 0x002ABEC0 / -sprint 0x002ABEB0, done natively (the stand-in table's "native"
+ * rows). The retail campaign leaves both empty (a bare ret), so the Shift bind (bro_binds.c) does nothing, although
+ * the movement code reads the sprint kbutton (kbutton 3, 0x00934068) like every other. Filled in as the other
+ * +X / -X commands do it (recomp_0052.c): the kbutton in esi, then IN_KeyDown / IN_KeyUp, which read the key and the
+ * time from the command's own arguments, so each key holds the button alone, and a typed "-sprint" lets go of all.
+ * Hold to sprint, as CoD3's port does it (its sprint button, hold mode); the BRO port needs nothing of CoD3's.
+ * No setting: the bind exists, the button just never worked. */
+#include "ngl_scene.h"              /* ngl_call_game */
+
+#define IN_KEY_DOWN         0x002ABF50u     /* IN_KeyDown(kbutton in esi) */
+#define IN_KEY_UP           0x002ABFE0u     /* IN_KeyUp(kbutton in esi) */
+#define KB_SPRINT           0x00934068u     /* kbutton 3: down[2], downtime, msec, active */
+
+static void sprint_key(uint32_t fn)
+{
+    uint32_t esi = g_esi;
+
+    g_esi = KB_SPRINT;
+    ngl_call_game(fn, 0, 0);
+    g_esi = esi;
+    g_esp += 4u;    /* ret */
+}
+
+void bro_sprint_down(void)
+{
+    sprint_key(IN_KEY_DOWN);
+}
+
+void bro_sprint_up(void)
+{
+    sprint_key(IN_KEY_UP);
 }

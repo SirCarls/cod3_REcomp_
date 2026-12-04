@@ -500,9 +500,29 @@ void RestoreBlur(uint8_t* base, const BlurRate& b) {
 // death fade, old film, and depth of field before them; cod3mp 0x824311E0),
 // a layer callback of the scene (RE_RenderScene). Here for the settings' log
 // lines and the test switch: a steady motion blur while no mission's runs.
+// [rexglue-native thread2] 2026-11-24 N1: whose view's scene is ending (cod3mp: the scene's r3 + 40, as ScaleBlur reads
+// it; the campaign: 0), for the post effects the end of the scene calls (ngl_side.cpp: the menus' blur, effect 10, per
+// split-screen view). -1 outside the end of a scene.
+namespace {
+std::atomic<int> g_scene_view{-1};
+struct SceneViewScope {
+  explicit SceneViewScope(int view) { g_scene_view.store(view, std::memory_order_relaxed); }
+  ~SceneViewScope() { g_scene_view.store(-1, std::memory_order_relaxed); }
+};
+}  // namespace
+namespace cod3::post_effects {
+int SceneView() { return g_scene_view.load(std::memory_order_relaxed); }
+}  // namespace cod3::post_effects
+
 REX_EXTERN(__imp__sub_82426500);
 REX_HOOK_RAW(sub_82426500) {
   std::call_once(g_start_once, Start);
+  int scene_view = 0;  // [rexglue-native thread2] N1
+  if (cod3::kMultiplayer) {
+    const uint32_t scene = ctx.r3.u32;
+    scene_view = Readable(scene) ? static_cast<int>(ReadU32(base, scene + kSceneViewPlayer)) : -1;
+  }
+  const SceneViewScope scene_view_scope(scene_view);
   OldFilmScope film_scope;     // [claude-9b-think] cod3_fix_old_film
   OldFilmBefore(ctx, base);
   if (!TestMode()) {

@@ -395,7 +395,7 @@ REXCVAR_DEFINE_BOOL(cod3_debug_server_step, false, "cod3",
                     "Log once a second the game updates, the frames and the things drawn between "
                     "updates (cod3_server_hz)");
 
-// [claude-9b] 2026-10-27 (owner 03:27: "movement is still fucked. Now it doesn't matter the fps when you move
+// [claude-9b] 2026-10-27 (owner 03:27: "movement is still [broken]. Now it doesn't matter the fps when you move
 // you bounce"): one log line a drawn frame while the player moves, to see what the camera does.
 REXCVAR_DEFINE_INT32(cod3_debug_view_trace, 0, "cod3",
                      "Log the camera and the player's position in every drawn frame while the player "

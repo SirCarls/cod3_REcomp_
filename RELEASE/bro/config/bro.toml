@@ -33,12 +33,36 @@ start_in_background = false
 # size = "1920x1440"
 # The field of view: the angle across the picture, in degrees, 1-160. Left out, the game's own. [BRO_FOV]
 # fov = 100
+# [waw-decomp/bro1] With fov: the game's other angles (sights, mounted guns, turrets) widened by as much, so they
+# keep their place against it. [BRO_FOV_SCALE_OTHERS]
+# fov_scale_others = true
+# [waw-decomp/bro1] With fov: the first-person arms and gun drawn at the game's own angle (they don't shrink).
+# [BRO_GUN_FOV_KEPT]
+# gun_fov_kept = true
 # Movies at their own speed, the game's 30 pictures a second, whatever max_fps is (the frames keep the limit);
 # false plays them at the frame rate (to compare). [BRO_MOVIE_PACING]
 movie_pacing = true
 # Skip every movie (each ends at once, as if it had played out): for test runs that aren't about the movies.
 # [BRO_SKIP_MOVIES]
 skip_movies = false
+# [waw-decomp/bro1] Brightness on top of the game's own (1), 0.5 to 2. [BRO_BRIGHTNESS]
+# brightness = 1.0
+# [waw-decomp/bro1] HD texture folders, ';' between them, the first wins where two have a texture.
+# [BRO_HD_TEXTURES]
+# hd_textures = ""
+# [waw-decomp/bro1] The game's text says PC where it said Xbox (not in Xbox Live), and "Press ENTER or START".
+# [BRO_PC_WORDING]
+# pc_wording = false
+# [waw-decomp/bro1] The game's own 16:9 mode (as an Xbox set to widescreen): more view at the sides, the HUD's
+# widescreen layout; menus, loading screens and films stay 4:3. [BRO_WIDESCREEN]
+# widescreen = false
+# [waw-decomp/bro1] Leave out the start-up films (legal notice, publisher and studio logos); missions' films stay.
+# [BRO_SKIP_INTRO]
+# skip_intro = false
+
+# [waw-decomp/bro1] A screenshot every this many seconds into userdata/logs/screenshots (auto-*.png, the newest 100
+# kept); 0: none. BRO_SCREENSHOT_EVERY.
+# screenshot_every = 0
 
 [input]
 # The sticks' dead zone, 0 to 0.9 of their travel: inside it a stick is at rest, and the rest of its travel is
@@ -72,6 +96,14 @@ binds = true
 # CONTROLS page has every one as a row, with graphs. They work on each mouse event with the event's own timing, so
 # the frame rate has no part in them. With input.raw_mouse = true only. Each has a variable: BRO_MOUSE_ and its name
 # in capitals (BRO_MOUSE_ACCEL_MODE).
+# [waw-decomp/bro1] A trigger pressed less than this share of the way counts as not pressed (0: the game's own).
+# [BRO_TRIGGER_THRESHOLD]
+# trigger_threshold = 0
+# [waw-decomp/bro1] The pad's sticky aim (slows the view near a target): false turns it off. [BRO_AIM_ASSIST]
+# aim_assist = true
+# [waw-decomp/bro1] How long a full sprint lasts, in seconds (the game's 1.5); 0: for ever. [BRO_SPRINT_SECONDS]
+# sprint_seconds = 1.5
+
 [mouse]
 # Mouse acceleration inside this game only (Raw Accel's curves, no driver): the faster the mouse moves, the more each
 # count turns the view
@@ -244,3 +276,16 @@ left = "3"
 right = "4"
 lthumb = "Left Shift"
 rthumb = "V"
+
+[sound]
+# [waw-decomp/bro1] Volumes, 0 to 1 (1: the game's own level): everything, the effects (with speech), and the
+# music, ambience and films' sound. [BRO_MASTER_VOLUME] [BRO_EFFECTS_VOLUME] [BRO_MUSIC_VOLUME]
+# master_volume = 1.0
+# effects_volume = 1.0
+# music_volume = 1.0
+
+[game]
+# [waw-decomp/bro1] The game's language on a disc with several (the European disc: French, Spanish, Italian):
+# english, german, french, spanish or italian. Empty: the Xbox dashboard's (English), and a disc without it uses its
+# own. BRO_LANGUAGE.
+# language = ""

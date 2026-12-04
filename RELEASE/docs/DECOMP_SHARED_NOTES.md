@@ -237,7 +237,7 @@ changed (fields moved, new session checks). Whether it joins a USA console is op
 ### Master servers and protocol numbers (checked against the executables, 2026-10-15)
 
 The owner pointed at [cod.pm](https://cod.pm/), a server list for Call of Duty 1 to 4 (PC) with a
-community master server. Its numbers, checked against the owner's executables where we have them:
+community master server. Its numbers, checked against the PC executables where we have them:
 
 | Build | Protocol | Master server (server list) | Authorize server | Heartbeat | Checked |
 |---|---|---|---|---|---|
@@ -409,8 +409,8 @@ community master server. Its numbers, checked against the owner's executables wh
 ## Copy protection and inputs
 
 - **Steam's wrapper encrypts only the code:** World at War's Steam `CoDWaW.exe` has a `.bind`
-  section and code at entropy 8.0, but its `.rdata`, `.data` and `.rsrc` are byte-identical to the
-  owner's unwrapped CB copy of the same build. The decomps read the CB copies; the DRM is never
+  section and code at entropy 8.0, but its `.rdata`, `.data` and `.rsrc` are byte-identical to an
+  unwrapped CB copy of the same build. The decomps read the CB copies; the DRM is never
   touched. A SafeDisc file (`CoDSP.exe` 1.5) is skipped. (World at War, CoD2/UO)
 - **The Rust versions never need an executable:** new copies hold only the data archives
   (`.pk3`, `.iwd`, `.ff` are not protected), on Windows and Linux, from Steam or a CB folder

@@ -22,10 +22,11 @@
 //!                                         Finest Hour's textures (original Xbox disc) as
 //!                                         <out_dir>/textures/<w>x<h>_<key>.png + hd_keys.tsv,
 //!                                         named as the port looks them up (see `fh_textures`)
-//! rip bro-hd-textures <folder> <out_dir>  Big Red One's DDS textures (the disc's textures tree or
-//!                                         the port's texture dump) as <out_dir>/textures/ PNGs
-//!                                         + hd_keys.tsv, named as the port looks them up
-//!                                         (see `bro_textures`)
+//! rip bro-hd-textures <folder> <out_dir> [--dump <folder>]
+//!                                         Big Red One's textures (the disc's level archives and
+//!                                         loose DDS files, and the port's texture dump) as
+//!                                         <out_dir>/textures/ PNGs + hd_keys.tsv, named as the
+//!                                         port looks them up (see `bro_textures`)
 //! rip cod3-split <file.cod> <out_dir>     split a CoD3 archive into its resources
 //! rip cod3-chunks <file.cod> <out_dir>    write each unpacked chunk whole (research)
 //! rip cod3-tex <file.cod> <out_dir>       textures as DDS + PNG
@@ -93,7 +94,7 @@ const USAGE: &str = "usage:
   rip waw-images <file.ff | folder> <out_dir> [--highmip <dir>] [--jobs N]
   rip waw-hd-textures <file.ff | folder> <out_dir> [--highmip <dir>] [--jobs N]
   rip fh-hd-textures <COD.PAK | folder> <out_dir> [--jobs N]
-  rip bro-hd-textures <folder> <out_dir> [--jobs N]
+  rip bro-hd-textures <folder> <out_dir> [--dump <folder>] [--jobs N]
   rip cod3-split <file.cod> <out_dir>
   rip cod3-chunks <file.cod> <out_dir>
   rip cod3-tex <file.cod> <out_dir>
@@ -127,7 +128,9 @@ const USAGE: &str = "usage:
 ///    disc files, no texture capture needed).
 /// 9: the fh-hd-textures and bro-hd-textures commands (Finest Hour's HD
 ///    textures from COD.PAK, Big Red One's from its DDS files).
-const OUTPUT_LAYOUT: u32 = 9;
+/// 10: bro-hd-textures reads Big Red One's level archives and takes
+///    `--dump <folder>` (the port's texture dump beside the disc's files).
+const OUTPUT_LAYOUT: u32 = 10;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -258,6 +261,7 @@ fn run(mut args: Vec<String>) -> Result<bool> {
     let jobs = take_jobs(&mut args)?;
     let list = take_option(&mut args, "--list")?;
     let highmip = take_option(&mut args, "--highmip")?;
+    let dump = take_option(&mut args, "--dump")?;
     let open = take_flag(&mut args, "--open");
     let layout = waw_layout(take_option(&mut args, "--layout")?)?;
     let layout = layout.as_ref();
@@ -278,7 +282,9 @@ fn run(mut args: Vec<String>) -> Result<bool> {
             waw_images::hd_textures(path(2), path(3), highmip.as_deref().map(Path::new), workers)
         }
         (Some("fh-hd-textures"), 4) => fh_textures::hd_textures(path(2), path(3), workers),
-        (Some("bro-hd-textures"), 4) => bro_textures::hd_textures(path(2), path(3), workers),
+        (Some("bro-hd-textures"), 4) => {
+            bro_textures::hd_textures(path(2), path(3), dump.as_deref().map(Path::new), workers)
+        }
         (Some("cod3-split"), 4) => cod3::split(path(2), path(3)).map(|_| true),
         (Some("cod3-chunks"), 4) => cod3::chunks(path(2), path(3)).map(|_| true),
         (Some("cod3-tex"), 4) => {

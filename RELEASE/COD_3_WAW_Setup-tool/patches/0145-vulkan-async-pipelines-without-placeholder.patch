@@ -15,7 +15,7 @@ vertex shader's compile in ConfigurePipeline and the real pipeline (pixel shader
 vulkan_async_wait_at_submission (default true: as before; off: the queued pipelines stay with the pipeline
 threads) and times that wait. Run B needs both switches.
 
-Why (the owner's play today, cod3.log 09:38-10:10, RTX 3080, Linux, Vulkan, async_shader_compilation true):
+Why (the owner's play today, cod3.log 09:38-10:10, a desktop graphics card, Linux, Vulkan, async_shader_compilation true):
 of the 19 slow-frame lines in play (not counting level starts and two resolution-scale switches in F2), 14 had
 the GPU thread making pipelines, 12 of them mostly that ("pipelines 17.4-67.2 ms" in frames of 25-72 ms).
 With async creation, ConfigurePipeline first makes a placeholder pipeline on the GPU
@@ -68,7 +68,7 @@ compile (NVIDIA on Linux: __GL_SHADER_DISK_CACHE_PATH set to a new empty folder 
 __GL_SHADER_DISK_CACHE=0);
 cod3_log_detail verbose.
 
-Bases (rexglue-sdk as in COD3-rea-work/build, the owner's build of 2026-10-27):
+Bases (rexglue-sdk as in the work folder's build, the owner's build of 2026-10-27):
   include/rex/graphics/vulkan/pipeline_cache.h   5b8859c7fc2679aef151a181415cc0c3
   src/graphics/vulkan/pipeline_cache.cpp         0fb446ee250a0e123e75bb1d998e77c6
   include/rex/graphics/vulkan/command_processor.h e01d4d5eba995983b43367edc7e79528

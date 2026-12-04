@@ -17,12 +17,18 @@ struct ngl_quad_batch {
     float view_projection[16];  /* the scene's, into Direct3D's clip space (as a mesh draw's) */
     float fog[3];               /* the scene's fog, as a mesh draw's */
     uint32_t fog_color;
+    /* [acct2-bro] 2026-11-28 bro1128: the rest of nglQuadBatch_SetMaterial (0x0009D5B0) and where NGL drew it */
+    uint32_t fog_enable;        /* its third argument, D3DRS_FOGENABLE: 0 drawn without the fog (F3) */
+    uint32_t alpha_reference;   /* its fourth, D3DRS_ALPHAREF with ALPHAFUNC GREATER, alpha test on (F3) */
+    uint32_t scene;             /* the scene current when it was drawn (F2, F7) */
+    uint32_t translucent;       /* 1: drawn from the scene's translucent list, by key; 0: its opaque list (F2) */
+    float key;                  /* the node's sort key (+0x08: its view depth), largest first (F2) */
 };
 
-/* The stand-ins (bro/config/stand_in_functions.tsv): nglQuadBatch_SetMaterial(texture, blend, z, alpha reference)
+/* The stand-ins (bro/config/stand_in_functions.tsv): nglQuadBatch_SetMaterial(texture, blend, fog, alpha reference)
  * (0x0009D5B0); nglQuadBatch_Reserve(quads) (0x0009D200), the guest address the effect writes that many quads to, or
  * 0 when there is no room; nglQuadBatch_Draw() (0x0009D240), the reserved quads drawn. */
-void ngl_quad_batch_set_material(uint32_t texture, uint32_t blend, uint32_t z, uint32_t alpha_reference);
+void ngl_quad_batch_set_material(uint32_t texture, uint32_t blend, uint32_t fog, uint32_t alpha_reference);
 uint32_t ngl_quad_batch_reserve(uint32_t count);
 void ngl_quad_batch_draw(void);
 

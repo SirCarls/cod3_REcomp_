@@ -8,7 +8,7 @@
 // Direct3D into the emulated GPU's command stream) and then presents. When a
 // renderer takes over at Direct3D's level, this job is the part that stays
 // in order on one thread, so its time a frame is the ceiling the plan
-// estimates (4-6 ms on the owner's 5900X).
+// estimates (4-6 ms on the owner's 12-core PC; [acct2-bro] 2026-11-28).
 //
 // Hooks: the job (wall time and the worker's CPU time), its back end, and
 // Direct3D's Swap (0x822F4C28), counted by whether the render job called it

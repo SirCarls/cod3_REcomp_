@@ -113,3 +113,11 @@ address = 0x823C51A8
 name = "bo1_move_snap"
 registers = ["ctx", "base"]
 return_on_true = true
+
+# [tu-rebuild] 2026-11-25: title update 11's zombie path fix, rebuilt (src/bo1_tu_fixes.cpp, bo1_tu_zombie_path).
+# In 0x822E9FC8, before `stfs f10,128(r1)` stores the lowered start height for the nearest-node search (0x822E7990):
+# f13 the point's z, f10 = z - 120, f2 = 184 (the height). In zombie mode the hook sets f10 = z - bias, f2 = bias + 64.
+[[midasm_hook]]
+address = 0x822EA050
+name = "bo1_tu_zombie_path"
+registers = ["ctx", "base"]

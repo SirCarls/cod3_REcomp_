@@ -34,7 +34,7 @@ budget and the totals work there too).
 Test (s157, FINDINGS-HITCHES): a level with the HD pack (crssrds or nightdrop: many HD textures), cache
 cleared, A: as today; B: --texture_replacement_frame_count=2 --texture_replacement_frame_mb=16.
 
-Bases (rexglue-sdk as in COD3-rea-work/build, the owner's build of 2026-10-27):
+Bases (rexglue-sdk as in the work folder's build, the owner's build of 2026-10-27):
   include/rex/graphics/pipeline/texture/cache.h  29c859c4cd9e07a49bf625504c6c2488
   src/graphics/pipeline/texture/cache.cpp        fb19fb548bd1d344b52bae7385065fbd
   src/graphics/vulkan/texture_cache.cpp          aa38b0bf8d9133fa667abb7c79fd9f7d

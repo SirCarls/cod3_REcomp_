@@ -9,7 +9,7 @@
 //               run's technique (state + 0x130, pass count at technique + 6) it sets the pass up (0x82437A90) and
 //               calls the surface type's tess function through the table at 0x820ABEC4; the type is bits 54-57 of the
 //               64-bit draw surface.
-//   0x824224DC  that call (`bctrl`): r31 the context, r28 the type x 4, r30 the pass index.
+//   0x824224DC  that call (through the table's pointer): r31 the context, r28 the type x 4, r30 the pass index.
 //   0x82432268  R_DrawIndexedPrimitive(r3 the prim state, r4 the arguments: +4 the triangle count, +8 the first
 //               index): Direct3D's indexed draw 0x82352F00 (device, 4 = a triangle list, 0, first index, index
 //               count), which only it calls. Nineteen functions call it (the tess functions and their depth and

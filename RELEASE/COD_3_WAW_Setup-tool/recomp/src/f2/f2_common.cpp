@@ -10,6 +10,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>  // [menus-native] version::Text
+#include <fstream>
+#include <iterator>
+#include <memory>  // [acct2-main] 2026-11-28 PortPages
 #include <mutex>
 #include <random>
 #include <thread>
@@ -20,10 +24,14 @@
 
 #include <rex/audio/output_device.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>  // [menus-native] GetExecutableFolder, version::Text
 #include <rex/logging.h>
 #include <rex/ui/window.h>
 
+#include "f2/f2_console.h"  // [menus-native] 2026-11-25 the test scripts' "shot" step
 #include "f2/f2_crosshair_cs2.h"  // [acct2-ocr] 2026-11-14 CS2's crosshair, every option, one per split-screen player
+#include "f2/f2_mouse_aim.h"  // [acct2-main] 2026-11-28 CONTROLS > Mouse's Mouse aim
+#include "f2/f2_player_order.h"  // [acct2-main] 2026-11-28 CONTROLS > Controller's Controllers
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 #include "f2/f2_window.h"
@@ -61,6 +69,9 @@ REXCVAR_DEFINE_BOOL(f2_frame_cost, false, "f2/Performance",
 REXCVAR_DEFINE_INT32(f2_frame_cost_log, 0, "f2/Performance",
                      "Write the frame cost line to the log every N seconds, averaged over them (0 = never)")
     .range(0, 3600);
+// [menus-native] 2026-11-25 Call of Duty 3's cod3_show_version, for every port (version::SetManifest)
+REXCVAR_DEFINE_BOOL(f2_show_version, true, "f2/Interface",
+                    "Show the setup tool version this game was built with, small and faint in the top left corner");
 
 REXCVAR_DEFINE_STRING(f2_game_show_crosshair, "", "f2/Game",
                       "The game's own crosshair (its cg_drawCrosshair): \"\" the game's own setting, 1 on, 0 off");
@@ -582,13 +593,8 @@ void DrawResolutionSection(PageContext& c) {
          "when it runs out the picture stops drawing properly, and a lower scale brings it back. Applies after a "
          "restart.");
   }
-  {
-    const char* v[] = {"true", "false"};
-    const char* n[] = {"Keep the game's shape (black bars)", "Stretch to fill the window"};
-    c.dirty |= Choice("Picture shape", "present_letterbox", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("When the window isn't the game's shape (16:9): black bars at the sides or top, or the picture stretched to "
-         "the window's shape.");
-  }
+  // [acct2-main] 2026-11-28 "Picture shape" (present_letterbox) is Call of Duty 3's "Black bars instead of stretching"
+  // on VIDEO > Display now (DrawPresentRows): one setting, one label, in every game.
   if (Has("window_width") && Has("window_height")) {
     static const struct {
       const char* w;
@@ -679,6 +685,10 @@ void DrawPictureSection(PageContext& c) {
     Help("Keeps floors, roads and walls sharp when you look along them at a distance. 16x costs almost nothing on a "
          "modern GPU.");
   }
+}
+
+// [acct2-main] 2026-11-28 VIDEO > Colors (were the end of the picture section; Call of Duty 3 has them on Colors).
+void DrawHdrRows(PageContext& c) {
   // [menus-native] 2026-11-24 Call of Duty 3's Video > Colors HDR rows (owner 15:55: "Start working all of what can
   // be ported from our cod3 f2 menu to the other games"). SDK patch 0044 (rex/ui/hdr_output.h): an HDR10 picture
   // (BT.2020, PQ) that keeps the game's look at the white level and lifts only its highlights. Live.
@@ -725,6 +735,66 @@ void DrawPictureSection(PageContext& c) {
   }
 }
 
+// [acct2-main] 2026-11-28 VIDEO > Display: Call of Duty 3's V-Sync and black bars rows (ui/hud_overlay.cpp
+// DrawVideoDisplay), the same settings, labels and help. The ports' old "V-Sync" row set the SDK's `vsync`, which is
+// the emulated console's VBlank, not the present mode (graphics_system.cpp, the vsync worker), so it never stopped
+// tearing; that row is DrawConsoleVsyncRow now, under its own name.
+const char* const kPresentSettings[3] = {"vulkan_allow_present_mode_immediate",
+                                         "d3d12_allow_variable_refresh_rate_and_tearing", "present_letterbox"};
+
+void DrawPresentRows(PageContext& c, const char* graphics_api_setting) {
+  const bool vk = Has("vulkan_allow_present_mode_immediate");
+  const bool dx = Has("d3d12_allow_variable_refresh_rate_and_tearing");
+  if (vk || dx) {
+    // The flag of the graphics API the game starts with; both are written, so a later switch keeps the choice.
+    const bool show_dx = dx && (!vk || (graphics_api_setting && graphics_api_setting[0] && Has(graphics_api_setting) &&
+                                        Get(graphics_api_setting) == "d3d12"));
+    bool on = show_dx ? !GetBool("d3d12_allow_variable_refresh_rate_and_tearing")
+                      : !GetBool("vulkan_allow_present_mode_immediate");
+    if (ImGui::Checkbox("V-Sync (no tearing)", &on)) {
+      if (vk) rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", on ? "false" : "true");
+      if (dx) rex::cvar::SetFlagByName("d3d12_allow_variable_refresh_rate_and_tearing", on ? "false" : "true");
+      c.restart = true;  // both are read when the window's swap chain is made
+      c.dirty = true;
+    }
+    // [acct2-main] 2026-11-28 checked against ui/vulkan/vulkan_presenter.cpp (immediate, else mailbox, else FIFO
+    // relaxed, else FIFO) and ui/d3d12/d3d12_presenter.cpp (Present with sync interval 0, tearing only when allowed)
+    Help("Shows each new picture only when the monitor starts a new refresh, so there is no tearing (a horizontal "
+         "split while turning). The game still draws as fast as it can with Direct3D 12, and with Vulkan where the "
+         "graphics card offers mailbox mode (a newer picture replaces one still waiting); without it, Vulkan holds "
+         "the frame rate to the monitor's refresh rate. Use the frame rate limit to cap it. Applies after a "
+         "restart.");
+  }
+  if (Has("present_letterbox")) {
+    c.dirty |= Check("Black bars instead of stretching", "present_letterbox", Applies::kAtOnce, &c.restart);
+    Help("Keeps the picture's shape with black bars when the window has another shape (for example 16:9 on an "
+         "ultrawide monitor, or 4:3 on a 16:9 one), instead of stretching it to the window. Applies at once.");
+  }
+}
+
+// [acct2-main] 2026-11-28 The SDK's `vsync`: the emulated Xbox 360's own display signal (its VBlank), which the games
+// wait on between frames (graphics_system.cpp, the vsync worker; read every millisecond). On: it comes at
+// guest_vblank_rate, or at the video mode's rate (video_mode_refresh_rate, 60 Hz) when that is 0; off: every
+// millisecond, and the GPU emulation's waits only yield instead of sleeping (command_processor.cpp). It has nothing to
+// do with tearing. `note` adds what it means in this game (empty: nothing).
+void DrawConsoleVsyncRow(PageContext& c, const char* note) {
+  if (!Has("vsync")) return;
+  double hz = Has("guest_vblank_rate") ? GetDouble("guest_vblank_rate", 0.0) : 0.0;
+  if (hz <= 0.0) hz = Has("video_mode_refresh_rate") ? GetDouble("video_mode_refresh_rate", 60.0) : 60.0;
+  hz = std::clamp(hz, 1.0, 1000.0);
+  char label[96];
+  std::snprintf(label, sizeof(label), "Hold the game to the console's display signal (%.0f Hz)###console_vsync", hz);
+  c.dirty |= Check(label, "vsync", Applies::kAtOnce, &c.restart);
+  char text[640];
+  std::snprintf(text, sizeof(text),
+                "The emulated Xbox 360's own display signal, which the game waits for between frames. On: it comes "
+                "%.0f times a second, so the game draws at most %.0f frames a second%s. Off: it comes every "
+                "millisecond, and the frame rate limit is the only limit. It doesn't change tearing: that is VIDEO > "
+                "Display > V-Sync.%s%s",
+                hz, hz, hz >= 999.0 ? " (no limit you'd notice)" : "", note && note[0] ? " " : "", note ? note : "");
+  Help(text);
+}
+
 // ------------------------------------------------------------------------------------------------- EMULATION
 namespace {
 
@@ -732,18 +802,25 @@ struct EmulationCheck {
   const char* name;
   const char* label;
   const char* help;
+  // [acct2-main] 2026-11-28 kAtOnce: as the SDK declares the setting (f2_rows.cpp NeedsRestart), for the ones read
+  // where they're used; kAfterRestart where the SDK reads it once while setting up, whatever it declares.
+  Applies applies = Applies::kAfterRestart;
 };
 
 // Call of Duty 3's wording (recomp/src/ui/hud_overlay.cpp, EMULATION), for the settings that are the SDK's.
 const EmulationCheck kReadbackChecks[] = {
+    // [acct2-main] 2026-11-28 the SDK reads these three at each copy (graphics/command_processor.cpp
+    // IsPresentedFrontbuffer, UnwatchResolveRangeQuietly): no restart, except that full_deferred doesn't declare it
     {"readback_resolve_cpu_reads_only", "Only the results the game reads",
      "Copies back only the results the game's own code reads, not every one. Off copies them all, as the emulator "
-     "first did (slower, the same picture)."},
+     "first did (slower, the same picture).",
+     Applies::kAtOnce},
     {"readback_resolve_cpu_pages_only", "Only the parts the game reads",
-     "Of those, copies only the pieces of memory the game reads. Off copies each result whole."},
+     "Of those, copies only the pieces of memory the game reads. Off copies each result whole.", Applies::kAtOnce},
     {"readback_resolve_full_deferred", "Full readback without waiting",
      "With Full, the GPU emulation doesn't stop at each copy to wait for the graphics card. Off waits there, as "
-     "before (slower)."},
+     "before (slower).",
+     Applies::kAtOnce},
 };
 const EmulationCheck kSpeedupChecks[] = {
     {"vulkan_reuse_draw_state", "Reuse the last draw's state when nothing changed",
@@ -774,16 +851,24 @@ const EmulationCheck kSoundChecks[] = {
     {"audio_pace_callbacks", "Steady sound timing",
      "Hands sound to your speakers in evenly spaced pieces instead of bursts. Off can make sounds repeat."},
 };
-// Every SDK setting the page shows, for its Reset.
-const char* const kEmulationSettings[] = {
+}  // namespace
+
+// [acct2-main] 2026-11-28 EMULATION's settings by where their rows are now (VIDEO > Renderer and GPU speed-ups,
+// SOUND > Audio engine), each page's reset taking its own, as in Call of Duty 3 since 11-21.
+const char* const kRendererSettings[kRendererSettingCount] = {
     "render_target_path_vulkan", "render_target_path_d3d12", "native_2x_msaa", "readback_resolve",
     "readback_resolve_cpu_reads_only", "readback_resolve_cpu_pages_only", "readback_resolve_full_deferred",
-    "clear_memory_page_state", "vulkan_reuse_draw_state", "vulkan_skip_unchanged_fetch_constants",
-    "vulkan_sampler_cache", "vulkan_reuse_texture_descriptors", "vulkan_dynamic_constant_offsets",
-    "vulkan_resolve_into_textures", "vulkan_vertex_refetch", "vulkan_texture_memo",
-    "vulkan_pipeline_creation_threads", "d3d12_pipeline_creation_threads", "async_shader_compilation",
-    "store_shaders", "xma_restart_without_reopen", "audio_pace_callbacks",
+    "clear_memory_page_state", "vulkan_pipeline_creation_threads", "d3d12_pipeline_creation_threads",
+    "async_shader_compilation", "store_shaders",
 };
+const char* const kSpeedupSettings[kSpeedupSettingCount] = {
+    "vulkan_reuse_draw_state", "vulkan_skip_unchanged_fetch_constants", "vulkan_sampler_cache",
+    "vulkan_reuse_texture_descriptors", "vulkan_dynamic_constant_offsets", "vulkan_resolve_into_textures",
+    "vulkan_vertex_refetch", "vulkan_texture_memo",
+};
+const char* const kSoundChipSettings[kSoundChipSettingCount] = {"xma_restart_without_reopen", "audio_pace_callbacks"};
+
+namespace {
 
 template <size_t N>
 bool AnyOf(const EmulationCheck (&checks)[N]) {
@@ -796,40 +881,38 @@ template <size_t N>
 void DrawChecks(PageContext& c, const EmulationCheck (&checks)[N]) {
   for (const EmulationCheck& k : checks) {
     if (!Has(k.name)) continue;
-    c.dirty |= Check(k.label, k.name, Applies::kAfterRestart, &c.restart);
+    c.dirty |= Check(k.label, k.name, k.applies, &c.restart);
     Help(k.help);
   }
 }
 
 }  // namespace
 
-void DrawEmulationPage(PageContext& c, const std::function<void(PageContext&)>& game_rows,
-                       const std::vector<const char*>& game_settings) {
-  if (ResetButton("reset_emulation", "emulation settings")) {
-    for (const char* name : kEmulationSettings)
-      if (Has(name)) c.restart |= ResetSettings({name});
-    for (const char* name : game_settings) c.restart |= ResetSettings({name});
-    c.dirty = true;
-  }
-  Help("How the Xbox 360's hardware is emulated. The defaults are the tested ones: change a row to compare, or when "
-       "something in the picture or the sound is wrong. Most apply after a restart.");
+// [acct2-main] 2026-11-28 VIDEO > Renderer: the GPU emulation's own rows (were EMULATION's; owner 09:01, SYSTEM's and
+// EMULATION's rows under VIDEO as Call of Duty 3 has them since 11-21). A port draws its native renderer row first.
+void DrawRendererRows(PageContext& c) {
   {
     static bool logged = false;  // once, for test runs: which of the SDK's settings this build has
     if (!logged) {
       logged = true;
       std::string missing;
       int have = 0, all = 0;
-      for (const char* name : kEmulationSettings) {
-        ++all;
-        if (Has(name)) ++have;
-        else missing += std::string(" ") + name;
-      }
-      REXLOG_INFO("f2: emulation page: {} of {} SDK settings in this build{}{}", have, all,
+      auto count = [&](const char* const* list, int n) {
+        for (int k = 0; k < n; ++k) {
+          ++all;
+          if (Has(list[k])) ++have;
+          else missing += std::string(" ") + list[k];
+        }
+      };
+      count(kRendererSettings, kRendererSettingCount);
+      count(kSpeedupSettings, kSpeedupSettingCount);
+      count(kSoundChipSettings, kSoundChipSettingCount);
+      REXLOG_INFO("f2: emulation rows: {} of {} SDK settings in this build{}{}", have, all,
                   missing.empty() ? "" : "; missing:", missing);
     }
   }
-  if (game_rows) game_rows(c);
-
+  Help("How the Xbox 360's graphics are emulated. The defaults are the tested ones: change a row to compare, or when "
+       "something in the picture is wrong. Most apply after a restart.");
   if (Has("render_target_path_vulkan") || Has("render_target_path_d3d12") || Has("native_2x_msaa")) {
     Section("Video memory");
     if (Has("render_target_path_vulkan")) {
@@ -862,26 +945,25 @@ void DrawEmulationPage(PageContext& c, const std::function<void(PageContext&)>& 
     Section("Resolve readback");
     const char* v[] = {"none", "fast", "some", "full"};
     const char* n[] = {"Off", "Fast", "On cache miss", "Full (accurate, slow)"};
-    c.dirty |= Choice("Resolve readback", "readback_resolve", v, n, 4, Applies::kAfterRestart, &c.restart);
+    // [acct2-main] 2026-11-28 read at each copy (graphics/command_processor.cpp GetReadbackResolveMode): at once
+    c.dirty |= Choice("Resolve readback", "readback_resolve", v, n, 4, Applies::kAtOnce, &c.restart);
     Help("Copies some of the emulated GPU's results back so the game can read them (in Call of Duty 3 lens flares "
-         "and the sun shine through walls without it). Full is exact but slow. Applies after a restart.");
+         "and the sun shine through walls without it). Fast copies every frame and the game reads the previous "
+         "frame's copy; On cache miss copies only when the game asks for one it doesn't have yet; Full is exact but "
+         "stops the GPU emulation at each copy. "
+         "Applies at once.");
     DrawChecks(c, kReadbackChecks);
   }
 
   if (Has("clear_memory_page_state")) {
     Section("Memory");
-    c.dirty |= Check("Re-send all memory the game wrote, every frame", "clear_memory_page_state",
-                     Applies::kAfterRestart, &c.restart);
+    // [acct2-main] 2026-11-28 read at the end of each frame (graphics/vulkan/command_processor.cpp EndSubmission,
+    // d3d12 the same): at once
+    c.dirty |= Check("Re-send all memory the game wrote, every frame", "clear_memory_page_state", Applies::kAtOnce,
+                     &c.restart);
     Help("Off: only memory the game changed since the last frame is sent to the emulated GPU again. On: everything "
          "the game's code ever wrote is sent again every frame. Slower; for when something in the world goes "
-         "missing or stops updating.");
-  }
-
-  if (AnyOf(kSpeedupChecks)) {
-    Section("GPU speed-ups (Vulkan)");
-    Help("Shortcuts in the GPU emulation. Each was checked to draw the same picture in Call of Duty 3; turning "
-         "one off is for comparing, or for a picture problem.");
-    DrawChecks(c, kSpeedupChecks);
+         "missing or stops updating. Applies at once.");
   }
 
   Section("Shaders");
@@ -913,16 +995,32 @@ void DrawEmulationPage(PageContext& c, const std::function<void(PageContext&)>& 
     Help("Saves built shaders, so the next session doesn't stutter on effects you've already seen.");
   }
 
-  if (AnyOf(kSoundChecks)) {
-    Section("Sound chip");
-    DrawChecks(c, kSoundChecks);
-  }
+}
+
+// [acct2-main] 2026-11-28 VIDEO > GPU speed-ups (were EMULATION's).
+bool HasSpeedupRows() { return AnyOf(kSpeedupChecks); }
+void DrawSpeedupRows(PageContext& c) {
+  if (!AnyOf(kSpeedupChecks)) return;
+  Section("GPU speed-ups (Vulkan)");
+  Help("Shortcuts in the GPU emulation. Each was checked to draw the same picture in Call of Duty 3; turning "
+       "one off is for comparing, or for a picture problem. Applies after a restart.");
+  DrawChecks(c, kSpeedupChecks);
+}
+
+// [acct2-main] 2026-11-28 SOUND > Audio engine (was EMULATION's Sound chip; Call of Duty 3's SOUND has it).
+void DrawSoundChipRows(PageContext& c) {
+  if (!AnyOf(kSoundChecks)) return;
+  Section("Audio engine");
+  Help("How the Xbox 360's sound chip is emulated. Applies after a restart.");
+  DrawChecks(c, kSoundChecks);
 }
 
 // ------------------------------------------------------------------------------------------------- SOUND
 void DrawSoundPage(PageContext& c) {
   if (ResetButton("reset_sound", "sound settings")) {
     c.restart |= ResetSettings({"audio_device", "audio_mute", "audio_output_layout"});
+    for (const char* name : kSoundChipSettings)  // [acct2-main] 2026-11-28 the Audio engine rows (were EMULATION's)
+      if (Has(name)) c.restart |= ResetSettings({name});
     c.dirty = true;
   }
   Section("Output");
@@ -1036,11 +1134,11 @@ bool NameRow(const char* label, const char* hint, const char* setting, size_t ma
 }  // namespace
 
 void DrawPlayerSection(PageContext& c) {
+  // [acct2-main] 2026-11-28 the names only: the controller order is CONTROLS > Controller (DrawControllerOrderRows),
+  // the console language LANGUAGE (DrawConsoleLanguageRows), as Call of Duty 3 has them.
   const bool names = Has("user_name");
-  const bool order_row = Has("input_player_order");
-  const bool language = Has("user_language");  // [menus-native] 2026-11-24 drawn last, under its own heading
-  if (!names && !order_row && !language) return;
-  if (names || order_row) Section("Player");
+  if (!names) return;
+  Section("Player");
   if (names) {
     static char name[32] = "";
     static bool editing = false;
@@ -1067,65 +1165,48 @@ void DrawPlayerSection(PageContext& c) {
            "reads them when it starts.");
     }
   }
-  if (order_row) {
-    int order[4] = {0, 1, 2, 3};  // the player (0-3) of each controller, in connection order
-    {
-      const std::string text = Get("input_player_order");
-      int parsed[4] = {0, 1, 2, 3};
-      bool used[4] = {};
-      int count = 0;
-      bool ok = true;
-      for (char ch : text) {
-        if (ch == ' ' || ch == ',') continue;
-        if (ch < '1' || ch > '4' || count >= 4 || used[ch - '1']) {
-          ok = false;
-          break;
-        }
-        used[ch - '1'] = true;
-        parsed[count++] = ch - '1';
-      }
-      if (ok) {
-        for (int i = count; i < 4; ++i) {
-          int u = 0;
-          while (used[u]) ++u;
-          used[u] = true;
-          parsed[i] = u;
-        }
-        for (int i = 0; i < 4; ++i) order[i] = parsed[i];
-      }
-    }
+}
+
+// [acct2-main] 2026-11-28 CONTROLS > Controller: which player each controller plays as (was GAME's Player section).
+void DrawControllerOrderRows(PageContext& c) {
+  const bool order_row = Has("input_player_order");
+  if (!order_row) return;
+  Section("Controllers");
+  {
+    // [acct2-main] 2026-11-28 f2_player_order.h: the same parser and swap as Call of Duty 3's (were two copies)
+    namespace po = player_order;
+    int order[po::kPads];  // the player (0-3) of each controller, in connection order
+    const std::string text = Get("input_player_order");
+    if (!po::Parse(text, order))
+      ImGui::TextDisabled("\"%s\" isn't an order of players 1 to 4: a choice below replaces it.", text.c_str());
     static const char* const kPlayers[] = {"Player 1", "Player 2", "Player 3", "Player 4"};
     static const char* const kPads[] = {"First controller to connect", "Second controller", "Third controller",
                                         "Fourth controller"};
     bool changed = false;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < po::kPads; ++i) {
       int player = order[i];
       ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
-      if (ImGui::Combo(kPads[i], &player, kPlayers, 4) && player != order[i]) {
-        // Still one controller a player: the one that had this player takes this one's old one.
-        for (int j = 0; j < 4; ++j)
-          if (order[j] == player) order[j] = order[i];
-        order[i] = player;
-        changed = true;
-      }
+      if (ImGui::Combo(kPads[i], &player, kPlayers, 4)) changed |= po::Give(order, i, player);
     }
     if (ImGui::Button("Reset to connection order")) {
-      for (int i = 0; i < 4; ++i) order[i] = i;
+      for (int i = 0; i < po::kPads; ++i) order[i] = i;
       changed = true;
     }
     if (changed) {
-      std::string text;
-      for (int i = 0; i < 4; ++i) text += static_cast<char>('1' + order[i]);
-      rex::cvar::SetFlagByName("input_player_order", text == "1234" ? "" : text);
+      rex::cvar::SetFlagByName("input_player_order", po::Text(order));
       c.dirty = true;
     }
     Help("Which player each controller plays as, by the order the controllers connected. It applies at once. The "
          "keyboard and mouse always play as player 1, together with the controller that is player 1.");
   }
+}
+
+// [acct2-main] 2026-11-28 LANGUAGE > Console language (was GAME's Player section's "Language").
+void DrawConsoleLanguageRows(PageContext& c) {
+  const bool language = Has("user_language");
   if (language) {
     // [menus-native] 2026-11-24 Call of Duty 3's LANGUAGE > Console language (the SDK's user_language, what
     // XGetLanguage answers; the setup tool's "Console language", the same setting). Xbox 360 language numbers.
-    Section("Language");
     static const char* const kValues[] = {"1", "3", "4", "5", "6", "2", "7", "9", "11", "12"};
     static const char* const kNames[] = {"English", "German",   "French",     "Spanish", "Italian",
                                          "Japanese", "Korean", "Portuguese", "Polish",  "Russian"};
@@ -1143,12 +1224,10 @@ void DrawPlayerSection(PageContext& c) {
 }
 
 // ------------------------------------------------------------------------------------------------- INTERFACE
-void DrawInterfacePage(PageContext& c) {
+// [acct2-main] 2026-11-28 INTERFACE > This window: theme, text size, opacity (the settings the game named in SetLook),
+// and the controller shortcut that opens the window (was CONTROLS' "Controller" section).
+void DrawThisWindowRows(PageContext& c, const char* pad_shortcut_setting) {
   const LookSettings& look = Look();
-  if (ResetButton("reset_interface", "interface settings")) {
-    c.restart |= ResetSettings({look.theme_name, look.text_size_name, look.opacity_name});
-    c.dirty = true;
-  }
   Section("Look");
   size_t count = 0;
   const Theme* themes = Themes(&count);
@@ -1174,58 +1253,168 @@ void DrawInterfacePage(PageContext& c) {
   }
   c.dirty |= SliderDouble("Window opacity", look.opacity_name, 0.6, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
   Help("Lower it to see the game behind this window while you change settings.");
+  if (pad_shortcut_setting && pad_shortcut_setting[0] && Has(pad_shortcut_setting)) {
+    Section("Opening it");
+    c.dirty |= Check("Back + Start held 1 second opens these settings", pad_shortcut_setting, Applies::kAtOnce,
+                     &c.restart);
+    Help("Any controller. While this window is open the game gets no input; the D-pad or left stick moves, A chooses, "
+         "B goes back, LB and RB change the page. F2 opens and closes it too.");
+  }
+}
+
+// [acct2-main] 2026-11-28 INTERFACE > On screen: the version number (was the end of the INTERFACE page)
+void DrawOnScreenRows(PageContext& c) {
+  // [menus-native] 2026-11-25 Call of Duty 3's row (owner 2026-10-27 18:31 "the version in the top right corner, with
+  // a toggle"); in the other games the top right is the game's own frame rate counter, so the top left
+  if (version::Offered()) {
+    c.dirty |= Check("Show the version number (top left)", "f2_show_version", Applies::kAtOnce, &c.restart);
+    ImGui::TextDisabled("This game: %s.", version::Text().c_str());
+    Help("The setup tool version this game was built with, small and faint in the top left corner, so a problem "
+         "can be matched to its version.");
+  }
 }
 
 // ------------------------------------------------------------------------------------------------- CONTROLS
-void DrawControlsPage(PageContext& c, const char* pad_shortcut_setting,
-                      const std::function<void(PageContext&)>& game_rows,
-                      const std::vector<const char*>& game_settings) {
-  static const char* const kBinds[][2] = {
-      {"keybind_a", "A"}, {"keybind_b", "B"}, {"keybind_x", "X"}, {"keybind_y", "Y"},
-      {"keybind_left_trigger", "Left trigger (aim)"}, {"keybind_right_trigger", "Right trigger (fire)"},
-      {"keybind_left_shoulder", "Left shoulder"}, {"keybind_right_shoulder", "Right shoulder"},
-      {"keybind_lstick_up", "Move forward"}, {"keybind_lstick_down", "Move back"},
-      {"keybind_lstick_left", "Move left"}, {"keybind_lstick_right", "Move right"},
-      {"keybind_lstick_press", "Left stick press (sprint)"}, {"keybind_rstick_up", "Look up"},
-      {"keybind_rstick_down", "Look down"}, {"keybind_rstick_left", "Look left"},
-      {"keybind_rstick_right", "Look right"}, {"keybind_rstick_press", "Right stick press (melee)"},
-      {"keybind_dpad_up", "D-pad up"}, {"keybind_dpad_down", "D-pad down"}, {"keybind_dpad_left", "D-pad left"},
-      {"keybind_dpad_right", "D-pad right"}, {"keybind_back", "Back"}, {"keybind_start", "Start"},
-  };
-  if (ResetButton("reset_controls", "control settings")) {
-    c.restart |= ResetSettings({"mnk_mode", "mnk_mouse", "mnk_sensitivity", pad_shortcut_setting});
-    for (const char* name : game_settings) c.restart |= ResetSettings({name});
-    for (const auto& bind : kBinds) c.restart |= ResetSettings({bind[0]});
-    {  // [f2-menus] 2026-11-11 04:12 the mouse acceleration, the sensitivity randomizer and the scales too
-      const char* const* names = nullptr;
-      const int count = accel::Settings(&names);
-      for (int i = 0; i < count; ++i) c.restart |= ResetSettings({names[i]});
+// [acct2-main] 2026-11-28 CONTROLS > Key bindings: the SDK's keyboard pad, a key for each controller button (was the
+// end of the CONTROLS page). Shown while the keyboard and mouse play.
+const char* const kPadKeySettings[kPadKeyCount][2] = {
+    {"keybind_a", "A"}, {"keybind_b", "B"}, {"keybind_x", "X"}, {"keybind_y", "Y"},
+    {"keybind_left_trigger", "Left trigger (aim)"}, {"keybind_right_trigger", "Right trigger (fire)"},
+    {"keybind_left_shoulder", "Left shoulder"}, {"keybind_right_shoulder", "Right shoulder"},
+    {"keybind_lstick_up", "Move forward"}, {"keybind_lstick_down", "Move back"},
+    {"keybind_lstick_left", "Move left"}, {"keybind_lstick_right", "Move right"},
+    {"keybind_lstick_press", "Left stick press (sprint)"}, {"keybind_rstick_up", "Look up"},
+    {"keybind_rstick_down", "Look down"}, {"keybind_rstick_left", "Look left"},
+    {"keybind_rstick_right", "Look right"}, {"keybind_rstick_press", "Right stick press (melee)"},
+    {"keybind_dpad_up", "D-pad up"}, {"keybind_dpad_down", "D-pad down"}, {"keybind_dpad_left", "D-pad left"},
+    {"keybind_dpad_right", "D-pad right"}, {"keybind_back", "Back"}, {"keybind_start", "Start"},
+};
+
+void DrawPadKeyRows(PageContext& c, const char* help) {
+  if (!GetBool("mnk_mode")) {
+    ImGui::TextDisabled("Keyboard & mouse is off (CONTROLS > Mouse): the keys below apply once it's on.");
+    ImGui::BeginDisabled();
+  }
+  Section("Keys for the controller's buttons");
+  Help(help && help[0] ? help
+                       : "A key for each controller button. Several keys go with commas (Semicolon,Space). Names: "
+                         "letters and digits, Space, Return, Tab, Backspace, Up, Down, Left, Right, Shift+Up, LMB, "
+                         "RMB. Type, then press Enter.");
+  for (const auto& bind : kPadKeySettings) c.dirty |= TextRow(bind[1], bind[0], &c.restart);
+  if (!GetBool("mnk_mode")) ImGui::EndDisabled();
+}
+
+// [acct2-main] 2026-11-28 CONTROLS > Mouse's first rows, as Call of Duty 3's Mouse tab starts: the keyboard and mouse
+// on or off, then how the mouse aims. A port's own mouse rows follow (`game_rows`), then the acceleration.
+void DrawKeyboardMouseRows(PageContext& c, const char* mouse_look,
+                           const std::function<void(PageContext&)>& game_rows) {
+  c.dirty |= Check("Keyboard & mouse", "mnk_mode", Applies::kAtOnce, &c.restart);
+  Help("Play with the keyboard and mouse. A controller keeps working either way. In the menus each key of Key "
+       "bindings presses a controller button; in a level too, unless the game's own PC keys are on (where a port has "
+       "them).");
+  const bool mnk = GetBool("mnk_mode");
+  if (!mnk) ImGui::TextDisabled("Keyboard & mouse is off: the rows below apply once it's on.");
+  ImGui::BeginDisabled(!mnk);
+  // [acct2-main] 2026-11-28 Call of Duty 3's "Mouse aim" (f2_mouse_aim.h), in place of the two boxes "The mouse turns
+  // the view" and the port's own "Aim with the game's own mouse look"
+  const bool has_look = mouse_look && mouse_look[0] && Has(mouse_look);
+  int mode = mouse_aim::kOff;
+  if (has_look || Has("mnk_mouse")) {
+    const mouse_aim::Switches now{has_look && GetBool(mouse_look), GetBool("mnk_mouse")};
+    mode = mouse_aim::ModeOf(has_look, now.look, now.stick);
+    static const char* const kModes[] = {"The game's own mouse look (as on the PC)", "Right-stick emulation", "Off"};
+    const int first = mouse_aim::FirstShown(has_look);
+    int shown = mode - first;
+    if (ImGui::Combo("Mouse aim", &shown, kModes + first, 3 - first)) {
+      mode = shown + first;
+      const mouse_aim::Switches to = mouse_aim::SwitchesFor(static_cast<mouse_aim::Mode>(mode), has_look, now);
+      if (has_look && to.look != now.look) {
+        rex::cvar::SetFlagByName(mouse_look, to.look ? "true" : "false");
+        Changed(mouse_look, Applies::kAtOnce, &c.restart);
+      }
+      if (Has("mnk_mouse") && to.stick != now.stick) {
+        rex::cvar::SetFlagByName("mnk_mouse", to.stick ? "true" : "false");
+        Changed("mnk_mouse", Applies::kAtOnce, &c.restart);
+      }
+      c.dirty = true;
     }
-    c.dirty = true;
+    Help(has_look
+             ? "The game's own mouse look turns the view as the PC copy does, at any frame rate, with the pointer held "
+               "while you play (the motion is the game's alone: the view never turns twice). Right-stick emulation "
+               "turns mouse movement into a push of the right stick, so it has a top speed. Off: the mouse doesn't "
+               "aim. Applies at once."
+             : "Right-stick emulation turns mouse movement into a push of the right stick, so it has a top speed. Off: "
+               "the mouse doesn't aim. Applies at once.");
   }
-  Section("Keyboard and mouse");
-  c.dirty |= Check("Play with keyboard and mouse", "mnk_mode", Applies::kAtOnce, &c.restart);
-  // [f2-menus] 2026-11-11 ctl 14:50: a port with the PC copy's keys (Call of Duty 2) plays a level with those.
-  Help("The keyboard and mouse play as a controller: each key of Keys below presses a controller button, in the menus "
-       "and, unless the game's own PC keys are on (where a port has them), in a level too.");
-  c.dirty |= Check("The mouse turns the view", "mnk_mouse", Applies::kAtOnce, &c.restart);
-  c.dirty |= SliderDouble("Mouse sensitivity", "mnk_sensitivity", 0.1, 10.0, "%.2f", Applies::kAtOnce, &c.restart);
-  if (game_rows) game_rows(c);
-  accel::DrawRows(c);  // [f2-menus] 2026-11-11 mouse acceleration inside the game (a port that applies it says so)
-
-  Section("Controller");
-  c.dirty |= Check("Back + Start held 1 second opens these settings", pad_shortcut_setting, Applies::kAtOnce,
-                   &c.restart);
-  Help("Any controller. While this window is open the game gets no input; the D-pad or left stick moves, A chooses, "
-       "B goes back, LB and RB change the page. The game's own button layouts and look sensitivity are in its "
-       "Options.");
-
-  if (GetBool("mnk_mode")) {
-    Section("Keys");
-    Help("A key for each controller button. Several keys go with commas (Semicolon,Space). Names: letters and "
-         "digits, Space, Return, Tab, Backspace, Up, Down, Left, Right, Shift+Up, LMB, RMB. Type, then press Enter.");
-    for (const auto& bind : kBinds) c.dirty |= TextRow(bind[1], bind[0], &c.restart);
+  if (!has_look || mode == mouse_aim::kGameLook) {
+    if (game_rows) game_rows(c);
+    accel::DrawRows(c);  // [f2-menus] 2026-11-11 mouse acceleration inside the game (a port that applies it says so)
+  } else if (mode == mouse_aim::kStick) {
+    ImGui::TextDisabled("Its speed: Stick sensitivity, on the Controller tab.");
   }
+  ImGui::EndDisabled();
+}
+
+// [acct2-main] 2026-11-28 CONTROLS > Controller: Call of Duty 3's "Stick sensitivity" (the SDK's mnk_sensitivity, the
+// mouse-to-stick emulation's speed; was "Mouse sensitivity" on the ports' Mouse tab), with its note when not in use.
+void DrawStickSensitivityRow(PageContext& c, const char* mouse_look) {
+  if (!Has("mnk_sensitivity")) return;
+  c.dirty |= SliderDouble("Stick sensitivity", "mnk_sensitivity", 0.05, 10.0, "%.2f", Applies::kAtOnce, &c.restart);
+  Help("How far a mouse movement pushes the emulated right stick: only with Mouse aim set to Right-stick emulation "
+       "(Mouse tab).");
+  const bool has_look = mouse_look && mouse_look[0] && Has(mouse_look);
+  if (mouse_aim::ModeOf(has_look, has_look && GetBool(mouse_look), GetBool("mnk_mouse")) != mouse_aim::kStick)
+    ImGui::TextDisabled("Not in use now: Mouse aim isn't Right-stick emulation.");
+}
+
+// [acct2-main] 2026-11-28 Rows the ports had each written out (or not at all), once for all of them.
+void DrawGraphicsApiRow(PageContext& c, const char* setting) {
+#ifdef _WIN32
+  if (!setting || !Has(setting)) return;
+  const char* v[] = {"auto", "vulkan", "d3d12"};
+  const char* n[] = {"Automatic (Vulkan, else Direct3D 12)", "Vulkan", "Direct3D 12"};
+  c.dirty |= Choice("Graphics API", setting, v, n, 3, Applies::kAfterRestart, &c.restart);
+  Help("Which graphics API draws the game. Automatic uses Vulkan, as on Linux, and Direct3D 12 when Vulkan can't "
+       "start. Applies after a restart.");
+#else
+  (void)c;
+  (void)setting;
+#endif
+}
+
+// CONTROLS > Mouse: input-port's turn while aiming down the sights (<game>_ads_model, _coefficient, _percent;
+// inputkit::sensscale::AdsScale on the game's own zoom ratio, which the game's CL_MouseMove multiplies the mouse turn
+// by). So they count with the game's own mouse look, not with the mouse-to-stick rows.
+void DrawAdsRows(PageContext& c, const char* model, const char* coefficient, const char* percent) {
+  if (!model || !Has(model)) return;
+  Section("Aiming down the sights");
+  const char* v[] = {"0", "1"};
+  const char* n[] = {"The game's own", "Monitor distance"};
+  c.dirty |= Choice("Zoomed mouse turn", model, v, n, 2, Applies::kAtOnce, &c.restart);
+  Help("How much slower the mouse turns while you aim down the sights. The game's own: by its zoom, as on the "
+       "console. Monitor distance: a mouse movement turns the same point of the picture onto the crosshair whether "
+       "zoomed or not, at the distance below (modern Call of Duty's and Battlefield's way). With the game's own mouse "
+       "look only. Applies at once.");
+  if (GetInt(model, 0) == 1 && coefficient && Has(coefficient)) {
+    c.dirty |= SliderDouble("Monitor distance", coefficient, 0.0, 5.0, "%.2f", Applies::kAtOnce, &c.restart);
+    Help("Where on the picture the zoomed and normal turns match, in half-heights from its center: 1.33 is the edge "
+         "of a 4:3 picture (modern Call of Duty's 133%), 0 the center.");
+  }
+  if (percent && Has(percent)) {
+    c.dirty |= SliderDouble("Zoomed mouse turn, percent", percent, 0.0, 200.0, "%.0f %%", Applies::kAtOnce,
+                            &c.restart);
+    Help("A last factor on the zoomed turn: 100 % as above, 50 % half as fast, 200 % twice as fast.");
+  }
+}
+
+// CONTROLS > Controller: Call of Duty 3's "Vibrate while using keyboard and mouse" (input-port's
+// <game>_rumble_with_keys, inputkit/rex/rumble_hold.h), the same label and help.
+void DrawRumbleWithKeysRow(PageContext& c, const char* setting) {
+  if (!setting || !Has(setting)) return;
+  c.dirty |= Check("Vibrate while using keyboard and mouse", setting, Applies::kAtOnce, &c.restart);
+  Help("Lets the first controller vibrate while you play with the keyboard and mouse. Off (the default): it stays still "
+       "until one of its buttons, triggers or sticks is used. Players 2-4 on their own controllers always feel the "
+       "game's vibration.");
 }
 
 // ------------------------------------------------------------------------------------------------- test script
@@ -1258,8 +1447,12 @@ void TestScript::Run(Overlay& overlay, CommandQueue& commands) {
     } else if (action == "close" && overlay.WindowOpen()) {
       overlay.Toggle("test step");
     } else if (action.rfind("page ", 0) == 0) {
-      if (auto* w = overlay.settings_window(); !w || !w->ShowPage(action.substr(5)))
-        REXLOG_WARN("f2: test step: no page {}", action.substr(5));
+      // [acct2-main] 2026-11-28 a page's name from before the layout of every game was made one (f2_layout.h)
+      const std::string asked = action.substr(5);
+      const std::string label = f2::layout::CurrentPage(asked.c_str());
+      if (label != asked) REXLOG_INFO("f2: test step: page {} is {} now", asked, label);
+      if (auto* w = overlay.settings_window(); !w || !w->ShowPage(label))
+        REXLOG_WARN("f2: test step: no page {}", label);
     } else if (action.rfind("set ", 0) == 0) {
       const std::string rest = action.substr(4);
       const size_t space = rest.find(' ');
@@ -1273,6 +1466,9 @@ void TestScript::Run(Overlay& overlay, CommandQueue& commands) {
       if (auto* w = overlay.settings_window()) w->Save();
     } else if (action.rfind("console ", 0) == 0) {
       commands.Push(action.substr(8));  // as if typed on the CONSOLE page
+    } else if (action == "shot") {  // [menus-native] 2026-11-25 as CONSOLE > Logs > Take a screenshot
+      const std::string file = TakeScreenshot();
+      REXLOG_INFO("f2: test step: screenshot {}", file.empty() ? std::string("not queued") : file);
     }
   }
 }
@@ -1283,6 +1479,73 @@ void TestScript::Run(Overlay& overlay, CommandQueue& commands) {
 // window's repaints, which the SDK makes on its own too) and what the GPU emulation did in each. One line on screen
 // (f2_frame_cost), refreshed every second; one in the log every f2_frame_cost_log seconds, averaged over them, for
 // test runs that compare settings by numbers.
+// ------------------------------------------------------------------------------------------------- version
+namespace version {
+namespace {
+std::atomic<const char*> g_manifest{nullptr};  // set once at start (SetManifest), read on the UI thread
+
+// "tool_version" in the manifest, found as Call of Duty 3's diag::ToolVersion finds cod3_waw.json: next to an
+// AppImage, then the program's folder and the one above it (and the one above that: a port's programs can sit in a
+// folder of their own under <output>/<game>).
+std::string FromManifest(const char* name) {
+  std::vector<std::filesystem::path> dirs;
+  if (const char* appimage = std::getenv("APPIMAGE"); appimage && *appimage)
+    dirs.push_back(std::filesystem::path(appimage).parent_path());
+  const auto exe_dir = rex::filesystem::GetExecutableFolder();
+  dirs.push_back(exe_dir);
+  dirs.push_back(exe_dir.parent_path());
+  dirs.push_back(exe_dir.parent_path().parent_path());
+  for (const auto& dir : dirs) {
+    std::ifstream in(dir / name);
+    if (!in) continue;
+    const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t key = json.find("\"tool_version\"");
+    if (key == std::string::npos) continue;
+    const size_t colon = json.find(':', key);
+    const size_t open = colon == std::string::npos ? colon : json.find('"', colon + 1);
+    const size_t close = open == std::string::npos ? open : json.find('"', open + 1);
+    if (close == std::string::npos || close - open > 32) continue;
+    std::string v = json.substr(open + 1, close - open - 1);
+    if (!v.empty()) return v;
+  }
+  return std::string();
+}
+}  // namespace
+
+void SetManifest(const char* file_name) { g_manifest.store(file_name, std::memory_order_release); }
+
+const std::string& Text() {
+  static const std::string text = [] {
+    const char* name = g_manifest.load(std::memory_order_acquire);
+    const std::string v = name ? FromManifest(name) : std::string();
+    return v.empty() ? std::string("build ") + __DATE__ : "v" + v;
+  }();
+  return text;
+}
+
+bool Offered() { return g_manifest.load(std::memory_order_acquire) != nullptr; }
+
+namespace {
+
+// The label as Call of Duty 3's (hud_overlay.cpp DrawVersionLabel): 13 px at 1080p, white at 105/255 with a soft
+// shadow. Returns where the next corner line starts (`top` when hidden).
+float DrawCorner(float top) {
+  if (!Offered() || !REXCVAR_GET(f2_show_version)) return top;
+  const ImGuiIO& io = ImGui::GetIO();
+  const std::string& text = Text();
+  ImFont* font = ImGui::GetFont();
+  const float size = std::max(10.0f, 13.0f * io.DisplaySize.y / 1080.0f);
+  const ImVec2 ext = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
+  const float margin = std::floor(12.0f * std::max(1.0f, io.DisplaySize.y / 1080.0f));
+  const ImVec2 pos(margin, std::floor(margin * 0.5f));
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  dl->AddText(font, size, ImVec2(pos.x + 1, pos.y + 1), IM_COL32(0, 0, 0, 90), text.c_str());
+  dl->AddText(font, size, pos, IM_COL32(255, 255, 255, 105), text.c_str());
+  return std::floor(pos.y + ext.y + 2.0f);
+}
+}  // namespace
+}  // namespace version
+
 namespace frame_cost {
 namespace {
 
@@ -1354,7 +1617,7 @@ void DrawCorner() {
   }
   const float margin = std::floor(12.0f * std::max(1.0f, io.DisplaySize.y / 1080.0f));
   ImDrawList* dl = ImGui::GetForegroundDrawList();
-  float y = margin;
+  float y = std::max(margin, g_corner_bottom);  // [menus-native] under the version label (version::DrawCorner)
   for (int i = 0; i < n; ++i) {
     const ImVec2 pos(margin, std::floor(y));
     dl->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 200), lines[i]);
@@ -1369,8 +1632,9 @@ void DrawCorner() {
 }  // namespace
 
 void Tick() {
-  g_corner_bottom = 0.0f;
-  accel::SetCornerTop(0.0f);
+  // [menus-native] 2026-11-25 the version label is the corner's first line; the others start under it
+  g_corner_bottom = version::DrawCorner(0.0f);
+  accel::SetCornerTop(g_corner_bottom);
   const bool show = REXCVAR_GET(f2_frame_cost);
   const int every = REXCVAR_GET(f2_frame_cost_log);
 #if F2_HAS_GPU_STATS
@@ -1469,7 +1733,7 @@ bool Apply() {
       // Waits sleep instead of spinning: on 2-4 cores a spinning thread takes the GPU emulation's core.
       {"global_lock_spin_us", "-1"},
       {"gpu_idle_spin_count", "-1"},
-      // The GPU emulation's speed-ups (on by default; EMULATION can turn them off for a comparison).
+      // The GPU emulation's speed-ups (on by default; VIDEO > GPU speed-ups can turn them off for a comparison).
       {"vulkan_reuse_draw_state", "true"},
       {"vulkan_skip_unchanged_fetch_constants", "true"},
       {"vulkan_sampler_cache", "true"},
@@ -1514,9 +1778,13 @@ bool Apply() {
   return restart;
 }
 
-void DrawSection(PageContext& c) {
-  Section("Low-end PC");
-  if (ImGui::Button("Use low-end PC settings...")) ImGui::OpenPopup("Low-end PC settings##lowend");
+// [acct2-main] 2026-11-28 on VIDEO's reset line, as Call of Duty 3's (was PERFORMANCE's "Low-end PC" section): it
+// changes rows on every VIDEO subtab.
+void DrawButton(PageContext& c) {
+  if (ImGui::SmallButton("Low-end PC settings...")) ImGui::OpenPopup("Low-end PC settings##lowend");
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Turns down what costs most on a slow PC, with the list shown first. If something in the world\n"
+                      "then stops updating, turn on Video > Renderer > \"Re-send all memory the game wrote\".");
   if (ImGui::BeginPopupModal("Low-end PC settings##lowend", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::TextUnformatted("For a PC with 2-4 CPU cores and integrated graphics:");
     ImGui::BulletText("Render resolution: the game's own 1280 x 720 (the console's own size stays if chosen)");
@@ -1525,7 +1793,7 @@ void DrawSection(PageContext& c) {
     ImGui::BulletText("%d shader build thread(s), shaders kept on disk", ShaderThreads());
     ImGui::BulletText("The game's shadows, depth of field, glow and distortion off (those it has)");
     ImGui::BulletText("Waiting threads sleep instead of spinning, so the GPU emulation keeps its core");
-    ImGui::BulletText("Every EMULATION speed-up on; test checks off; the frame cost line off");
+    ImGui::BulletText("Every GPU speed-up on; test checks off; the frame cost line off");
     ImGui::TextDisabled("The game's speed, the frame rate limit and V-Sync don't change.");
     if (ImGui::Button("Apply")) {
       c.restart |= Apply();
@@ -1536,16 +1804,15 @@ void DrawSection(PageContext& c) {
     if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
   }
-  Help("Changes the settings in VIDEO, GAME, EMULATION and on this page that cost the most on a slow PC, for the "
-       "least difference on screen. Each can still be changed back by hand; most apply after a restart. If something "
-       "in the world goes missing or stops updating afterwards, turn on EMULATION's \"Re-send all memory the game "
-       "wrote, every frame\".");
 }
 
 }  // namespace low_end
 
-void DrawPerformanceRows(PageContext& c) {
-  low_end::DrawSection(c);  // [f2-menus] 2026-11-11 13:15 Call of Duty 3's Low-end PC
+// [acct2-main] 2026-11-28 VIDEO's reset line (Call of Duty 3's place for it)
+void DrawLowEndButton(PageContext& c) { low_end::DrawButton(c); }
+
+// [acct2-main] 2026-11-28 VIDEO > Frame rate, under the frame rate limit and counter (was PERFORMANCE)
+void DrawFrameCostRows(PageContext& c) {
   Section("Frame cost");
   c.dirty |= Check("Show what each frame costs", "f2_frame_cost", Applies::kAtOnce, &c.restart);
 #if F2_HAS_GPU_STATS
@@ -1584,56 +1851,86 @@ void DrawRows(PageContext& c) {
 // ------------------------------------------------------------------------------------------------- game options
 const GameOption kGameOptions[] = {
     {"f2_game_show_crosshair", "cg_drawCrosshair", "The game's crosshair",
-     "The game's own hip-fire crosshair on or off (its Options have the same switch)."},
+     "The game's own hip-fire crosshair on or off (its Options have the same switch).", Place::kOnScreen},
     {"f2_game_enemy_crosshair", "cg_crosshairEnemyColor", "Red crosshair over an enemy",
      "Whether the crosshair turns red over an enemy. The custom crosshair follows it too, since it takes the game's "
-     "color."},
-    {"f2_game_subtitles", "cg_subtitles", "Subtitles", "Spoken lines as text."},
-    {"f2_game_blood", "cg_blood", "Blood", "Blood effects on or off."},
+     "color.", Place::kOnScreen},
+    {"f2_game_subtitles", "cg_subtitles", "Subtitles", "Spoken lines as text.", Place::kOnScreen},
+    {"f2_game_blood", "cg_blood", "Blood", "Blood effects on or off.", Place::kView},
     {"f2_game_aim_autoaim", "aim_autoaim_enabled", "Aim assist: snap to a target",
-     "Raising the sights near an enemy pulls the aim onto him (controller aim)."},
+     "Raising the sights near an enemy pulls the aim onto him (controller aim).", Place::kAim},
     {"f2_game_aim_lockon", "aim_lockon_enabled", "Aim assist: follow a target",
-     "The aim follows an enemy who moves while he is under the crosshair (controller aim)."},
+     "The aim follows an enemy who moves while he is under the crosshair (controller aim).", Place::kAim},
     {"f2_game_aim_slowdown", "aim_slowdown_enabled", "Aim assist: slow down over a target",
-     "The turn slows while the crosshair is over an enemy (controller aim)."},
-    {"f2_game_friendly_names", "cg_drawFriendlyNames", "Names over friendly soldiers", "Your squad's names."},
+     "The turn slows while the crosshair is over an enemy (controller aim).", Place::kAim},
+    {"f2_game_friendly_names", "cg_drawFriendlyNames", "Names over friendly soldiers", "Your squad's names.", Place::kOnScreen},
     {"f2_game_crosshair_names", "cg_drawCrosshairNames", "Name under the crosshair",
-     "The name of the soldier you are looking at."},
-    {"f2_game_draw_gun", "cg_drawGun", "Your weapon in view", "Your own weapon and hands drawn, or not."},
-    {"f2_game_draw_hud", "cg_drawHUD", "The HUD", "The compass, ammunition, stance and the rest of the HUD."},
+     "The name of the soldier you are looking at.", Place::kOnScreen},
+    {"f2_game_draw_gun", "cg_drawGun", "Your weapon in view", "Your own weapon and hands drawn, or not.", Place::kWeapon},
+    {"f2_game_draw_hud", "cg_drawHUD", "The HUD", "The compass, ammunition, stance and the rest of the HUD.", Place::kOnScreen},
     // [f2-menus] 2026-11-10 20:30: 11, 12 the controller; 13 to 16 hints and small effects; 17 to 21 the picture (IW3)
     {"f2_game_invert_pitch", "input_invertPitch", "Invert look up / down (controller)",
-     "Pushing the right stick up looks down (the game's own Options have the same switch)."},
-    {"f2_game_rumble", "gpad_rumble", "Controller rumble", "The controller shakes when you fire or are hit."},
-    {"f2_game_brass", "cg_brass", "Shell casings", "Spent casings thrown out of weapons."},
+     "Pushing the right stick up looks down (the game's own Options have the same switch).", Place::kController},
+    {"f2_game_rumble", "gpad_rumble", "Controller rumble", "The controller shakes when you fire or are hit.", Place::kController},
+    {"f2_game_brass", "cg_brass", "Shell casings", "Spent casings thrown out of weapons.", Place::kQuality},
     {"f2_game_breath_hint", "cg_drawBreathHint", "Hold-breath hint",
-     "The line that tells you which button steadies a scope."},
+     "The line that tells you which button steadies a scope.", Place::kOnScreen},
     {"f2_game_mantle_hint", "cg_drawMantleHint", "Climb hint",
-     "The line that tells you which button climbs over what is in front of you."},
+     "The line that tells you which button climbs over what is in front of you.", Place::kOnScreen},
     {"f2_game_turret_crosshair", "cg_drawTurretCrosshair", "Crosshair on a mounted gun",
-     "The crosshair shown while you are on a mounted machine gun."},
-    {"f2_game_sun_shadows", "sm_sunEnable", "Sun shadows", "Shadows the sun casts from soldiers and objects."},
+     "The crosshair shown while you are on a mounted machine gun.", Place::kOnScreen},
+    {"f2_game_sun_shadows", "sm_sunEnable", "Sun shadows", "Shadows the sun casts from soldiers and objects.", Place::kQuality},
     {"f2_game_dof", "r_dof_enable", "Depth of field",
-     "The blur of what is out of focus, as when aiming down sights."},
-    {"f2_game_glow", "r_glow_allowed", "Glow", "The glow around bright parts of the picture."},
-    {"f2_game_specular", "r_specular", "Specular highlights", "Shine on metal, wet ground and the like."},
+     "The blur of what is out of focus, as when aiming down sights.", Place::kQuality},
+    {"f2_game_glow", "r_glow_allowed", "Glow", "The glow around bright parts of the picture.", Place::kQuality},
+    {"f2_game_specular", "r_specular", "Specular highlights", "Shine on metal, wet ground and the like.", Place::kQuality},
     {"f2_game_distortion", "r_distortion", "Heat and water distortion",
-     "The ripple of hot air, explosions and water in front of the picture."},
+     "The ripple of hot air, explosions and water in front of the picture.", Place::kQuality},
     // [f2-menus] 2026-11-10 21:00: 22 the game's own mouse look
     {"f2_game_mouse_filter", "m_filter", "Smooth mouse (the game's own mouse look)",
      "Each turn is the average of the last two reads of the mouse: smoother, and a little later. It counts while "
-     "\"Aim with the game's own mouse look\" is on."},
+     "\"Aim with the game's own mouse look\" is on.", Place::kMouse},
     // [f2-menus] 2026-11-11 07:35: 23 to 26 Call of Duty 2's picture switches (its PC copy's Graphics menu has
     // shadows and soft smoke; glow and marks are its other dvars of the kind)
     {"f2_game_model_shadows", "sc_enable", "Model shadows",
-     "The soft shadows soldiers and objects cast on the ground under them."},
+     "The soft shadows soldiers and objects cast on the ground under them.", Place::kQuality},
     {"f2_game_soft_smoke", "r_zfeather", "Soft smoke",
-     "Smoke and dust fade where they meet walls and the ground, instead of ending in a hard line."},
-    {"f2_game_cod2_glow", "r_glow", "Glow", "The glow around bright parts of the picture."},
+     "Smoke and dust fade where they meet walls and the ground, instead of ending in a hard line.", Place::kQuality},
+    {"f2_game_cod2_glow", "r_glow", "Glow", "The glow around bright parts of the picture.", Place::kQuality},
     {"f2_game_marks", "cg_marks", "Bullet holes and scorch marks",
-     "The marks shots and explosions leave on walls and the ground."},
+     "The marks shots and explosions leave on walls and the ground.", Place::kQuality},
 };
 const int kGameOptionCount = int(sizeof(kGameOptions) / sizeof(kGameOptions[0]));
+
+// [acct2-main] 2026-11-28 The rows of `indices` whose place is `place` (each row knows its place, kGameOptions).
+void DrawGameRowsAt(PageContext& c, const int* indices, int count, Place place) {
+  static const char* const kValues[] = {"", "1", "0"};
+  static const char* const kNames[] = {"The game's own setting", "On", "Off"};
+  for (int i = 0; i < count; ++i) {
+    if (indices[i] < 0 || indices[i] >= kGameOptionCount) continue;
+    const GameOption& o = kGameOptions[indices[i]];
+    if (o.place != place || !Has(o.setting)) continue;
+    c.dirty |= Choice(o.label, o.setting, kValues, kNames, 3, Applies::kAtOnce, &c.restart);
+    Help(o.help);
+  }
+}
+
+bool AnyGameRowAt(const int* indices, int count, Place place) {
+  for (int i = 0; i < count; ++i)
+    if (indices[i] >= 0 && indices[i] < kGameOptionCount && kGameOptions[indices[i]].place == place &&
+        Has(kGameOptions[indices[i]].setting))
+      return true;
+  return false;
+}
+
+bool ResetGameRowsAt(const int* indices, int count, Place place) {
+  bool restart = false;
+  for (int i = 0; i < count; ++i)
+    if (indices[i] >= 0 && indices[i] < kGameOptionCount && kGameOptions[indices[i]].place == place &&
+        Has(kGameOptions[indices[i]].setting))
+      restart |= ResetSettings({kGameOptions[indices[i]].setting});
+  return restart;
+}
 
 void DrawGameOptionRows(PageContext& c, const int* indices, int count, int first, int last) {
   static const char* const kValues[] = {"", "1", "0"};
@@ -1722,20 +2019,24 @@ const char* const kGameNumberSettings[6] = {"f2_gun_own", "f2_gun_x", "f2_gun_y"
 // the game's own mouse look. A switch each, as the rows below.
 const char* const kGameInputSettings[4] = {"f2_stick_sens_own", "f2_stick_sens", "f2_mouse_sens_own", "f2_mouse_sens"};
 
-void DrawGameInputRows(PageContext& c, bool mouse) {
+// [acct2-main] 2026-11-28 split by where they go: the stick on CONTROLS > Controller, the mouse on CONTROLS > Mouse.
+void DrawGameStickRows(PageContext& c) {
   if (!Has("f2_stick_sens_own")) return;
   c.dirty |= Check("Use my own stick look speed", "f2_stick_sens_own", Applies::kAtOnce, &c.restart);
   if (GetBool("f2_stick_sens_own"))
     c.dirty |= SliderDouble("Stick look speed", "f2_stick_sens", 0.2, 5.0, "%.2f", Applies::kAtOnce, &c.restart);
   Help("How fast the right stick turns the view, as a multiple of the game's own (1). Off: the game's own.");
-  if (!mouse) return;
+}
+
+void DrawGameMouseRows(PageContext& c) {
+  if (!Has("f2_mouse_sens_own")) return;
   c.dirty |= Check("Use my own mouse sensitivity in the game's mouse look", "f2_mouse_sens_own", Applies::kAtOnce,
                    &c.restart);
   if (GetBool("f2_mouse_sens_own"))
     c.dirty |= SliderDouble("Mouse sensitivity (game)", "f2_mouse_sens", 0.5, 30.0, "%.1f", Applies::kAtOnce,
                             &c.restart);
-  Help("The game's own mouse sensitivity (5 unless its Options changed it). It counts while \"Aim with the game's "
-       "own mouse look\" is on. Off: the game's own.");
+  Help("The game's own mouse sensitivity (5 unless its Options changed it), for its own mouse look. Off: the game's "
+       "own.");  // [acct2-main] 2026-11-28 shown with Mouse aim on the game's own mouse look only
 }
 
 // [f2-menus] 2026-11-10 22:30 the game's own gamma and (brightness) brightness. A switch each, as the rows above.
@@ -1780,7 +2081,9 @@ void DrawGameCorpseRows(PageContext& c) {
        "Off: the game's own (5).");
 }
 
-void DrawGameNumberRows(PageContext& c) {
+// [acct2-main] 2026-11-28 split by where they go: the weapon on GAME > Weapon, the crosshair's opacity on INTERFACE >
+// On screen with the game's other crosshair rows.
+void DrawGameWeaponRows(PageContext& c) {
   if (!Has("f2_gun_own")) return;
   c.dirty |= Check("Use my own weapon position", "f2_gun_own", Applies::kAtOnce, &c.restart);
   if (GetBool("f2_gun_own")) {
@@ -1790,6 +2093,10 @@ void DrawGameNumberRows(PageContext& c) {
   }
   Help("Where your weapon sits on screen, in the game's own units from its own place (0 0 0): + is forward, left "
        "and up. Off: the game's own.");
+}
+
+void DrawGameCrosshairOpacityRows(PageContext& c) {
+  if (!Has("f2_crosshair_alpha_own")) return;
   c.dirty |= Check("Use my own crosshair opacity", "f2_crosshair_alpha_own", Applies::kAtOnce, &c.restart);
   if (GetBool("f2_crosshair_alpha_own"))
     c.dirty |= SliderDouble("Crosshair opacity", "f2_crosshair_alpha", 0.0, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
@@ -2128,5 +2435,254 @@ void DrawPage(PageContext& c) {
 }
 
 }  // namespace crosshair
+
+// ------------------------------------------------------------------------------------------------- the pages
+// [acct2-main] 2026-11-28 PortPages (f2_common.h): Call of Duty 3's layout for the ports on the shared window.
+namespace {
+
+template <size_t N>
+bool ResetList(const char* const (&names)[N]) {
+  bool restart = false;
+  for (const char* name : names)
+    if (name && Has(name)) restart |= ResetSettings({name});
+  return restart;
+}
+
+bool ResetVector(const std::vector<const char*>& names) {
+  bool restart = false;
+  for (const char* name : names)
+    if (name && name[0] && Has(name)) restart |= ResetSettings({name});
+  return restart;
+}
+
+bool Any(const PortSpec& s, Place place) { return AnyGameRowAt(s.game_options, s.game_option_count, place); }
+void RowsAt(PageContext& c, const PortSpec& s, Place place) {
+  DrawGameRowsAt(c, s.game_options, s.game_option_count, place);
+}
+bool ResetAt(const PortSpec& s, Place place) { return ResetGameRowsAt(s.game_options, s.game_option_count, place); }
+
+using Rows = PortSpec::Rows;
+using Spec = std::shared_ptr<const PortSpec>;
+
+void DrawVideoPage(PageContext& c, const Spec& s) {
+  DrawLowEndButton(c);  // Call of Duty 3's place for it: the reset's line (it changes rows on every subtab)
+  ImGui::SameLine();
+  if (ResetButton("reset_video", "video settings")) {
+    c.restart |= ResetSettings({"fullscreen", "vsync", "f2_frame_cost", "f2_frame_cost_log"});
+    c.restart |= ResetList(kPresentSettings);
+    c.restart |= ResetList(kPictureSettings);
+    c.restart |= ResetList(kResolutionSettings);
+    c.restart |= ResetList(kRendererSettings);
+    c.restart |= ResetList(kSpeedupSettings);
+    c.restart |= ResetAt(*s, Place::kQuality);
+    c.restart |= ResetList(kGamePictureSettings);
+    c.restart |= ResetList(kGameLightSettings);
+    c.restart |= ResetList(kGameCorpseSettings);
+    c.restart |= ResetVector(s->video_settings);
+    c.dirty = true;
+  }
+  namespace video = layout::video;
+  const bool colors = Has("display_hdr") || Has("f2_gamma_own");
+  DrawSubTabs("##video_views", c, {
+      {video::kDisplay,
+       [s](PageContext& c) {
+         if (s->display) s->display(c);
+         {
+           const char* v[] = {"false", "true"};
+           const char* n[] = {"Windowed", "Fullscreen (borderless)"};
+           c.dirty |= Choice("Display mode", "fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
+           Help("Play in a window, or fill the whole monitor without changing its resolution (borderless; a rate "
+                "picked under \"Refresh rate (fullscreen)\" makes it exclusive at that rate). Applies at once and is "
+                "kept for the next start.");
+         }
+         DrawDisplayRows(c);
+         DrawPresentRows(c, s->graphics_api_setting);
+       }},
+      {video::kResolution,
+       [s](PageContext& c) {
+         DrawResolutionSection(c);
+         if (s->resolution) s->resolution(c);
+       }},
+      {video::kFrameRate,
+       [s](PageContext& c) {
+         Section("Frame rate");
+         if (s->frame_rate) s->frame_rate(c);
+         DrawConsoleVsyncRow(c, s->console_vsync_note);
+         DrawFrameCostRows(c);
+       }},
+      {video::kColors, colors ? Rows([s](PageContext& c) {
+                         DrawHdrRows(c);
+                         if (Has("f2_gamma_own")) {
+                           Section("The game's own picture");
+                           DrawGamePictureRows(c, s->game_brightness);
+                         }
+                       })
+                              : Rows()},
+      {video::kQuality,
+       [s](PageContext& c) {
+         Section("Anti-aliasing & scaling");
+         DrawPictureSection(c);
+         if (Any(*s, Place::kQuality) || Has("f2_dlights_own") || Has("f2_corpses_own") || s->quality) {
+           Section("The game's own picture switches");
+           RowsAt(c, *s, Place::kQuality);
+           DrawGameLightRows(c);
+           DrawGameCorpseRows(c);
+           if (s->quality) s->quality(c);
+         }
+       }},
+      {video::kRenderer,
+       [s](PageContext& c) {
+         if (s->renderer) s->renderer(c);
+         DrawRendererRows(c);
+       }},
+      {video::kSpeedups, HasSpeedupRows() ? Rows(DrawSpeedupRows) : Rows()},
+      {video::kNativeCode, s->native_code},
+  });
+}
+
+void DrawSoundPageAll(PageContext& c) {
+  DrawSoundPage(c);
+  DrawSoundChipRows(c);  // SOUND > Audio engine, as Call of Duty 3's
+}
+
+void DrawLanguagePage(PageContext& c) {
+  DrawSubTabs("##language_views", c, {{layout::language::kConsoleLanguage, DrawConsoleLanguageRows}});
+}
+
+void DrawGamePage(PageContext& c, const Spec& s) {
+  if (ResetButton("reset_game", "game settings")) {
+    c.restart |= ResetSettings({"user_name", "user_name_2", "user_name_3", "user_name_4"});
+    c.restart |= ResetAt(*s, Place::kView);
+    c.restart |= ResetAt(*s, Place::kWeapon);
+    c.restart |= ResetAt(*s, Place::kAim);
+    c.restart |= ResetAt(*s, Place::kOptions);
+    for (int i = 0; i < 4; ++i)  // the weapon's place (the crosshair's opacity is INTERFACE's)
+      if (Has(kGameNumberSettings[i])) c.restart |= ResetSettings({kGameNumberSettings[i]});
+    c.restart |= ResetVector(s->game_settings);
+    c.dirty = true;
+  }
+  namespace game = layout::game;
+  auto with = [](const Rows& own, Place place, const Spec& s, const char* heading) -> Rows {
+    if (!own && !Any(*s, place)) return Rows();
+    return [own, place, s, heading](PageContext& c) {
+      if (own) own(c);
+      if (Any(*s, place)) {
+        Section(heading);
+        RowsAt(c, *s, place);
+      }
+    };
+  };
+  const bool weapon = s->weapon || Any(*s, Place::kWeapon) || Has("f2_gun_own");
+  DrawSubTabs("##game_views", c, {
+      {game::kView, with(s->view, Place::kView, s, "The game's own")},
+      {game::kWeapon, weapon ? Rows([s](PageContext& c) {
+                         if (s->weapon) s->weapon(c);
+                         Section("The game's own");
+                         RowsAt(c, *s, Place::kWeapon);
+                         DrawGameWeaponRows(c);
+                       })
+                             : Rows()},
+      {game::kAim, with(s->aim, Place::kAim, s, "Aim assist (the game's own)")},
+      {game::kMovement, s->movement},
+      {game::kOptions, with(s->options, Place::kOptions, s, "The game's own")},
+      {game::kPlayer, Has("user_name") ? Rows(DrawPlayerSection) : Rows()},
+  });
+}
+
+void DrawControlsPage(PageContext& c, const Spec& s) {
+  if (ResetButton("reset_controls", "control settings")) {
+    c.restart |= ResetSettings({"mnk_mode", "mnk_mouse", "mnk_sensitivity"});
+    {
+      const char* const* names = nullptr;
+      const int count = accel::Settings(&names);
+      for (int i = 0; i < count; ++i) c.restart |= ResetSettings({names[i]});
+    }
+    for (const auto& key : kPadKeySettings) c.restart |= ResetSettings({key[0]});
+    c.restart |= ResetAt(*s, Place::kController);
+    c.restart |= ResetAt(*s, Place::kMouse);
+    c.restart |= ResetList(kGameInputSettings);
+    c.restart |= ResetVector(s->controls_settings);
+    c.dirty = true;
+  }
+  namespace controls = layout::controls;
+  DrawSubTabs("##controls_views", c, {
+      {controls::kMouse,
+       [s](PageContext& c) {
+         DrawKeyboardMouseRows(c, s->mouse_look_setting, [s](PageContext& c) {
+           if (s->mouse) s->mouse(c);
+           RowsAt(c, *s, Place::kMouse);
+           DrawGameMouseRows(c);
+         });
+       }},
+      {controls::kController,
+       [s](PageContext& c) {
+         if (Any(*s, Place::kController) || Has("f2_stick_sens_own")) {
+           Section("The game's own controller switches");
+           RowsAt(c, *s, Place::kController);
+           DrawGameStickRows(c);
+         }
+         DrawStickSensitivityRow(c, s->mouse_look_setting);  // [acct2-main] 2026-11-28 as Call of Duty 3's
+         if (s->controller) s->controller(c);
+         DrawControllerOrderRows(c);
+         Help("The game's own button layouts and look sensitivity are in its Options. The controller shortcut that "
+              "opens this window is INTERFACE > This window.");
+       }},
+      {controls::kKeyBindings,
+       [s](PageContext& c) {
+         if (s->keys) s->keys(c);
+         DrawPadKeyRows(c, s->pad_keys_help);
+       }},
+  });
+}
+
+void DrawInterfacePage(PageContext& c, const Spec& s) {
+  const LookSettings& look = Look();
+  if (ResetButton("reset_interface", "interface settings")) {
+    c.restart |= ResetSettings({look.theme_name, look.text_size_name, look.opacity_name});
+    if (version::Offered()) c.restart |= ResetSettings({"f2_show_version"});
+    if (s->pad_shortcut_setting[0]) c.restart |= ResetSettings({s->pad_shortcut_setting});
+    c.restart |= ResetAt(*s, Place::kOnScreen);
+    for (int i = 4; i < 6; ++i)  // the game crosshair's opacity
+      if (Has(kGameNumberSettings[i])) c.restart |= ResetSettings({kGameNumberSettings[i]});
+    c.restart |= ResetVector(s->interface_settings);
+    c.dirty = true;
+  }
+  namespace tabs = layout::ui;
+  DrawSubTabs("##interface_views", c, {
+      {tabs::kPrompts, s->prompts},
+      {tabs::kOnScreen,
+       [s](PageContext& c) {
+         if (Any(*s, Place::kOnScreen) || Has("f2_crosshair_alpha_own")) {
+           Section("The game's own HUD");
+           RowsAt(c, *s, Place::kOnScreen);
+           DrawGameCrosshairOpacityRows(c);
+         }
+         if (s->on_screen) s->on_screen(c);
+         DrawOnScreenRows(c);
+       }},
+      {tabs::kThisWindow, [s](PageContext& c) { DrawThisWindowRows(c, s->pad_shortcut_setting); }},
+  });
+}
+
+void DrawConsolePageAll(PageContext& c, const Spec& s) {
+  static ConsolePage no_console;  // a port without a console hook: only Problems and Logs and reports
+  c.dirty |= DrawConsoleTabs(s->console_page ? *s->console_page : no_console, s->run_command, &c.restart);
+}
+
+}  // namespace
+
+std::vector<Page> PortPages(const PortSpec& spec) {
+  const Spec s = std::make_shared<const PortSpec>(spec);
+  std::vector<Page> pages;
+  pages.push_back({layout::kVideo, [s](PageContext& c) { DrawVideoPage(c, s); }});
+  pages.push_back({layout::kSound, DrawSoundPageAll});
+  if (Has("user_language")) pages.push_back({layout::kLanguage, DrawLanguagePage});
+  pages.push_back({layout::kGame, [s](PageContext& c) { DrawGamePage(c, s); }});
+  if (s->crosshair) pages.push_back({layout::kCrosshair, crosshair::DrawPage});
+  pages.push_back({layout::kControls, [s](PageContext& c) { DrawControlsPage(c, s); }});
+  pages.push_back({layout::kInterface, [s](PageContext& c) { DrawInterfacePage(c, s); }});
+  pages.push_back({layout::kConsole, [s](PageContext& c) { DrawConsolePageAll(c, s); }});
+  return pages;
+}
 
 }  // namespace f2

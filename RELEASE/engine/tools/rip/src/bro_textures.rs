@@ -14,16 +14,28 @@
 //! the first, which can't give a texture another file's picture (every
 //! mission's loading map is loaded under the one name `texload`).
 //!
-//! The DDS files come from a folder: the disc's loose `textures\` tree, or
-//! the port's texture dump (`BRO_TEX_DUMP_DIR`), which saves each texture
-//! as `<name>__<filekey>.dds`. A dumped file carries its real name; a loose
-//! file's name is a best guess, its stem in lower case cut to 28 bytes
-//! (true for most callers, not all), and its filekey is exact either way.
+//! The DDS files come from two places:
+//!
+//! - the disc (its copy in the game's folder). Most textures are packed in
+//!   the level archives, `.cod` files whose first bytes are `KAPF` (see
+//!   `archive_entries`); each entry is a whole DDS file under the name the
+//!   game gives the texture, so both keys are exact. A few are loose `.dds`
+//!   files (`textures\`, `bonus\`): a loose file's name is a best guess,
+//!   its stem in lower case cut to 28 bytes, and its filekey is exact.
+//! - the port's texture dump (`BRO_TEX_DUMP_DIR`, `--dump`), which saves
+//!   each texture it loads as `<name>__<filekey>.dds`, so both keys are
+//!   exact. It adds the few textures that aren't in the disc's files as
+//!   they are (the start-up font and spinner, the loading map).
+//!
+//! Checked 2026-11-25 against the port's own log (BRO_HD_TEXTURES_LOG, one
+//! level played): 365 of its 371 textures are archive entries with both
+//! keys equal, and the 6 others are the start-up ones above.
 
 use crate::hd::KEYS_FILE;
 use crate::output::write_if_changed;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// The longest name an NGL name holds (32 bytes less its 4-byte hash).
 const NAME_BYTES: usize = 28;
@@ -44,6 +56,14 @@ const DDPF_FOURCC: u32 = 0x4;
 const DDPF_PALETTEINDEXED8: u32 = 0x20;
 const DDPF_LUMINANCE: u32 = 0x2_0000;
 const DDSCAPS2_CUBEMAP: u32 = 0x200;
+/// The level archives (KAPF): their magic, and the sizes of a group, a
+/// section and an entry record. Every field is a little-endian u32 offset
+/// or size from the archive's start unless said otherwise.
+const ARCHIVE_MAGIC: &[u8; 4] = b"KAPF";
+const GROUPS_AT: usize = 0x8; // the group array's offset, then its count (+0xC)
+const GROUP_BYTES: usize = 0x18; // +0xC u16 sections, +0xE u16 entries, +0x10 and +0x14 their arrays
+const SECTION_BYTES: usize = 0x1C; // +0 where its bytes are in the archive
+const ENTRY_BYTES: usize = 0x14; // +0 name, +8 size, +0xC section, +0x10 offset in the section
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -59,11 +79,52 @@ fn u32_at(d: &[u8], at: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+fn u16_at(d: &[u8], at: usize) -> Option<u16> {
+    d.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// The entries of a level archive (`.cod`, KAPF): each one's name and where
+/// its bytes are. None when the archive isn't one or an entry points
+/// outside it (a cut-off copy).
+pub fn archive_entries(data: &[u8]) -> Option<Vec<(String, Range<usize>)>> {
+    if !data.starts_with(ARCHIVE_MAGIC) {
+        return None;
+    }
+    let at = |offset: usize| u32_at(data, offset).map(|v| v as usize);
+    let (groups, group_count) = (at(GROUPS_AT)?, at(GROUPS_AT + 4)?);
+    let mut entries = Vec::new();
+    for g in 0..group_count {
+        let group = groups.checked_add(g.checked_mul(GROUP_BYTES)?)?;
+        let sections = usize::from(u16_at(data, group + 0xC)?);
+        let count = usize::from(u16_at(data, group + 0xE)?);
+        let (section_array, entry_array) = (at(group + 0x10)?, at(group + 0x14)?);
+        for e in 0..count {
+            let entry = entry_array + e * ENTRY_BYTES;
+            let (name_at, size) = (at(entry)?, at(entry + 0x8)?);
+            let (section, offset) = (at(entry + 0xC)?, at(entry + 0x10)?);
+            if section >= sections {
+                return None;
+            }
+            let start = at(section_array + section * SECTION_BYTES)?.checked_add(offset)?;
+            let end = start.checked_add(size)?;
+            let name = data.get(name_at..)?;
+            let name = &name[..name.iter().position(|&b| b == 0)?];
+            if end > data.len() {
+                return None;
+            }
+            entries.push((String::from_utf8_lossy(name).into_owned(), start..end));
+        }
+    }
+    Some(entries)
+}
+
 /// Why a file was not listed.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum Skip {
     /// Not a DDS file, or shorter than its header says.
     NotDds,
+    /// A level archive that isn't one, or is cut off.
+    Archive,
     /// A cube map: the port doesn't decode those yet.
     Cube,
     /// A pixel format this doesn't decode (P8 DDS files).
@@ -160,11 +221,17 @@ pub fn texture_name(stem: &str, filekey: u64) -> (String, bool) {
             return (name.to_string(), true);
         }
     }
+    (ngl_name(stem), false)
+}
+
+/// A file name's stem as the game names the texture: lower case, cut to
+/// the 28 bytes an NGL name holds.
+pub fn ngl_name(stem: &str) -> String {
     let mut name = stem.to_lowercase();
     while name.len() > NAME_BYTES {
         name.pop();
     }
-    (name, false)
+    name
 }
 
 /// The file name of a picture in the pack (without `.png`).
@@ -172,75 +239,182 @@ pub fn picture_name(namekey: u64, filekey: u64) -> String {
     format!("{namekey:016x}_{filekey:016x}")
 }
 
-/// `rip bro-hd-textures <folder> <out_dir>`: every DDS file under the folder
-/// (the disc's `textures` tree, or the port's texture dump) as
-/// `<out_dir>/textures/<namekey>_<filekey>.png`, with `hd_keys.tsv` in the
-/// columns the setup tool's upscaler reads (namekey, width, height,
-/// format, name, file, kind) and three more: filekey, whether the name is
-/// certain (`dump`) or guessed from the file name (`stem`), and the file.
-pub fn hd_textures(input: &Path, out_dir: &Path, workers: usize) -> Result<bool> {
-    let files = crate::jobs::find_files(input, "dds")?;
-    if files.is_empty() {
-        return Err(format!("no .dds files under {}", input.display()).into());
+/// Where a texture's name comes from.
+#[derive(Clone, Copy)]
+enum NameFrom {
+    /// A level archive's entry name.
+    Archive,
+    /// A loose file's: the dump's `<name>__<filekey>`, or else its stem (a
+    /// guess).
+    File,
+}
+
+/// What one job reads: a level archive or a loose DDS file, and the folder
+/// it was found under (for the source column).
+struct Input<'a> {
+    file: PathBuf,
+    root: &'a Path,
+    archive: bool,
+}
+
+/// `rip bro-hd-textures <folder> <out_dir> [--dump <folder>]`: every
+/// texture in the folder's level archives and loose DDS files (the disc's
+/// files, or the port's dump by itself) and in the dump folder, as
+/// `<out_dir>/textures/<namekey>_<filekey>.png`, once each, with
+/// `hd_keys.tsv` in the columns the setup tool's upscaler reads (namekey,
+/// width, height, format, name, file, kind) and three more: filekey, where
+/// the name comes from (`dump`, `archive`, or `stem` for a guess) and the
+/// file (`<archive>:<entry>` for an archive's).
+pub fn hd_textures(
+    input: &Path,
+    out_dir: &Path,
+    dump: Option<&Path>,
+    workers: usize,
+) -> Result<bool> {
+    // Archives first: they are the slow jobs.
+    let mut inputs = Vec::new();
+    for (root, archives) in [(input, true), (input, false)]
+        .into_iter()
+        .chain(dump.map(|d| (d, false)))
+    {
+        let extension = if archives { "cod" } else { "dds" };
+        for file in crate::jobs::find_files(root, extension)? {
+            inputs.push(Input {
+                file,
+                root,
+                archive: archives,
+            });
+        }
+    }
+    if inputs.is_empty() {
+        return Err(format!("no .cod or .dds files under {}", input.display()).into());
     }
     let textures = out_dir.join("textures");
     std::fs::create_dir_all(&textures)?;
-    let lines = std::sync::Mutex::new(BTreeMap::<String, String>::new());
+    // Per picture: its first fields (written by the job that claimed it),
+    // and the first place it was found in input order, so the list is the
+    // same however the jobs ran (the levels share many textures).
+    let heads = std::sync::Mutex::new(BTreeMap::<String, String>::new());
+    let sources = std::sync::Mutex::new(BTreeMap::<String, ((usize, usize), String)>::new());
+    let claims = crate::jobs::Claims::default();
+    let texture = |bytes: &[u8],
+                   stem: &str,
+                   from: NameFrom,
+                   order: (usize, usize),
+                   shown: String|
+     -> std::io::Result<std::result::Result<(), Skip>> {
+        let filekey = fnv1a64(bytes);
+        let (name, from) = match from {
+            NameFrom::Archive => (ngl_name(stem), "archive"),
+            _ => match texture_name(stem, filekey) {
+                (name, true) => (name, "dump"),
+                (name, false) => (name, "stem"),
+            },
+        };
+        let namekey = fnv1a64(name.as_bytes());
+        let picture = picture_name(namekey, filekey);
+        sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(picture.clone())
+            .and_modify(|first| {
+                if order < first.0 {
+                    *first = (order, format!("{from}\t{shown}"));
+                }
+            })
+            .or_insert_with(|| (order, format!("{from}\t{shown}")));
+        if !claims.claim(&picture) {
+            return Ok(Ok(()));
+        }
+        let (width, height, label, rgba) = match decode_dds(bytes) {
+            Ok(level) => level,
+            Err(skip) => return Ok(Err(skip)),
+        };
+        let png = png_write::encode_rgba(width, height, &rgba);
+        write_if_changed(&textures.join(format!("{picture}.png")), &png)?;
+        let head = format!(
+            "{namekey:016x}\t{width}\t{height}\t{label}\t{name}\t{picture}\tdiffuse\t{filekey:016x}"
+        );
+        heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(picture, head);
+        Ok(Ok(()))
+    };
     let mut skipped = BTreeMap::<Skip, usize>::new();
     let mut failures = 0;
+    let inputs: Vec<(usize, Input)> = inputs.into_iter().enumerate().collect();
     crate::jobs::for_each_parallel(
-        &files,
+        &inputs,
         workers,
-        |file| -> std::io::Result<std::result::Result<(), Skip>> {
-            let bytes = std::fs::read(file)?;
-            let filekey = fnv1a64(&bytes);
-            let (width, height, label, rgba) = match decode_dds(&bytes) {
-                Ok(level) => level,
-                Err(skip) => return Ok(Err(skip)),
-            };
-            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-            let (name, certain) = texture_name(&stem, filekey);
-            let namekey = fnv1a64(name.as_bytes());
-            let picture = picture_name(namekey, filekey);
-            let png = png_write::encode_rgba(width, height, &rgba);
-            write_if_changed(&textures.join(format!("{picture}.png")), &png)?;
-            let shown = file
-                .strip_prefix(input)
-                .unwrap_or(file)
+        |(index, input)| -> std::io::Result<Vec<Skip>> {
+            let bytes = std::fs::read(&input.file)?;
+            let shown = input
+                .file
+                .strip_prefix(input.root)
+                .unwrap_or(&input.file)
                 .display()
-                .to_string();
-            let line = format!(
-                "{namekey:016x}\t{width}\t{height}\t{label}\t{name}\t{picture}\tdiffuse\t\
-                 {filekey:016x}\t{}\t{}\n",
-                if certain { "dump" } else { "stem" },
-                shown.replace('\\', "/")
-            );
-            lines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(picture)
-                .or_insert(line);
-            Ok(Ok(()))
+                .to_string()
+                .replace('\\', "/");
+            let mut skips = Vec::new();
+            if !input.archive {
+                let stem = input.file.file_stem().unwrap_or_default().to_string_lossy();
+                if let Err(skip) = texture(&bytes, &stem, NameFrom::File, (*index, 0), shown)? {
+                    skips.push(skip);
+                }
+                return Ok(skips);
+            }
+            let Some(entries) = archive_entries(&bytes) else {
+                return Ok(vec![Skip::Archive]);
+            };
+            // Only DDS entries are textures the port replaces (.ddsmp and
+            // .ifl entries, which the game also loads as textures, are not
+            // in the log's list yet).
+            for (number, (entry, range)) in entries.into_iter().enumerate() {
+                let path = Path::new(&entry);
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dds"))
+                {
+                    continue;
+                }
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                if let Err(skip) = texture(
+                    &bytes[range],
+                    &stem,
+                    NameFrom::Archive,
+                    (*index, number),
+                    format!("{shown}:{entry}"),
+                )? {
+                    skips.push(skip);
+                }
+            }
+            Ok(skips)
         },
-        |file, result| match result {
-            Ok(Ok(())) => {}
-            Ok(Err(skip)) => *skipped.entry(skip).or_default() += 1,
+        |(_, input), result| match result {
+            Ok(skips) => skips
+                .into_iter()
+                .for_each(|skip| *skipped.entry(skip).or_default() += 1),
             Err(e) => {
                 failures += 1;
-                eprintln!("error: {}: {e}", file.display());
+                eprintln!("error: {}: {e}", input.file.display());
             }
         },
     );
-    let lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
+    let heads = heads.into_inner().unwrap_or_else(|e| e.into_inner());
+    let sources = sources.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut text = String::from(
         "# namekey\twidth\theight\tformat\tname\tfile\tkind\tfilekey\tname_from\tsource\n",
     );
-    lines.values().for_each(|line| text.push_str(line));
+    for (picture, head) in &heads {
+        let source = sources.get(picture).map_or("", |(_, s)| s.as_str());
+        text.push_str(&format!("{head}\t{source}\n"));
+    }
     write_if_changed(&textures.join(KEYS_FILE), text.as_bytes())?;
     println!(
         "{KEYS_FILE}: {} pictures for the HD pack from {} files; not listed: {skipped:?}",
-        lines.len(),
-        files.len()
+        heads.len(),
+        inputs.len()
     );
     Ok(failures == 0)
 }
@@ -343,5 +517,61 @@ mod tests {
         assert_eq!((name.as_str(), certain), ("sicily", false));
         assert_eq!(texture_name(&"x".repeat(40), key).0.len(), NAME_BYTES);
         assert_eq!(picture_name(1, 2), "0000000000000001_0000000000000002");
+    }
+
+    /// A KAPF archive with one group, one section and the given entries.
+    fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let groups = 0x20;
+        let sections = groups + GROUP_BYTES;
+        let entries = sections + SECTION_BYTES;
+        let names = entries + files.len() * ENTRY_BYTES;
+        let mut name_bytes = Vec::new();
+        let mut name_at = Vec::new();
+        for (name, _) in files {
+            name_at.push(names + name_bytes.len());
+            name_bytes.extend(name.as_bytes());
+            name_bytes.push(0);
+        }
+        let data = names + name_bytes.len();
+        let mut a = vec![0u8; data];
+        let put = |a: &mut Vec<u8>, at: usize, v: usize| {
+            a[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes())
+        };
+        a[..4].copy_from_slice(ARCHIVE_MAGIC);
+        put(&mut a, GROUPS_AT, groups);
+        put(&mut a, GROUPS_AT + 4, 1);
+        a[groups + 0xC..groups + 0xE].copy_from_slice(&1u16.to_le_bytes());
+        a[groups + 0xE..groups + 0x10].copy_from_slice(&(files.len() as u16).to_le_bytes());
+        put(&mut a, groups + 0x10, sections);
+        put(&mut a, groups + 0x14, entries);
+        put(&mut a, sections, data);
+        let mut offset = 0;
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            let entry = entries + i * ENTRY_BYTES;
+            put(&mut a, entry, name_at[i]);
+            put(&mut a, entry + 0x8, bytes.len());
+            put(&mut a, entry + 0x10, offset);
+            offset += bytes.len();
+        }
+        a[names..data].copy_from_slice(&name_bytes);
+        files.iter().for_each(|(_, bytes)| a.extend(*bytes));
+        a
+    }
+
+    #[test]
+    fn a_level_archives_entries_are_found() {
+        let a = archive(&[
+            ("1_tank_us.dds", &b"DDS one"[..]),
+            ("tank.xbmesh", &b"mesh"[..]),
+        ]);
+        let entries = archive_entries(&a).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "1_tank_us.dds");
+        assert_eq!(&a[entries[0].1.clone()], b"DDS one");
+        assert_eq!(&a[entries[1].1.clone()], b"mesh");
+        // Cut off: an entry past the end is refused, as is another file.
+        assert!(archive_entries(&a[..a.len() - 1]).is_none());
+        assert!(archive_entries(b"Spark Pack").is_none());
+        assert_eq!(ngl_name("Single_Front_menu"), "single_front_menu");
     }
 }

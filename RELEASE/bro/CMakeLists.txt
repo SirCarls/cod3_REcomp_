@@ -81,6 +81,12 @@ add_executable(bro
     src/recomp_manual.c
     src/runtime/bro_fast_sincos.c       # [acct2-bro] the game's fast sine and cosine (0x000110F0), natively
     src/runtime/bro_physics_step.c      # [waw-decomp/bro1] the game's physics in fixed steps (0x00233BD0)
+    src/runtime/bro_server_step.c       # [waw-decomp/bro1] the game's update in fixed steps (0x002F2E40)
+    src/runtime/bro_relaunch.c          # [acct2-bro] 2026-11-28 the game's reboot: the program starts again
+    src/runtime/bro_chop_wrappers.c     # [waw-decomp/bro1] chop rounding where the game needs it; Sys_Milliseconds
+    src/settings/bro_language.c         # [waw-decomp/bro1] game.language: the language on a disc with several
+    src/settings/bro_tweaks.c           # [waw-decomp/bro1] aim assist off, skip intro, sprint seconds
+    src/ngl/bro_screenshot.c            # [waw-decomp/bro1] screenshots (F2's row, nglSaveScreenshot)
     src/ngl/ngl_log.c
     src/ngl/ngl_frame_clock.c
     src/ngl/ngl_movie.c
@@ -167,6 +173,10 @@ inputkit_link_c(bro)
 find_package(Threads REQUIRED)
 # dladdr and a timer thread, for src/debug/bro_debug.c's crash and where-is-it reports
 target_link_libraries(bro PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+if(WIN32)
+    # [waw-decomp/bro1] 2026-11-24 main.c asks for 1 ms timer resolution (timeBeginPeriod), which is in winmm
+    target_link_libraries(bro PRIVATE winmm)
+endif()
 # NGL on Vulkan (../ngl_vk), when the Vulkan headers, loader and glslc are there; without it frames are not drawn
 find_package(Vulkan)
 find_program(BRO_GLSLC NAMES glslc HINTS "${Vulkan_GLSLC_EXECUTABLE}")
@@ -224,7 +234,12 @@ if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPIL
         target_link_libraries(bro_f2 PRIVATE SDL3::SDL3 ngl_vk)
     endif()
     target_compile_definitions(bro_f2 PRIVATE BRO_HAVE_SDL3=1)
+    # [waw-decomp/bro1] 2026-11-25 the shared console without its Problems page (it needs the SDK's logging)
+    target_compile_definitions(bro_f2 PRIVATE F2_NO_PROBLEM_LOG=1)
     target_link_libraries(bro PRIVATE bro_f2)
+    # [waw-decomp/bro1] 2026-11-24 f2_accel.cpp (shared F2) includes inputkit/sens_scale.h: bro_f2 gets inputkit's
+    # include path and library the same way bro does (inputkit_add_library() ran above, at line 165)
+    target_link_libraries(bro_f2 PRIVATE inputkit::inputkit)
     target_include_directories(bro PRIVATE src/f2)
     target_compile_definitions(bro PRIVATE BRO_HAVE_F2=1)
     message(STATUS "F2 settings window: on (Dear ImGui from ${BRO_IMGUI_DIR})")
@@ -239,7 +254,10 @@ if(MSVC)
     set_source_files_properties(${BRO_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "/FI${BRO_PRIVILEGED_H}")
 else()
     # the generated files are large and the lifted code is not written for warnings
-    set_source_files_properties(${BRO_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;${BRO_GEN_OPTIMIZE_LIST};-include;${BRO_PRIVILEGED_H}")
+    # [waw-decomp/bro1] 2026-11-25 -ffp-contract=off: the game's float steps rounded one by one (no fused
+    # multiply-adds should a later -march allow them), the same on gcc and clang
+    set_source_files_properties(${BRO_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS
+                                "-w;${BRO_GEN_OPTIMIZE_LIST};-ffp-contract=off;-include;${BRO_PRIVILEGED_H}")
 endif()
 
 # [acct2-bro] 2026-11-13: the game's fast sine and cosine rounds each step as the game's code does, so no fused

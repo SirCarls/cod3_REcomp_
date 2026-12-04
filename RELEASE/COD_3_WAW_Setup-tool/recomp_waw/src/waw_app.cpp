@@ -23,6 +23,7 @@
 #include "waw_mouse.h"  // [f2-menus] mouse look and the keyboard pad's defaults
 #include "waw_rumble.h"  // [input-port] no vibration on controller 1 while the keyboard and mouse are in use
 #include "waw_shots.h"
+#include "f2/f2_screenshot.h"  // [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
 #include "waw_native_side.h"  // [waw-decomp-waw] 2026-11-11 the native renderer's check pictures
 #include "waw_native_window.h"  // [waw-decomp-waw] 2026-11-11 round 5: waw_native_vulkan
 
@@ -134,6 +135,12 @@ void WawApp::OnPostSetup() {
     auto* presenter = graphics ? graphics->presenter() : nullptr;
     return presenter && presenter->CaptureGuestOutput(image);
   });
+  // [menus-native] 2026-11-25 the player's screenshots (F2 > CONSOLE > Logs, Call of Duty 3's row), read the same way.
+  f2::shot::Start(user_dir / "logs" / "screenshots", [this](rex::ui::RawImage& image) {
+    auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+    auto* presenter = graphics ? graphics->presenter() : nullptr;
+    return presenter && presenter->CaptureGuestOutput(image);
+  });
 
   // [waw-decomp-waw] 2026-11-11: the native renderer's check pictures (waw_debug_native_side, off by default), saved
   // beside the game's own picture, read the same way.
@@ -188,5 +195,6 @@ void WawApp::OnShutdown() {
   if (auto* win = window()) win->RemoveInputListener(waw::rumble::Watcher());  // [input-port]
   if (auto* win = window()) waw::native::UnwatchWindow(win);  // [waw-decomp/waw2] round 9
   waw::native::SideStop();  // [waw-decomp-waw] 2026-11-11 before the presenter goes
+  f2::shot::Stop();  // [menus-native] before the presenter goes
   waw::shots::Stop();  // before the GPU emulation's presenter goes
 }

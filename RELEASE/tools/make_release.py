@@ -28,8 +28,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 import check_repo  # noqa: E402
 
 # Never copied, at any depth (besides what .gitignore keeps out of git).
+# [win-builds] 2026-11-24 input/ and data/ are the user's discs and the setup tool's data only at the top;
+# deeper down they are source (bro/src/input/, COD_3_WAW_Setup-tool/data/input/gamecontrollerdb.txt), which
+# the any-depth rule left out of every release. They are skipped at the top only (TOP_ONLY_DIRS); the other
+# game-data folders (assets/, build/, logs/, ...) stay skipped at any depth.
+TOP_ONLY_DIRS = {"input", "data"}
 SKIP_DIRS = {".git", "target", "__pycache__", "RELEASE", "Claude outputs", ".vscode", ".idea"} | \
-    check_repo.FORBIDDEN_DIRS
+    (check_repo.FORBIDDEN_DIRS - TOP_ONLY_DIRS)
 SKIP_FILES = {"*.pyc", "*.swp", ".DS_Store", "Thumbs.db", "desktop.ini", "*.AppImage", "*.iso", "*.zip",
               "*.rar"}
 # Made by the setup tool on each machine.
@@ -37,6 +42,25 @@ SKIP_PATHS = ["config/*",   # the setup tool's own settings (not recomp/config/,
               "COD_3_WAW_Setup-tool/recomp/generated/*", "COD_3_WAW_Setup-tool/recomp/assets/*",
               "COD_3_WAW_Setup-tool/recomp/out/*", "engine/bin/*"]
 KEEP_PATHS = ["COD_3_WAW_Setup-tool/recomp/generated/rexglue.cmake"]
+# [acct2-main] 2026-11-27 What a release holds at its top (the release protocol, AGENTS.md "Releases"). Anything else at
+# the top of the project folder stays out: agent settings (.claude/, .gemini/, .mcp.json), notes (HANDOFF.md), players'
+# logs, test results, local scripts. Outside a git checkout every file was a candidate, and those would have shipped.
+# A new top folder of source goes here, and tools/check_release.py names top folders that aren't listed.
+RELEASE_TOP_DIRS = {"COD_3_WAW_Setup-tool", "engine", "tools", "docs", "bro", "fh", "ngl_vk", "inputkit", "xplat"}
+# AGENTS.md and CLAUDE.md are the agents' working rules for this folder (the board, the work drive, the owner's
+# notes); they stay here and are not published (owner 2026-11-27 11:13).
+RELEASE_TOP_FILES = {".gitattributes", ".gitignore", "LICENSE", "README.md", "setup.bat", "setup.sh"}
+# Built programs are made on the player's machine, never shipped (a stray one sat in tools/ since 10-06).
+PROGRAM_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe")
+
+
+def _is_program(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    return head.startswith(PROGRAM_MAGIC) and path.suffix.lower() not in (".png", ".ico", ".bmp")
 
 START_HERE = """Call of Duty 3 (Xbox 360) for PC, with World at War content
 ==============================================================
@@ -69,19 +93,46 @@ LICENSE for the terms. Nothing in this folder comes from a game disc.
 """
 
 
+def _not_ignored(paths: list[Path]) -> list[Path]:
+    """[acct2-main] 2026-11-27 Outside a git checkout: leave out what .gitignore keeps out of git (when git is
+    installed; without git, every file is kept and the checks after the copy still run)."""
+    import tempfile
+    rels = [p.relative_to(ROOT).as_posix() for p in paths]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
+            out = subprocess.run(["git", "--git-dir", str(Path(tmp) / ".git"), "--work-tree", str(ROOT),
+                                  "check-ignore", "--no-index", "--stdin"], input="\n".join(rels),
+                                 capture_output=True, text=True, cwd=ROOT).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return paths
+    ignored = set(out.splitlines())
+    return [p for p, r in zip(paths, rels) if r not in ignored]
+
+
 def files_to_copy() -> list[Path]:
     try:
         out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
         tracked = [ROOT / p for p in out.decode("utf-8", "replace").split("\0") if p]
     except (OSError, subprocess.CalledProcessError):
-        tracked = [p for p in ROOT.rglob("*") if p.is_file()]
+        # [acct2-main] 2026-11-27 Only the release's own folders are walked (not the builds, discs and work files).
+        tracked = [ROOT / f for f in RELEASE_TOP_FILES if (ROOT / f).is_file()]
+        tracked += [p for d in sorted(RELEASE_TOP_DIRS) if (ROOT / d).is_dir() for p in (ROOT / d).rglob("*")
+                    if p.is_file()]
+        tracked = _not_ignored(tracked)
     picked = []
     for path in tracked:
         if not path.is_file():
             continue
         rel = path.relative_to(ROOT)
         posix = rel.as_posix()
-        if set(rel.parts[:-1]) & SKIP_DIRS or rel.parts[0] in SKIP_DIRS:
+        if (len(rel.parts) == 1 and rel.name not in RELEASE_TOP_FILES) or \
+                (len(rel.parts) > 1 and rel.parts[0] not in RELEASE_TOP_DIRS):
+            continue  # [acct2-main] not release content (RELEASE_TOP_DIRS, RELEASE_TOP_FILES)
+        if _is_program(path):
+            print(f"left out (a built program): {posix}")
+            continue
+        if set(rel.parts[:-1]) & SKIP_DIRS or rel.parts[0] in SKIP_DIRS or rel.parts[0] in TOP_ONLY_DIRS:
             continue
         if any(fnmatch.fnmatch(rel.name, pat) for pat in SKIP_FILES):
             continue
@@ -106,6 +157,17 @@ def main() -> int:
         print("RELEASE/ would contain things that must not be published:")
         for p in problems:
             print("  " + p)
+        return 1
+    # [acct2-main] 2026-11-27 The release protocol (AGENTS.md "Releases"): everything the copy names for the Windows
+    # and the Linux build is in it, made by the build or fetched by the setup tool.
+    import check_release
+    report = check_release.check(check_release.folder_tree(RELEASE), check_release.Tree(ROOT, files))
+    for line in report.warnings:
+        print("warning: " + line)
+    if report.errors:
+        print("RELEASE/ is missing what the Windows or the Linux build needs (tools/check_release.py):")
+        for line in report.errors:
+            print("  " + line)
         return 1
     size = sum(p.stat().st_size for p in copied)
     print(f"RELEASE/: {len(copied)} files, {size / (1024 * 1024):.1f} MB, no game data or personal paths.")

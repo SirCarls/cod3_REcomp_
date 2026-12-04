@@ -1,0 +1,58 @@
+diff --git a/tools/recomp/__main__.py b/tools/recomp/__main__.py
+index 8ec345f..6ed8fe1 100644
+--- a/tools/recomp/__main__.py
++++ b/tools/recomp/__main__.py
+@@ -86,7 +86,7 @@ def _load_addrs(path):
+     return out
+ 
+ 
+-def _wrap_generated_bodies(batch, funcs, manual, wrapped):
++def _wrap_generated_bodies(batch, funcs, manual, wrapped, suffix="_gen"):
+     """Emit each wrapped body as sub_X_gen and keep sub_X for its callers.
+ 
+     recomp_manual.c defines sub_X and calls the generated body as sub_X_gen,
+@@ -94,7 +94,7 @@ def _wrap_generated_bodies(batch, funcs, manual, wrapped):
+     --manual-functions list would leave it out.
+     """
+     for addr in wrapped:
+-        batch.func_db[addr]["name"] = f"sub_{addr:08X}_gen"
++        batch.func_db[addr]["name"] = f"sub_{addr:08X}{suffix}"
+         batch.func_db[addr]["wrapper_name"] = f"sub_{addr:08X}"
+     listed = {addr for addr, _ in funcs}
+     owned = batch.translator.owned_function_starts
+@@ -475,6 +475,20 @@ def main():
+                 entry["name"] = pinned_name
+             print(f"Hand-written overrides: {len(manual)} functions will not "
+                   f"be generated", file=sys.stderr)
++            # [Big Red One port, bro/patches/xboxrecomp-wrap-lifted.patch] each one's own body is still
++            # lifted, as sub_X_lifted: the port's version of a function can run the original (Big Red
++            # One's natives do: bro_chop_wrappers.c, bro_server_step.c, bro_view.c ...). Nothing else
++            # changes: the address stays in `manual`, so every call to it is still the manual call and
++            # the dispatch table still names sub_X (wrapper_name); keep_body only lets the translator
++            # emit the body (translator.py). Not for the {addr: name} form, whose names are the C's.
++            if not pinned:
++                lifted = manual & set(translator.func_db)
++                funcs, _ = _wrap_generated_bodies(
++                    translator, funcs, set(), lifted, "_lifted")
++                for addr in lifted:
++                    translator.func_db[addr]["keep_body"] = True
++                print(f"  their own bodies lifted as sub_X_lifted: {len(lifted)}",
++                      file=sys.stderr)
+ 
+         # --exclude-manual: derive the same `manual` set by scanning the C file
+         # the project hand-writes, instead of a separate JSON that has to be
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 4787e77..f6533f0 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -3538,7 +3538,9 @@ class BatchTranslator:
+                 print(f"  [{i+1}/{len(func_list)}] Translating {name}...",
+                       file=sys.stderr)
+ 
+-            if addr in manual:
++            # [Big Red One port, bro/patches/xboxrecomp-wrap-lifted.patch] keep_body: hand-written, and
++            # its own body emitted too, under its sub_X_lifted name (__main__.py).
++            if addr in manual and not func_info.get("keep_body"):
+                 # Hand-written elsewhere: declare it, emit nothing.
+                 manual_decls[addr] = name
+                 continue

@@ -222,7 +222,7 @@ void LogStanceFix(uint32_t movetype, uint32_t stance_index) {
 
 }  // namespace
 
-// PM_Weapon_FinishWeaponChange 0x820F0D18, at 0x820F0E4C (`cmplwi cr6, r11, 0`). r27 is the new weapon's
+// PM_Weapon_FinishWeaponChange 0x820F0D18, at 0x820F0E4C (r11's compare with 0). r27 is the new weapon's
 // WeaponDef and r11 says whether the follow-up block runs: when the weapon taken out is one whose def allows it
 // and the old weapon is an alternate-mode one (+0x154 == 3), that block calls PM_BeginWeaponChange again, toward
 // the old weapon's alternate (+0x63C). Switching onto a rifle grenade could set that off and bounce the player back

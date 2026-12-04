@@ -18,6 +18,11 @@ namespace f2 {
 // needing one (its lifecycle isn't kHotReload).
 enum class Applies { kAtOnce, kAfterRestart };
 
+// [acct2-main] 2026-11-28 For a row that sets a setting itself: whether `applies` or the setting's own lifecycle needs
+// a restart, and *restart = true when it does (what every row below does after a change).
+bool NeedsRestart(const char* name, Applies applies);
+void Changed(const char* name, Applies applies, bool* restart);
+
 bool Has(const char* name);
 std::string Get(const char* name);
 bool GetBool(const char* name);

@@ -28,6 +28,7 @@
 #include "cod4_native_window.h"  // [waw-decomp-cod4] 2026-11-11 round 6: cod4_native_vulkan
 #include "cod4_profile.h"
 #include "cod4_shots.h"
+#include "f2/f2_screenshot.h"  // [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
 #include "test_input.h"  // Call of Duty 3's scripted test pad (../recomp/src), built here as well
 
 REXCVAR_DEFINE_BOOL(cod4_no_gpu, false, "cod4",
@@ -191,6 +192,12 @@ void Cod4App::OnPostSetup() {
     auto* presenter = graphics ? graphics->presenter() : nullptr;
     return presenter && presenter->CaptureGuestOutput(image);
   });
+  // [menus-native] 2026-11-25 the player's screenshots (F2 > CONSOLE > Logs, Call of Duty 3's row), read the same way.
+  f2::shot::Start(user_dir / "logs" / "screenshots", [this](rex::ui::RawImage& image) {
+    auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+    auto* presenter = graphics ? graphics->presenter() : nullptr;
+    return presenter && presenter->CaptureGuestOutput(image);
+  });
 
   // [waw-decomp-cod4] 2026-11-11: the native renderer's side check (cod4_native_side.h, cod4_debug_native_side, off
   // by default): its pictures go beside the debug screenshots, the game's own read the same way.
@@ -244,5 +251,6 @@ void Cod4App::OnShutdown() {
   if (auto* win = window()) win->RemoveInputListener(&g_mouse_listener);
   if (auto* win = window()) win->RemoveInputListener(cod4::rumble::Watcher());  // [input-port]
   cod4::native::SideStop();  // [waw-decomp-cod4] 2026-11-11 before the GPU emulation's presenter goes
+  f2::shot::Stop();  // [menus-native] before the presenter goes
   cod4::shots::Stop();  // before the GPU emulation's presenter goes
 }

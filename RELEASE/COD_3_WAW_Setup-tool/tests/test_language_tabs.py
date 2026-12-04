@@ -128,14 +128,24 @@ class F2Language(unittest.TestCase):
 
     def test_language_tab_with_its_three_pages(self):
         page = _body(self.f2, "void SettingsWindow::DrawLanguage() {")
-        self.assertEqual(re.findall(r'BeginTabItem\("([^"]+)"\)', page), ["Text", "Voices", "Console language"])
+        # [acct2-main] 2026-11-28 the subtabs' names live in f2/f2_layout.h (one F2 layout in every game), so a tab is
+        # a quoted name or one of its language:: names.
+        layout = (SRC / "f2" / "f2_layout.h").read_text(encoding="utf-8")
+        block = layout.split("namespace language {", 1)[1].split("}  // namespace language", 1)[0]
+        names = dict(re.findall(r'(k\w+)\[\] = "([^"]+)"', block))
+        tabs = [names[arg.split("::")[-1]] if "::" in arg else arg.strip('"')
+                for arg in re.findall(r'BeginTabItem\(("[^"]+"|language::k\w+)\)', page)]
+        self.assertEqual(tabs, ["Text", "Voices", "Console language"])
         self.assertIn("cod3::text::DrawSettingsRow", page)
         self.assertIn("cod3::voice::DrawSettingsRow", page)
         self.assertIn("DrawConsoleLanguage()", page)
         self.assertIn('CvarCombo("Console language", "user_language"',
                       _body(self.f2, "void SettingsWindow::DrawConsoleLanguage() {"))
-        self.assertRegex(self.f2, r'\{"SOUND", &SettingsWindow::DrawSound\},\s*\{"LANGUAGE", &SettingsWindow::'
-                                  r'DrawLanguage\}')
+        # [acct2-main] 2026-11-28 the page table names its pages by f2_layout.h's constants
+        self.assertIn('kSound[] = "SOUND"', layout)
+        self.assertIn('kLanguage[] = "LANGUAGE"', layout)
+        self.assertRegex(self.f2, r'\{(?:"SOUND"|f2::layout::kSound), &SettingsWindow::DrawSound\},\s*'
+                                  r'\{(?:"LANGUAGE"|f2::layout::kLanguage), &SettingsWindow::DrawLanguage\}')
 
     def test_the_tour_visits_them(self):
         tour = (SRC / "ui" / "f2_tour.cpp").read_text(encoding="utf-8")

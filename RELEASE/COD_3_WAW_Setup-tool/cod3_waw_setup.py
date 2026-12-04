@@ -558,7 +558,8 @@ def cmd_bro(a: argparse.Namespace) -> int:
     opts = bro.BuildOptions(source=a.source, output_dir=a.output, work_dir=a.work or str(common.default_work_dir()),
                             clear_lift_cache=a.clear_lift_cache,   # [waw-decomp/speed1] 2026-11-23
                             jobs=a.jobs or common.recommended_jobs(), install_deps=not a.no_install_deps,
-                            cleanup=not a.no_cleanup, tool_version=TOOL_VERSION)
+                            cleanup=not a.no_cleanup, tool_version=TOOL_VERSION,
+                            windows=a.windows)   # [acct2-main] 2026-11-28
     log = _cli_log()
     cancel = threading.Event()
     common.APPROVAL.ask = _cli_approval(a.yes)
@@ -777,6 +778,11 @@ def _main() -> int:
                                     "...; a wrong one lists them)")
     br.add_argument("--fullscreen", action="store_true", help="play: fullscreen")
     br.add_argument("--mute", action="store_true", help="play: no sound")
+    # [acct2-main] 2026-11-28 (owner 11:23: "Every game needs to work on both windows and linux. Make this an absolute
+    # rule."): the Windows version from the command line too, as the cod2/waw/cod4 commands and the GUI's box do
+    br.add_argument("--windows", action="store_true",
+                    help="build: the Windows version too (bin/bro.exe; on Linux cross-compiled with llvm-mingw; on "
+                         "Windows it is always built)")
     br.set_defaults(func=cmd_bro)
 
     # [acct2-decomp] 2026-11-21 Call of Duty: Finest Hour (c3w/fh.py)

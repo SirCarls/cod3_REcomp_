@@ -10,7 +10,7 @@
  *   0x002D444F XInputOpen             0x002D4689 XInputGetState
  *
  * Found by our own byte match against Big Red One's XAPI (the same XAPILIB 1.0.5849): five by acct2-bro's match of
- * 11-08 (COD3-rea-work/acct2-fh/v3/names/matches.tsv), XInputOpen and XInputClose by
+ * 11-08 (<work>/acct2-fh/v3/names/matches.tsv), XInputOpen and XInputClose by
  * dev/agents/acct2-fh/tools/fh_xpp_find.py (the same instructions at the same distance before XInputGetCapabilities
  * as in Big Red One). The game's pad code (0x0012D000 to 0x0012D800) passes the gamepad's device type, 0x002D23FC, to
  * XGetDevices, XGetDeviceChanges, XInputOpen and XInputGetCapabilities; it also asks XGetDevices about 0x002D2534

@@ -17,6 +17,7 @@
 #include <rex/ui/style.h>
 
 #include "f2/f2_common.h"
+#include "f2/f2_console.h"
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 #include "f2/f2_window.h"
@@ -28,6 +29,12 @@ REXCVAR_DEFINE_INT32(bo1_ui_text_size, 16, "bo1/Interface", "Text size of the F2
 REXCVAR_DEFINE_DOUBLE(bo1_ui_opacity, 0.94, "bo1/Interface",
                       "Opacity of the F2 settings window's background (0.6-1)")
     .range(0.6, 1.0);
+// [menus-native] 2026-11-25 the shared F2 test script (f2::TestScript; Call of Duty 4's cod4_f2_test_script), for test
+// runs: "SECONDS:ACTION|..." with open, close, page NAME, set NAME VALUE, save, shot. Black Ops has no console hook, so
+// "console" steps do nothing here.
+REXCVAR_DEFINE_STRING(bo1_f2_test_script, "", "bo1",
+                      "Test runs: F2 window steps, \"SECONDS:ACTION|...\" (open, close, page NAME, set NAME VALUE, save, "
+                      "shot)");
 REXCVAR_DEFINE_BOOL(bo1_f2_pad_shortcut, true, "bo1/Interface",
                     "Open the F2 settings window with Back + Start held for 1 second on a controller");
 
@@ -69,55 +76,19 @@ using f2::Help;
 using f2::PageContext;
 using f2::Section;
 
-// ------------------------------------------------------------------------------------------------- VIDEO
-void DrawVideo(PageContext& c) {
-  if (f2::ResetButton("reset_video", "video settings")) {
-    c.restart |= f2::ResetSettings({"fullscreen", "vsync", "bo1_graphics_api"});
-    for (const char* name : f2::kPictureSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kResolutionSettings) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  Section("Display");
-  {
-    const char* v[] = {"false", "true"};
-    const char* n[] = {"Windowed", "Fullscreen (borderless)"};
-    c.dirty |= f2::Choice("Display mode", "fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("Play in a window, or fill the whole monitor without changing its resolution (borderless).");
-  }
-  f2::DrawDisplayRows(c);  // Call of Duty 3's Display and Refresh rate rows
-  c.dirty |= f2::Check("V-Sync", "vsync", Applies::kAfterRestart, &c.restart);
-  Help("Waits for the monitor between pictures: no tearing, but no more frames than the monitor's refresh rate. "
-       "Applies after a restart.");
-#ifdef _WIN32
-  {
-    const char* v[] = {"auto", "vulkan", "d3d12"};
-    const char* n[] = {"Automatic (Vulkan, else Direct3D 12)", "Vulkan", "Direct3D 12"};
-    c.dirty |= f2::Choice("Graphics API", "bo1_graphics_api", v, n, 3, Applies::kAfterRestart, &c.restart);
-    Help("Which graphics API draws the game. Applies after a restart.");
-  }
-#endif
-  f2::DrawResolutionSection(c);  // render scale, picture shape, window size (the same in every game)
-  Section("Picture");
-  f2::DrawPictureSection(c);  // post-process AA, output scaling and its sharpness, anisotropic filtering, HDR
+// [acct2-main] 2026-11-28 The pages are the shared ones (f2::PortPages, Call of Duty 3's layout; owner 09:01:
+// "Consider Cod3 the "MASTER""): this game has no rows of its own but the graphics API. V-Sync is the shared
+// present-mode row (the old "V-Sync" row set the SDK's vsync, the emulated console's VBlank: VIDEO > Frame rate, under
+// its own name). LOGS is CONSOLE (Problems, Logs and reports; no Console subtab without a console hook).
+f2::PortSpec Spec() {
+  f2::PortSpec s;
+  s.graphics_api_setting = "bo1_graphics_api";
+  s.pad_shortcut_setting = "bo1_f2_pad_shortcut";
+  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "bo1_graphics_api"); };
+  s.video_settings = {"bo1_graphics_api"};
+  s.crosshair = false;  // no crosshair hooks in this port yet
+  return s;
 }
-
-// ------------------------------------------------------------------------------------------------- GAME
-void DrawGame(PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-    for (const char* name : f2::kPlayerSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  f2::DrawPlayerSection(c);  // the player's name, split-screen names, which player each controller is, language
-}
-
-// ------------------------------------------------------------------------------------------------- CONTROLS
-void DrawControls(PageContext& c) { f2::DrawControlsPage(c, "bo1_f2_pad_shortcut", {}, {}); }
-
-// ------------------------------------------------------------------------------------------------- PERFORMANCE, EMULATION
-void DrawPerformance(PageContext& c) { f2::DrawPerformanceRows(c); }
-void DrawEmulation(PageContext& c) { f2::DrawEmulationPage(c, nullptr, {}); }
 
 }  // namespace
 
@@ -131,6 +102,8 @@ void ConfigureFonts(ImFontAtlas* atlas) {
   look.opacity = &FLAGS_bo1_ui_opacity_storage_;
   look.own = {"bo1", "Black Ops", "Black panels, white text, amber highlights.", &kBo1Colors};
   f2::SetLook(look);
+  f2::version::SetManifest("bo1.json");  // [menus-native] 2026-11-25 INTERFACE's "Show the version number"
+  f2::InstallProblemLog();  // [menus-native] 2026-11-25 CONSOLE > Problems: this session's warnings and errors
   f2::ConfigureFonts(atlas);
   REXLOG_INFO("f2: look {} (text {} px, opacity {:.2f})", f2::CurrentTheme().id, REXCVAR_GET(bo1_ui_text_size),
               REXCVAR_GET(bo1_ui_opacity));
@@ -152,14 +125,15 @@ void Attach(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window, std::filesyst
 #else
   options.spec.id = "bo1_settings";
 #endif
-  options.spec.pages = {
-      {"VIDEO", DrawVideo},         {"SOUND", f2::DrawSoundPage},         {"GAME", DrawGame},
-      {"CONTROLS", DrawControls},   {"INTERFACE", f2::DrawInterfacePage}, {"PERFORMANCE", DrawPerformance},
-      {"EMULATION", DrawEmulation},
-  };
+  options.spec.pages = f2::PortPages(Spec());  // [acct2-main] 2026-11-28 Call of Duty 3's layout (f2_layout.h)
   options.spec.config_path = std::move(config_path);
   options.pad_shortcut_setting = "bo1_f2_pad_shortcut";
   options.defer = std::move(defer);
+  options.on_frame = [](f2::Overlay& overlay) {  // [menus-native] 2026-11-25 bo1_f2_test_script
+    static f2::CommandQueue unused;  // no console hook: "console" steps are dropped
+    static f2::TestScript script(REXCVAR_GET(bo1_f2_test_script));
+    script.Run(overlay, unused);
+  };
   g_overlay = std::make_unique<f2::Overlay>(drawer, window, std::move(options));
   REXLOG_INFO("f2: ready (F2, or Back + Start held 1 s on a controller)");
 }

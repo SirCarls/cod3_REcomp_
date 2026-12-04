@@ -1,5 +1,5 @@
 address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size	problems
-000634D0	nglSaveScreenshot	debug	0		void	zero	int param_1	73	
+000634D0	nglSaveScreenshot	debug	0		void	native bro_ngl_save_screenshot	int param_1	73	
 00064660	nglResetDeviceBindings	frame	0		void	zero	void	43	
 00064EC0	nglEndFrame	frame	0		void	zero	void	1201	
 00064690	nglBeginFrame	frame	0	edx	void	ngl_scene_begin_frame()	void	231	ret from tail-called 0x00066ED0
@@ -9,7 +9,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00064570	nglShutdown	frame	0		void	zero	void	1	
 0005E670	nglSetEndFrameCallback	frame	0		void	zero	undefined4 param_1, undefined4 param_2	20	
 00075ED0	nglInitRenderStates	frame	0	ecx	void	zero	byte * param_1	376	ret from tail-called 0x00075780
-000649E0	nglSelectVideoMode	frame	0		void	zero	void * this, int param_1, uint param_2	456	
+000649E0	nglSelectVideoMode	frame	0		void	bro_ngl_select_video_mode()	void * this, int param_1, uint param_2	456	
 00064BC0	nglInit	frame	0		void	ngl_scene_init()	void	767	
 0005E650	nglSetPreSwapCallback	frame	0		void	zero	undefined4 param_1, undefined4 param_2	20	
 000760C0	nglSetVertexShaderCached	material	0		void	zero	undefined4 * param_1	89	
@@ -220,6 +220,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 007ABF6F	XInputGetCapabilities	input	8		DWORD	bro_pad_get_capabilities(MEM32(g_esp + 4), MEM32(g_esp + 8))	HANDLE device, XINPUT_CAPABILITIES * capabilities		
 007AC147	XInputGetState	input	8		DWORD	bro_pad_get_state(MEM32(g_esp + 4), MEM32(g_esp + 8))	HANDLE device, XINPUT_STATE * state		
 007AC1BA	XInputSetState	input	8		DWORD	bro_pad_set_state(MEM32(g_esp + 4), MEM32(g_esp + 8))	HANDLE device, XINPUT_FEEDBACK * feedback		
+002ABB30	CL_FinishMove	input	0	edx	void	native bro_cl_finish_move	usercmd_t * cmd (edx)	196	
 0011D950	Scr_SuspendWaitTime	script	0		void	native scr_suspend_wait_time	void	62	
 0011D990	Scr_SuspendWaitFrames	script	0		void	native scr_suspend_wait_frames	void	62	
 0011D9D0	Scr_SuspendWaitTill	script	0		void	native scr_suspend_wait_till	void	111	
@@ -230,3 +231,19 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0023EE60	RE_AddPolyToScene	quad	0		void	(ngl_quad_batch_add_poly(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12)), 0)	undefined4 param_1, int param_2, int param_3	604	
 000110F0	FastSinCos	math	0	eax,ecx	void	native bro_fast_sincos	float angle, float * sine (eax), float * cosine (ecx)	261	
 00233BD0	G_VehiclePhysicsFrame	physics	0		void	native bro_physics_frame	float seconds	86	
+002ABEB0	IN_SprintUp	input	0		void	native bro_sprint_up	void	1	
+002ABEC0	IN_SprintDown	input	0		void	native bro_sprint_down	void	1	
+002937A0	Com_ModifyMsec	frame	0	ecx	int	native bro_modify_msec	int msec (ecx)	105	
+002F2E40	SV_RunGameFrame	frame	0		void	native bro_sv_run_game_frame	int msec	47	
+002F3F40	SV_Map_f	level	0		void	native bro_sv_map_f	void	1206	
+0030B9E0	Scr_RunThreads	frame	0	esi	void	native bro_scr_run_threads	float seconds	848	
+000A06E0	apsSinCos	math	0		void	native bro_chop_aps_sin_cos	void	267	
+00044EE0	Water_GetHeight	math	0		void	native bro_chop_water_get_height	void	1237	
+000A6250	FxCircleDomain_Generate	math	0		void	native bro_chop_fx_circle_domain	void	336	
+00049CD0	cdSimpleAlpha_PulseColor	math	0		void	native bro_chop_pulse_color	void	367	
+0004F810	cdOcean_SetWaveConstants	math	0		void	native bro_chop_ocean_wave_constants	void	3490	
+002B1CA0	Sys_Milliseconds	frame	0		int	native bro_sys_milliseconds	void	161	
+001E6F2A	XGetLanguage	settings	0		int	native bro_x_get_language	void	45	
+0027A7B0	CG_GetViewFov	view	0		float	native bro_cg_get_view_fov	void	796	
+002DB7D0	PM_UpdateStickyAim	input	0	ecx	void	native bro_pm_update_sticky_aim	pmove (ecx), 2 stack args	3036	
+00332230	FE_PlayFilm	frontend	0	esi	void	native bro_play_front_end_film	const char *name (esi), 1 stack arg	349	

@@ -33,10 +33,11 @@ from .common import (APPROVAL, IS_WINDOWS, Install, Log, Runner, SetupError, exe
 # the captured-textures command (HD packs for World at War, CoD2 and CoD4 from
 # the textures the game saved while played). 8: waw-hd-textures. 9: the
 # fh-hd-textures and bro-hd-textures commands (Finest Hour's and Big Red One's
-# HD textures from their disc files).
-RIP_OUTPUT_VERSION = 9
+# HD textures from their disc files). 10: bro-hd-textures reads Big Red One's
+# level archives and takes --dump (c3w/disc_hd.py passes it).
+RIP_OUTPUT_VERSION = 10
 # The oldest layout whose Call of Duty 3 files still fit the current ripper.
-# 7, 8 and 9 only added commands (captured-textures; waw-hd-textures, World at
+# 7 to 10 only added or changed other commands (captured-textures; waw-hd-textures, World at
 # War's HD textures from its disc files; fh-hd-textures and bro-hd-textures),
 # so CoD3 files ripped at 6 are not ripped again.
 COD3_DATA_LAYOUT = 6

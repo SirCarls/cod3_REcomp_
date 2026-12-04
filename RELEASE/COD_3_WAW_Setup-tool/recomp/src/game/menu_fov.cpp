@@ -1984,7 +1984,8 @@ int AddAdvGameplayRow(PPCContext& ctx, uint8_t* base, uint32_t self, AdvRows& r)
   r.gameplay_label = CopyElement(ctx, base, r.reset, false, 0.0f);  // owned by the page (dtor hook)
   if (!valid(r.gameplay_label) ||
       !AddLabelItem(ctx, base, self, kAdvGameplayItem, r.gameplay_label, vm::GameplayButtonKey())) {
-    REXLOG_WARN("cod3: in-game options: GAMEPLAY not added (BATTLE ACTIONS is then in F2 > Game > Prompts only)");
+    REXLOG_WARN("cod3: in-game options: GAMEPLAY not added (BATTLE ACTIONS is then in F2 > Interface > Prompts "
+                "only)");  // [acct2-main] 2026-11-28 the subtab moved
     if (valid(r.gameplay_label)) SetVisible(ctx, base, r.gameplay_label, false);
     return kAdvGameplayItem;
   }

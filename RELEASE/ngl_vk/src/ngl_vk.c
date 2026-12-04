@@ -21,6 +21,9 @@
  * into a 2048 x 2048 map through the light's view-projection; mesh draws read it through set 3 (the map with a
  * comparing sampler, and a uniform buffer taking the camera's clip space to the light's), and the shadowed ones dim
  * their first light where a caster is nearer the sun.
+ * [rexglue-native thread2] 2026-11-24 split: ngl_vk_set_sun_shadows gives each split-screen view its own map (up to
+ * NGL_VK_SUN_SHADOWS, layers of one image, each with its own set 3); a draw's shadow_caster and sun_shadowed numbers
+ * pick its map. ngl_vk_set_sun_shadow is map 0 alone, recorded exactly as the one map was (draw_shadow, draw_meshes).
  *
  * With a window (ngl_vk_set_window), the instance gets the window system's extensions, the GPU's queue must be able to
  * show on the window's surface, and the device gets VK_KHR_swapchain. Each draw then acquires a swapchain image before
@@ -224,6 +227,9 @@ enum { MSAA_MESH, MSAA_CULL_CW, MSAA_CULL_CCW, MSAA_TWINS };
 #define MAX_DRAW_LIGHT_SLOTS 4096u                  /* draws a frame with their own lights */
 #define MAX_GRASS_PATCHES 1024u                     /* grass patches a frame */
 #define SHADOW_SIZE     2048u                       /* the sun's shadow map, a side */
+/* [rexglue-native thread2] 2026-11-24 split: a map's uniform block, as the one map's buffer was: the lookup (16
+ * floats), the bias, a texel, 0, 0, and room to 32 floats */
+#define SHADOW_UNIFORM_BYTES ((VkDeviceSize)(32u * sizeof(float)))
 #define SHADOW_BIAS     0.0004f                     /* how much nearer the sun a caster must be (of its depth range) */
 /* What a frame's main pass waits for before it clears and writes the target and the depth: the last frame's depth
  * tests, its copies of the target (out for the host, into the window) and ngl_vk_output's reads of it */
@@ -395,28 +401,56 @@ static struct {
     /* [rexglue-native] 2026-11-09: ngl_vk_set_grass_scissor's part (a width or height of 0: the whole target) */
     int32_t grass_scissor_x, grass_scissor_y;
     uint32_t grass_scissor_width, grass_scissor_height;
+    /* [rexglue-native thread2] 2026-11-24 split: the extra split-screen views' grass (ngl_vk_add_grass): views 1 to
+     * NGL_VK_GRASS_VIEWS - 1, each with its own set over its own block of grass_extra_constants (grass_extra_stride
+     * bytes apart; view 0 keeps grass_set and grass_constants, untouched), and its own numbers and patches. */
+    VkBuffer grass_extra_constants;
+    VkDeviceMemory grass_extra_constant_memory;
+    void *grass_extra_constant_data;
+    VkDeviceSize grass_extra_stride;
+    VkDescriptorSet grass_extra_sets[NGL_VK_GRASS_VIEWS - 1];
+    struct grass_view {
+        uint32_t blade;
+        uint32_t patch_count;
+        int32_t scissor_x, scissor_y;
+        uint32_t scissor_width, scissor_height;
+        struct ngl_vk_grass_patch patches[MAX_GRASS_PATCHES];
+    } grass_extra[NGL_VK_GRASS_VIEWS - 1];
+    uint32_t grass_extra_count;     /* this frame's views added (0: view 0 alone, as before) */
     /* the sun's shadow (ngl_vk_set_sun_shadow): its depth map and the depth-only pass that draws the casters into it;
      * set 3 of the mesh pipelines: the map with a comparing sampler, and the frame's lookup (a uniform buffer) */
+    /* [rexglue-native thread2] 2026-11-24 split: one map per split-screen view (ngl_vk_set_sun_shadows). Made at
+     * init as before the split work (one layer, one set, a 128-byte uniform buffer: shadow_layers 1); the first frame
+     * that asks for more grows them (grow_sun_shadows) to an image of NGL_VK_SUN_SHADOWS layers, each with its own 2D
+     * view (its framebuffer's and its set's binding 0), framebuffer, set and uniform block. Map 0 is what the one map was: shadow_view and shadow_set stay its view and set, so the
+     * passes that bind the shadow set for its other bindings (glow, depth of field, the effect layer) are unchanged. */
     VkImage shadow_image;
     VkDeviceMemory shadow_memory;
-    VkImageView shadow_view;
+    VkImageView shadow_view;        /* map 0's view (shadow_views[0]; not destroyed on its own) */
+    VkImageView shadow_views[NGL_VK_SUN_SHADOWS];
     VkRenderPass shadow_pass;
-    VkFramebuffer shadow_framebuffer;
+    VkFramebuffer shadow_framebuffers[NGL_VK_SUN_SHADOWS];
     VkSampler shadow_sampler;
     VkDescriptorSetLayout shadow_set_layout;
     VkDescriptorPool shadow_pool;
-    VkDescriptorSet shadow_set;
+    VkDescriptorSet shadow_set;     /* map 0's set (shadow_sets[0]) */
+    VkDescriptorSet shadow_sets[NGL_VK_SUN_SHADOWS];
     VkBuffer shadow_uniform;
     VkDeviceMemory shadow_uniform_memory;
-    float *shadow_uniform_data;     /* the lookup (16 floats), then the bias, a texel, 0, 0 */
+    float *shadow_uniform_data;     /* per map, shadow_uniform_stride bytes apart: the lookup (16 floats), then the
+                                     * bias, a texel, 0, 0 */
+    VkDeviceSize shadow_uniform_stride;     /* 0 until the maps grow (map 0's block alone, at 0) */
+    uint32_t shadow_layers;         /* the maps made: 1 (as before the split work) until grow_sun_shadows makes all */
+    int shadow_grow_failed;         /* the maps couldn't be grown once: not tried again (said once) */
     VkBuffer draw_lights;           /* set 3 binding 3: each draw's own lights (DRAW_LIGHT_FLOATS) */
     VkDeviceMemory draw_light_memory;
     float *draw_light_data;
     uint32_t draw_light_slots;      /* this frame's draws with their own lights (ngl_vk_set_meshes) */
     VkPipeline mesh_shadow_pipeline;
-    int shadow_cleared;             /* the map has been through its pass once (it is in its sampled layout) */
-    int shadow_on;                  /* this frame has a sun's shadow */
-    float shadow_light[16];         /* this frame's light view-projection */
+    /* [rexglue-native thread2] 2026-11-24 split: per map, bit i for map i (the one map's flags were 0 or 1) */
+    uint32_t shadow_cleared;        /* the maps that have been through their pass once (in their sampled layout) */
+    uint32_t shadow_on;             /* the maps this frame has (0: no sun's shadow) */
+    float shadow_light[NGL_VK_SUN_SHADOWS][16];     /* this frame's light view-projections */
     /* soft effects (a draw's soft_depth): the main pass in two halves, the opaque meshes' depth copied between them,
      * for blended draws to fade where they near what is behind them (Call of Duty 3's particles) */
     VkRenderPass opaque_pass;       /* the first half: both attachments cleared, the depth kept for the copy */
@@ -555,6 +589,9 @@ static struct {
     /* its near depth, far depth, keep depth and blanket; [acct2-bro] 2026-11-13 rn64a: then the bands' scale (0: a
      * ramp between the two depths), the front depth and its amount, and one not used */
     float dof_focus[8];
+    /* [rexglue-native thread2] 2026-11-24: the menus' blur by view (ngl_vk_set_blanket_rects), for this frame */
+    uint32_t blanket_rect_count;
+    float blanket_rects[NGL_VK_BLANKET_RECTS][4], blanket_amounts[NGL_VK_BLANKET_RECTS], blanket_dims[NGL_VK_BLANKET_RECTS];
     /* a tint (ngl_vk_set_tint): after the depth of field, the target copied whole and drawn back over itself, toned */
     VkImage post_copy;
     VkDeviceMemory post_copy_memory;
@@ -2225,9 +2262,122 @@ static int make_quad_pipeline(void)
  * frame's lookup (a uniform buffer: the camera's clip space to the light's, then the bias and a texel). */
 /* [rexglue-native thread2] 2026-11-24: the shadow set's binding 2 pointed at the opaque depth's copy (soft effects;
  * sized from the target), at make_shadow and again at ngl_vk_set_target_size */
+/* [rexglue-native thread2] 2026-11-24 split: in every map's set (ngl_vk_set_sun_shadows), so switching a draw's map
+ * changes nothing but bindings 0 and 1 */
 static void soft_depth_point(void)
 {
-    point_image(vk.shadow_set, 2, vk.soft_sampler, vk.soft_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    for (uint32_t map = 0; map < NGL_VK_SUN_SHADOWS; map++)
+        point_image(vk.shadow_sets[map], 2, vk.soft_sampler, vk.soft_depth_view,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* [rexglue-native thread2] 2026-11-24 split: the grown shadow maps' image (grow_sun_shadows): a 2D depth image of
+ * `layers` array layers (one level), in the GPU's own memory when it has some (as make_image_or_cube), and a 2D view of
+ * each layer. Each view is a plain 2D view, so mesh.frag's sampler2DShadow reads a layer exactly as it read the
+ * one-layer image. Made between frames while the game runs, so a failure frees what it made (all left empty) and
+ * returns -1 instead of leaving it to the shutdown. */
+static int make_layered_depth(uint32_t size, uint32_t layers, VkImageUsageFlags usage, VkImage *image,
+                              VkDeviceMemory *memory, VkImageView *views)
+{
+    VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements needs;
+    uint32_t layer;
+
+    *image = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    for (layer = 0; layer < layers; layer++)
+        views[layer] = VK_NULL_HANDLE;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = DEPTH_FORMAT;
+    info.extent.width = size;
+    info.extent.height = size;
+    info.extent.depth = 1;
+    info.mipLevels = 1;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(vk.device, &info, NULL, image) != VK_SUCCESS) {
+        *image = VK_NULL_HANDLE;
+        return -1;
+    }
+    vkGetImageMemoryRequirements(vk.device, *image, &needs);
+    allocation.allocationSize = needs.size;
+    if ((find_memory(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &allocation.memoryTypeIndex) &&
+         find_memory(needs.memoryTypeBits, 0, &allocation.memoryTypeIndex)) ||
+        vkAllocateMemory(vk.device, &allocation, NULL, memory) != VK_SUCCESS) {
+        fprintf(stderr, "[ngl_vk] no memory for %u %ux%u shadow maps\n", layers, size, size);
+        *memory = VK_NULL_HANDLE;
+        goto failed;
+    }
+    if (vkBindImageMemory(vk.device, *image, *memory, 0) != VK_SUCCESS)
+        goto failed;
+    for (layer = 0; layer < layers; layer++) {
+        VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+
+        view_info.image = *image;
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = DEPTH_FORMAT;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.baseArrayLayer = layer;
+        view_info.subresourceRange.layerCount = 1;
+        if (vkCreateImageView(vk.device, &view_info, NULL, &views[layer]) != VK_SUCCESS) {
+            views[layer] = VK_NULL_HANDLE;
+            goto failed;
+        }
+    }
+    return 0;
+failed:
+    for (layer = 0; layer < layers; layer++) {
+        vkDestroyImageView(vk.device, views[layer], NULL);
+        views[layer] = VK_NULL_HANDLE;
+    }
+    vkDestroyImage(vk.device, *image, NULL);
+    vkFreeMemory(vk.device, *memory, NULL);
+    *image = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    return -1;
+}
+
+/* [rexglue-native thread2] 2026-11-24 split: map `map`'s set: binding 0 its layer's view with the comparing sampler,
+ * binding 1 its uniform block (shadow_uniform_stride x map; the one 128-byte buffer before the maps grow), binding 3
+ * the draws' lights (the same buffer in every set). Binding 2 is soft_depth_point's (the same image in every set). */
+static void write_shadow_set(uint32_t map)
+{
+    VkDescriptorImageInfo image_info = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorBufferInfo buffer_info = { VK_NULL_HANDLE, 0, SHADOW_UNIFORM_BYTES };
+    VkDescriptorBufferInfo lights_info = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
+    VkWriteDescriptorSet writes[3] = {
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
+    };
+
+    image_info.sampler = vk.shadow_sampler;
+    image_info.imageView = vk.shadow_views[map];
+    buffer_info.buffer = vk.shadow_uniform;
+    buffer_info.offset = vk.shadow_uniform_stride * map;
+    writes[0].dstSet = vk.shadow_sets[map];
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &image_info;
+    writes[1].dstSet = vk.shadow_sets[map];
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[1].pBufferInfo = &buffer_info;
+    lights_info.buffer = vk.draw_lights;
+    writes[2].dstSet = vk.shadow_sets[map];
+    writes[2].dstBinding = 3;
+    writes[2].descriptorCount = 1;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[2].pBufferInfo = &lights_info;
+    vkUpdateDescriptorSets(vk.device, 3, writes, 0, NULL);
 }
 
 static int make_shadow(void)
@@ -2242,21 +2392,15 @@ static int make_shadow(void)
     VkFormatProperties format_properties;
     VkDescriptorSetLayoutBinding bindings[4] = { { 0 }, { 0 }, { 0 }, { 0 } };
     VkDescriptorSetLayoutCreateInfo set_layout_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    /* [rexglue-native thread2] 2026-11-24 split: room for a set per map (NGL_VK_SUN_SHADOWS), each as the one set was;
+     * map 0's allocated here, the others when the maps grow */
     VkDescriptorPoolSize pool_sizes[3] = {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * NGL_VK_SUN_SHADOWS },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NGL_VK_SUN_SHADOWS },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NGL_VK_SUN_SHADOWS },
     };
     VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    VkDescriptorImageInfo image_info = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorBufferInfo buffer_info = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
-    VkDescriptorBufferInfo lights_info = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
-    VkWriteDescriptorSet writes[3] = {
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
-    };
 
     attachment.format = DEPTH_FORMAT;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -2288,17 +2432,21 @@ static int make_shadow(void)
     pass_info.dependencyCount = 2;
     pass_info.pDependencies = dependencies;
     CHECK(vkCreateRenderPass(vk.device, &pass_info, NULL, &vk.shadow_pass));
+    /* [rexglue-native thread2] 2026-11-24 split: the one map, made as before the split work (one layer: 16 MiB); the
+     * other maps' layers are made the first time a frame asks for them (grow_sun_shadows) */
     if (make_image(SHADOW_SIZE, SHADOW_SIZE, 1, DEPTH_FORMAT,
                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                   &vk.shadow_image, &vk.shadow_memory, &vk.shadow_view))
+                   &vk.shadow_image, &vk.shadow_memory, &vk.shadow_views[0]))
         return -1;
+    vk.shadow_view = vk.shadow_views[0];
+    vk.shadow_layers = 1;
     framebuffer_info.renderPass = vk.shadow_pass;
     framebuffer_info.attachmentCount = 1;
-    framebuffer_info.pAttachments = &vk.shadow_view;
+    framebuffer_info.pAttachments = &vk.shadow_views[0];
     framebuffer_info.width = SHADOW_SIZE;
     framebuffer_info.height = SHADOW_SIZE;
     framebuffer_info.layers = 1;
-    CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.shadow_framebuffer));
+    CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.shadow_framebuffers[0]));
 
     vkGetPhysicalDeviceFormatProperties(vk.gpu, DEPTH_FORMAT, &format_properties);
     sampler_info.magFilter = (format_properties.optimalTilingFeatures &
@@ -2333,43 +2481,28 @@ static int make_shadow(void)
     set_layout_info.bindingCount = 4;
     set_layout_info.pBindings = bindings;
     CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.shadow_set_layout));
-    pool_info.maxSets = 1;
+    pool_info.maxSets = NGL_VK_SUN_SHADOWS;
     pool_info.poolSizeCount = 3;
     pool_info.pPoolSizes = pool_sizes;
     CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.shadow_pool));
+    /* map 0's set now (the pool has room for the others, allocated by grow_sun_shadows) */
     set_info.descriptorPool = vk.shadow_pool;
     set_info.descriptorSetCount = 1;
     set_info.pSetLayouts = &vk.shadow_set_layout;
-    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.shadow_set));
-    if (make_host_buffer(32 * sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &vk.shadow_uniform,
+    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.shadow_sets[0]));
+    vk.shadow_set = vk.shadow_sets[0];
+    /* the one map's uniform block, as before the split work (grow_sun_shadows makes one per map) */
+    vk.shadow_uniform_stride = 0;
+    if (make_host_buffer(SHADOW_UNIFORM_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &vk.shadow_uniform,
                          &vk.shadow_uniform_memory, (void **)&vk.shadow_uniform_data))
         return -1;
-    memset(vk.shadow_uniform_data, 0, 32 * sizeof(float));
+    memset(vk.shadow_uniform_data, 0, (size_t)SHADOW_UNIFORM_BYTES);
     if (make_host_buffer((VkDeviceSize)MAX_DRAW_LIGHT_SLOTS * DRAW_LIGHT_FLOATS * sizeof(float),
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vk.draw_lights, &vk.draw_light_memory,
                          (void **)&vk.draw_light_data))
         return -1;
     memset(vk.draw_light_data, 0, (size_t)MAX_DRAW_LIGHT_SLOTS * DRAW_LIGHT_FLOATS * sizeof(float));
-    image_info.sampler = vk.shadow_sampler;
-    image_info.imageView = vk.shadow_view;
-    buffer_info.buffer = vk.shadow_uniform;
-    writes[0].dstSet = vk.shadow_set;
-    writes[0].dstBinding = 0;
-    writes[0].descriptorCount = 1;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[0].pImageInfo = &image_info;
-    writes[1].dstSet = vk.shadow_set;
-    writes[1].dstBinding = 1;
-    writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    writes[1].pBufferInfo = &buffer_info;
-    lights_info.buffer = vk.draw_lights;
-    writes[2].dstSet = vk.shadow_set;
-    writes[2].dstBinding = 3;
-    writes[2].descriptorCount = 1;
-    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[2].pBufferInfo = &lights_info;
-    vkUpdateDescriptorSets(vk.device, 3, writes, 0, NULL);
+    write_shadow_set(0);    /* [rexglue-native thread2] 2026-11-24 split: bindings 0, 1 and 3, as before */
     soft_depth_point();     /* [rexglue-native thread2] 2026-11-24: binding 2, as ngl_vk_set_target_size points it */
     return 0;
 }
@@ -2934,12 +3067,61 @@ static int make_mesh_pipeline(void)
  * grass.frag), one indexed strip of blades (16-bit indices, 0xFFFF between blades) drawn once per patch. Sets 0 and 1
  * the patch's color and cell textures (read by the vertex shader), 2 the blade texture, 3 the constants; the patch's
  * two vectors are pushed. Made when ngl_vk_init runs; when it can't be, the grass is left out (and said so). */
+/* [rexglue-native thread2] 2026-11-24 split: one grass view's constants block, as ngl_vk_set_grass writes it: c0..c95,
+ * then the flags (x: bend) */
+#define GRASS_CONSTANT_BYTES ((VkDeviceSize)((NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float)))
+
+/* [rexglue-native thread2] 2026-11-24 split: the extra views' sets and constants (ngl_vk_add_grass): one host buffer of
+ * NGL_VK_GRASS_VIEWS - 1 blocks, each at a multiple of the GPU's uniform offset alignment, a set each from the grass
+ * pool. View 0's set and buffer are made as before and not touched. When these can't be made, ngl_vk_add_grass does
+ * nothing (split screen's views past the first get no grass) and the grass is otherwise as before. */
+static void make_grass_views(void)
+{
+    VkDescriptorSetLayout layouts[NGL_VK_GRASS_VIEWS - 1];
+    VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkPhysicalDeviceProperties properties;
+    VkDeviceSize alignment;
+
+    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+    alignment = properties.limits.minUniformBufferOffsetAlignment ? properties.limits.minUniformBufferOffsetAlignment
+                                                                  : 1u;
+    vk.grass_extra_stride = (GRASS_CONSTANT_BYTES + alignment - 1u) / alignment * alignment;
+    for (uint32_t view = 0; view < NGL_VK_GRASS_VIEWS - 1; view++)
+        layouts[view] = vk.grass_set_layout;
+    set_info.descriptorPool = vk.grass_pool;
+    set_info.descriptorSetCount = NGL_VK_GRASS_VIEWS - 1;
+    set_info.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(vk.device, &set_info, vk.grass_extra_sets) != VK_SUCCESS ||
+        make_host_buffer(vk.grass_extra_stride * (NGL_VK_GRASS_VIEWS - 1), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                         &vk.grass_extra_constants, &vk.grass_extra_constant_memory,
+                         &vk.grass_extra_constant_data)) {
+        fprintf(stderr, "[ngl_vk] no grass for split screen's other views\n");
+        vk.grass_extra_constant_data = NULL;
+        return;
+    }
+    memset(vk.grass_extra_constant_data, 0, (size_t)(vk.grass_extra_stride * (NGL_VK_GRASS_VIEWS - 1)));
+    for (uint32_t view = 0; view < NGL_VK_GRASS_VIEWS - 1; view++) {
+        VkDescriptorBufferInfo buffer_info = { VK_NULL_HANDLE, 0, GRASS_CONSTANT_BYTES };
+        VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+
+        buffer_info.buffer = vk.grass_extra_constants;
+        buffer_info.offset = vk.grass_extra_stride * view;
+        write.dstSet = vk.grass_extra_sets[view];
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &buffer_info;
+        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+    }
+}
+
 static int make_grass_pipeline(void)
 {
     VkPushConstantRange place = { VK_SHADER_STAGE_VERTEX_BIT, 0, 8 * sizeof(float) };
     VkDescriptorSetLayoutBinding binding = { 0 };
     VkDescriptorSetLayoutCreateInfo set_layout_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+    /* [rexglue-native thread2] 2026-11-24 split: room for the extra views' sets too (ngl_vk_add_grass) */
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NGL_VK_GRASS_VIEWS };
     VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     VkDescriptorBufferInfo buffer_info = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
@@ -2978,7 +3160,7 @@ static int make_grass_pipeline(void)
     set_layout_info.bindingCount = 1;
     set_layout_info.pBindings = &binding;
     CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.grass_set_layout));
-    pool_info.maxSets = 1;
+    pool_info.maxSets = NGL_VK_GRASS_VIEWS;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
     CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.grass_pool));
@@ -2997,6 +3179,7 @@ static int make_grass_pipeline(void)
     write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     write.pBufferInfo = &buffer_info;
     vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+    make_grass_views();     /* [rexglue-native thread2] 2026-11-24 split: the extra views' (without them: view 0 only) */
 
     set_layouts[0] = set_layouts[1] = set_layouts[2] = vk.set_layout;
     set_layouts[3] = vk.grass_set_layout;
@@ -3084,6 +3267,7 @@ void ngl_vk_set_grass(const float *constants, uint32_t bend, uint32_t blade_text
 {
     uint32_t *flags;
 
+    vk.grass_extra_count = 0;   /* [rexglue-native thread2] 2026-11-24 split: views added after this call only */
     if (!vk.grass_constant_data || !constants)
         return;
     finish_frame();
@@ -3096,6 +3280,36 @@ void ngl_vk_set_grass(const float *constants, uint32_t bend, uint32_t blade_text
     if (count)
         memcpy(vk.grass_patches, patches, (size_t)count * sizeof *patches);
     vk.grass_patch_count = count;
+}
+
+/* [rexglue-native thread2] 2026-11-24 split: as ngl_vk_set_grass, into the next extra view's block and numbers */
+void ngl_vk_add_grass(const float *constants, uint32_t bend, uint32_t blade_texture,
+                      const struct ngl_vk_grass_patch *patches, uint32_t count, int32_t scissor_x, int32_t scissor_y,
+                      uint32_t scissor_width, uint32_t scissor_height)
+{
+    struct grass_view *view;
+    float *block;
+    uint32_t *flags;
+
+    if (!vk.grass_extra_constant_data || !constants || vk.grass_extra_count >= NGL_VK_GRASS_VIEWS - 1)
+        return;
+    finish_frame();     /* the last frame's reads of the block are done */
+    if (count > MAX_GRASS_PATCHES)
+        count = MAX_GRASS_PATCHES;
+    view = &vk.grass_extra[vk.grass_extra_count];
+    block = (float *)((char *)vk.grass_extra_constant_data + vk.grass_extra_stride * vk.grass_extra_count);
+    memcpy(block, constants, NGL_VK_GRASS_CONSTANTS * 4 * sizeof(float));
+    flags = (uint32_t *)(block + NGL_VK_GRASS_CONSTANTS * 4);
+    flags[0] = bend ? 1u : 0u;
+    view->blade = blade_texture;
+    if (count && patches)
+        memcpy(view->patches, patches, (size_t)count * sizeof *patches);
+    view->patch_count = patches ? count : 0u;
+    view->scissor_x = scissor_x;
+    view->scissor_y = scissor_y;
+    view->scissor_width = scissor_width;
+    view->scissor_height = scissor_height;
+    vk.grass_extra_count++;
 }
 
 void ngl_vk_set_grass_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height)
@@ -3131,34 +3345,29 @@ static VkRect2D scissor_within(int32_t x, int32_t y, uint32_t width, uint32_t he
     return area;
 }
 
-/* This frame's grass patches, after the opaque meshes; returns 1 when it bound its own buffers. The callers have the
- * whole target as the scissor, and get it back. */
-static int draw_grass(void)
+/* [rexglue-native thread2] 2026-11-24 split: one view's grass (what draw_grass drew, its commands in the same order):
+ * its set 3 (its constants), its blade texture, its patches, kept to its part (the whole target given back after);
+ * returns 1 when it bound the grass's buffers. */
+static int draw_grass_view(VkDescriptorSet constants, uint32_t blade_texture, const struct ngl_vk_grass_patch *patches,
+                           uint32_t count, VkRect2D part)
 {
     VkDeviceSize no_offset = 0;
     VkDescriptorSet blade, untextured = vk.texture_count ? vk.textures[1].set : vk.set;
-    uint32_t count = vk.grass_patch_count;
-    /* [rexglue-native] 2026-11-09: split screen: kept to its player's part (ngl_vk_set_grass_scissor), once */
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } };
-    VkRect2D part = scissor_within(vk.grass_scissor_x, vk.grass_scissor_y, vk.grass_scissor_width,
-                                   vk.grass_scissor_height);
     int kept = memcmp(&part, &whole, sizeof whole) != 0;
 
-    vk.grass_patch_count = 0;   /* a frame's patches are drawn once */
-    vk.grass_scissor_width = vk.grass_scissor_height = 0;
     if (!vk.grass_pipeline || !vk.grass_index_count || !count)
         return 0;
     if (kept)
         vkCmdSetScissor(vk.commands, 0, 1, &part);
-    blade = vk.grass_blade && vk.grass_blade <= vk.texture_count ? vk.textures[vk.grass_blade].set : untextured;
+    blade = blade_texture && blade_texture <= vk.texture_count ? vk.textures[blade_texture].set : untextured;
     vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_pipeline);
     vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.grass_vertices, &no_offset);
     vkCmdBindIndexBuffer(vk.commands, vk.grass_indices, 0, VK_INDEX_TYPE_UINT16);
     vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 2, 1, &blade, 0, NULL);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 3, 1, &vk.grass_set, 0,
-                            NULL);
+    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 3, 1, &constants, 0, NULL);
     for (uint32_t i = 0; i < count; i++) {
-        const struct ngl_vk_grass_patch *p = &vk.grass_patches[i];
+        const struct ngl_vk_grass_patch *p = &patches[i];
         VkDescriptorSet sets[2];
 
         if (!p->color_texture || p->color_texture > vk.texture_count || !p->cell_texture ||
@@ -3176,6 +3385,33 @@ static int draw_grass(void)
     if (kept)
         vkCmdSetScissor(vk.commands, 0, 1, &whole);
     return 1;
+}
+
+/* This frame's grass patches, after the opaque meshes; returns 1 when it bound its own buffers. The callers have the
+ * whole target as the scissor, and get it back. */
+/* [rexglue-native thread2] 2026-11-24 split: view 0 (ngl_vk_set_grass) first, exactly as before, then each view added
+ * by ngl_vk_add_grass with its own set, patches and part. With none added, the commands are view 0's alone, the same
+ * as before: draw_grass_view is the old body with view 0's set, blade, patches and part passed in. */
+static int draw_grass(void)
+{
+    uint32_t count = vk.grass_patch_count;
+    /* [rexglue-native] 2026-11-09: split screen: kept to its player's part (ngl_vk_set_grass_scissor), once */
+    VkRect2D part = scissor_within(vk.grass_scissor_x, vk.grass_scissor_y, vk.grass_scissor_width,
+                                   vk.grass_scissor_height);
+    uint32_t extra = vk.grass_extra_count;
+    int drew;
+
+    vk.grass_patch_count = 0;   /* a frame's patches are drawn once */
+    vk.grass_scissor_width = vk.grass_scissor_height = 0;
+    vk.grass_extra_count = 0;   /* and the views added */
+    drew = draw_grass_view(vk.grass_set, vk.grass_blade, vk.grass_patches, count, part);
+    for (uint32_t view = 0; view < extra; view++) {
+        const struct grass_view *v = &vk.grass_extra[view];
+
+        drew |= draw_grass_view(vk.grass_extra_sets[view], v->blade, v->patches, v->patch_count,
+                                scissor_within(v->scissor_x, v->scissor_y, v->scissor_width, v->scissor_height));
+    }
+    return drew;
 }
 
 uint32_t ngl_vk_mesh(const float *corners, uint32_t corner_count, const uint16_t *indices, uint32_t index_count)
@@ -3775,15 +4011,29 @@ void ngl_vk_set_decal_depth_bias(float constant_factor, float slope_factor)
     vk.decal_depth_slope = slope_factor;
 }
 
-void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float camera_view_projection[16])
+/* [rexglue-native thread2] 2026-11-24 split: why one screen draws bit for bit as before (ngl_vk_set_sun_shadow, the
+ * draws' shadow_caster and sun_shadowed 0 or 1, or the port's 0xFFFFFFFF, which sun_map_of takes as 1):
+ *  - the numbers: map 0's block is at offset 0 and holds what the one buffer held, computed by the same code in the
+ *    same order (set_sun_map); shadow_on is 1 exactly when it was;
+ *  - the objects: with never more than one map asked for, nothing grows (grow_sun_shadows): the image, its view, the
+ *    framebuffer, shadow_set and the 128-byte uniform buffer are made by make_shadow as before the split work (only
+ *    the pool has room for three more sets, which records nothing); binding 1 is SHADOW_UNIFORM_BYTES at offset 0,
+ *    the buffer's whole size, as VK_WHOLE_SIZE was;
+ *  - the commands: shadow_layers is 1, so draw_shadow records map 0's pass alone, as the one pass was (its first
+ *    clearing pass included);
+ *    draw_meshes binds a map's set only when a shadowed draw's differs from the one bound, and every shadowed draw's
+ *    is shadow_set, already bound. Push constants are as before: PUSH_SHADOWED for exactly the draws it was set for.
+ * The only change one screen can see: a draw marked 2, 3 or 4 (never sent so far) is no longer drawn or shadowed
+ * through map 0. */
+/* [rexglue-native thread2] 2026-11-24 split: map `map`'s uniform block and light (the one map's code before, writing
+ * into that map's block); 0 when the camera can't be inverted (the map is then not set) */
+static int set_sun_map(uint32_t map, const float light_view_projection[16], const float camera_view_projection[16])
 {
+    float *block = (float *)((char *)vk.shadow_uniform_data + vk.shadow_uniform_stride * map);
     double inverse[16];
 
-    finish_frame();
-    vk.shadow_on = 0;
-    if (!vk.shadow_uniform_data || !light_view_projection || !camera_view_projection ||
-        !inverted(camera_view_projection, inverse))
-        return;
+    if (!light_view_projection || !camera_view_projection || !inverted(camera_view_projection, inverse))
+        return 0;
     /* row vectors: the light's clip position = the camera's clip position x inverse(camera) x light; the shader's
      * mat4 reads it row by row as its transpose, as it does the world-view-projection */
     for (int row = 0; row < 4; row++) {
@@ -3792,15 +4042,216 @@ void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float ca
 
             for (int k = 0; k < 4; k++)
                 sum += inverse[row * 4 + k] * light_view_projection[k * 4 + column];
-            vk.shadow_uniform_data[row * 4 + column] = (float)sum;
+            block[row * 4 + column] = (float)sum;
         }
     }
-    vk.shadow_uniform_data[16] = SHADOW_BIAS;
-    vk.shadow_uniform_data[17] = 1.0f / (float)SHADOW_SIZE;
-    vk.shadow_uniform_data[18] = 0.0f;
-    vk.shadow_uniform_data[19] = 0.0f;
-    memcpy(vk.shadow_light, light_view_projection, sizeof vk.shadow_light);
-    vk.shadow_on = 1;
+    block[16] = SHADOW_BIAS;
+    block[17] = 1.0f / (float)SHADOW_SIZE;
+    block[18] = 0.0f;
+    block[19] = 0.0f;
+    memcpy(vk.shadow_light[map], light_view_projection, sizeof vk.shadow_light[map]);
+    return 1;
+}
+
+/* [rexglue-native thread2] 2026-11-24 split: the other maps made, the first time a frame asks for more than one
+ * (ngl_vk_set_sun_shadows): the one-layer map and its 128-byte uniform buffer (made at init as before the split work,
+ * so one screen and the other games keep their memory and objects) are replaced by an image of NGL_VK_SUN_SHADOWS
+ * layers (a 2D view and a framebuffer each) and a buffer of a block per map; map 0's set (shadow_set, the same handle,
+ * so the passes that bind it are unchanged) and the effect layer's set (binding 0 layer 0's view, binding 1 map 0's
+ * block) are pointed at them, and the other maps' sets allocated and written. Every layer is then marked not cleared,
+ * so each gets its clearing pass before a set reads it. Grown once, it stays grown.
+ * Between frames only, as ngl_vk_set_target_size: refused inside a frame (draw or the low layer's open frame: what is
+ * freed here may be in its commands); the frame in flight and the last output are waited for first (one frame in
+ * flight; nothing else of ngl_vk's reads the map). Everything new is made before anything old is freed, so a failure
+ * leaves the one map as it was (said once, and not tried again). Returns 0 when the maps are all made. */
+static int grow_sun_shadows(void)
+{
+    VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkDescriptorSetLayout layouts[NGL_VK_SUN_SHADOWS - 1];
+    VkPhysicalDeviceProperties properties;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE, uniform_memory = VK_NULL_HANDLE;
+    VkImageView views[NGL_VK_SUN_SHADOWS];
+    VkFramebuffer framebuffers[NGL_VK_SUN_SHADOWS] = { VK_NULL_HANDLE };
+    VkBuffer uniform = VK_NULL_HANDLE;
+    void *uniform_data = NULL;
+    VkDeviceSize alignment, stride;
+    uint32_t map;
+
+    if (vk.shadow_layers >= NGL_VK_SUN_SHADOWS)
+        return 0;
+    if (vk.shadow_grow_failed || !vk.device || !vk.shadow_pass || !vk.shadow_uniform_data)
+        return -1;
+    if (vk.recording || vk.low_frame_open) {
+        fprintf(stderr, "[ngl_vk] warning: ngl_vk_set_sun_shadows asked for more than one map inside a frame: one map "
+                "this frame (call it between frames)\n");
+        return -1;
+    }
+    finish_frame();
+    if (vk.output_pending) {
+        if (vkWaitForFences(vk.device, 1, &vk.output_done, VK_TRUE, WAIT_NS) != VK_SUCCESS) {
+            fprintf(stderr, "[ngl_vk] the last output didn't finish: one sun's shadow map this frame\n");
+            return -1;
+        }
+        vk.output_pending = 0;
+    }
+
+    /* the new parts, all of them before anything old goes */
+    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+    alignment = properties.limits.minUniformBufferOffsetAlignment ? properties.limits.minUniformBufferOffsetAlignment
+                                                                  : 1u;
+    stride = (SHADOW_UNIFORM_BYTES + alignment - 1u) / alignment * alignment;
+    if (stride < 256u)      /* the most that alignment may be, so any GPU's is met */
+        stride = 256u;
+    if (make_layered_depth(SHADOW_SIZE, NGL_VK_SUN_SHADOWS,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &image, &memory,
+                           views))
+        goto failed;
+    framebuffer_info.renderPass = vk.shadow_pass;
+    framebuffer_info.attachmentCount = 1;
+    framebuffer_info.width = SHADOW_SIZE;
+    framebuffer_info.height = SHADOW_SIZE;
+    framebuffer_info.layers = 1;
+    for (map = 0; map < NGL_VK_SUN_SHADOWS; map++) {
+        framebuffer_info.pAttachments = &views[map];
+        if (vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &framebuffers[map]) != VK_SUCCESS) {
+            framebuffers[map] = VK_NULL_HANDLE;
+            goto failed;
+        }
+    }
+    if (make_host_buffer(stride * NGL_VK_SUN_SHADOWS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &uniform, &uniform_memory,
+                         &uniform_data)) {
+        uniform_data = NULL;
+        goto failed;
+    }
+    memset(uniform_data, 0, (size_t)(stride * NGL_VK_SUN_SHADOWS));
+    memcpy(uniform_data, vk.shadow_uniform_data, (size_t)SHADOW_UNIFORM_BYTES);     /* map 0's block, kept */
+    /* last: the other maps' sets (the pool has room for them; they can't be given back, so nothing may fail after) */
+    for (map = 0; map < NGL_VK_SUN_SHADOWS - 1; map++)
+        layouts[map] = vk.shadow_set_layout;
+    set_info.descriptorPool = vk.shadow_pool;
+    set_info.descriptorSetCount = NGL_VK_SUN_SHADOWS - 1;
+    set_info.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(vk.device, &set_info, &vk.shadow_sets[1]) != VK_SUCCESS) {
+        for (map = 1; map < NGL_VK_SUN_SHADOWS; map++)
+            vk.shadow_sets[map] = VK_NULL_HANDLE;
+        goto failed;
+    }
+
+    /* the old one map's parts freed, the new ones in their places */
+    vkDestroyFramebuffer(vk.device, vk.shadow_framebuffers[0], NULL);
+    vkDestroyImageView(vk.device, vk.shadow_views[0], NULL);
+    vkDestroyImage(vk.device, vk.shadow_image, NULL);
+    vkFreeMemory(vk.device, vk.shadow_memory, NULL);
+    if (vk.shadow_uniform_memory)
+        vkUnmapMemory(vk.device, vk.shadow_uniform_memory);
+    vkDestroyBuffer(vk.device, vk.shadow_uniform, NULL);
+    vkFreeMemory(vk.device, vk.shadow_uniform_memory, NULL);
+    vk.shadow_image = image;
+    vk.shadow_memory = memory;
+    for (map = 0; map < NGL_VK_SUN_SHADOWS; map++) {
+        vk.shadow_views[map] = views[map];
+        vk.shadow_framebuffers[map] = framebuffers[map];
+    }
+    vk.shadow_view = vk.shadow_views[0];
+    vk.shadow_uniform = uniform;
+    vk.shadow_uniform_memory = uniform_memory;
+    vk.shadow_uniform_data = uniform_data;
+    vk.shadow_uniform_stride = stride;
+    vk.shadow_layers = NGL_VK_SUN_SHADOWS;
+    /* every set pointed at them: each map's bindings 0, 1 and 3, binding 2 (the soft depth) in the new sets too, and
+     * the effect layer's set (made from map 0's: its binding 0 and 1 here, its 2 and 3 as they are) */
+    for (map = 0; map < NGL_VK_SUN_SHADOWS; map++)
+        write_shadow_set(map);
+    soft_depth_point();
+    if (vk.effect_shadow_set) {
+        VkDescriptorImageInfo image_info = { VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkDescriptorBufferInfo buffer_info = { VK_NULL_HANDLE, 0, SHADOW_UNIFORM_BYTES };
+        VkWriteDescriptorSet writes[2] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
+        };
+
+        image_info.sampler = vk.shadow_sampler;
+        image_info.imageView = vk.shadow_view;
+        buffer_info.buffer = vk.shadow_uniform;
+        writes[0].dstSet = vk.effect_shadow_set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &image_info;
+        writes[1].dstSet = vk.effect_shadow_set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[1].pBufferInfo = &buffer_info;
+        vkUpdateDescriptorSets(vk.device, 2, writes, 0, NULL);
+    }
+    vk.shadow_cleared = 0;  /* every layer through its clearing pass before a set reads it (layer 0 too: a new image) */
+    fprintf(stderr, "[ngl_vk] the sun's shadow: %u maps for split screen (%u MiB)\n", NGL_VK_SUN_SHADOWS,
+            (unsigned)((uint64_t)NGL_VK_SUN_SHADOWS * SHADOW_SIZE * SHADOW_SIZE * 4u >> 20));
+    return 0;
+
+failed:
+    for (map = 0; map < NGL_VK_SUN_SHADOWS; map++)
+        vkDestroyFramebuffer(vk.device, framebuffers[map], NULL);
+    if (image) {
+        for (map = 0; map < NGL_VK_SUN_SHADOWS; map++)
+            vkDestroyImageView(vk.device, views[map], NULL);
+        vkDestroyImage(vk.device, image, NULL);
+        vkFreeMemory(vk.device, memory, NULL);
+    }
+    if (uniform_data)
+        vkUnmapMemory(vk.device, uniform_memory);
+    vkDestroyBuffer(vk.device, uniform, NULL);
+    vkFreeMemory(vk.device, uniform_memory, NULL);
+    vk.shadow_grow_failed = 1;
+    fprintf(stderr, "[ngl_vk] the sun's shadow maps for split screen couldn't be made: one map (the first view's) "
+            "from now on\n");
+    return -1;
+}
+
+void ngl_vk_set_sun_shadows(uint32_t count, const float light_view_projection[][16],
+                            const float camera_view_projection[][16])
+{
+    finish_frame();
+    vk.shadow_on = 0;
+    if (!vk.shadow_uniform_data || !light_view_projection || !camera_view_projection)
+        return;
+    if (count > NGL_VK_SUN_SHADOWS)
+        count = NGL_VK_SUN_SHADOWS;
+    /* [rexglue-native thread2] 2026-11-24 split: more than one map the first time: grown here, before any of them is
+     * set (so a map past the ones made is never set, and its set never bound); when they can't be, map 0 alone */
+    if (count > vk.shadow_layers && grow_sun_shadows())
+        count = vk.shadow_layers;
+    for (uint32_t map = 0; map < count; map++)
+        if (set_sun_map(map, light_view_projection[map], camera_view_projection[map]))
+            vk.shadow_on |= 1u << map;
+}
+
+/* map 0 alone, as it always was */
+void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float camera_view_projection[16])
+{
+    finish_frame();
+    vk.shadow_on = 0;
+    if (vk.shadow_uniform_data && set_sun_map(0, light_view_projection, camera_view_projection))
+        vk.shadow_on = 1u;
+}
+
+/* [rexglue-native thread2] 2026-11-24 split: the map a draw's nonzero shadow_caster or sun_shadowed names (ngl_vk.h):
+ * n from 1 to NGL_VK_SUN_SHADOWS is map n - 1; any larger value map 0, as every nonzero value was before (the port
+ * leaves its 0xFFFFFFFF "no rows" mark on some draws, which were shadowed by the one map and still are) */
+static uint32_t sun_map_of(uint32_t value)
+{
+    return value >= 1u && value <= NGL_VK_SUN_SHADOWS ? value - 1u : 0u;
+}
+
+/* the draw is dimmed by its map this frame (its map is set) */
+static int sun_shadowed_now(const struct ngl_vk_mesh_draw *d)
+{
+    return d->sun_shadowed && (vk.shadow_on >> sun_map_of(d->sun_shadowed) & 1u);
 }
 
 /* The flags word of a mesh draw's push constants (mesh.frag's SCENE_LIGHT and the rest) */
@@ -3944,7 +4395,7 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
     }
     if (d->lit)
         flags |= PUSH_SCENE_LIGHT | more << PUSH_MORE_LIGHTS_SHIFT | (d->light_saturate ? PUSH_HELD : 0u);
-    if (d->sun_shadowed && vk.shadow_on)
+    if (sun_shadowed_now(d))    /* [rexglue-native thread2] 2026-11-24 split: its own map is set */
         flags |= PUSH_SHADOWED;
     if (d->soft_depth && vk.soft_live)
         flags |= PUSH_SOFT;
@@ -3965,6 +4416,15 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
 /* The sun's shadow map, before the main pass: cleared to the far end, then (with a sun's shadow this frame) every
  * shadow caster that isn't blended drawn into it through the light's view-projection, depth only, its alpha test kept.
  * Run once with no shadow too, so the map is in its sampled layout before any mesh draw binds it. */
+/* [rexglue-native thread2] 2026-11-24 split: per map (ngl_vk_set_sun_shadows): a map set this frame gets its pass and
+ * its own casters (shadow_caster naming it, sun_map_of) through its own light; a map not set gets its clearing pass
+ * once ever (once again after the maps grow: grow_sun_shadows marks them all not cleared) (so every layer is in its sampled layout before a set binds it) and nothing after, so the maps not in use
+ * cost nothing per frame. Map 0 with ngl_vk_set_sun_shadow is recorded exactly as the one map was: its framebuffer is
+ * its layer's, set 3 is shadow_set (map 0's: no caster reads it, shadow.frag declares no set 3, mesh.vert reads its
+ * block only for a shadowed draw and casters are pushed unshadowed), and its casters are every caster with a value
+ * that maps to 0, which with 0 and 1 is every caster as before. The maps' passes come one after another; the pass's
+ * own dependencies order each against the reads of the frame before. Only the maps made (shadow_layers) are looked
+ * at: 1 until they grow. */
 static void draw_shadow(void)
 {
     VkRenderPassBeginInfo pass = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -3972,52 +4432,60 @@ static void draw_shadow(void)
     VkViewport view = { 0.0f, 0.0f, (float)SHADOW_SIZE, (float)SHADOW_SIZE, 0.0f, 1.0f };
     VkRect2D whole = { { 0, 0 }, { SHADOW_SIZE, SHADOW_SIZE } };
     VkDeviceSize no_offset = 0;
-    VkDescriptorSet bound = VK_NULL_HANDLE;
     VkDescriptorSet untextured = vk.texture_count ? vk.textures[1].set : vk.set;
 
     clear.depthStencil.depth = 1.0f;
     clear.depthStencil.stencil = 0;
     pass.renderPass = vk.shadow_pass;
-    pass.framebuffer = vk.shadow_framebuffer;
     pass.renderArea = whole;
     pass.clearValueCount = 1;
     pass.pClearValues = &clear;
-    vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    if (vk.shadow_on && vk.draw_count) {
-        vkCmdSetViewport(vk.commands, 0, 1, &view);
-        vkCmdSetScissor(vk.commands, 0, 1, &whole);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_shadow_pipeline);
-        vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
-        vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1, &vk.shadow_set,
-                                0, NULL);
-        for (uint32_t i = 0; i < vk.draw_count; i++) {
-            const struct ngl_vk_mesh_draw *d = &vk.draws[i];
-            int textured = d->texture && d->texture <= vk.texture_count;
-            VkDescriptorSet set = textured ? vk.textures[d->texture].set : untextured;
-            struct ngl_vk_mesh_draw caster;
+    for (uint32_t map = 0; map < vk.shadow_layers; map++) {     /* (the maps made: 1 until they grow) */
+        const int live = (vk.shadow_on >> map & 1u) != 0;
+        VkDescriptorSet bound = VK_NULL_HANDLE;     /* each map's pass binds its sets anew, as the one pass did */
 
-            if (!d->shadow_caster || !d->mesh || d->mesh > vk.mesh_count || d->alpha == NGL_VK_ALPHA_BLEND)
-                continue;
-            if (set != bound) {
-                vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0, 1, &set, 0,
-                                        NULL);
-                bound = set;
+        if (!live && (vk.shadow_cleared >> map & 1u))
+            continue;
+        pass.framebuffer = vk.shadow_framebuffers[map];
+        vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+        if (live && vk.draw_count) {
+            vkCmdSetViewport(vk.commands, 0, 1, &view);
+            vkCmdSetScissor(vk.commands, 0, 1, &whole);
+            vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_shadow_pipeline);
+            vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
+            vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
+            vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+                                    &vk.shadow_set, 0, NULL);
+            for (uint32_t i = 0; i < vk.draw_count; i++) {
+                const struct ngl_vk_mesh_draw *d = &vk.draws[i];
+                int textured = d->texture && d->texture <= vk.texture_count;
+                VkDescriptorSet set = textured ? vk.textures[d->texture].set : untextured;
+                struct ngl_vk_mesh_draw caster;
+
+                if (!d->shadow_caster || sun_map_of(d->shadow_caster) != map || !d->mesh || d->mesh > vk.mesh_count ||
+                    d->alpha == NGL_VK_ALPHA_BLEND)
+                    continue;
+                if (set != bound) {
+                    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0, 1, &set,
+                                            0, NULL);
+                    bound = set;
+                }
+                caster = *d;
+                memcpy(caster.view_projection, vk.shadow_light[map], sizeof caster.view_projection);
+                caster.sun_shadowed = 0;
+                push_mesh_draw(&caster, 0);
+                vkCmdDrawIndexed(vk.commands,
+                                 d->index_count && d->index_count < vk.meshes[d->mesh].index_count
+                                     ? d->index_count : vk.meshes[d->mesh].index_count,
+                                 1, vk.meshes[d->mesh].first_index,
+                                 (int32_t)(d->corners ? d->corners - 1u : vk.meshes[d->mesh].first_corner),
+                                 (textured ? MESH_TEXTURED : 0u) |
+                                     (d->alpha == NGL_VK_ALPHA_TEST ? MESH_ALPHA_TEST : 0u));
             }
-            caster = *d;
-            memcpy(caster.view_projection, vk.shadow_light, sizeof caster.view_projection);
-            caster.sun_shadowed = 0;
-            push_mesh_draw(&caster, 0);
-            vkCmdDrawIndexed(vk.commands,
-                             d->index_count && d->index_count < vk.meshes[d->mesh].index_count
-                                 ? d->index_count : vk.meshes[d->mesh].index_count,
-                             1, vk.meshes[d->mesh].first_index,
-                             (int32_t)(d->corners ? d->corners - 1u : vk.meshes[d->mesh].first_corner),
-                             (textured ? MESH_TEXTURED : 0u) | (d->alpha == NGL_VK_ALPHA_TEST ? MESH_ALPHA_TEST : 0u));
         }
+        vkCmdEndRenderPass(vk.commands);
+        vk.shadow_cleared |= 1u << map;
     }
-    vkCmdEndRenderPass(vk.commands);
-    vk.shadow_cleared = 1;
 }
 
 /* This frame's meshes, in the viewport the quads use (the game's screen fitted to the target): first the opaque and
@@ -4088,6 +4556,9 @@ static void draw_meshes(int part)
     VkDescriptorSet untextured = vk.texture_count ? vk.textures[1].set : vk.set;
     /* [rexglue-native] 2026-11-09: the scissor last set here (split screen); the pass starts with the whole target */
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } }, scissor = whole;
+    /* [rexglue-native thread2] 2026-11-24 split: the set bound in set 3 (a map's set in parts 0 to 2, where each
+     * shadowed draw binds its own map's set when it isn't the one bound; the effect layer's own in parts 3 and 4) */
+    VkDescriptorSet shadow_bound = part == 3 || part == 4 ? vk.effect_shadow_set : vk.shadow_set;
 
     /* [rexglue-native] 2026-11-10: part 3 is the effect layer's draws (ngl_vk.h effect_layer), into its half-size
      * target: the blended draws marked for it, with the layer's depth in set 3's binding 2; parts 1 leaves those out
@@ -4122,6 +4593,7 @@ static void draw_meshes(int part)
             vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
             vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                                     &vk.shadow_set, 0, NULL);
+            shadow_bound = vk.shadow_set;   /* [rexglue-native thread2] 2026-11-24 split */
             bound[0] = bound[1] = bound[2] = VK_NULL_HANDLE;
             fabric_bound[0] = fabric_bound[1] = fabric_bound[2] = VK_NULL_HANDLE;
         }
@@ -4277,6 +4749,20 @@ static void draw_meshes(int part)
                 vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 4, 3,
                                         fabric_textures, 0, NULL);
                 memcpy(fabric_bound, fabric_textures, sizeof fabric_bound);
+            }
+            /* [rexglue-native thread2] 2026-11-24 split: a shadowed draw reads its own view's map (its set: the map's
+             * layer and uniform block; bindings 2 and 3 are the same in every map's set). A draw not shadowed keeps
+             * the set bound (its shader reads none of the map). With map 0 alone, every shadowed draw's set is
+             * shadow_set, the one bound above, so nothing is bound here and the commands are as before. The effect
+             * layer's parts keep their own set (effect_shadow_set: map 0's, with the layer's depth). */
+            if (part != 3 && part != 4 && sun_shadowed_now(d)) {
+                VkDescriptorSet wanted = vk.shadow_sets[sun_map_of(d->sun_shadowed)];
+
+                if (wanted != shadow_bound) {
+                    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+                                            &wanted, 0, NULL);
+                    shadow_bound = wanted;
+                }
             }
             {   /* [rexglue-native] 2026-11-09: split screen: this draw's part of the screen */
                 VkRect2D wanted = draw_scissor(d);
@@ -4996,6 +5482,7 @@ void ngl_vk_forget(void)
     /* numbers the caller set for this frame, no longer valid */
     vk.grass_blade = 0;
     vk.grass_patch_count = 0;
+    vk.grass_extra_count = 0;   /* [rexglue-native thread2] 2026-11-24 split: and the views added */
     vk.lookup_table = 0;
 }
 
@@ -5016,6 +5503,7 @@ void ngl_vk_forget_meshes(void)
     vk.staged = 0;
     /* numbers the caller set for this frame: as ngl_vk_forget, set again each frame */
     vk.grass_patch_count = 0;
+    vk.grass_extra_count = 0;   /* [rexglue-native thread2] 2026-11-24 split: and the views added */
 }
 
 void ngl_vk_room(uint32_t *textures, uint32_t *texture_room, uint32_t *corners, uint32_t *corner_room)
@@ -6244,6 +6732,27 @@ static int make_dof(void)
     return 0;
 }
 
+void ngl_vk_set_blanket_rects(uint32_t count, const float rects[][4], const float amounts[], const float dims[])
+{
+    uint32_t kept = 0;
+
+    for (uint32_t i = 0; i < count && kept < NGL_VK_BLANKET_RECTS; i++) {
+        float *r = vk.blanket_rects[kept];
+        int ok = amounts[i] > 0.0f;
+
+        for (int k = 0; k < 4 && ok; k++) {
+            ok = rects[i][k] == rects[i][k];    /* not NaN */
+            r[k] = rects[i][k] < 0.0f ? 0.0f : rects[i][k] > 1.0f ? 1.0f : rects[i][k];
+        }
+        if (!ok || r[2] <= r[0] || r[3] <= r[1])
+            continue;
+        vk.blanket_amounts[kept] = amounts[i] > 1.0f ? 1.0f : amounts[i];
+        vk.blanket_dims[kept] = dims && dims[i] > 0.0f && dims[i] <= 1.0f ? dims[i] : 1.0f;
+        kept++;
+    }
+    vk.blanket_rect_count = kept;
+}
+
 void ngl_vk_set_depth_of_field(float near_depth, float far_depth, float keep_depth, float blanket)
 {
     vk.dof_on = 1;
@@ -6492,6 +7001,9 @@ static int make_effect_layer(void)
     writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[0].pImageInfo = &shadow_info;
     buffer_info.buffer = vk.shadow_uniform;
+    /* [rexglue-native thread2] 2026-11-24 split: map 0's block (the buffer now holds one per map; shadow_view is map
+     * 0's layer), so the layer reads exactly what it read with the one map */
+    buffer_info.range = SHADOW_UNIFORM_BYTES;
     writes[1].dstSet = vk.effect_shadow_set;
     writes[1].dstBinding = 1;
     writes[1].descriptorCount = 1;
@@ -7479,6 +7991,7 @@ static int submit_and_show(int showing, uint32_t window_image)
     vk.drawn = 1;
     vk.shadow_on = 0;       /* a sun's shadow is set for one frame */
     vk.dof_on = 0;          /* and depth of field */
+    vk.blanket_rect_count = 0;  /* [rexglue-native thread2] 2026-11-24: and the menus' blur by view */
     vk.tint_on = 0;         /* and a tint or a brightness */
     vk.lookup_table = 0;    /* and a color look-up */
     vk.motion_on = 0;       /* and a motion blur */
@@ -7581,7 +8094,9 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
     pass.clearValueCount = 2;
     pass.pClearValues = clear;
     /* the sun's shadow map first, outside the main pass (and once before any mesh draw binds it) */
-    if (quad_vertices && vk.draw_count && (vk.shadow_on || !vk.shadow_cleared))
+    /* [rexglue-native thread2] 2026-11-24 split: with any map set, or any map not yet through its first pass */
+    if (quad_vertices && vk.draw_count &&
+        (vk.shadow_on || vk.shadow_cleared != (1u << vk.shadow_layers) - 1u))
         draw_shadow();
     if (vk.soft_depth && !vk.soft_ready && quad_vertices && vk.draw_count) {   /* sampled layout before any draw */
         depth_barrier(vk.soft_depth, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
@@ -7733,7 +8248,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                  * against the game's chain's 3.51 (post effect 10; RENDER-NOTES.md, 10:37 item 4); it was two rounds
                  * 2.0 apart: sigma 4.78, every odd texel skipped */
                 /* [acct2-bro] 2026-11-13 rn64c: with the bands (dof_focus[4]), the game's own 13 taps */
-                if (vk.dof_focus[3] > 0.0f)
+                if (vk.dof_focus[3] > 0.0f || vk.blanket_rect_count)    /* [rexglue-native thread2]: or by view */
                     record_dof(3, 1.25f, 0);    /* [rexglue-native-render] 2026-11-11 rn48m: was (2, 2.0f) */
                 else
                     record_dof(1, 1.5f, vk.dof_focus[4] > 0.0f);
@@ -7746,7 +8261,39 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                                         NULL);
                 vkCmdPushConstants(vk.commands, vk.dof_mix_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                    sizeof vk.dof_focus, vk.dof_focus);
-                vkCmdDraw(vk.commands, 3, 1, 0, 0);
+                /* [rexglue-native thread2] 2026-11-24: by view (the menus' blur in split screen): the whole picture's
+                 * mix only when it has something to draw (depth of field or its own blanket), then each view's mix
+                 * under a scissor of its rectangle in the meshes' viewport, with its blanket and darkening */
+                if (!vk.blanket_rect_count || vk.dof_focus[3] > 0.0f || vk.dof_focus[0] <= 1.0f)
+                    vkCmdDraw(vk.commands, 3, 1, 0, 0);
+                for (uint32_t i = 0; i < vk.blanket_rect_count; i++) {
+                    const float *r = vk.blanket_rects[i];
+                    float focus[8];
+                    float x0 = view.x + r[0] * view.width, y0 = view.y + r[1] * view.height;
+                    float x1 = view.x + r[2] * view.width, y1 = view.y + r[3] * view.height;
+                    VkRect2D part;
+
+                    x0 = x0 < 0.0f ? 0.0f : x0;
+                    y0 = y0 < 0.0f ? 0.0f : y0;
+                    x1 = x1 > (float)vk.width ? (float)vk.width : x1;
+                    y1 = y1 > (float)vk.height ? (float)vk.height : y1;
+                    if (x1 - x0 < 1.0f || y1 - y0 < 1.0f)
+                        continue;
+                    part.offset.x = (int32_t)(x0 + 0.5f);
+                    part.offset.y = (int32_t)(y0 + 0.5f);
+                    part.extent.width = (uint32_t)(x1 + 0.5f) - (uint32_t)part.offset.x;
+                    part.extent.height = (uint32_t)(y1 + 0.5f) - (uint32_t)part.offset.y;
+                    memcpy(focus, vk.dof_focus, sizeof focus);
+                    focus[3] = vk.blanket_amounts[i];
+                    focus[4] = 0.0f;    /* the blanket alone: no bands */
+                    focus[7] = vk.blanket_dims[i];
+                    vkCmdSetScissor(vk.commands, 0, 1, &part);
+                    vkCmdPushConstants(vk.commands, vk.dof_mix_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                       sizeof focus, focus);
+                    vkCmdDraw(vk.commands, 3, 1, 0, 0);
+                }
+                if (vk.blanket_rect_count)
+                    vkCmdSetScissor(vk.commands, 0, 1, &whole);
                 vkCmdSetViewport(vk.commands, 0, 1, &view);
             }
             if (tint) {
@@ -9083,9 +9630,11 @@ void ngl_vk_shutdown(void)
         vkDestroyDescriptorPool(vk.device, vk.shadow_pool, NULL);
         vkDestroyDescriptorSetLayout(vk.device, vk.shadow_set_layout, NULL);
         vkDestroySampler(vk.device, vk.shadow_sampler, NULL);
-        vkDestroyFramebuffer(vk.device, vk.shadow_framebuffer, NULL);
+        for (uint32_t map = 0; map < NGL_VK_SUN_SHADOWS; map++) {  /* [rexglue-native thread2] 2026-11-24 split */
+            vkDestroyFramebuffer(vk.device, vk.shadow_framebuffers[map], NULL);
+            vkDestroyImageView(vk.device, vk.shadow_views[map], NULL);     /* shadow_view is views[0] */
+        }
         vkDestroyRenderPass(vk.device, vk.shadow_pass, NULL);
-        vkDestroyImageView(vk.device, vk.shadow_view, NULL);
         vkDestroyImage(vk.device, vk.shadow_image, NULL);
         vkFreeMemory(vk.device, vk.shadow_memory, NULL);
         if (vk.grass_constant_memory)
@@ -9095,6 +9644,10 @@ void ngl_vk_shutdown(void)
         if (vk.grass_index_memory)
             vkUnmapMemory(vk.device, vk.grass_index_memory);
         vkDestroyBuffer(vk.device, vk.grass_constants, NULL);
+        if (vk.grass_extra_constant_memory)     /* [rexglue-native thread2] 2026-11-24 split */
+            vkUnmapMemory(vk.device, vk.grass_extra_constant_memory);
+        vkDestroyBuffer(vk.device, vk.grass_extra_constants, NULL);
+        vkFreeMemory(vk.device, vk.grass_extra_constant_memory, NULL);
         vkDestroyBuffer(vk.device, vk.grass_vertices, NULL);
         vkDestroyBuffer(vk.device, vk.grass_indices, NULL);
         vkFreeMemory(vk.device, vk.grass_constant_memory, NULL);

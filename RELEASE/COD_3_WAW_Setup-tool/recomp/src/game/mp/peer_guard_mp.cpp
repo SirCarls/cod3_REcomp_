@@ -21,7 +21,7 @@
 //
 // [memory-360] 2026-11-16 (owner 20:03: "Start working on multiplayer safety"; dev/agents/memory-360/
 // MP-SAFETY-INFRA.md 3.1) Three more drops, for every type. The first two are claude-9b-think's F1 and F7 (11-03,
-// COD3-rea-work/c9b-think/owner-1103/p2p-firewall-plan.md; never built: its firewall_mp.cpp sat on top of
+// <work>/c9b-think/owner-1103/p2p-firewall-plan.md; never built: its firewall_mp.cpp sat on top of
 // lag compensation drafts that didn't land), redone here on the current tree:
 //  - a type outside 0x1D-0x72 (F1). The listener (MPPlayerManager::vfunc_1 0x823D8C08) looks the handler up at
 //    this + 0x8210 + type * 8 and never checks the type, but the constructor (0x82405D50) clears and fills only the
@@ -31,7 +31,7 @@
 //    the listeners only for the rest. Dropped as "consumed" (the hook returns 1), as claude-9b-think proposed:
 //    nothing sends such a type, so no other listener misses one;
 //  - a type-checked payload (F7), any type: its first bit set. Every bdMessage__ctor call in cod3mp passes r5 = 0
-//    (COD3-rea-work/memory-360/mps/senders.txt), so no console sends one, and the handlers would read every field
+//    (<work>/memory-360/mps/senders.txt), so no console sends one, and the handlers would read every field
 //    a few bits off (acct2-main dropped it for 0x23 only);
 //  - a type no console sends (memory-360's own, mps/senders.py and scan2.py, read only): all calls of
 //    bdMessage__ctor 0x821B1E38 pass a constant type, none in a register, and none passes 0x26, 0x32, 0x53, 0x5A,
@@ -40,7 +40,7 @@
 // to the game, which already ignores it (the listener returns 0).
 //
 // [memory-360] 2026-11-16 Messages only the session's host may send: claude-9b-think's F9, F11 and F12 (firewall r3,
-// c9bfw/firewall_mp.cpp 7cfc9e9a, with its review's items: COD3-rea-work/c9b-review/p2p-firewall-game-r3.review.md).
+// c9bfw/firewall_mp.cpp 7cfc9e9a, with its review's items: <work>/c9b-review/p2p-firewall-game-r3.review.md).
 // Read again in the current generated code: MPPeer + 22936 is the bdSession (the 0x1E handler, 0x823E4F8C), whose
 // + 8 is the host's connection (0x821B1BD0 reads + 8); on the host itself that is its own local connection (claude-
 // 9b's run q-25). A connection is local when its + 8 object's byte + 56 is set (0x821AE440, the 0x1E handler's own

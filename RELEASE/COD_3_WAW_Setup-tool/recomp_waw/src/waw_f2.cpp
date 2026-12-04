@@ -102,118 +102,12 @@ using f2::Help;
 using f2::PageContext;
 using f2::Section;
 
-// ------------------------------------------------------------------------------------------------- VIDEO
-void DrawVideo(PageContext& c) {
-  if (f2::ResetButton("reset_video", "video settings")) {
-    c.restart |= f2::ResetSettings({"fullscreen", "vsync", "waw_max_fps", "waw_show_fps", "waw_fov",
-                                    "waw_sun_shadows", "waw_graphics_api"});
-    for (const char* name : f2::kPictureSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kResolutionSettings) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameDrawSizeSettings) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  Section("Display");
-  {
-    const char* v[] = {"false", "true"};
-    const char* n[] = {"Windowed", "Fullscreen (borderless)"};
-    c.dirty |= f2::Choice("Display mode", "fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("Play in a window, or fill the whole monitor without changing its resolution (borderless).");
-  }
-  f2::DrawDisplayRows(c);  // [f2-menus] 2026-11-11 02:40 Call of Duty 3's Display and Refresh rate rows
-  c.dirty |= f2::Check("V-Sync", "vsync", Applies::kAfterRestart, &c.restart);
-  Help("Waits for the monitor between pictures: no tearing, but no more frames than the monitor's refresh rate. "
-       "Turn it off for a frame rate limit above the monitor's. Applies after a restart.");
-#ifdef _WIN32
-  {
-    const char* v[] = {"auto", "vulkan", "d3d12"};
-    const char* n[] = {"Automatic (Vulkan, else Direct3D 12)", "Vulkan", "Direct3D 12"};
-    c.dirty |= f2::Choice("Graphics API", "waw_graphics_api", v, n, 3, Applies::kAfterRestart, &c.restart);
-    Help("Which graphics API draws the game. Applies after a restart.");
-  }
-#endif
-
-  f2::DrawResolutionSection(c);  // render scale, picture shape, window size (the same in every game)
-  f2::DrawGameDrawSizeRows(c);   // the 3D scene at the console's size or the screen's (IW3 games)
-
-  Section("Frame rate");
-  if (f2::SliderInt("Frame rate limit", "waw_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart)) {
-    c.dirty = true;
-    // The game's own limit (com_maxfps) stops at 255; past it the port's limit is the only one, so the game's is
-    // turned off once, when the slider crosses 255 (not on every frame of a drag).
-    static bool above_game_limit = false;
-    const bool above = REXCVAR_GET(waw_max_fps) > 255;
-    if (above && !above_game_limit) QueueCommand("set com_maxfps 0");
-    above_game_limit = above;
-  }
-  Help("The most frames a second the game draws, paced on the PC's own clock; the game's speed doesn't change with "
-       "it. 0 is the game's own limit. Above your monitor's refresh rate, turn V-Sync off as well.");
-  c.dirty |= f2::Check("Show the frame rate", "waw_show_fps", Applies::kAtOnce, &c.restart);
-  Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
-
-  Section("View");
-  if (f2::Has("waw_fov")) {
-    bool own = f2::GetDouble("waw_fov") > 0.0;
-    if (ImGui::Checkbox("Use my own field of view", &own)) {
-      rex::cvar::SetFlagByName("waw_fov", own ? "80" : "0");
-      c.dirty = true;
-    }
-    if (own) c.dirty |= f2::SliderDouble("Field of view", "waw_fov", 65.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
-    Help("Off: the game's own (65, set by each level). On: your field of view in degrees, kept every frame even when "
-         "a level sets its own.");
-  }
-
-  Section("Picture");
-  c.dirty |= f2::Check("Sun shadows", "waw_sun_shadows", Applies::kAtOnce, &c.restart);
-  Help("The sun's shadows (the game's sm_sunEnable). Off by default for now: through the GPU emulation they come "
-       "out as blue or purple patches and a grid of dots on soldiers, leaves and walls.");
-  f2::DrawPictureSection(c);  // post-process AA, output scaling and its sharpness, anisotropic filtering
-}
-
-// ------------------------------------------------------------------------------------------------- SOUND
-void DrawSound(PageContext& c) {
-  if (f2::ResetButton("reset_sound", "sound settings")) {
-    c.restart |= f2::ResetSettings({"audio_device", "audio_mute", "audio_output_layout"});
-    c.dirty = true;
-  }
-  Section("Output");
-  if (f2::Has("audio_device")) {
-    static std::vector<std::string> outputs;  // refreshed when the list opens
-    const std::string chosen = f2::Get("audio_device");
-    const std::string preview = chosen.empty() ? std::string("System default") : chosen;
-    std::string pick;
-    bool picked = false;
-    if (ImGui::BeginCombo("Sound output", preview.c_str())) {
-      if (ImGui::IsWindowAppearing()) outputs = rex::audio::ListOutputDevices();
-      if (ImGui::Selectable("System default", chosen.empty())) picked = true;
-      bool chosen_listed = chosen.empty();
-      for (const std::string& name : outputs) {
-        chosen_listed |= name == chosen;
-        if (ImGui::Selectable(name.c_str(), name == chosen)) {
-          pick = name;
-          picked = true;
-        }
-      }
-      if (!chosen_listed) {
-        const std::string missing = chosen + " (not connected)";
-        ImGui::Selectable(missing.c_str(), true);
-      }
-      ImGui::EndCombo();
-    }
-    if (picked && pick != chosen) {
-      rex::cvar::SetFlagByName("audio_device", pick);
-      c.save_now = true;  // at once, as Call of Duty 3's
-    }
-    const std::string playing = rex::audio::CurrentOutputDevice();
-    if (!playing.empty()) ImGui::TextDisabled("Playing on: %s", playing.c_str());
-    Help("Where the game's sound plays, saved at once.");
-  }
-  f2::DrawSpeakersRow(c);  // what the 5.1 sound is mixed for, as Call of Duty 3's
-  c.dirty |= f2::Check("Mute all sound", "audio_mute", Applies::kAtOnce, &c.restart);
-  Help("The game's own volume sliders are in its Options > Volume.");
-}
-
-// ------------------------------------------------------------------------------------------------- GAME
+// [acct2-main] 2026-11-28 The pages are the shared ones (f2::PortPages, Call of Duty 3's layout; owner 09:01:
+// "Consider Cod3 the "MASTER""); this game gives only its own rows, each where it goes. Moved, not changed, unless
+// said: V-Sync is the shared present-mode row (the old "V-Sync" row set the SDK's vsync, the emulated console's
+// VBlank: VIDEO > Frame rate, under its own name), field of view is GAME > View, the PC keys CONTROLS > Key bindings,
+// the start-up film INTERFACE > Prompts, PERFORMANCE's rows VIDEO > Frame rate and Native code, EMULATION's VIDEO >
+// Renderer, GPU speed-ups and SOUND > Audio engine.
 // The game's own options this game has (indices into f2::kGameOptions; all nine answered on its console, run dv1).
 // [f2-menus] 2026-11-10 20:30: 11 to 16 and 18 to 21 (controller, hints and small effects, the game's picture
 // switches; taken by the console with cheats off, run t2022). Not 17: sun shadows are waw_sun_shadows' row here.
@@ -222,209 +116,159 @@ const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // 9, 10: the 
                                22};  // 22 (21:00): smooth mouse in the game's own mouse look
 constexpr int kGameOptionRowCount = int(sizeof(kGameOptionRows) / sizeof(kGameOptionRows[0]));
 
-void DrawGame(PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-    c.restart |= f2::ResetSettings({"waw_skip_intro_movies", "waw_move_snap_hz", "waw_move_hz",
-                                    "waw_fix_rifle_grenade_switch",
-                                    "waw_fix_vehicle_push_while_mantling", "waw_fix_standing_but_looks_crouched",
-                                    "waw_fix_dpad_item_firing"});
-    for (const char* name : f2::kPlayerSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (int row : kGameOptionRows)
-      if (f2::Has(f2::kGameOptions[row].setting)) c.restart |= f2::ResetSettings({f2::kGameOptions[row].setting});
-    for (const char* name : f2::kGameNumberSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameInputSettings)  // [f2-menus] 21:00
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGamePictureSettings)  // [f2-menus] 22:30
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  f2::DrawPlayerSection(c);  // the player's name, split-screen names, which player each controller is
-  // [menus-native] 2026-11-24 Call of Duty 3's "Skip cutscenes automatically", as Call of Duty 2's and 4's start rows.
-  Section("Start");
-  c.dirty |= f2::Check("Skip the start-up film", "waw_skip_intro_movies", Applies::kAfterRestart, &c.restart);
-  Help("Treyarch's film at start is left out, so the main menu comes at once. Applies at the next start.");
-  Section("Movement");
-  {
-    const char* v[] = {"60", "0"};
-    const char* n[] = {"The Xbox 360's (about 38 units at any frame rate)", "The game's own (lower at high frame rates)"};
-    c.dirty |= f2::Choice("Jump height", "waw_move_snap_hz", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("The game cuts the player's speed to whole units after every movement step, so the more frames a second, "
-         "the lower a jump (38 units at 30 fps, about 31 at 250 fps and up). The Xbox 360's keeps the cut to its "
-         "60 Hz display, so every jump is about 38 units, as on the console.");
-  }
-  {
-    const char* v[] = {"0", "60", "125", "250"};
-    const char* n[] = {"The game's own (one step a frame)", "60 steps a second", "125 steps a second",
-                       "250 steps a second"};
-    c.dirty |= f2::Choice("Movement steps", "waw_move_hz", v, n, 4, Applies::kAtOnce, &c.restart);
-    Help("The player's movement in fixed steps, for the server and the client's prediction alike, so a walk or a "
-         "jump is the same at any frame rate. Above that many frames a second the view moves once per step.");
-  }
-  Section("Title update 7's fixes (redone, no update needed)");
-  c.dirty |= f2::Check("Rifle grenade switch fix", "waw_fix_rifle_grenade_switch", Applies::kAtOnce, &c.restart);
-  Help("When a weapon change ends on the rifle grenade, the game doesn't start a second change back to the other "
-       "weapon.");
-  c.dirty |= f2::Check("No vehicle push while climbing", "waw_fix_vehicle_push_while_mantling", Applies::kAtOnce,
-                       &c.restart);
-  Help("A vehicle doesn't push a player who is climbing over something.");
-  {
-    const char* v[] = {"2", "1", "0"};
-    const char* n[] = {"Just before landing (the update's)", "The whole time in the air", "Off"};
-    c.dirty |= f2::Choice("Legs that look crouched", "waw_fix_standing_but_looks_crouched", v, n, 3,
-                          Applies::kAtOnce, &c.restart);
-    Help("A player who is standing but whose legs still look crouched or prone gets the right legs again while in "
-         "the air.");
-  }
-  c.dirty |= f2::Check("No firing d-pad items by holding fire", "waw_fix_dpad_item_firing", Applies::kAtOnce,
-                       &c.restart);
-  Help("Holding fire doesn't fire a weapon the game treats as a d-pad item.");
-  Section("The game's own options");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 0, 10);
-  f2::DrawGameNumberRows(c);  // the weapon's place on screen, the game crosshair's opacity
-  // [f2-menus] 2026-11-10 20:30 more of the game's own switches, in groups (dev/agents/f2-menus/FEATURES.md)
-  Section("Controller and mouse (the game's own)");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 11, 12);
-  f2::DrawGameInputRows(c, true);  // [f2-menus] 21:00 the stick's look speed, the game's own mouse sensitivity
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 22, 22);  // smooth mouse
-  Section("Hints and small effects");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 13, 16);
-  Section("The game's own picture switches");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 17, 21);
-  f2::DrawGamePictureRows(c, true);  // [f2-menus] 22:30 gamma and brightness (run g2214: both change the picture)
-}
+// The keys of the SDK's keyboard pad (CONTROLS > Key bindings), with the PC keys on.
+constexpr const char kPadKeysHelp[] =
+    "A key for each controller button: in the menus, and in a level for the keys the PC keys don't take (all of them "  // [f2-menus] ctl 14:50
+    "with the PC keys off). Several keys go with commas (Semicolon,Space). Names: letters and digits, Space, Return, "
+    "Tab, Backspace, Up, Down, Left, Right, Shift+Up, LMB, RMB. Type, then press Enter.";
 
-// ------------------------------------------------------------------------------------------------- CONTROLS
-void DrawControls(PageContext& c) {
-  static const char* const kBinds[][2] = {
-      {"keybind_a", "A"}, {"keybind_b", "B"}, {"keybind_x", "X"}, {"keybind_y", "Y"},
-      {"keybind_left_trigger", "Left trigger (aim)"}, {"keybind_right_trigger", "Right trigger (fire)"},
-      {"keybind_left_shoulder", "Left shoulder"}, {"keybind_right_shoulder", "Right shoulder"},
-      {"keybind_lstick_up", "Move forward"}, {"keybind_lstick_down", "Move back"},
-      {"keybind_lstick_left", "Move left"}, {"keybind_lstick_right", "Move right"},
-      {"keybind_lstick_press", "Left stick press (sprint)"}, {"keybind_rstick_up", "Look up"},
-      {"keybind_rstick_down", "Look down"}, {"keybind_rstick_left", "Look left"},
-      {"keybind_rstick_right", "Look right"}, {"keybind_rstick_press", "Right stick press (melee)"},
-      {"keybind_dpad_up", "D-pad up"}, {"keybind_dpad_down", "D-pad down"}, {"keybind_dpad_left", "D-pad left"},
-      {"keybind_dpad_right", "D-pad right"}, {"keybind_back", "Back"}, {"keybind_start", "Start"},
+f2::PortSpec Spec() {
+  f2::PortSpec s;
+  s.graphics_api_setting = "waw_graphics_api";
+  s.pad_shortcut_setting = "waw_f2_pad_shortcut";
+  s.game_options = kGameOptionRows;
+  s.game_option_count = kGameOptionRowCount;
+  // ---------------------------------------------------------------------------------------------- VIDEO
+  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "waw_graphics_api"); };
+  s.resolution = [](PageContext& c) { f2::DrawGameDrawSizeRows(c); };  // the 3D scene's own size (IW3 games)
+  s.frame_rate = [](PageContext& c) {
+    if (f2::SliderInt("Frame rate limit", "waw_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart)) {
+      c.dirty = true;
+      // The game's own limit (com_maxfps) stops at 255; past it the port's limit is the only one, so the game's is
+      // turned off once, when the slider crosses 255 (not on every frame of a drag).
+      static bool above_game_limit = false;
+      const bool above = REXCVAR_GET(waw_max_fps) > 255;
+      if (above && !above_game_limit) QueueCommand("set com_maxfps 0");
+      above_game_limit = above;
+    }
+    // [acct2-main] 2026-11-28 the limit above 60 needs the console's display signal off (the row below; it was told
+    // as "turn V-Sync off", the old row's name for it).
+    Help("The most frames a second the game draws, paced on the PC's own clock; the game's speed doesn't change with "
+         "it. 0 is the game's own limit. Above 60, turn off \"Hold the game to the console's display signal\" "
+         "below as well.");
+    c.dirty |= f2::Check("Show the frame rate", "waw_show_fps", Applies::kAtOnce, &c.restart);
+    Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
   };
-  if (f2::ResetButton("reset_controls", "control settings")) {
-    c.restart |= f2::ResetSettings({"mnk_mode", "mnk_mouse", "mnk_sensitivity", "waw_f2_pad_shortcut",
-                                    "waw_mouse_look", "waw_mouse_resample",  // [menus-native] 11-24 resample
-                                    "waw_pc_keys"});  // [f2-menus] ctl 14:50 + waw_pc_keys
-    for (const auto& bind : kBinds) c.restart |= f2::ResetSettings({bind[0]});
-    {  // [f2-menus] 2026-11-11 ctl 14:50 the mouse acceleration, the randomizer and the scales, as the shared page
-      const char* const* names = nullptr;
-      const int count = f2::accel::Settings(&names);
-      for (int i = 0; i < count; ++i) c.restart |= f2::ResetSettings({names[i]});
-    }
-    c.dirty = true;
-  }
-  Section("Keyboard and mouse");
-  c.dirty |= f2::Check("Play with keyboard and mouse", "mnk_mode", Applies::kAtOnce, &c.restart);
-  Help("The keyboard and mouse play the game: in a level the PC keys below, in the menus each key of Keys presses a "  // [f2-menus] ctl 14:50
-       "controller button.");  // [f2-menus] ctl 14:50
-  c.dirty |= f2::Check("The mouse turns the view", "mnk_mouse", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::SliderDouble("Mouse sensitivity", "mnk_sensitivity", 0.1, 10.0, "%.2f", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::Check("Aim with the game's own mouse look", "waw_mouse_look", Applies::kAtOnce, &c.restart);
-  Help("The mouse turns the view through World at War's own PC mouse code: the game's look sensitivity in its "
-       "Options (and sensitivity, m_yaw, m_pitch, m_filter, cl_mouseAccel in the console), as on the PC, and the "
-       "pointer is held while you play. Off: the mouse moves the right stick, at the mouse sensitivity above.");
-  // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates" (waw_mouse.cpp).
-  c.dirty |= f2::Check("Even turning at high frame rates", "waw_mouse_resample", Applies::kAtOnce, &c.restart);
-  Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-       "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-       "Applies at once.");
-  // [f2-menus] 2026-11-11 ctl 14:50 (owner 14:29: "Check all control options and make sure they work."): the PC keys
-  // (waw_keys.cpp, on by default) had no row, and the acceleration rows weren't drawn though waw_mouse.cpp applies them.
-  c.dirty |= f2::Check("The PC copy's keys in a level", "waw_pc_keys", Applies::kAtOnce, &c.restart);  // [f2-menus]
-  Help("While a level plays, a key the game has a bind for runs that bind, as on the PC: W A S D, Space, C, Ctrl, "  // [f2-menus]
-       "Shift (sprint, hold breath), the mouse buttons, R, F, V, G, 4, 1 / 2 and the wheel, Q / E lean, Tab. The "  // [f2-menus]
-       "first time a level starts, keys without a bind get these (a key you bound yourself keeps yours); change one "  // [f2-menus]
-       "with bind in the CONSOLE page (bind f +activate). Off: every key presses a controller button, as in the "  // [f2-menus]
-       "menus.");  // [f2-menus]
-  f2::accel::DrawRows(c);  // [f2-menus] ctl 14:50 mouse acceleration, the randomizer and the scales (game's mouse look)
-
-  Section("Controller");
-  c.dirty |= f2::Check("Back + Start held 1 second opens these settings", "waw_f2_pad_shortcut", Applies::kAtOnce,
-                       &c.restart);
-  Help("Any controller. While this window is open the game gets no input; the D-pad or left stick moves, A chooses, "
-       "B goes back, LB and RB change the page. The game's own button layouts and look sensitivity are in its "
-       "Options.");
-
-  if (f2::GetBool("mnk_mode")) {
-    Section("Keys");
-    Help("A key for each controller button: in the menus, and in a level for the keys the PC keys don't take "  // [f2-menus] ctl 14:50
-         "(all of them with the PC keys off). Several keys go with commas (Semicolon,Space). Names: letters and "
-         "digits, Space, Return, Tab, Backspace, Up, Down, Left, Right, Shift+Up, LMB, RMB. Type, then press Enter.");
-    for (const auto& bind : kBinds) c.dirty |= f2::TextRow(bind[1], bind[0], &c.restart);
-  }
-}
-
-// ------------------------------------------------------------------------------------------------- INTERFACE
-void DrawInterface(PageContext& c) {
-  if (f2::ResetButton("reset_interface", "interface settings")) {
-    c.restart |= f2::ResetSettings({"waw_ui_theme", "waw_ui_text_size", "waw_ui_opacity"});
-    c.dirty = true;
-  }
-  Section("Look");
-  size_t count = 0;
-  const f2::Theme* themes = f2::Themes(&count);
-  const f2::Theme& chosen = f2::CurrentTheme();
-  if (ImGui::BeginCombo("Theme", chosen.label)) {
-    for (size_t i = 0; i < count; ++i) {
-      const bool selected = &themes[i] == &chosen;
-      if (ImGui::Selectable(themes[i].label, selected) && !selected) {
-        rex::cvar::SetFlagByName("waw_ui_theme", themes[i].id);
-        c.dirty = true;
-      }
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", themes[i].description);
-      if (selected) ImGui::SetItemDefaultFocus();
-    }
-    ImGui::EndCombo();
-  }
-  Help(chosen.description);
-  {
-    const char* v[] = {"14", "16", "18", "20", "24"};
-    const char* n[] = {"Small", "Normal", "Large", "Larger", "Largest"};
-    c.dirty |= f2::Choice("Text size", "waw_ui_text_size", v, n, 5, Applies::kAtOnce, &c.restart);
-    Help("The size of the text in this window. The game's own menus are not changed.");
-  }
-  c.dirty |= f2::SliderDouble("Window opacity", "waw_ui_opacity", 0.6, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
-  Help("Lower it to see the game behind this window while you change settings.");
-}
-
-// ------------------------------------------------------------------------------------------------- PERFORMANCE
-void DrawPerformance(PageContext& c) {
-  if (f2::ResetButton("reset_performance", "performance settings")) {
-    c.restart |= f2::ResetSettings({"waw_extra_worker", "waw_native_skin"});
-    c.dirty = true;
-  }
-  f2::DrawPerformanceRows(c);  // [f2-menus] 2026-11-11 02:10 the shared rows: what each frame costs
-  Section("The game's work");
-  c.dirty |= f2::Check("A third scene worker", "waw_extra_worker", Applies::kAfterRestart, &c.restart);
-  Help("One more thread for the game's scene work (the Xbox 360 code makes two). Applies after a restart.");
-  {
+  s.quality = [](PageContext& c) {
+    c.dirty |= f2::Check("Sun shadows", "waw_sun_shadows", Applies::kAtOnce, &c.restart);
+    Help("The sun's shadows (the game's sm_sunEnable). Off by default for now: through the GPU emulation they come "
+         "out as blue or purple patches and a grid of dots on soldiers, leaves and walls.");
+  };
+  s.native_code = [](PageContext& c) {  // [acct2-main] 2026-11-28 was PERFORMANCE's "The game's work"
+    Section("The game's work");
+    c.dirty |= f2::Check("A third scene worker", "waw_extra_worker", Applies::kAfterRestart, &c.restart);
+    Help("One more thread for the game's scene work (the Xbox 360 code makes two). Applies after a restart.");
     const char* v[] = {"0", "1", "2"};
     const char* n[] = {"The translated code (default)", "Native code", "Both, compared (for testing)"};
     c.dirty |= f2::Choice("Model skinning", "waw_native_skin", v, n, 3, Applies::kAtOnce, &c.restart);
     Help("How soldiers' and weapons' vertices follow their bones: the game's own code as translated, or the same "
          "work in native code.");
-  }
-}
-
-// ------------------------------------------------------------------------------------------------- EMULATION
-void DrawEmulation(PageContext& c) { f2::DrawEmulationPage(c, nullptr, {}); }
-void DrawCrosshair(PageContext& c) { f2::crosshair::DrawPage(c); }
-
-// ------------------------------------------------------------------------------------------------- CONSOLE
-void DrawConsole(PageContext& c) {
-  (void)c;
-  f2::DrawConsolePage(g_console_page, [](const std::string& command) {
+  };
+  s.video_settings = {"waw_max_fps", "waw_show_fps", "waw_sun_shadows", "waw_graphics_api", "waw_extra_worker",
+                      "waw_native_skin", f2::kGameDrawSizeSettings[0], f2::kGameDrawSizeSettings[1]};
+  // ---------------------------------------------------------------------------------------------- GAME
+  s.view = [](PageContext& c) {
+    if (!f2::Has("waw_fov")) return;
+    Section("Field of view");
+    bool own = f2::GetDouble("waw_fov") > 0.0;
+    if (ImGui::Checkbox("Use my own field of view", &own)) {
+      rex::cvar::SetFlagByName("waw_fov", own ? "80" : "0");
+      c.dirty = true;
+    }
+    if (own) c.dirty |= f2::SliderDouble("Field of view", "waw_fov", 65.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
+    Help("Off: the game's own (65, set by each level). On: your field of view in degrees, kept every frame even when "
+         "a level sets its own.");
+  };
+  s.movement = [](PageContext& c) {
+    Section("Movement");
+    {
+      const char* v[] = {"60", "0"};
+      const char* n[] = {"The Xbox 360's (about 38 units at any frame rate)",
+                         "The game's own (lower at high frame rates)"};
+      c.dirty |= f2::Choice("Jump height", "waw_move_snap_hz", v, n, 2, Applies::kAtOnce, &c.restart);
+      Help("The game cuts the player's speed to whole units after every movement step, so the more frames a second, "
+           "the lower a jump (38 units at 30 fps, about 31 at 250 fps and up). The Xbox 360's keeps the cut to its "
+           "60 Hz display, so every jump is about 38 units, as on the console.");
+    }
+    {
+      const char* v[] = {"0", "60", "125", "250"};
+      const char* n[] = {"The game's own (one step a frame)", "60 steps a second", "125 steps a second",
+                         "250 steps a second"};
+      c.dirty |= f2::Choice("Movement steps", "waw_move_hz", v, n, 4, Applies::kAtOnce, &c.restart);
+      Help("The player's movement in fixed steps, for the server and the client's prediction alike, so a walk or a "
+           "jump is the same at any frame rate. Above that many frames a second the view moves once per step.");
+    }
+  };
+  s.options = [](PageContext& c) {
+    Section("Title update 7's fixes (redone, no update needed)");
+    c.dirty |= f2::Check("Rifle grenade switch fix", "waw_fix_rifle_grenade_switch", Applies::kAtOnce, &c.restart);
+    Help("When a weapon change ends on the rifle grenade, the game doesn't start a second change back to the other "
+         "weapon.");
+    c.dirty |= f2::Check("No vehicle push while climbing", "waw_fix_vehicle_push_while_mantling", Applies::kAtOnce,
+                         &c.restart);
+    Help("A vehicle doesn't push a player who is climbing over something.");
+    {
+      const char* v[] = {"2", "1", "0"};
+      const char* n[] = {"Just before landing (the update's)", "The whole time in the air", "Off"};
+      c.dirty |= f2::Choice("Legs that look crouched", "waw_fix_standing_but_looks_crouched", v, n, 3,
+                            Applies::kAtOnce, &c.restart);
+      Help("A player who is standing but whose legs still look crouched or prone gets the right legs again while in "
+           "the air.");
+    }
+    c.dirty |= f2::Check("No firing d-pad items by holding fire", "waw_fix_dpad_item_firing", Applies::kAtOnce,
+                         &c.restart);
+    Help("Holding fire doesn't fire a weapon the game treats as a d-pad item.");
+  };
+  s.game_settings = {"waw_fov", "waw_move_snap_hz", "waw_move_hz", "waw_fix_rifle_grenade_switch",
+                     "waw_fix_vehicle_push_while_mantling", "waw_fix_standing_but_looks_crouched",
+                     "waw_fix_dpad_item_firing"};
+  // ---------------------------------------------------------------------------------------------- CONTROLS
+  // [acct2-main] 2026-11-28 the game's own mouse look is CONTROLS > Mouse's "Mouse aim" now (f2_mouse_aim.h), as Call
+  // of Duty 3's; these rows show with it.
+  s.mouse_look_setting = "waw_mouse_look";
+  s.mouse = [](PageContext& c) {
+    Help("World at War's own PC mouse code: its look sensitivity in Options (and sensitivity, m_yaw, m_pitch, "
+         "m_filter, cl_mouseAccel in the console), as on the PC.");
+    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates" (waw_mouse.cpp).
+    c.dirty |= f2::Check("Even turning at high frame rates", "waw_mouse_resample", Applies::kAtOnce, &c.restart);
+    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
+         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
+         "Applies at once.");
+    // [acct2-main] 2026-11-28 input-port's ADS turn (waw_ads.cpp) had no row
+    f2::DrawAdsRows(c, "waw_ads_model", "waw_ads_coefficient", "waw_ads_percent");
+  };
+  // [acct2-main] 2026-11-28 input-port's waw_rumble_with_keys (waw_rumble.cpp) had no row: Call of Duty 3's row
+  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "waw_rumble_with_keys"); };
+  s.keys = [](PageContext& c) {
+    // [f2-menus] 2026-11-11 ctl 14:50 (owner 14:29: "Check all control options and make sure they work."): the PC
+    // keys (waw_keys.cpp, on by default) had no row.
+    Section("The PC copy's keys");
+    c.dirty |= f2::Check("The PC copy's keys in a level", "waw_pc_keys", Applies::kAtOnce, &c.restart);  // [f2-menus]
+    Help("While a level plays, a key the game has a bind for runs that bind, as on the PC: W A S D, Space, C, Ctrl, "  // [f2-menus]
+         "Shift (sprint, hold breath), the mouse buttons, R, F, V, G, 4, 1 / 2 and the wheel, Q / E lean, Tab. The "  // [f2-menus]
+         "first time a level starts, keys without a bind get these (a key you bound yourself keeps yours); change one "  // [f2-menus]
+         "with bind in the CONSOLE page (bind f +activate). Off: every key presses a controller button, as in the "  // [f2-menus]
+         "menus.");  // [f2-menus]
+  };
+  s.pad_keys_help = kPadKeysHelp;
+  s.controls_settings = {"waw_mouse_look", "waw_mouse_resample", "waw_pc_keys", "waw_ads_model",
+                         "waw_ads_coefficient", "waw_ads_percent", "waw_rumble_with_keys"};
+  // ---------------------------------------------------------------------------------------------- INTERFACE
+  // [menus-native] 2026-11-24 Call of Duty 3's "Skip cutscenes automatically", as Call of Duty 2's and 4's start rows.
+  s.prompts = [](PageContext& c) {
+    Section("Cutscene skipping");
+    c.dirty |= f2::Check("Skip the start-up film", "waw_skip_intro_movies", Applies::kAfterRestart, &c.restart);
+    Help("Treyarch's film at start is left out, so the main menu comes at once. Applies at the next start.");
+  };
+  s.interface_settings = {"waw_skip_intro_movies"};
+  // ---------------------------------------------------------------------------------------------- CONSOLE
+  // [menus-native] 2026-11-25 sub-tabs Console, Problems and Logs, as Call of Duty 3's CONSOLE (f2_console.h)
+  s.console_page = &g_console_page;
+  s.run_command = [](const std::string& command) {
     REXLOG_INFO("f2: console command: {}", command);
     QueueCommand(command);
-  });
+  };
+  return s;
 }
 
 // ------------------------------------------------------------------------------------------------- once a UI frame
@@ -446,54 +290,17 @@ void OnUiFrame(f2::Overlay& overlay) {
   f2::SendGameOptions(kGameOptionRows, kGameOptionRowCount, [](std::string command) { QueueCommand(std::move(command)); });
   f2::SendGameNumbers([](std::string command) { QueueCommand(std::move(command)); });
 
-  // waw_f2_test_script: parsed once; each step runs once, in order, when its time has come.
-  struct Step {
-    double seconds;
-    std::string action;
-  };
-  static const std::vector<Step> steps = [] {
-    std::vector<Step> out;
-    const std::string all = REXCVAR_GET(waw_f2_test_script);
-    size_t start = 0;
-    while (start < all.size()) {
-      size_t end = all.find('|', start);
-      if (end == std::string::npos) end = all.size();
-      const std::string entry = all.substr(start, end - start);
-      start = end + 1;
-      const size_t colon = entry.find(':');
-      if (colon == std::string::npos || colon == 0 || colon + 1 >= entry.size()) continue;
-      out.push_back({std::strtod(entry.c_str(), nullptr), entry.substr(colon + 1)});
-    }
-    return out;
-  }();
-  if (steps.empty()) return;
-  static const auto first = std::chrono::steady_clock::now();
-  static size_t next = 0;
-  const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count();
-  while (next < steps.size() && since >= steps[next].seconds) {
-    const std::string& action = steps[next++].action;
-    REXLOG_INFO("f2: test step: {}", action);
-    if (action == "open" && !overlay.WindowOpen()) {
-      overlay.Toggle();
-    } else if (action == "close" && overlay.WindowOpen()) {
-      overlay.Toggle();
-    } else if (action.rfind("page ", 0) == 0) {
-      if (auto* w = overlay.settings_window(); !w || !w->ShowPage(action.substr(5)))
-        REXLOG_WARN("f2: test step: no page {}", action.substr(5));
-    } else if (action.rfind("set ", 0) == 0) {
-      const std::string rest = action.substr(4);
-      const size_t space = rest.find(' ');
-      if (space != std::string::npos) {
-        const bool ok = rex::cvar::SetFlagByName(rest.substr(0, space), rest.substr(space + 1));
-        if (auto* w = overlay.settings_window()) w->MarkDirty();
-        REXLOG_INFO("f2: test step: {} = {} ({})", rest.substr(0, space), f2::Get(rest.substr(0, space).c_str()),
-                    ok ? "set" : "refused");
-      }
-    } else if (action == "save") {
-      if (auto* w = overlay.settings_window()) w->Save();
-    } else if (action.rfind("console ", 0) == 0) {
-      QueueCommand(action.substr(8));  // as if typed on the CONSOLE page
-    }
+  // waw_f2_test_script ([acct2-main] 2026-11-28: the shared f2::TestScript, as Call of Duty 4, Call of Duty 2 and Black
+  // Ops run it, instead of this file's own copy of it, which had drifted: its "page" step didn't take the page names
+  // from before the one layout (f2_layout.h), so a test asking for SYSTEM found no page here and did in Call of Duty 4).
+  // The steps it types go into this file's own queue (QueueCommand), the one the game's frame hook reads.
+  static f2::TestScript script(REXCVAR_GET(waw_f2_test_script));
+  static f2::CommandQueue script_commands;
+  script.Run(overlay, script_commands);
+  if (script_commands.Has()) {
+    std::vector<std::string> typed;
+    script_commands.Take(typed);
+    for (std::string& command : typed) QueueCommand(std::move(command));
   }
 }
 
@@ -510,6 +317,8 @@ void ConfigureFonts(ImFontAtlas* atlas) {
   look.own = {"waw", "World at War", "World at War's own menu colors: dark steel panels, amber highlights.",
               &kWawColors};
   f2::SetLook(look);
+  f2::version::SetManifest("waw.json");  // [menus-native] 2026-11-25 INTERFACE's "Show the version number"
+  f2::InstallProblemLog();  // [menus-native] 2026-11-25 CONSOLE > Problems: this session's warnings and errors
   f2::ConfigureFonts(atlas);
   REXLOG_INFO("f2: look {} (text {} px, opacity {:.2f})", f2::CurrentTheme().id, REXCVAR_GET(waw_ui_text_size),
               REXCVAR_GET(waw_ui_opacity));
@@ -528,12 +337,7 @@ void Attach(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window, std::filesyst
   options.spec.title = "CALL OF DUTY: WORLD AT WAR";
   options.spec.id = "waw_settings";
   options.spec.config_path = std::move(config_path);
-  options.spec.pages = {
-      {"VIDEO", DrawVideo},           {"SOUND", DrawSound},     {"GAME", DrawGame},
-      {"CROSSHAIR", DrawCrosshair},
-      {"CONTROLS", DrawControls},     {"INTERFACE", DrawInterface}, {"PERFORMANCE", DrawPerformance},
-      {"EMULATION", DrawEmulation},   {"CONSOLE", DrawConsole},
-  };
+  options.spec.pages = f2::PortPages(Spec());  // [acct2-main] 2026-11-28 Call of Duty 3's layout (f2_layout.h)
   options.pad_shortcut_setting = "waw_f2_pad_shortcut";
   options.defer = std::move(defer);
   options.on_frame = OnUiFrame;

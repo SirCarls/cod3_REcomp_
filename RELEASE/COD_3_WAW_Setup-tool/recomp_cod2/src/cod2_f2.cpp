@@ -115,164 +115,9 @@ const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 9, 10,  // 9, 10: the weapon
                                11, 12, 13, 14, 15, 16,
                                23, 24, 25, 26};  // [f2-menus] 2026-11-11 07:35 the picture switches (VIDEO page)
 #endif
-constexpr int kFirstPictureRow = 23;  // [f2-menus] rows from here are drawn and reset on the VIDEO page
+// [acct2-main] 2026-11-28 each row is shown and reset where its place says (f2::kGameOptions); the picture switches
+// (23 to 26) are VIDEO > Quality's.
 constexpr int kGameOptionRowCount = int(sizeof(kGameOptionRows) / sizeof(kGameOptionRows[0]));
-
-// ------------------------------------------------------------------------------------------------- VIDEO
-void DrawVideo(PageContext& c) {
-  if (f2::ResetButton("reset_video", "video settings")) {
-    c.restart |= f2::ResetSettings({"fullscreen", "vsync", "cod2_max_fps", "cod2_fov", "cod2_graphics_api",
-                                    "cod2_show_fps"});
-    if (f2::Has("cod2_native_vulkan")) c.restart |= f2::ResetSettings({"cod2_native_vulkan"});  // [f2-menus] 13:35
-    for (const char* name : f2::kPictureSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kResolutionSettings) c.restart |= f2::ResetSettings({name});
-    // [f2-menus] 2026-11-11 07:35 the game's own picture switches and numbers below (both programs since 07:50)
-    for (int row : kGameOptionRows)
-      if (row >= kFirstPictureRow) c.restart |= f2::ResetSettings({f2::kGameOptions[row].setting});
-    for (const char* name : f2::kGamePictureSettings) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameLightSettings) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameCorpseSettings) c.restart |= f2::ResetSettings({name});  // [f2-menus] 07:52
-    c.dirty = true;
-  }
-  Section("Display");
-  {
-    const char* v[] = {"false", "true"};
-    const char* n[] = {"Windowed", "Fullscreen (borderless)"};
-    c.dirty |= f2::Choice("Display mode", "fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("Play in a window, or fill the whole monitor without changing its resolution (borderless).");
-  }
-  f2::DrawDisplayRows(c);  // [f2-menus] 2026-11-11 02:40 Call of Duty 3's Display and Refresh rate rows
-  c.dirty |= f2::Check("V-Sync", "vsync", Applies::kAfterRestart, &c.restart);
-  Help("Waits for the monitor between pictures: no tearing, but no more frames than the monitor's refresh rate. "
-       "Applies after a restart.");
-#ifdef _WIN32
-  {
-    const char* v[] = {"auto", "vulkan", "d3d12"};
-    const char* n[] = {"Automatic (Vulkan, else Direct3D 12)", "Vulkan", "Direct3D 12"};
-    c.dirty |= f2::Choice("Graphics API", "cod2_graphics_api", v, n, 3, Applies::kAfterRestart, &c.restart);
-    Help("Which graphics API draws the game. Applies after a restart.");
-  }
-#endif
-  // [f2-menus] 2026-11-11 13:35 waw-decomp's cod2_native_vulkan (their 13:17), as Call of Duty 3's row.
-  if (f2::Has("cod2_native_vulkan")) {  // [f2-menus]
-    if (f2::Check("Native renderer (Vulkan)", "cod2_native_vulkan", Applies::kAfterRestart, &c.restart)) {  // [f2-menus]
-      c.dirty = true;  // [f2-menus]
-#ifdef _WIN32
-      if (f2::GetBool("cod2_native_vulkan") && f2::Has("cod2_graphics_api") &&  // [f2-menus]
-          f2::Get("cod2_graphics_api") == "d3d12")  // [f2-menus]
-        rex::cvar::SetFlagByName("cod2_graphics_api", "vulkan");  // [f2-menus] it draws through Vulkan
-#endif
-    }  // [f2-menus]
-    Help("On: the port's own Vulkan renderer draws the game, and the Xbox 360 GPU emulation is off. Off (the "  // [f2-menus]
-         "default): the emulated Xbox 360 GPU draws it, as the game always has. The Vulkan renderer is still being "  // [f2-menus]
-         "finished (no model shadows or glow yet), so a few things look different. Applies after a restart.");  // [f2-menus]
-  }  // [f2-menus]
-  if (f2::Has("cod2_max_fps")) {
-    c.dirty |= f2::SliderInt("Frame rate limit", "cod2_max_fps", 0, 500, "%d fps", Applies::kAtOnce, &c.restart);
-    Help("The most frames a second the game draws (the Xbox 360's 60 by default). 0 = no limit. The player's "
-         "movement keeps its own fixed steps, so jumps and speeds don't change with it.");
-  }
-  c.dirty |= f2::Check("Show the frame rate", "cod2_show_fps", Applies::kAtOnce, &c.restart);  // [f2-menus] 21:40
-  Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
-
-  f2::DrawResolutionSection(c);  // render scale, picture shape, window size (the same in every game)
-
-  Section("View");
-  {
-    bool own = f2::GetInt("cod2_fov") > 0;
-    if (ImGui::Checkbox("Use my own field of view", &own)) {
-      rex::cvar::SetFlagByName("cod2_fov", own ? "80" : "0");
-      c.dirty = true;
-    }
-    if (own) c.dirty |= f2::SliderInt("Field of view", "cod2_fov", 65, 120, "%d", Applies::kAtOnce, &c.restart);
-    Help("Off: the game's own. On: your field of view in degrees, set through the game's cg_fov and sent again every "
-         "few seconds, so a level's start doesn't put it back. Aiming down the sights still zooms from it.");
-  }
-
-  Section("Picture");
-  f2::DrawPictureSection(c);  // post-process AA, output scaling and its sharpness, anisotropic filtering
-  // [f2-menus] 2026-11-11 07:35 the PC copy's Graphics menu: brightness (r_gamma), shadows, soft smoke, dynamic
-  // lights; with the game's glow and marks. Each was taken by the console in a level (run take0732). Every row
-  // leaves the game's own value alone until it is changed. 07:50: multiplayer too; its console took all six at
-  // its menu (run takemp0746; a match can't be started in this port yet, so not tried in one).
-  Section("The game's own picture (as the PC copy's Graphics menu)");
-  f2::DrawGamePictureRows(c, false);
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, kFirstPictureRow, kFirstPictureRow + 3);
-  f2::DrawGameLightRows(c);
-#ifndef COD2_MP
-  f2::DrawGameCorpseRows(c);  // [f2-menus] 2026-11-11 07:52 the campaign's ai_corpseCount (multiplayer has none)
-#endif
-}
-
-// ------------------------------------------------------------------------------------------------- GAME
-void DrawGame(PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-#ifndef COD2_MP
-    c.restart |= f2::ResetSettings({"cod2_skip_intro_movies", "cod2_move_hz", "cod2_sprint", "cod2_sprint_speed",
-                                    "cod2_sprint_time", "cod2_sprint_recover", "cod2_pc_movement"});
-#endif
-    for (const char* name : f2::kPlayerSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (int row : kGameOptionRows)
-      if (row < kFirstPictureRow && f2::Has(f2::kGameOptions[row].setting))  // [f2-menus] 07:35 VIDEO's are its own
-        c.restart |= f2::ResetSettings({f2::kGameOptions[row].setting});
-    for (const char* name : f2::kGameNumberSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameInputSettings)  // [f2-menus] 21:00
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  f2::DrawPlayerSection(c);  // the player's name, split-screen names, which player each controller is
-#ifndef COD2_MP
-  if (f2::Has("cod2_skip_intro_movies")) {
-    Section("Start");
-    c.dirty |= f2::Check("Skip the start-up films", "cod2_skip_intro_movies", Applies::kAfterRestart, &c.restart);
-    Help("The publisher's and studio's films are left out, so the Press START screen comes at once. Applies at the "
-         "next start.");
-  }
-  if (f2::Has("cod2_sprint")) {
-    Section("Sprint");
-    c.dirty |= f2::Check("Sprint", "cod2_sprint", Applies::kAtOnce, &c.restart);
-    Help("Hold Left Shift, or press the left stick in, while moving: you run faster until you tire. Call of Duty 2 "
-         "has no sprint of its own (on the Xbox 360 or the PC); this follows United Offensive's: not while "
-         "crouched, prone, aiming or firing, and the gun stays up for now.");
-    c.dirty |= f2::SliderDouble("Sprint speed", "cod2_sprint_speed", 1.0, 2.0, "%.2f x", Applies::kAtOnce, &c.restart);
-    Help("How many times the running speed. United Offensive's is 1.6.");
-    c.dirty |= f2::SliderDouble("Sprint time", "cod2_sprint_time", 0.0, 15.0, "%.1f s", Applies::kAtOnce, &c.restart);
-    Help("Seconds of sprint from fresh. United Offensive's is 3. 0 = you never tire.");
-    c.dirty |= f2::SliderDouble("Recovery time", "cod2_sprint_recover", 1.0, 20.0, "%.1f s", Applies::kAtOnce,
-                                &c.restart);
-    Help("Seconds to be fresh again. It starts a second after the sprint, with the sprint key let go. United "
-         "Offensive's is 7.");
-  }
-  if (f2::Has("cod2_pc_movement") || f2::Has("cod2_move_hz")) Section("Movement");
-  if (f2::Has("cod2_pc_movement")) {
-    c.dirty |= f2::Check("Move as in the PC copy", "cod2_pc_movement", Applies::kAtOnce, &c.restart);
-    Help("The PC copy's numbers where the Xbox 360 program's differ: sideways at 0.8 and backwards at 0.7 of the "
-         "forward speed, the view up and down to 85 degrees instead of 70, and binoculars stay up after a press. "
-         "Off: the Xbox 360's own (full speed in every direction, 70 degrees, binoculars while held).");
-  }
-  if (f2::Has("cod2_move_hz")) {
-    const char* v[] = {"60", "125", "0"};
-    const char* n[] = {"The Xbox 360's (60 steps a second, the same at any frame rate)", "125 steps a second",
-                       "The game's own (one step a frame: jumps change with the frame rate)"};
-    c.dirty |= f2::Choice("Movement steps", "cod2_move_hz", v, n, 3, Applies::kAtOnce, &c.restart);
-    Help("The game moves the player once a frame, so jump heights and speeds change with the frame rate. Fixed "
-         "steps keep them the same at any frame rate.");
-  }
-#endif
-  Section("The game's own options");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 0, 10);
-  f2::DrawGameNumberRows(c);  // the weapon's place on screen, the game crosshair's opacity
-  // [f2-menus] 2026-11-10 20:30 more of the game's own switches, in groups (dev/agents/f2-menus/FEATURES.md);
-  // 22:25 in multiplayer too.
-  Section("Controller (the game's own switches)");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 11, 12);
-  f2::DrawGameInputRows(c, false);  // [f2-menus] 21:00 the stick's look speed (the mouse rows are CONTROLS')
-  Section("Hints and small effects");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 13, 16);
-}
 
 // ------------------------------------------------------------------------------------------------- CONTROLS
 // The keys of cod2_pc_keys, a row an action. The actions are the PC copy's controls menus (ui/options_move.menu,
@@ -485,54 +330,159 @@ void DrawKeyRows(PageContext& g) {
   }
 }
 
-void DrawControls(PageContext& c) {
-  f2::DrawControlsPage(
-      c, "cod2_f2_pad_shortcut",
-      [](PageContext& g) {
-        if (!f2::Has("cod2_mouse_look")) return;
-        g.dirty |= f2::Check("Aim with the game's own mouse look", "cod2_mouse_look", Applies::kAtOnce, &g.restart);
-        Help("The mouse turns the view through Call of Duty 2's own PC mouse code, as on the PC, and the pointer is "
-             "held while a level plays. Off: the mouse moves the right stick, at the mouse sensitivity above.");
-        g.dirty |= f2::SliderDouble("Mouse sensitivity (game)", "cod2_mouse_sensitivity", 1.0, 30.0, "%.1f",
-                                    Applies::kAtOnce, &g.restart);
-        Help("The game's own sensitivity, for its mouse look. The PC copy's default is 5.");
-        g.dirty |= f2::Check("Turn as far as the PC copy", "cod2_mouse_match_pc", Applies::kAtOnce, &g.restart);
-        Help("The same sensitivity turns the view as far as in the PC copy. Off: the Xbox 360 program's own turn, "
-             "about a quarter more, because its wide picture counts as a wider view.");
-        g.dirty |= f2::Check("Invert mouse", "cod2_mouse_invert", Applies::kAtOnce, &g.restart);
-        Help("Pushing the mouse away looks down.");
-        g.dirty |= f2::Check("Smooth mouse", "cod2_mouse_smooth", Applies::kAtOnce, &g.restart);
-        Help("Each turn is the average of the last two reads of the mouse: smoother, and a little later.");
-        // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
-        g.dirty |= f2::Check("Even turning at high frame rates", "cod2_mouse_resample", Applies::kAtOnce, &g.restart);
-        Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-             "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-             "Applies at once.");
-        g.dirty |= f2::Check("The PC copy's keys", "cod2_pc_keys", Applies::kAtOnce, &g.restart);
-        Help("While a level plays, the keys do what they do in the PC copy: W A S D, lean on Q and E, Space to "
-             "stand or jump, C to crouch, Ctrl to go prone, the right mouse button toggles aiming, 1 or 2 switch "
-             "weapons, R reloads, F uses, G or the middle button throws a grenade, 4 smoke, B binoculars, Tab the "
-             "objectives. Shift holds your breath (and sprints, in the campaign), V is melee (the PC copy has melee on "
-             "Shift). In "
-             "menus the keys are the controller's, as before. Off: every key presses a controller button.");
-        if (f2::GetBool("cod2_pc_keys")) DrawKeyRows(g);
-      },
-      {"cod2_mouse_look", "cod2_mouse_sensitivity", "cod2_mouse_match_pc", "cod2_mouse_invert", "cod2_mouse_smooth",
-       "cod2_mouse_resample", "cod2_pc_keys", "cod2_pc_binds"});
-}
-
-// ------------------------------------------------------------------------------------------------- EMULATION
-// [f2-menus] 2026-11-11 02:10 PERFORMANCE, as Call of Duty 3's and World at War's windows have: the shared rows.
-void DrawPerformance(PageContext& c) { f2::DrawPerformanceRows(c); }
-void DrawEmulation(PageContext& c) { f2::DrawEmulationPage(c, nullptr, {}); }
-
-// ------------------------------------------------------------------------------------------------- CONSOLE
-void DrawConsole(PageContext& c) {
-  (void)c;
-  f2::DrawConsolePage(g_console_page, [](const std::string& command) {
+// [acct2-main] 2026-11-28 The pages are the shared ones (f2::PortPages, Call of Duty 3's layout; owner 09:01:
+// "Consider Cod3 the "MASTER""); this game gives only its own rows, each where it goes. Moved, not changed, unless
+// said: V-Sync is the shared present-mode row (the old "V-Sync" row set the SDK's vsync, the emulated console's VBlank,
+// which this port runs at 1000 Hz: VIDEO > Frame rate, under its own name), the native renderer VIDEO > Renderer,
+// field of view GAME > View, sprint and movement GAME > Movement, the PC keys CONTROLS > Key bindings, the start-up
+// films INTERFACE > Prompts, PERFORMANCE's rows VIDEO > Frame rate, EMULATION's VIDEO > Renderer, GPU speed-ups and
+// SOUND > Audio engine.
+f2::PortSpec Spec() {
+  f2::PortSpec s;
+  s.graphics_api_setting = "cod2_graphics_api";
+  s.pad_shortcut_setting = "cod2_f2_pad_shortcut";
+  s.game_options = kGameOptionRows;
+  s.game_option_count = kGameOptionRowCount;
+  s.game_brightness = false;  // r_gamma only: the campaign has no r_brightness
+  s.console_vsync_note = "This port runs that signal at 1000 Hz itself (game/frame_rate.cpp), so the frame rate limit "
+                         "is the one that counts.";
+  // ---------------------------------------------------------------------------------------------- VIDEO
+  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "cod2_graphics_api"); };
+  s.frame_rate = [](PageContext& c) {
+    if (f2::Has("cod2_max_fps")) {
+      c.dirty |= f2::SliderInt("Frame rate limit", "cod2_max_fps", 0, 500, "%d fps", Applies::kAtOnce, &c.restart);
+      Help("The most frames a second the game draws (the Xbox 360's 60 by default). 0 = no limit. The player's "
+           "movement keeps its own fixed steps, so jumps and speeds don't change with it.");
+    }
+    c.dirty |= f2::Check("Show the frame rate", "cod2_show_fps", Applies::kAtOnce, &c.restart);  // [f2-menus] 21:40
+    Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
+  };
+  // [f2-menus] 2026-11-11 13:35 waw-decomp's cod2_native_vulkan (their 13:17), as Call of Duty 3's row.
+  s.renderer = [](PageContext& c) {
+    if (!f2::Has("cod2_native_vulkan")) return;  // [f2-menus]
+    Section("Renderer");
+    if (f2::Check("Native renderer (Vulkan)", "cod2_native_vulkan", Applies::kAfterRestart, &c.restart)) {  // [f2-menus]
+      c.dirty = true;  // [f2-menus]
+#ifdef _WIN32
+      if (f2::GetBool("cod2_native_vulkan") && f2::Has("cod2_graphics_api") &&  // [f2-menus]
+          f2::Get("cod2_graphics_api") == "d3d12")  // [f2-menus]
+        rex::cvar::SetFlagByName("cod2_graphics_api", "vulkan");  // [f2-menus] it draws through Vulkan
+#endif
+    }  // [f2-menus]
+    Help("On: the port's own Vulkan renderer draws the game, and the Xbox 360 GPU emulation is off. Off (the "  // [f2-menus]
+         "default): the emulated Xbox 360 GPU draws it, as the game always has. The Vulkan renderer is still being "  // [f2-menus]
+         "finished (no model shadows or glow yet), so a few things look different. Applies after a restart.");  // [f2-menus]
+  };
+  s.video_settings = {"cod2_max_fps", "cod2_graphics_api", "cod2_show_fps", "cod2_native_vulkan"};
+  // ---------------------------------------------------------------------------------------------- GAME
+  s.view = [](PageContext& c) {
+    Section("Field of view");
+    bool own = f2::GetInt("cod2_fov") > 0;
+    if (ImGui::Checkbox("Use my own field of view", &own)) {
+      rex::cvar::SetFlagByName("cod2_fov", own ? "80" : "0");
+      c.dirty = true;
+    }
+    if (own) c.dirty |= f2::SliderInt("Field of view", "cod2_fov", 65, 120, "%d", Applies::kAtOnce, &c.restart);
+    Help("Off: the game's own. On: your field of view in degrees, set through the game's cg_fov and sent again every "
+         "few seconds, so a level's start doesn't put it back. Aiming down the sights still zooms from it.");
+  };
+#ifndef COD2_MP
+  s.movement = [](PageContext& c) {
+    if (f2::Has("cod2_sprint")) {
+      Section("Sprint");
+      c.dirty |= f2::Check("Sprint", "cod2_sprint", Applies::kAtOnce, &c.restart);
+      Help("Hold Left Shift, or press the left stick in, while moving: you run faster until you tire. Call of Duty 2 "
+           "has no sprint of its own (on the Xbox 360 or the PC); this follows United Offensive's: not while "
+           "crouched, prone, aiming or firing, and the gun stays up for now.");
+      c.dirty |= f2::SliderDouble("Sprint speed", "cod2_sprint_speed", 1.0, 2.0, "%.2f x", Applies::kAtOnce,
+                                  &c.restart);
+      Help("How many times the running speed. United Offensive's is 1.6.");
+      c.dirty |= f2::SliderDouble("Sprint time", "cod2_sprint_time", 0.0, 15.0, "%.1f s", Applies::kAtOnce,
+                                  &c.restart);
+      Help("Seconds of sprint from fresh. United Offensive's is 3. 0 = you never tire.");
+      c.dirty |= f2::SliderDouble("Recovery time", "cod2_sprint_recover", 1.0, 20.0, "%.1f s", Applies::kAtOnce,
+                                  &c.restart);
+      Help("Seconds to be fresh again. It starts a second after the sprint, with the sprint key let go. United "
+           "Offensive's is 7.");
+    }
+    if (f2::Has("cod2_pc_movement") || f2::Has("cod2_move_hz")) Section("Movement");
+    if (f2::Has("cod2_pc_movement")) {
+      c.dirty |= f2::Check("Move as in the PC copy", "cod2_pc_movement", Applies::kAtOnce, &c.restart);
+      Help("The PC copy's numbers where the Xbox 360 program's differ: sideways at 0.8 and backwards at 0.7 of the "
+           "forward speed, the view up and down to 85 degrees instead of 70, and binoculars stay up after a press. "
+           "Off: the Xbox 360's own (full speed in every direction, 70 degrees, binoculars while held).");
+    }
+    if (f2::Has("cod2_move_hz")) {
+      const char* v[] = {"60", "125", "0"};
+      const char* n[] = {"The Xbox 360's (60 steps a second, the same at any frame rate)", "125 steps a second",
+                         "The game's own (one step a frame: jumps change with the frame rate)"};
+      c.dirty |= f2::Choice("Movement steps", "cod2_move_hz", v, n, 3, Applies::kAtOnce, &c.restart);
+      Help("The game moves the player once a frame, so jump heights and speeds change with the frame rate. Fixed "
+           "steps keep them the same at any frame rate.");
+    }
+  };
+  s.game_settings = {"cod2_fov", "cod2_move_hz", "cod2_sprint", "cod2_sprint_speed", "cod2_sprint_time",
+                     "cod2_sprint_recover", "cod2_pc_movement"};
+  s.prompts = [](PageContext& c) {
+    if (!f2::Has("cod2_skip_intro_movies")) return;
+    Section("Cutscene skipping");
+    c.dirty |= f2::Check("Skip the start-up films", "cod2_skip_intro_movies", Applies::kAfterRestart, &c.restart);
+    Help("The publisher's and studio's films are left out, so the Press START screen comes at once. Applies at the "
+         "next start.");
+  };
+  s.interface_settings = {"cod2_skip_intro_movies"};
+#else
+  s.game_settings = {"cod2_fov"};
+#endif
+  // ---------------------------------------------------------------------------------------------- CONTROLS
+  // [acct2-main] 2026-11-28 the game's own mouse look is CONTROLS > Mouse's "Mouse aim" now (f2_mouse_aim.h), as Call
+  // of Duty 3's; these rows show with it.
+  s.mouse_look_setting = "cod2_mouse_look";
+  s.mouse = [](PageContext& c) {
+    if (!f2::Has("cod2_mouse_look")) return;
+    c.dirty |= f2::SliderDouble("Mouse sensitivity (game)", "cod2_mouse_sensitivity", 1.0, 30.0, "%.1f",
+                                Applies::kAtOnce, &c.restart);
+    Help("The game's own sensitivity, for its mouse look. The PC copy's default is 5.");
+    c.dirty |= f2::Check("Turn as far as the PC copy", "cod2_mouse_match_pc", Applies::kAtOnce, &c.restart);
+    Help("The same sensitivity turns the view as far as in the PC copy. Off: the Xbox 360 program's own turn, "
+         "about a quarter more, because its wide picture counts as a wider view.");
+    c.dirty |= f2::Check("Invert mouse", "cod2_mouse_invert", Applies::kAtOnce, &c.restart);
+    Help("Pushing the mouse away looks down.");
+    c.dirty |= f2::Check("Smooth mouse", "cod2_mouse_smooth", Applies::kAtOnce, &c.restart);
+    Help("Each turn is the average of the last two reads of the mouse: smoother, and a little later.");
+    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
+    c.dirty |= f2::Check("Even turning at high frame rates", "cod2_mouse_resample", Applies::kAtOnce, &c.restart);
+    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
+         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
+         "Applies at once.");
+    // [acct2-main] 2026-11-28 input-port's ADS turn (game/ads.cpp) had no row
+    f2::DrawAdsRows(c, "cod2_ads_model", "cod2_ads_coefficient", "cod2_ads_percent");
+  };
+  // [acct2-main] 2026-11-28 input-port's cod2_rumble_with_keys (game/rumble.cpp) had no row: Call of Duty 3's row
+  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "cod2_rumble_with_keys"); };
+  s.keys = [](PageContext& c) {
+    if (!f2::Has("cod2_pc_keys")) return;
+    Section("The PC copy's keys");
+    c.dirty |= f2::Check("The PC copy's keys", "cod2_pc_keys", Applies::kAtOnce, &c.restart);
+    Help("While a level plays, the keys do what they do in the PC copy: W A S D, lean on Q and E, Space to "
+         "stand or jump, C to crouch, Ctrl to go prone, the right mouse button toggles aiming, 1 or 2 switch "
+         "weapons, R reloads, F uses, G or the middle button throws a grenade, 4 smoke, B binoculars, Tab the "
+         "objectives. Shift holds your breath (and sprints, in the campaign), V is melee (the PC copy has melee on "
+         "Shift). In "
+         "menus the keys are the controller's, as before. Off: every key presses a controller button.");
+    if (f2::GetBool("cod2_pc_keys")) DrawKeyRows(c);
+  };
+  s.controls_settings = {"cod2_mouse_look", "cod2_mouse_sensitivity", "cod2_mouse_match_pc", "cod2_mouse_invert",
+                         "cod2_mouse_smooth", "cod2_mouse_resample", "cod2_pc_keys", "cod2_pc_binds",
+                         "cod2_ads_model", "cod2_ads_coefficient", "cod2_ads_percent", "cod2_rumble_with_keys"};
+  // ---------------------------------------------------------------------------------------------- CONSOLE
+  // [menus-native] 2026-11-25 sub-tabs Console, Problems and Logs, as Call of Duty 3's CONSOLE (f2_console.h)
+  s.console_page = &g_console_page;
+  s.run_command = [](const std::string& command) {
     REXLOG_INFO("f2: console command: {}", command);
     g_commands.Push(command);
-  });
+  };
+  return s;
 }
 
 // ------------------------------------------------------------------------------------------------- once a UI frame
@@ -583,6 +533,8 @@ void ConfigureFonts(ImFontAtlas* atlas) {
   look.opacity = &FLAGS_cod2_ui_opacity_storage_;
   look.own = {"cod2", "Call of Duty 2", "Dark olive panels, off-white text and gold headings.", &kCod2Colors};
   f2::SetLook(look);
+  f2::version::SetManifest("cod2.json");  // [menus-native] 2026-11-25 INTERFACE's "Show the version number"
+  f2::InstallProblemLog();  // [menus-native] 2026-11-25 CONSOLE > Problems: this session's warnings and errors
   f2::ConfigureFonts(atlas);
   REXLOG_INFO("f2: look {} (text {} px, opacity {:.2f})", f2::CurrentTheme().id, REXCVAR_GET(cod2_ui_text_size),
               REXCVAR_GET(cod2_ui_opacity));
@@ -604,12 +556,7 @@ void Attach(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window, std::filesyst
 #else
   options.spec.id = "cod2_settings";
 #endif
-  options.spec.pages = {
-      {"VIDEO", DrawVideo},       {"SOUND", f2::DrawSoundPage},         {"GAME", DrawGame},
-      {"CROSSHAIR", f2::crosshair::DrawPage},  // [menus-native] 2026-11-24
-      {"CONTROLS", DrawControls}, {"INTERFACE", f2::DrawInterfacePage}, {"PERFORMANCE", DrawPerformance},
-      {"EMULATION", DrawEmulation},   {"CONSOLE", DrawConsole},
-  };
+  options.spec.pages = f2::PortPages(Spec());  // [acct2-main] 2026-11-28 Call of Duty 3's layout (f2_layout.h)
   options.spec.config_path = std::move(config_path);
   options.pad_shortcut_setting = "cod2_f2_pad_shortcut";
   options.defer = std::move(defer);

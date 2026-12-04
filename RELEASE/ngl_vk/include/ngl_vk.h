@@ -66,7 +66,7 @@ void ngl_vk_set_shown_scale(uint32_t scale);
  *    depth), the host's read-back buffer, the effect buffers sized from the target (the depth of field's half and
  *    quarters, the tint's copy and the last frame's picture, the afterimage's kept picture and its quarter, the
  *    effect layer and the heat mask at half size), every framebuffer and descriptor set that points at them, and
- *    the window's color-table image. Kept: the sky glow (256 x 256), the shadow map (2048), textures, meshes,
+ *    the window's color-table image. Kept: the sky glow (256 x 256), the shadow maps (NGL_VK_SUN_SHADOWS of 2048), textures, meshes,
  *    pipelines and passes (their viewports are dynamic).
  *  - What came before is dropped: the next frame has no last picture (motion blur, afterimage), and pending depth
  *    probe results are dropped (the probe's NDC points stay). ngl_vk_target_pixels and ngl_vk_output give nothing
@@ -389,7 +389,13 @@ struct ngl_vk_mesh_draw {
     /* The sun's shadow (ngl_vk_set_sun_shadow; Call of Duty 3's sun cascades). shadow_caster 1: drawn into the shadow
      * map too (depth only, alpha-tested as it is drawn; not when blended). sun_shadowed 1: its first light (or the
      * fixed light) is dimmed where the shadow map has something nearer the sun; its view_projection must be the
-     * camera's given to ngl_vk_set_sun_shadow. Both 0: as before. */
+     * camera's given to ngl_vk_set_sun_shadow. Both 0: as before.
+     * [rexglue-native thread2] 2026-11-24 split: with ngl_vk_set_sun_shadows (one map per split-screen view), a
+     * value n from 1 to NGL_VK_SUN_SHADOWS names map n - 1: shadow_caster n is drawn into map n - 1 only, and
+     * sun_shadowed n reads map n - 1 (its view_projection must then be that map's camera). So 1 keeps its old meaning
+     * (map 0, the only map ngl_vk_set_sun_shadow sets). A value naming a map not set this frame: not drawn into any map,
+     * not dimmed. Any other nonzero value (above NGL_VK_SUN_SHADOWS; the port's 0xFFFFFFFF "no rows yet" mark) is taken
+     * as 1, as every nonzero value was before maps were counted. */
     uint32_t shadow_caster;
     uint32_t sun_shadowed;
     /* 1 (a blended draw; Call of Duty 3's particles): faded where it nears the opaque meshes behind it, its alpha times
@@ -934,6 +940,19 @@ void ngl_vk_set_meshes(const struct ngl_vk_mesh_draw *draws, uint32_t count);
  * 2048 x 2048 depth map first. Null for no shadow this frame (sun_shadowed draws are then lit as before). */
 void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float camera_view_projection[16]);
 
+/* [rexglue-native thread2] 2026-11-24 split: the sun's shadow for each split-screen view, for the next
+ * ngl_vk_draw_quads (one frame). count maps (0 to NGL_VK_SUN_SHADOWS; more are cut to NGL_VK_SUN_SHADOWS), map i
+ * through light_view_projection[i] for the draws whose view_projection is camera_view_projection[i] (each as
+ * ngl_vk_set_sun_shadow's pair). Each map is its own 2048 x 2048 depth map; a draw picks its map by its shadow_caster
+ * and sun_shadowed numbers (ngl_vk_mesh_draw: n is map n - 1). A map whose camera can't be inverted is not set (its
+ * draws are lit as with no shadow); the others still are. count 0 or a null array: no shadow this frame.
+ * ngl_vk_set_sun_shadow(light, camera) is exactly this with count 1 and that pair as map 0 (either null: count 0).
+ * The maps past the ones set cost nothing per frame. */
+#define NGL_VK_SUN_SHADOWS 4
+#define NGL_VK_SET_SUN_SHADOWS 1   /* [rexglue-native thread2] 2026-11-24: ngl_vk_set_sun_shadows is here (feature test) */
+void ngl_vk_set_sun_shadows(uint32_t count, const float light_view_projection[][16],
+                            const float camera_view_projection[][16]);
+
 /* Depth of field and blur for the next ngl_vk_draw_quads (one frame; Call of Duty 3's: aiming down the sights, and
  * the whole world blurred behind its menus): after the meshes and before the quads, the picture is mixed with a
  * blurred copy of itself (a quarter of its size, blurred) by the opaque meshes' depth (their clip-space z, 0 near to
@@ -942,6 +961,14 @@ void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float ca
  * squeezed into its nearest depths, stays sharp). With a blanket the blur is wider (two rounds). Only in a frame with
  * meshes. near_depth and far_depth above 1: no depth of field, the blanket alone. */
 void ngl_vk_set_depth_of_field(float near_depth, float far_depth, float keep_depth, float blanket);
+/* [rexglue-native thread2] 2026-11-24: the menus' blur in split screen. Call of Duty 3's post effect 10 blurs only the
+ * view being drawn, one call per view (cod3mp FUN_821627b0: the view's rectangle at [0x82A8C134] + 0x380). Up to
+ * NGL_VK_BLANKET_RECTS rectangles, each x0, y0, x1, y1 as fractions of the 16:9 screen (0 to 1 from the top-left), with
+ * its own blanket (0 to 1) and darkening of the blurred picture (dims, 1 none; 0 counts as 1). Needs
+ * ngl_vk_set_depth_of_field the same frame (its depths and keep depth are used; its blanket is for the whole picture).
+ * count 0: none. Kept for one frame, as the depth of field. */
+#define NGL_VK_BLANKET_RECTS 4
+void ngl_vk_set_blanket_rects(uint32_t count, const float rects[][4], const float amounts[], const float dims[]);
 
 /* [acct2-bro] 2026-11-13 rn64a: the same for one frame, mixed in two bands as Call of Duty 3's own shader does it
  * (its pixel shader 257C1107399A3162): the picture stays sharp between near_depth and far_depth and is blurred
@@ -1148,6 +1175,17 @@ void ngl_vk_set_grass(const float *constants, uint32_t bend, uint32_t blade_text
  * nearest blades spread into the next player's part). A width or height of 0: the whole target. Set it before
  * ngl_vk_set_grass each frame; it is used once, like the patches. */
 void ngl_vk_set_grass_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height);
+/* [rexglue-native thread2] 2026-11-24 split: one more split-screen view's grass for the next draw, after
+ * ngl_vk_set_grass (which stays view 0, with ngl_vk_set_grass_scissor as its scissor; calling ngl_vk_set_grass drops
+ * the extra views added before it). Each view is as ngl_vk_set_grass's: its own constants c0..c95 (c12..c15 that view's
+ * view-projection), bend, blade texture and patches (at most 1024; copied), and its part of the target (as
+ * ngl_vk_set_grass_scissor's; a width or height of 0: the whole target). Up to NGL_VK_GRASS_VIEWS views in all (view 0
+ * and NGL_VK_GRASS_VIEWS - 1 added); more are ignored. Drawn after view 0, each kept to its own part; used once, like
+ * the patches. */
+#define NGL_VK_GRASS_VIEWS 4
+void ngl_vk_add_grass(const float *constants, uint32_t bend, uint32_t blade_texture,
+                      const struct ngl_vk_grass_patch *patches, uint32_t count, int32_t scissor_x, int32_t scissor_y,
+                      uint32_t scissor_width, uint32_t scissor_height);
 
 /* The target as the last draw left it: width x height pixels of 4 bytes, red, green, blue, alpha. NULL before the
  * first draw, and when the last draw didn't copy it out (ngl_vk_set_readback(0)). */

@@ -125,6 +125,9 @@ std::array<std::array<std::string, pad::kButtonCount>, kPlayers> g_seat_text;
 std::array<bool, kPlayers> g_seat_have{};
 // [acct2-main] 2026-11-21 the controller (guest user) each seat played with at its last Sync, for F2 (SeatPad).
 std::array<int, kPlayers> g_seat_pad{-1, -1, -1, -1};
+// [acct2-main] 2026-11-27 the buttons each seat plays with when they are the GameCube defaults (SeatDefaults).
+std::array<pad::PadSet, kPlayers> g_seat_defaults_set;
+std::array<bool, kPlayers> g_seat_defaults{};
 
 // [rexglue-native] 2026-11-17 Also builds on an SDK installed without patch 0078 (waw-decomp 11-16 23:14: an SDK built
 // before it has ControllerFamily and PadFamily but no kGameCube). The test is made in a template, where a missing
@@ -256,6 +259,9 @@ void Sync(PPCContext& ctx, uint8_t* base, uint32_t cl, bool log) {
     g_seat_text[seat] = p.layout;
     g_seat_have[seat] = true;
     g_seat_pad[seat] = int(PadOfPlayer(base, cl) & 3);  // [acct2-main] 2026-11-21 SeatPad
+    // [acct2-main] 2026-11-27 SeatDefaults: p.text is GameCubeKey's while the defaults are in use (BeforePoll).
+    g_seat_defaults[seat] = p.text.rfind("\x02gamecube", 0) == 0;
+    if (g_seat_defaults[seat]) g_seat_defaults_set[seat] = p.set;
   }
   for (int b = 0; b < pad::kButtonCount; ++b) {
     const auto button = static_cast<pad::Button>(b);
@@ -555,6 +561,15 @@ int SeatPad(int seat) {
   if (seat < 0 || seat >= kPlayers) return -1;
   std::lock_guard<std::mutex> lock(g_seat_mutex);
   return g_seat_pad[seat];
+}
+
+// [acct2-main] 2026-11-27 (pad_binds.h)
+bool SeatDefaults(int seat, pad::PadSet* set) {
+  if (seat < 0 || seat >= kPlayers) return false;
+  std::lock_guard<std::mutex> lock(g_seat_mutex);
+  if (!g_seat_have[seat] || !g_seat_defaults[seat]) return false;
+  if (set) *set = g_seat_defaults_set[seat];
+  return true;
 }
 
 }  // namespace cod3::binds::padbinds

@@ -610,10 +610,12 @@ class HdPackStepTests(unittest.TestCase):
         # 8 added waw-hd-textures (World at War's HD textures from its disc
         # files): a 7 ripper is rebuilt, CoD3's files are kept as well.
         # 9 added fh-hd-textures and bro-hd-textures: the same again.
-        self.assertEqual(rippers.RIP_OUTPUT_VERSION, 9)
+        # 10: bro-hd-textures reads Big Red One's level archives and takes
+        # --dump, which the setup tool passes: a 9 ripper is rebuilt.
+        self.assertEqual(rippers.RIP_OUTPUT_VERSION, 10)
         self.assertEqual(rippers.COD3_DATA_LAYOUT, 6)
-        self.assertFalse(rippers._works(Path("rip"), Capture("rip 0.1.0, output layout 8")))
-        self.assertTrue(rippers._works(Path("rip"), Capture("rip 0.1.0, output layout 9")))
+        self.assertFalse(rippers._works(Path("rip"), Capture("rip 0.1.0, output layout 9")))
+        self.assertTrue(rippers._works(Path("rip"), Capture("rip 0.1.0, output layout 10")))
 
 
 if __name__ == "__main__":

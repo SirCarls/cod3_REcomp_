@@ -21,7 +21,7 @@ layout(push_constant) uniform Focus {
     float scale;            // rn64a: 0: the ramp from near_depth to far_depth; above 0: the two bands
     float front_depth;      // with a scale: under this depth the amount is front_amount
     float front_amount;
-    float not_used;
+    float dim;              // [rexglue-native thread2] 2026-11-24: the blurred picture times this (0: 1; ngl_vk_set_blanket_rects)
 } focus;
 
 void main()
@@ -35,5 +35,5 @@ void main()
     }
     float amount = depth < focus.keep_depth ? 0.0 : max(focus.blanket, by_depth);
 
-    color = vec4(texture(blurred, picture_uv).rgb, amount);
+    color = vec4(texture(blurred, picture_uv).rgb * (focus.dim > 0.0 ? focus.dim : 1.0), amount);
 }

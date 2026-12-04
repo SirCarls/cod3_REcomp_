@@ -8,7 +8,7 @@
 //   - when the game loads a level's zone, the mod's zones (waw_mod_zones, "mod" by default) are loaded right after it,
 //     with the level's flags, so they go when the level goes;
 //   - only those zones' files are opened from "mods:"; every other file is the game's own, from the disc's folder.
-// Nothing of the disc's is replaced or changed. The zones come from the converter (COD3-rea-work/acct2-mods/p0/
+// Nothing of the disc's is replaced or changed. The zones come from the converter (<work>/acct2-mods/p0/
 // zconvert.py for now): a PC zone's raw files, string tables and localized strings written as an Xbox 360 zone. A
 // zone listed but not in the folder is left out (said once in the log): the game ends with an error on a zone file it
 // can't open.

@@ -68,6 +68,14 @@ static const char *const known_keys[] = {
     "binds.scores",
     /* [f2-menus] the F2 window's own */
     "interface.theme", "interface.text_size", "interface.opacity", "interface.pad_shortcut",
+    /* [waw-decomp/bro1] 2026-11-25 the language on a disc with several (bro_language.c); timed screenshots */
+    "game.language", "display.screenshot_every",
+    "display.fov_scale_others", "display.gun_fov_kept",     /* [waw-decomp/bro1] bro_view.c, ngl_present.c */
+    "input.aim_assist", "display.skip_intro", "input.sprint_seconds",    /* [waw-decomp/bro1] bro_tweaks.c */
+    "display.widescreen",                                   /* [waw-decomp/bro1] ngl_present.c */
+    "display.brightness", "display.hd_textures", "input.trigger_threshold",     /* [waw-decomp/bro1] */
+    "sound.master_volume", "sound.effects_volume", "sound.music_volume",       /* [waw-decomp/bro1] bro_sound.c */
+    "display.pc_wording",                                                       /* [waw-decomp/bro1] ngl_font.c */
 };
 
 static struct {
@@ -420,6 +428,13 @@ static int line_section(const char *line, char *out, size_t size)
 }
 
 #define MAX_LINES 2048
+
+/* [waw-decomp/bro1] 2026-11-25 the settings file that was read ("" when none): screenshots go next to it */
+const char *bro_settings_path(void)
+{
+    bro_settings_load();
+    return loaded_path;
+}
 
 int bro_settings_save(void)
 {

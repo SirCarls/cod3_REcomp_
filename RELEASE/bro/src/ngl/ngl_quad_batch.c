@@ -30,7 +30,13 @@
  * nglQuadBatch_SetMaterial(texture, blend, z, alpha reference): the texture is an nglTexture (it sets it on stage 0);
  * blend 0 and 3 are alpha blending (source alpha, one minus source alpha), 1 adds (source alpha, one), 2 is the blend
  * equation 0x800B, reverse subtract (behind - color x alpha: darkening). It also turns alpha testing on (greater than
- * the reference); that isn't done here, since what it drops is nearly see-through. */
+ * the reference); that isn't done here, since what it drops is nearly see-through.
+ * [acct2-bro] 2026-11-28 bro1128 F3: the third argument isn't "z": SetMaterial writes it to the first deferred render
+ * state (0x003F8498, dirty bit 0x2000 of 0x003F8320), D3DRS_FOGENABLE. FxOp1d5_Draw (0x000A6E40) passes 0 and an alpha
+ * reference of 0x7F; the other eight ops (FxOp53_DrawQuads 0x000A7930, FxOpdd 0x000A8390, ...) pass bit 3 of their
+ * effect's flags (+0x7C) and 0. SetMaterial turns the alpha test on, GREATER the reference, whenever the global at
+ * 0x00909F50 is 0, and nothing in the game writes it. Both now go with each draw (fog_enable, alpha_reference):
+ * ngl_present.c draws a fog-off batch without fog and gives a reference above 0 the test on the final alpha. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,21 +70,26 @@ static int no_room;                 /* the memory couldn't be had */
 static uint32_t used;               /* quads drawn this frame */
 static uint32_t reserved;           /* quads the last nglQuadBatch_Reserve gave room for */
 static uint32_t texture, blend;     /* the material */
+static uint32_t fog_enable = 1, alpha_reference;    /* [acct2-bro] 2026-11-28 bro1128 F3: and the rest of it */
+static uint32_t node_translucent;   /* [acct2-bro] 2026-11-28 bro1128 F2: the node being rendered: its list and key */
+static float node_key;
 static struct ngl_quad_batch batches[MAX_BATCHES];
 static unsigned batch_count;
 static unsigned long frames, quads_drawn, quads_refused, draws_dropped, nodes_rendered, nodes_dropped, polys_drawn;
 static struct { uint32_t node; float key; } effect_nodes[MAX_EFFECT_NODES];
 
-void ngl_quad_batch_set_material(uint32_t new_texture, uint32_t new_blend, uint32_t z, uint32_t alpha_reference)
+void ngl_quad_batch_set_material(uint32_t new_texture, uint32_t new_blend, uint32_t fog, uint32_t reference)
 {
     static int shown;
 
     texture = new_texture;
     blend = new_blend == 1 ? NGL_QUAD_BLEND_ADD : new_blend == 2 ? NGL_QUAD_BLEND_SUBTRACT : NGL_QUAD_BLEND_ALPHA;
+    fog_enable = fog & 0xFFu;           /* [acct2-bro] 2026-11-28 bro1128 F3: a byte (D3DRS_FOGENABLE) */
+    alpha_reference = reference & 0xFFu;
     if (shown < MATERIALS_SHOWN) {
         shown++;
-        fprintf(stderr, "[fx] quad material: texture 0x%08X, blend %u, z %u, alpha reference %u\n", new_texture,
-                new_blend, z & 0xFFu, alpha_reference);
+        fprintf(stderr, "[fx] quad material: texture 0x%08X, blend %u, fog %u, alpha reference %u\n", new_texture,
+                new_blend, fog & 0xFFu, reference);
     }
 }
 
@@ -119,6 +130,11 @@ void ngl_quad_batch_draw(void)
     memcpy(b->view_projection, view.view_projection, sizeof b->view_projection);
     memcpy(b->fog, view.fog, sizeof b->fog);
     b->fog_color = view.fog_color;
+    b->fog_enable = fog_enable;         /* [acct2-bro] 2026-11-28 bro1128 F3, F2 */
+    b->alpha_reference = alpha_reference;
+    b->scene = view.scene;
+    b->translucent = node_translucent;
+    b->key = node_key;
     used += reserved;
     quads_drawn += reserved;
     reserved = 0;
@@ -197,8 +213,11 @@ static void render_node(uint32_t node, uint32_t render)
 static int larger_key_first(const void *a, const void *b)
 {
     float x = ((const float *)a)[1], y = ((const float *)b)[1];
+    uint32_t p = ((const uint32_t *)a)[0], q = ((const uint32_t *)b)[0];
 
-    return x < y ? 1 : x > y ? -1 : 0;
+    /* [acct2-bro] 2026-11-28 bro1128 F2: equal keys by the node's address, lowest first, as NGL's own sort
+     * (std_InsertionSort_TranslucentNodes 0x000748B0 and the partition beside it): the order the game added them */
+    return x < y ? 1 : x > y ? -1 : p < q ? -1 : p > q ? 1 : 0;
 }
 
 /* One scene's effect nodes, its children's first. */
@@ -206,6 +225,9 @@ static void render_scene_effects(uint32_t scene, int depth)
 {
     unsigned count = 0;
 
+    if (depth > MAX_SCENE_DEPTH && readable(scene))  /* [acct2-bro] 2026-11-28 bro1128 caps */
+        NGL_CAP_REACHED("MAX_SCENE_DEPTH (%d) reached: the effects of a scene at depth %d and under it are not drawn",
+                        MAX_SCENE_DEPTH, depth);
     if (!readable(scene) || depth > MAX_SCENE_DEPTH)
         return;
     for (uint32_t child = MEM32(scene + SCENE_FIRST_CHILD); readable(child); child = MEM32(child + SCENE_NEXT_SIBLING))
@@ -217,8 +239,14 @@ static void render_scene_effects(uint32_t scene, int depth)
 
         if (!readable(node))
             break;
-        if (render)
+        if (n == MAX_EFFECT_NODES - 1u && MEM32(node + NODE_NEXT))  /* [acct2-bro] 2026-11-28 bro1128 caps */
+            NGL_CAP_REACHED("MAX_EFFECT_NODES (%u) reached: a scene's opaque effect list goes on past node %u; the "
+                            "rest are not drawn", MAX_EFFECT_NODES, MAX_EFFECT_NODES);
+        if (render) {
+            node_translucent = 0;       /* [acct2-bro] 2026-11-28 bro1128 F2: drawn in the opaque list's place */
+            node_key = 0.0f;
             render_node(node, render);
+        }
     }
     for (uint32_t node = MEM32(scene + SCENE_TRANSLUCENT), n = 0; node && n < MAX_EFFECT_NODES;
          node = MEM32(node + NODE_NEXT), n++) {
@@ -226,6 +254,9 @@ static void render_scene_effects(uint32_t scene, int depth)
 
         if (!readable(node))
             break;
+        if (n == MAX_EFFECT_NODES - 1u && MEM32(node + NODE_NEXT))  /* [acct2-bro] 2026-11-28 bro1128 caps */
+            NGL_CAP_REACHED("MAX_EFFECT_NODES (%u) reached: a scene's translucent effect list goes on past node %u; "
+                            "the rest are not drawn (nor counted)", MAX_EFFECT_NODES, MAX_EFFECT_NODES);
         if (!effect_render(node))
             continue;
         if (count == MAX_EFFECT_NODES) {
@@ -237,8 +268,12 @@ static void render_scene_effects(uint32_t scene, int depth)
         memcpy(&effect_nodes[count++].key, &bits, sizeof bits);
     }
     qsort(effect_nodes, count, sizeof effect_nodes[0], larger_key_first);
-    for (unsigned i = 0; i < count; i++)
+    for (unsigned i = 0; i < count; i++) {
+        node_translucent = 1;           /* [acct2-bro] 2026-11-28 bro1128 F2: its key goes with its draws */
+        node_key = effect_nodes[i].key;
         render_node(effect_nodes[i].node, effect_render(effect_nodes[i].node));
+    }
+    node_translucent = 0;
 }
 
 /* The renderer's polygons: RE_AddPolyToScene (0x0023EE60), the tracers' (CG_AddTracerLocalEntity). The game's makes
@@ -260,6 +295,7 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
     static const unsigned order[4] = { 0, 1, 3, 2 };
     static int shown;
     uint32_t effect_texture = texture, effect_blend = blend, at;
+    uint32_t effect_fog = fog_enable, effect_reference = alpha_reference;  /* [acct2-bro] 2026-11-28 bro1128 F3 */
 
     if (corner_count != 4 || !readable(corners) || !readable(corners + 4u * POLY_CORNER_BYTES - 1u))
         return;
@@ -273,6 +309,25 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
     }
     texture = shader;
     blend = NGL_QUAD_BLEND_ALPHA;
+    {   /* [acct2-bro] 2026-11-28 bro1128 F2: the game's polygon is a ShaderPCUV mesh of the translucent list, keyed by
+         * its view depth (ShaderPCUV_AddToList 0x000474E0, nglNode_ViewDepth); here the corners' mean clip w, which
+         * the scene's projection makes the view depth (ngl_mesh.c's header) */
+        struct ngl_mesh_draw view;
+        float sum = 0.0f;
+
+        if (ngl_mesh_current_scene(&view))
+            for (unsigned i = 0; i < 4; i++) {
+                float p[3];
+
+                memcpy(p, (const void *)XBOX_PTR(corners + i * POLY_CORNER_BYTES), sizeof p);
+                sum += p[0] * view.view_projection[3] + p[1] * view.view_projection[7] +
+                       p[2] * view.view_projection[11] + view.view_projection[15];
+            }
+        node_translucent = 1;
+        node_key = sum / 4.0f;
+        fog_enable = 1;             /* ShaderPCUV's own states aren't read yet: fogged, no alpha test, as before */
+        alpha_reference = 0;
+    }
     at = ngl_quad_batch_reserve(1);
     if (at) {
         for (unsigned i = 0; i < 4; i++) {
@@ -291,6 +346,10 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
     }
     texture = effect_texture;
     blend = effect_blend;
+    node_translucent = 0;           /* [acct2-bro] 2026-11-28 bro1128 F2 */
+    node_key = 0.0f;
+    fog_enable = effect_fog;
+    alpha_reference = effect_reference;
 }
 
 void ngl_quad_batch_render_effects(uint32_t root)

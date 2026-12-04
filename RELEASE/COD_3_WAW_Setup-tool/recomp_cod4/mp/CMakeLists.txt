@@ -36,6 +36,7 @@ set(COD4MP_SOURCES
     ${COD4_SRC}/cod4_native_side.cpp  # [waw-decomp-cod4] 2026-11-11 the native renderer's side check (cod4_debug_native_side)
     ${COD4_SRC}/cod4_native_window.cpp  # [waw-decomp-cod4] 2026-11-11 round 6: the native picture as the game's
     ${COD4_SRC}/cod4_script_folder.cpp  # [waw-decomp-cod4] 2026-11-11 game scripts from a folder (cod4_script_folder)
+    ${COD4_SRC}/cod4_tu_fixes_mp.cpp  # [tu-rebuild] 2026-11-25 title update 4's multiplayer fixes, rebuilt (cod4_tu_*)
     ${COD3_RECOMP_SRC}/test_input.cpp
     ${COD4_SRC}/cod4_f2.cpp  # [f2-menus] the F2 settings window: Call of Duty 4's pages and colors
     # [f2-menus] The F2 settings window shared by every game's port (../../recomp/src/f2/), built from its own folder.
@@ -47,6 +48,8 @@ set(COD4MP_SOURCES
     ${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp
     ${COD3_RECOMP_SRC}/f2/f2_render_size.cpp  # [f2-menus] the game's own 3D size (game_draw_size)
     ${COD3_RECOMP_SRC}/f2/f2_console.cpp
+    ${COD3_RECOMP_SRC}/ui/problem_log.cpp  # [menus-native] 2026-11-25 CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+    ${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp  # [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
     ${COD3_RECOMP_SRC}/f2/f2_pad.cpp
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp

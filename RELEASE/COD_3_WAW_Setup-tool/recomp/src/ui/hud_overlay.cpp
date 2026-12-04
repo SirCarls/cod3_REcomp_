@@ -69,6 +69,8 @@
 #include "ui/slider_box.h"  // [claude-9b] sliders with a number box (owner: "sliders + textbox")
 #include "f2/f2_accel.h"  // [f2-menus] 2026-11-11 mouse acceleration, sensitivity randomizer and scales (F2 > Controls > Mouse)
 #include "f2/f2_crosshair_cs2.h"  // [acct2-ocr] 2026-11-14 CS2's crosshair, every option, one per split-screen player
+#include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the page and subtab names every game's F2 shares
+#include "f2/f2_player_order.h"  // [acct2-main] 2026-11-28 CONTROLS > Controller's Controllers (shared with the ports)
 #include "game/ultrawide.h"
 #include "game/voice_language.h"  // [voice]
 #include "game/text_language.h"  // [acct2-ocr]
@@ -3043,15 +3045,30 @@ static constexpr const char* kRendererSettings[] = {  // VIDEO > Renderer and VI
     "vulkan_pipeline_creation_threads", "d3d12_pipeline_creation_threads", "async_shader_compilation",
     "store_shaders",
 };
-static constexpr const char* kNativeCodeSettings[] = {  // SYSTEM > Native code
+static constexpr const char* kNativeCodeSettings[] = {  // VIDEO > Native code ([acct2-main] 2026-11-28 was SYSTEM's)
     "cod3_native_crt", "cod3_native_math", "cod3_native_printf", "cod3_native_strtol", "cod3_native_lzo",
 };
+// [acct2-main] 2026-11-28 INTERFACE > Prompts' rows (were reset with GAME) and CONTROLS > Controller's Use hold (every
+// player's; GAME's reset had only player 1's).
+static constexpr const char* kPromptSettings[] = {
+    "cod3_key_prompts", "cod3_key_caps", "cod3_glyph_style", "cod3_glyph_color_mode", "cod3_key_cap_scale",
+    "cod3_qte_style", "cod3_qte_spinner_with_pad", "cod3_qte_spinner_scale",
+    "cod3_skip_movies", "cod3_skip_prompt", "cod3_skip_prompt_position", "cod3_skip_hold_ms",
+};
+static constexpr const char* kUseHoldSettings[] = {"cod3_use_hold_ms", "cod3_use_hold_ms_p2", "cod3_use_hold_ms_p3",
+                                                   "cod3_use_hold_ms_p4"};
+// [acct2-main] 2026-11-28 VIDEO > Native code's CPU rows (were SYSTEM's, defined with DrawPerformance).
+static constexpr const char* kSystemSettings[] = {"cod3_job_wait_sleeps", "cod3_gpu_wait_sleeps"};
 static constexpr const char* kAudioEngineSettings[] = {  // SOUND > Audio engine
     "cod3_native_fmod", "cod3_native_fmod_mix", "cod3_native_resampler", "xma_restart_without_reopen",
     "audio_pace_callbacks",
 };
 
 void SettingsWindow::DrawVideo() {
+  // [acct2-main] 2026-11-28 the low-end setup (was SYSTEM > Quick setup) on the reset's line: it changes rows on every
+  // subtab below. The reset puts itself at the right.
+  DrawLowEndSetup();
+  ImGui::SameLine();
   if (ResetButton("reset_video", "video settings")) {
     auto& engine = cod3::Engine::Get();
     restart_needed_ |= ResetSettings({"fullscreen", "cod3_render_resolution", "cod3_render_method",
@@ -3075,6 +3092,9 @@ void SettingsWindow::DrawVideo() {
     // [acct2-bro] 2026-11-21 the renderer and the GPU emulation's rows (they were the EMULATION tab's) reset with
     // the rest of Video now
     for (const char* name : kRendererSettings) restart_needed_ |= ResetSettings({name});  // [acct2-bro]
+    // [acct2-main] 2026-11-28 and VIDEO > Native code's (they were SYSTEM's reset)
+    for (const char* name : kSystemSettings) restart_needed_ |= ResetSettings({name});
+    for (const char* name : kNativeCodeSettings) restart_needed_ |= ResetSettings({name});
     for (const char* name : {"cod3_perf_overlay", "cod3_perf_log"})  // [acct2-bro] 2026-11-21 Frame rate > Frame cost
       restart_needed_ |= ResetSettings({name});
     if (engine.GameReady()) {
@@ -3091,19 +3111,24 @@ void SettingsWindow::DrawVideo() {
     const char* label;
     void (SettingsWindow::*draw)();
   };
+  namespace video = f2::layout::video;  // [acct2-main] 2026-11-28 every game's names (f2/f2_layout.h)
   static constexpr Page kPages[] = {
-      {"Display", &SettingsWindow::DrawVideoDisplay},
-      {"Resolution", &SettingsWindow::DrawVideoResolution},
-      {"Frame rate", &SettingsWindow::DrawVideoFrameRate},
-      {"Colors", &SettingsWindow::DrawVideoColors},
-      {"Quality", &SettingsWindow::DrawVideoQuality},
+      {video::kDisplay, &SettingsWindow::DrawVideoDisplay},
+      {video::kResolution, &SettingsWindow::DrawVideoResolution},
+      {video::kFrameRate, &SettingsWindow::DrawVideoFrameRate},
+      {video::kColors, &SettingsWindow::DrawVideoColors},
+      {video::kQuality, &SettingsWindow::DrawVideoQuality},
       // [claude-9b] 2026-10-27 "Accuracy" (the resolve readback) moved to EMULATION > GPU.
       // [acct2-bro] 2026-11-21 (owner 09:01 "Video settings and Emulation/Native tabs should be joined"): who draws
       // the game (the native renderer or the emulated GPU) and the emulated GPU's own rows, then its speed-ups, as
       // Video's last two subtabs. The EMULATION tab's other two pages went where they belong: Native code to
       // SYSTEM (was PERFORMANCE), Audio engine to SOUND.
-      {"Renderer", &SettingsWindow::DrawEmulationGpu},           // [acct2-bro]
-      {"GPU speed-ups", &SettingsWindow::DrawEmulationSpeedups},  // [acct2-bro]
+      {video::kRenderer, &SettingsWindow::DrawEmulationGpu},           // [acct2-bro]
+      {video::kSpeedups, &SettingsWindow::DrawEmulationSpeedups},  // [acct2-bro]
+      // [acct2-main] 2026-11-28 (owner 09:01: "The "system" really only have Native code stuff, so just please put
+      // those options within emulation under native tab"): SYSTEM's CPU waits and native code switches, after the
+      // emulation's own two subtabs. The SYSTEM tab is gone.
+      {video::kNativeCode, &SettingsWindow::DrawVideoNativeCode},
   };
   for (const Page& page : kPages) {
     if (!ImGui::BeginTabItem(page.label)) continue;
@@ -3257,9 +3282,12 @@ void SettingsWindow::DrawVideoDisplay() {
         restart_needed_ = true;
         dirty_ = true;
       }
+      // [acct2-main] 2026-11-28 checked against the SDK's presenters (f2/f2_common.cpp DrawPresentRows, the same text)
       Help("Shows each new picture only when the monitor starts a new refresh, so there is no "
-           "tearing (a horizontal split while turning). It doesn't cap the game's frame rate; use "
-           "the frame rate limit for that. Applies after a restart.");
+           "tearing (a horizontal split while turning). The game still draws as fast as it can with "
+           "Direct3D 12, and with Vulkan where the graphics card offers mailbox mode (a newer picture "
+           "replaces one still waiting); without it, Vulkan holds the frame rate to the monitor's refresh "
+           "rate. Use the frame rate limit to cap it. Applies after a restart.");
     }
   }
   dirty_ |= CvarCheckbox("Black bars instead of stretching", "present_letterbox", &restart_needed_);  // [acct2-decomp]
@@ -3402,20 +3430,27 @@ void SettingsWindow::DrawVideoResolution() {
     std::string detail;
     if (!now.note.empty()) detail = now.note + " ";
     if (const std::string note = cod3::RenderResolutionNote(); !note.empty()) detail += note + " ";
-    Help((detail + "Render resolution: how many pixels the picture has. \"Match the screen\" uses "
-                   "your monitor in fullscreen and the window's size when windowed; a size bigger "
-                   "than that is drawn at the window's size, since it would only be shrunk. "
-                   "Native (the default) means the game itself draws every pixel, without MSAA and "
-                   "without any scaling: up to about 2 million pixels (1920x1080, 1920x1200) with "
-                   "Vulkan, about 1440x810 with Direct3D 12, which keeps the Xbox 360's 10 MB of "
-                   "render target memory. Above that (1440p, 4K, 8K, 2560x1080) the game draws the "
-                   "largest size that fits and the GPU draws each of its pixels as 2x2, 3x3 or 4x4 "
-                   "real pixels: a real render at the full resolution, not a stretched picture, "
-                   "though the game's own effects stay at the smaller size. Scaled is the older "
-                   "plan: at most 1280x720 with the game's own 2x MSAA, multiplied by the GPU. "
-                   "Resolution scale below 100% draws fewer pixels and stretches them to the "
-                   "screen, for speed. \"Xbox 360 original\" is the console's 1040x624, stretched, "
-                   "for comparison. Applies at once (the picture stops for a moment).")
+    // [acct2-main] 2026-11-28 (owner 09:01: "the descriptions are also not very accurate (cod3 needs fixing too)"):
+    // checked against game/render_resolution.cpp (PlanForWindow, RequestRenderResolution, NamedResolutionSizesWindow)
+    // and game/ngl_side.cpp (ChooseTargetSize). Added: the scale above 100%, what the native renderer does with these
+    // rows, and that "at once" needs the live change.
+    Help((detail + "Render resolution: how many pixels the game draws. \"Match the screen\" uses your monitor "
+                   "in fullscreen and the window's size when windowed; a bigger size is drawn at that size, "
+                   "since it would only be shrunk. How it is drawn: Native (the default) means the game itself "
+                   "draws every pixel, without MSAA and without scaling, up to about 2 million pixels "
+                   "(1920x1080, 1920x1200) with Vulkan or about 1440x810 with Direct3D 12, which keeps the "
+                   "Xbox 360's 10 MB of render target memory. Above that (1440p, 4K, 8K, 2560x1080) the game "
+                   "draws the largest size that fits and the GPU draws each of its pixels as 2x2, 3x3 or 4x4 "
+                   "real pixels: a real render at the full resolution, not a stretched picture, though the "
+                   "game's own effects stay at the smaller size. Scaled is the older plan: at most 1280x720 "
+                   "with the game's own 2x MSAA, multiplied by the GPU. Resolution scale: below 100% draws "
+                   "fewer pixels and stretches them to the screen, for speed; above 100% (up to 200%) draws "
+                   "more and shrinks them to fit, for smoother edges. \"Xbox 360 original\" is the console's "
+                   "1040x624, stretched, for comparison. With the native renderer (Video > Renderer) the "
+                   "picture is always the window's own size: a named size sets the window to it when "
+                   "windowed, and the way it is drawn and the scale don't apply. With \"Change the "
+                   "resolution without restarting\" on (the default) a change applies at once, the picture "
+                   "stopping for a moment; off, at the next start.")
              .c_str());
     // The live switch (game/render_resolution.h): the game remakes its
     // render targets at the next frame boundary. Off, a change waits for the
@@ -3424,8 +3459,9 @@ void SettingsWindow::DrawVideoResolution() {
       dirty_ = true;
       if (REXCVAR_GET(cod3_live_resolution)) cod3::RequestRenderResolution();
     }
-    Help("On: a new render resolution (or a window of another size with \"Match the screen\") is "
-         "applied while the game runs, between two frames. Off: it applies at the next start.");
+    Help("On: a new render resolution, way of drawing, resolution scale or aspect ratio (or a window of "
+         "another size with \"Match the screen\") is applied while the game runs, between two frames. Off: "
+         "it applies at the next start.");  // [acct2-main] 2026-11-28 render_resolution.cpp WatchSettings
   }
   {
     // The picture's shape (game/ultrawide.h). The view up and down stays the
@@ -3814,17 +3850,12 @@ void SettingsWindow::DrawGame() {
   if (ResetButton("reset_game", "game settings")) {
     engine.SetFovSettings(cod3::fov::kDefaultFov, cod3::fov::kDefaultScale);
     // Aim assist follows the game's Sticky Aim again.
-    // [claude-9b-think] Game > Prompts' rows (from CONTROLS: the button prompts and the battle actions) and the
-    // letterbox, skip prompt position and hold.
-    restart_needed_ |= ResetSettings({"cod3_aim_assist", "cod3_skip_movies", "cod3_skip_prompt",
-                                      cod3::viewmodel::kOffsetX, cod3::viewmodel::kOffsetY, cod3::viewmodel::kOffsetZ,
-                                      cod3::viewmodel::kPreset, "cod3_vehicle_fov_scale",  // [claude-9b]
-                                      "cod3_key_prompts", "cod3_key_caps", "cod3_glyph_style", "cod3_glyph_color_mode",
-                                      "cod3_key_cap_scale",  // [claude-9b-think]
-                                      "cod3_qte_style", "cod3_qte_spinner_with_pad", "cod3_qte_spinner_scale",
-                                      "cod3_letterbox", "cod3_skip_prompt_position", "cod3_skip_hold_ms",
-                                      "cod3_use_hold_ms"});  // [acct2-decomp] the Use hold (Prompts tab)
-    ResetGlyphColors();  // [claude-9b-think] the prompt pictures' colors
+    // [acct2-main] 2026-11-28 the Prompts subtab's rows (button prompts, battle actions, cutscene skipping) reset with
+    // INTERFACE now, the Use hold with CONTROLS > Controller (kPromptSettings, kUseHoldSettings).
+    restart_needed_ |= ResetSettings({"cod3_aim_assist", cod3::viewmodel::kOffsetX, cod3::viewmodel::kOffsetY,
+                                      cod3::viewmodel::kOffsetZ, cod3::viewmodel::kPreset,
+                                      "cod3_vehicle_fov_scale",  // [claude-9b]
+                                      "cod3_letterbox"});
     for (int p = 1; p < cod3::fov::kViewPlayers; ++p) {  // [acct2-ocr] 2026-11-07 split screen's own FOVs
       cod3::fov::SetSplitFov(p, -1.0f);
       cod3::fov::SetSplitScale(p, -1.0f);
@@ -3834,7 +3865,8 @@ void SettingsWindow::DrawGame() {
   // [claude-9b] Subtabs (owner 2026-10-20: "please add subtabs for whats under game in F2"),
   // as the Console tab has them; the reset button above covers all of them.
   if (!ImGui::BeginTabBar("##game_views")) return;
-  if (ImGui::BeginTabItem("View")) {
+  namespace game = f2::layout::game;  // [acct2-main] 2026-11-28 every game's names (f2/f2_layout.h)
+  if (ImGui::BeginTabItem(game::kView)) {
     // Each slider's range follows the other value, so the effective FOV
     // (cg_fov x cg_fovScale) stays within 65-165 (game/fov.h).
     namespace fov = cod3::fov;
@@ -3953,7 +3985,7 @@ void SettingsWindow::DrawGame() {
   // laid out like the Crosshair tab (owner 19:32: "slider bars similar to the
   // crosshair"): a preset list, then a slider per axis. By name, so a program
   // without that module has no Weapon subtab.
-  if (Has(cod3::viewmodel::kPreset) && ImGui::BeginTabItem("Weapon")) {
+  if (Has(cod3::viewmodel::kPreset) && ImGui::BeginTabItem(game::kWeapon)) {
     namespace vm = cod3::viewmodel;
     const int preset = std::clamp(GetInt(vm::kPreset), 0, 3);
     vm::Offsets shown{GetDouble(vm::kOffsetX), GetDouble(vm::kOffsetY), GetDouble(vm::kOffsetZ)};
@@ -4013,19 +4045,17 @@ void SettingsWindow::DrawGame() {
   }
   // [acct2-bro] 2026-11-22 Camo lane: F2 > Game > Camos, per player and per gun (ui/camo_tab.h; owner 08:17:
   // "per-player and per gun basis, account for mid-game switches ... within f2 within game and a sub-tab").
-  if (ImGui::BeginTabItem("Camos")) {
+  if (ImGui::BeginTabItem(game::kCamos)) {
     dirty_ |= cod3::ui::camo_tab::Draw();
     ImGui::EndTabItem();
   }
   // [claude-9b-think] 2026-10-27 UNTESTED Game > Prompts (owner 13:28, 13:29): campaign and multiplayer.
-  if (ImGui::BeginTabItem("Prompts")) {
-    DrawGamePrompts();
-    ImGui::EndTabItem();
-  }
+  // [acct2-main] 2026-11-28 now INTERFACE > Prompts, whole (owner 09:01: "the game and interface tabs have a lot of
+  // overlapping categories"): GAME keeps what changes the play, INTERFACE what is shown on screen.
 #if !defined(COD3_MP)  // [mp] multiplayer plays no films; aim assist is per profile there (later)
   // [acct2-bro] 2026-11-21 the Cutscenes subtab is gone: its skipping rows are on Prompts (DrawGamePrompts), its
   // black bars row on View (owner 09:01).
-  if (ImGui::BeginTabItem("Aim")) {
+  if (ImGui::BeginTabItem(game::kAim)) {
     if (auto on = cod3::AimAssistEnabled()) {
       bool v = *on;
       if (ImGui::Checkbox("Aim assist (Sticky Aim)", &v)) {
@@ -4046,26 +4076,26 @@ void SettingsWindow::DrawGame() {
   }
   // [movement] Sprint and the movement style (game/movement/settings.h): the
   // same rows as the game's Pause > Options > MOVEMENT OPTIONS.
-  if (ImGui::BeginTabItem("Movement")) {
+  if (ImGui::BeginTabItem(game::kMovement)) {
     dirty_ |= cod3::movement::DrawF2Section();
     ImGui::EndTabItem();
   }
   // [claude-9b] Every server_sided_protected dvar on its own tab, only while
   // this machine is the host (owner 2026-10-20 20:42): ui/server_tab.h.
-  if (server_tab::Shown() && ImGui::BeginTabItem("Server")) {
+  if (server_tab::Shown() && ImGui::BeginTabItem(game::kServer)) {
     dirty_ |= server_tab::Draw();
     ImGui::EndTabItem();
   }
 #endif
 #if defined(COD3_MP)  // [acct2-ocr] 2026-11-07: the same tab in cod3mp (ui/server_tab.h)
-  if (server_tab::Shown() && ImGui::BeginTabItem("Server")) {
+  if (server_tab::Shown() && ImGui::BeginTabItem(game::kServer)) {
     dirty_ |= server_tab::Draw();
     ImGui::EndTabItem();
   }
 #endif
   // [claude-9b] The player's name (owner 2026-10-26: "Selectable names... the in-game dvar still uses
   // the gamertag"): the gamertag the game is given (SDK patch 0070's user_name), both programs.
-  if (Has("user_name") && ImGui::BeginTabItem("Player")) {
+  if (Has("user_name") && ImGui::BeginTabItem(game::kPlayer)) {
     static char name[32] = "";
     static bool editing = false;
     if (!editing) std::snprintf(name, sizeof(name), "%s", Get("user_name").c_str());
@@ -4115,67 +4145,8 @@ void SettingsWindow::DrawGame() {
            "colors as the player name. Empty: the game's own \"Player 2\" and so on. The game reads them when it "
            "starts.");
     }
-    // [claude-9b] 2026-10-27 The player order (owner 2026-10-26: "player order 1-4 in F2"): which
-    // player each controller plays as, by the order the controllers connected (SDK patch 0071's
-    // input_player_order: one digit a controller, the first controller's player first).
-    if (cod3::kMultiplayer && Has("input_player_order")) {  // [f2-menus] 2026-11-11 split screen only
-      Section("Controllers");  // [f2-menus] 2026-11-11 the gold header like the rest (was plain text)
-      int order[4] = {0, 1, 2, 3};  // the player (0-3) of each controller, in connection order
-      {
-        const std::string text = Get("input_player_order");
-        int parsed[4] = {0, 1, 2, 3};
-        bool used[4] = {};
-        int count = 0;
-        bool ok = true;
-        for (char c : text) {
-          if (c == ' ' || c == ',') continue;
-          if (c < '1' || c > '4' || count >= 4 || used[c - '1']) {
-            ok = false;
-            break;
-          }
-          used[c - '1'] = true;
-          parsed[count++] = c - '1';
-        }
-        if (ok) {
-          for (int i = count; i < 4; ++i) {
-            int u = 0;
-            while (used[u]) ++u;
-            used[u] = true;
-            parsed[i] = u;
-          }
-          for (int i = 0; i < 4; ++i) order[i] = parsed[i];
-        }
-      }
-      static const char* const kPlayers[] = {"Player 1", "Player 2", "Player 3", "Player 4"};
-      static const char* const kPads[] = {"First controller to connect", "Second controller",
-                                          "Third controller", "Fourth controller"};
-      bool changed = false;
-      for (int i = 0; i < 4; ++i) {
-        int player = order[i];
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
-        if (ImGui::Combo(kPads[i], &player, kPlayers, 4) && player != order[i]) {
-          // Still one controller a player: the one that had this player takes this one's old one.
-          for (int j = 0; j < 4; ++j)
-            if (order[j] == player) order[j] = order[i];
-          order[i] = player;
-          changed = true;
-        }
-      }
-      if (ImGui::Button("Reset to connection order")) {  // [acct2-decomp]
-        for (int i = 0; i < 4; ++i) order[i] = i;
-        changed = true;
-      }
-      if (changed) {
-        std::string text;
-        for (int i = 0; i < 4; ++i) text += static_cast<char>('1' + order[i]);
-        rex::cvar::SetFlagByName("input_player_order", text == "1234" ? "" : text);
-        dirty_ = true;
-      }
-      Help("Which player each controller plays as in split screen, by the order the controllers "
-           "connected. It applies at once. The game's log names each one when they connect "
-           "(\"controller 1 (...) plays as player 2\"). The keyboard and mouse always play as "
-           "player 1, together with the controller that is player 1.");
-    }
+    // [acct2-main] 2026-11-28 the controller order (which player each controller plays as) is CONTROLS > Controller
+    // now (DrawControllerOrder): it is about the controllers, not the player's name.
     ImGui::EndTabItem();
   }
   ImGui::EndTabBar();
@@ -4185,7 +4156,7 @@ void SettingsWindow::DrawGame() {
 // how the game's prompts show keys and controller buttons and the battle actions' prompts (both were on CONTROLS),
 // and in the campaign the cutscene skip prompt. Names, behavior and help as they were; the Game tab's reset covers
 // them.
-void SettingsWindow::DrawGamePrompts() {
+void SettingsWindow::DrawInterfacePrompts() {  // [acct2-main] 2026-11-28 was DrawGamePrompts
   Section("Button prompts");
   // Button prompts (game/button_prompts.h).
   dirty_ |= CvarCheckbox("Show keys in button prompts", "cod3_key_prompts", &restart_needed_);
@@ -4311,66 +4282,7 @@ void SettingsWindow::DrawGamePrompts() {
     ImGui::EndDisabled();
   }
 #endif
-  // [acct2-decomp] 2026-11-05 (owner 08:50: "reduce or completely eliminate the need to "press and hold""): how
-  // long Use is held (game/use_hold.h), both programs.
-  if (Has("cod3_use_hold_ms")) {
-    Section("Use: hold or press");
-    // [rexglue-native] 2026-11-24 (owner 06:15: "our options for hold to press needs to be revisited and corrected.
-    // Please just logically fix it"): one slider on one scale, as the game's OPTIONS row (menu_port_rows.cpp): 0 a
-    // press ... 250 the game's own ... 1000. Before: a "game's hold" box and a slider, two ways to say 250 ms.
-    const int ms = std::clamp(GetInt("cod3_use_hold_ms", -1), -1, 1000);
-    int v = ms < 0 ? 250 : ms;
-    if (SliderIntBox("Hold Use for", &v, 0, 1000, "%d ms")) {
-      v = std::clamp(v, 0, 1000);
-      rex::cvar::SetFlagByName("cod3_use_hold_ms", v == 250 ? "-1" : std::to_string(v));
-      dirty_ = true;
-    }
-    ImGui::TextDisabled("%s", v == 0     ? "Now: a press. The hints say \"Press [USE]\"."
-                              : v == 250 ? "Now: the game's own hold (250 ms)."
-                                         : "Now: held this long. The hints say \"Press and hold [USE]\".");
-    Help("How long Use is held to pick up a weapon or ammo, man a gun or get into a vehicle. 0: a press, and the "
-         "hints say \"Press\" instead of \"Press and hold\". 250 ms is the game's own. The controller's Use button "
-         "also reloads: a press shorter than this reloads, so at 0 it uses what is in reach (a weapon on the ground, "
-         "a mounted gun) instead of reloading. The keyboard's Use and Reload keys are separate. Planting a charge and "
-         "the other scripted holds keep their own time. Multiplayer: player 1's; players 2 to 4 of a split screen "
-         "have their own below.");  // [acct2-ocr]
-#if defined(COD3_MP)
-    // [acct2-ocr] 2026-11-07 (owner 23:40 "it's per person"): split-screen players 2 to 4's own (game/use_hold.h).
-    if (ImGui::TreeNode("Split screen: players 2 to 4")) {
-      for (int p = 1; p < cod3::use_hold::kPlayers; ++p) {
-        const char* name = cod3::use_hold::SettingName(p);
-        if (!name) continue;
-        ImGui::PushID(p);
-        const int own = cod3::use_hold::OwnSettingMs(p);
-        // [rexglue-native] 2026-11-24: player 1's, or its own on the same scale (250 = the game's own, stored -2)
-        int mode = own == -1 ? 0 : 1;
-        const char* modes[] = {"Player 1's", "Its own"};
-        char label[24];
-        std::snprintf(label, sizeof(label), "Player %d", p + 1);
-        if (ImGui::Combo(label, &mode, modes, 2)) {
-          const int start = cod3::use_hold::SettingMsFor(p);  // what it has now: player 1's (-1: the game's)
-          rex::cvar::SetFlagByName(name, mode == 0 ? std::string("-1")
-                                       : start < 0 || start == 250 ? std::string("-2")
-                                                                   : std::to_string(start));
-          dirty_ = true;
-        }
-        if (mode == 1) {
-          int pv = own < 0 || own == 250 ? 250 : own;
-          if (SliderIntBox("Hold Use for", &pv, 0, 1000, "%d ms")) {
-            pv = std::clamp(pv, 0, 1000);
-            rex::cvar::SetFlagByName(name, pv == 250 ? std::string("-2") : std::to_string(pv));
-            dirty_ = true;
-          }
-        }
-        ImGui::PopID();
-      }
-      Help("Each split-screen player's own Use hold (cod3_use_hold_ms_p2 .. _p4): player 1's (the start), or its "
-           "own on the same scale (0: a press; 250 ms: the game's own). The hints follow each player's own. Each "
-           "player can also set it in their own Pause > OPTIONS > GAMEPLAY.");
-      ImGui::TreePop();
-    }
-#endif
-  }
+  // [acct2-main] 2026-11-28 the Use hold is CONTROLS > Controller now (DrawUseHold): an input timing, not a prompt.
 }
 
 // [claude-9b] SOUND, right next to VIDEO (owner 2026-10-21: "sound needs to be right next to
@@ -4407,17 +4319,18 @@ void SettingsWindow::DrawSound() {
 // language rows had been on SOUND between the speakers and the audio engine. Each is saved at once, as before.
 void SettingsWindow::DrawLanguage() {
   if (!ImGui::BeginTabBar("##language_views")) return;
-  if (ImGui::BeginTabItem("Text")) {
+  namespace language = f2::layout::language;  // [acct2-main] 2026-11-28 every game's names (f2/f2_layout.h)
+  if (ImGui::BeginTabItem(language::kText)) {
     Help("The words on screen: menus, prompts, hints, objectives, subtitles, loading screens and credits. What the "
          "soldiers speak is under Voices.");
     if (cod3::text::DrawSettingsRow()) Save();  // [acct2-ocr]
     ImGui::EndTabItem();
   }
-  if (ImGui::BeginTabItem("Voices")) {
+  if (ImGui::BeginTabItem(language::kVoices)) {
     if (cod3::voice::DrawSettingsRow()) Save();  // [voice]
     ImGui::EndTabItem();
   }
-  if (Has("user_language") && ImGui::BeginTabItem("Console language")) {
+  if (Has("user_language") && ImGui::BeginTabItem(language::kConsoleLanguage)) {
     DrawConsoleLanguage();
     ImGui::EndTabItem();
   }
@@ -4596,19 +4509,20 @@ void SettingsWindow::DrawCrosshair() {
 // Key bindings, each with its own reset. The button prompts and the battle actions moved to Game > Prompts.
 void SettingsWindow::DrawControls() {
   if (!ImGui::BeginTabBar("##controls_views")) return;
-  if (ImGui::BeginTabItem("Mouse")) {
+  namespace controls = f2::layout::controls;  // [acct2-main] 2026-11-28 every game's names (f2/f2_layout.h)
+  if (ImGui::BeginTabItem(controls::kMouse)) {
     DrawControlsMouse();
     ImGui::EndTabItem();
   }
-  if (ImGui::BeginTabItem("Controller")) {
+  if (ImGui::BeginTabItem(controls::kController)) {
     DrawControlsController();
     ImGui::EndTabItem();
   }
-  if (ImGui::BeginTabItem("Per weapon")) {
+  if (ImGui::BeginTabItem(controls::kPerWeapon)) {
     DrawControlsPerWeapon();
     ImGui::EndTabItem();
   }
-  if (ImGui::BeginTabItem("Key bindings")) {
+  if (ImGui::BeginTabItem(controls::kKeyBindings)) {
     DrawControlsKeys();
     ImGui::EndTabItem();
   }
@@ -4657,6 +4571,17 @@ void SettingsWindow::DrawControlsMouse() {
     Help("Raw input turns the view exactly as far as you move the mouse, like World at War, at any "
          "frame rate. Right-stick emulation turns mouse movement into a stick push (has a top "
          "speed). Off leaves the mouse for menus only.");
+    // [acct2-main] 2026-11-28 (owner 09:01: the controls' edge cases) both switches on, from a settings file or the
+    // console (the choice above never sets that): raw input doesn't take the motion from the SDK's driver here, so the
+    // view turns twice. The choice shows Raw input; this says what else is on, with the way out.
+    if (raw && stick) {
+      ImGui::TextColored(CurrentPalette().warn, "Right-stick emulation (mnk_mouse) is on too: the view turns twice.");
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Turn it off")) {
+        rex::cvar::SetFlagByName("mnk_mouse", "false");
+        dirty_ = true;
+      }
+    }
     if (mode == 0) {
       float sens = static_cast<float>(REXCVAR_GET(cod3_sensitivity));
       if (ImGui::SliderFloat("Sensitivity (WaW scale)", &sens, 0.1f, 30.0f, "%.2f",
@@ -4881,6 +4806,12 @@ bool PadButtonsSeat(int seat) {
   static std::string note[pad::kSeats];
   static const std::vector<Action> choices = pad::Choices();
   pad::PadSet set = pad::Parse(Get(name), nullptr);
+  // [acct2-main] 2026-11-27 a GameCube controller with no buttons of the player's own plays on the GameCube defaults
+  // (pad_binds.cpp: the layout's LB, BACK and stick clicks on the D-pad): shown as they are (was: the layout, which
+  // isn't what that controller did), and a change keeps them as the player's own.
+  pad::PadSet gamecube;
+  const bool gamecube_defaults = Get(name).empty() && cod3::binds::padbinds::SeatDefaults(seat, &gamecube);
+  if (gamecube_defaults) set = gamecube;
   pad::Layout layout;
   std::string layout_text[pad::kButtonCount];
   const bool have = cod3::binds::padbinds::SeatLayout(seat, &layout, layout_text);
@@ -4894,7 +4825,11 @@ bool PadButtonsSeat(int seat) {
   const bool xbox_names = std::string_view(pad_style).substr(0, 4) == "Xbox";
   ImGui::TextWrapped("Controller %u: %s. Buttons shown as %s%s.", pad_user + 1,
                      cod3::prompts::PadDescription(pad_user).c_str(), pad_style,
-                     cod3::prompts::PadStyleIsAuto() ? " (its own)" : " (Game > Prompts sets one style for all)");
+                     cod3::prompts::PadStyleIsAuto() ? " (its own)" : " (Interface > Prompts sets one style for all)");
+  if (gamecube_defaults)  // [acct2-main] 2026-11-27
+    ImGui::TextWrapped("A GameCube controller has no LB, BACK or stick clicks: what the layout puts on them is on "
+                       "the D-pad's free directions (marked as changed below). Changing any button keeps these as "
+                       "your own; \"Layout\" on one gives it the layout's again.");
   if (!have) {
     ImGui::TextDisabled("Start a level to change these: the game's button layout is read then.");
     ImGui::BeginDisabled();
@@ -4984,10 +4919,20 @@ bool PadButtonsSeat(int seat) {
 void SettingsWindow::DrawControlsController() {
   if (ResetButton("reset_controller", "controller settings")) {
     restart_needed_ |= ResetSettings({"mnk_sensitivity"});
-    if (cod3::Engine::Get().GameReady()) SetJoyThreshold(kJoyThresholdDefault);  // [acct2-ocr]
+    if (cod3::Engine::Get().GameReady()) {
+      SetJoyThreshold(kJoyThresholdDefault);  // [acct2-ocr]
+    } else {  // [acct2-main] 2026-11-27 before the game is up: the saved value goes, so it starts at the game's own
+      cod3::Engine::Get().DropArchived("joy_threshold");
+      g_joy_threshold = kJoyThresholdDefault;
+    }
+    // [acct2-main] 2026-11-27 the Buttons rows below are this tab's too (were left out of its reset).
+    restart_needed_ |= ResetSettings({"cod3_binds_pad_p1", "cod3_binds_pad_p2", "cod3_binds_pad_p3",
+                                      "cod3_binds_pad_p4"});
     ResetDeadZonePlayers();  // [acct2-ocr] 2026-11-07
     cod3::pad::ResetAll();   // [acct2-ocr] 2026-11-07
     restart_needed_ |= ResetSettings({"cod3_rumble_with_keys"});  // [f2-menus] 2026-11-11 item 8
+    // [acct2-main] 2026-11-28 the Use hold is on this tab now (was Game's reset, which missed players 2 to 4's).
+    for (const char* name : kUseHoldSettings) restart_needed_ |= ResetSettings({name});
     dirty_ = true;
   }
   // [acct2-ocr] 2026-11-07 The game's Options > Controls rows for each player, and how far they go (owner 22:08
@@ -5064,11 +5009,117 @@ void SettingsWindow::DrawControlsController() {
        "change does what the game's button layout (Options > Controls) gives it. Giving an action to a button "  // [f2-menus]
        "takes it from the button that had it, which then does nothing until it gets another. START stays the "  // [f2-menus]
        "pause menu. Applies at once and is saved (cod3_binds_pad_p1 to _p4 in cod3.toml).");  // [f2-menus]
+  DrawUseHold();          // [acct2-main] 2026-11-28 (was Game > Prompts)
+  DrawControllerOrder();  // [acct2-main] 2026-11-28 (was Game > Player)
   ImGui::Spacing();
   Help("A controller's stick and button layouts are the game's Options > Controls (multiplayer: Pause > OPTIONS > "
        "CONTROLLER); the pause menu's CONTROLLER page has the sensitivity limit and the dead zone too. Sticky Aim "
        "is Game > Aim (Options > Gameplay in the game); each weapon's speed, the Per weapon tab; how the prompts "
-       "show its buttons, Game > Prompts.");  // [acct2-ocr] 2026-11-07
+       "show its buttons, Interface > Prompts.");  // [acct2-ocr] 2026-11-07 [acct2-main] 2026-11-28 was Game > Prompts
+}
+
+// [acct2-main] 2026-11-28 CONTROLS > Controller's "Use: hold or press" (was on Game > Prompts; CONTROLLER-SETTINGS-
+// REVIEW.md item 8): how long Use is held is an input timing, and on a controller it also decides use against reload.
+// rexglue-native's rows of 11-24, unchanged.
+void SettingsWindow::DrawUseHold() {
+  // [acct2-decomp] 2026-11-05 (owner 08:50: "reduce or completely eliminate the need to "press and hold""): how
+  // long Use is held (game/use_hold.h), both programs.
+  if (Has("cod3_use_hold_ms")) {
+    Section("Use: hold or press");
+    // [rexglue-native] 2026-11-24 (owner 06:15: "our options for hold to press needs to be revisited and corrected.
+    // Please just logically fix it"): one slider on one scale, as the game's OPTIONS row (menu_port_rows.cpp): 0 a
+    // press ... 250 the game's own ... 1000. Before: a "game's hold" box and a slider, two ways to say 250 ms.
+    const int ms = std::clamp(GetInt("cod3_use_hold_ms", -1), -1, 1000);
+    int v = ms < 0 ? 250 : ms;
+    if (SliderIntBox("Hold Use for", &v, 0, 1000, "%d ms")) {
+      v = std::clamp(v, 0, 1000);
+      rex::cvar::SetFlagByName("cod3_use_hold_ms", v == 250 ? "-1" : std::to_string(v));
+      dirty_ = true;
+    }
+    ImGui::TextDisabled("%s", v == 0     ? "Now: a press. The hints say \"Press [USE]\"."
+                              : v == 250 ? "Now: the game's own hold (250 ms)."
+                                         : "Now: held this long. The hints say \"Press and hold [USE]\".");
+    Help("How long Use is held to pick up a weapon or ammo, man a gun or get into a vehicle. 0: a press, and the "
+         "hints say \"Press\" instead of \"Press and hold\". 250 ms is the game's own. The controller's Use button "
+         "also reloads: a press shorter than this reloads, so at 0 it uses what is in reach (a weapon on the ground, "
+         "a mounted gun) instead of reloading. The keyboard's Use and Reload keys are separate. Planting a charge and "
+         "the other scripted holds keep their own time. Multiplayer: player 1's; players 2 to 4 of a split screen "
+         "have their own below.");  // [acct2-ocr]
+#if defined(COD3_MP)
+    // [acct2-ocr] 2026-11-07 (owner 23:40 "it's per person"): split-screen players 2 to 4's own (game/use_hold.h).
+    if (ImGui::TreeNode("Split screen: players 2 to 4")) {
+      for (int p = 1; p < cod3::use_hold::kPlayers; ++p) {
+        const char* name = cod3::use_hold::SettingName(p);
+        if (!name) continue;
+        ImGui::PushID(p);
+        const int own = cod3::use_hold::OwnSettingMs(p);
+        // [rexglue-native] 2026-11-24: player 1's, or its own on the same scale (250 = the game's own, stored -2)
+        int mode = own == -1 ? 0 : 1;
+        const char* modes[] = {"Player 1's", "Its own"};
+        char label[24];
+        std::snprintf(label, sizeof(label), "Player %d", p + 1);
+        if (ImGui::Combo(label, &mode, modes, 2)) {
+          const int start = cod3::use_hold::SettingMsFor(p);  // what it has now: player 1's (-1: the game's)
+          rex::cvar::SetFlagByName(name, mode == 0 ? std::string("-1")
+                                       : start < 0 || start == 250 ? std::string("-2")
+                                                                   : std::to_string(start));
+          dirty_ = true;
+        }
+        if (mode == 1) {
+          int pv = own < 0 || own == 250 ? 250 : own;
+          if (SliderIntBox("Hold Use for", &pv, 0, 1000, "%d ms")) {
+            pv = std::clamp(pv, 0, 1000);
+            rex::cvar::SetFlagByName(name, pv == 250 ? std::string("-2") : std::to_string(pv));
+            dirty_ = true;
+          }
+        }
+        ImGui::PopID();
+      }
+      Help("Each split-screen player's own Use hold (cod3_use_hold_ms_p2 .. _p4): player 1's (the start), or its "
+           "own on the same scale (0: a press; 250 ms: the game's own). The hints follow each player's own. Each "
+           "player can also set it in their own Pause > OPTIONS > GAMEPLAY.");
+      ImGui::TreePop();
+    }
+#endif
+  }
+}
+
+// [acct2-main] 2026-11-28 CONTROLS > Controller's "Controllers" (was on Game > Player): which player each controller
+// plays as in split screen. Unchanged.
+void SettingsWindow::DrawControllerOrder() {
+  // [claude-9b] 2026-10-27 The player order (owner 2026-10-26: "player order 1-4 in F2"): which
+  // player each controller plays as, by the order the controllers connected (SDK patch 0071's
+  // input_player_order: one digit a controller, the first controller's player first).
+  if (cod3::kMultiplayer && Has("input_player_order")) {  // [f2-menus] 2026-11-11 split screen only
+    Section("Controllers");  // [f2-menus] 2026-11-11 the gold header like the rest (was plain text)
+    // [acct2-main] 2026-11-28 f2/f2_player_order.h: the same parser and swap as the ports' (were two copies)
+    namespace po = f2::player_order;
+    int order[po::kPads];  // the player (0-3) of each controller, in connection order
+    const std::string text = Get("input_player_order");
+    if (!po::Parse(text, order))
+      ImGui::TextDisabled("\"%s\" isn't an order of players 1 to 4: a choice below replaces it.", text.c_str());
+    static const char* const kPlayers[] = {"Player 1", "Player 2", "Player 3", "Player 4"};
+    static const char* const kPads[] = {"First controller to connect", "Second controller",
+                                        "Third controller", "Fourth controller"};
+    bool changed = false;
+    for (int i = 0; i < po::kPads; ++i) {
+      int player = order[i];
+      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+      if (ImGui::Combo(kPads[i], &player, kPlayers, 4)) changed |= po::Give(order, i, player);
+    }
+    if (ImGui::Button("Reset to connection order")) {  // [acct2-decomp]
+      for (int i = 0; i < po::kPads; ++i) order[i] = i;
+      changed = true;
+    }
+    if (changed) {
+      rex::cvar::SetFlagByName("input_player_order", po::Text(order));
+      dirty_ = true;
+    }
+    Help("Which player each controller plays as in split screen, by the order the controllers "
+         "connected. It applies at once. The game's log names each one when they connect "
+         "(\"controller 1 (...) plays as player 2\"). The keyboard and mouse always play as "
+         "player 1, together with the controller that is player 1.");
+  }
 }
 
 // [claude-9b-think] 2026-10-27 UNTESTED Per weapon (owner 13:28): the table (mouse and controller alike), and once
@@ -5224,7 +5275,8 @@ static bool ApplyLowEndPreset() {
       {"global_lock_spin_us", "-1"},  // automatic: no spinning below 6 logical CPUs
       {"gpu_idle_spin_count", "-1"},  // same
       // The GPU emulation's speed-ups and the native code back on (they're on by default; F2 > Video > GPU
-      // speed-ups and System > Native code can turn them off for a comparison). [acct2-bro] 2026-11-21 tabs
+      // speed-ups and Video > Native code can turn them off for a comparison). [acct2-bro] 2026-11-21 tabs,
+      // [acct2-main] 2026-11-28 Native code under VIDEO
 
       {"vulkan_reuse_draw_state", "true"},
       {"vulkan_skip_unchanged_fetch_constants", "true"},
@@ -5301,22 +5353,22 @@ static bool CvarCheckboxHelp(const char* label, const char* cvar, const char* he
   return changed;
 }
 
+// [acct2-main] 2026-11-28 SYSTEM is gone: its Quick setup is next to VIDEO's Reset, its CPU and Native code rows are
+// VIDEO > Native code (owner 09:01).
 // [acct2-bro] 2026-11-21 (owner 09:10 "I think the performance tab should be either re-named or merged with other
 // tabs"): PERFORMANCE is SYSTEM now, the PC's side of things: the low-end setup, how the CPU waits and the native
 // code (from EMULATION). Its frame cost rows went to VIDEO > Frame rate (DrawFrameCost), next to the frame rate
 // limit and the FPS counter they explain; its logs, report and screenshots to CONSOLE > Logs and reports
 // (DrawLogsAndReports). Each page's reset covers the rows on it (kPerformanceSettings split three ways).
-static constexpr const char* kSystemSettings[] = {"cod3_job_wait_sleeps", "cod3_gpu_wait_sleeps"};
 static constexpr const char* kLogSettings[] = {"cod3_log_detail", "cod3_debug_screenshots"};
 
-void SettingsWindow::DrawPerformance() {  // the SYSTEM tab (the function keeps its name)
-  if (ResetButton("reset_perf", "system settings")) {
-    for (const char* name : kSystemSettings) restart_needed_ |= ResetSettings({name});
-    for (const char* name : kNativeCodeSettings) restart_needed_ |= ResetSettings({name});  // [acct2-bro] 2026-11-21
-    dirty_ = true;
-  }
-  Section("Quick setup");
-  if (ImGui::Button("Use low-end PC settings...")) ImGui::OpenPopup("Low-end PC settings##lowend");
+// [acct2-main] 2026-11-28 SYSTEM's Quick setup, now on VIDEO next to its Reset (DrawVideo): the button and the list
+// it changes. Rows as they were.
+void SettingsWindow::DrawLowEndSetup() {
+  if (ImGui::SmallButton("Low-end PC settings...")) ImGui::OpenPopup("Low-end PC settings##lowend");
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Turns down what costs most on a slow PC, with the list shown first. If something in the world\n"
+                      "then stops updating, turn on Video > Renderer > \"Re-send all memory\".");
   if (ImGui::BeginPopupModal("Low-end PC settings##lowend", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::TextUnformatted("For a PC with 2-4 CPU cores and integrated graphics:");
@@ -5330,7 +5382,7 @@ void SettingsWindow::DrawPerformance() {  // the SYSTEM tab (the function keeps 
     ImGui::BulletText("Model shadows off (the sunlight stays); depth of field and motion blur off");
     if (cod3::kMultiplayer) ImGui::BulletText("Split screen: grass drawn to 60%% of its distance");
     ImGui::BulletText("Waiting threads sleep instead of spinning, so the GPU emulation keeps its core");
-    ImGui::BulletText("Every GPU speed-up (Video) and native code switch (below) on; test checks off");  // [acct2-bro]
+    ImGui::BulletText("Every GPU speed-up and native code switch on; test checks off");  // [acct2-bro]
     ImGui::BulletText("Frame cost overlay off, normal log detail");
     ImGui::TextDisabled("The game's speed, the frame rate limit, V-Sync and the lens-flare fix "
                         "don't change.");
@@ -5343,10 +5395,12 @@ void SettingsWindow::DrawPerformance() {  // the SYSTEM tab (the function keeps 
     if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
   }
-  // [acct2-bro] 2026-11-21 EMULATION's pages are in Video and here now
-  Help("Turns down what costs most on a slow PC (in Video and here), with the list shown first. If "
-       "something in the world then stops updating, turn on Video > Renderer > \"Re-send all memory\".");
+}
 
+// [acct2-main] 2026-11-28 VIDEO > Native code (owner 09:01: "The "system" really only have Native code stuff, so just
+// please put those options within emulation under native tab"): the SYSTEM tab's rows (claude-9b's PERFORMANCE,
+// acct2-bro's SYSTEM of 11-21), the CPU's side of the emulation. VIDEO's reset covers them.
+void SettingsWindow::DrawVideoNativeCode() {
   // [acct2-bro] 2026-11-15 moved here from EMULATION > Native code: they decide how much CPU waiting costs.
   Section("CPU");
   dirty_ |= CvarCheckboxHelp("Sleep while waiting for the game's own jobs", "cod3_job_wait_sleeps",
@@ -5359,7 +5413,6 @@ void SettingsWindow::DrawPerformance() {  // the SYSTEM tab (the function keeps 
   // right tabs): it decides which of the game's code runs as native PC code.
   Section("Native code");  // [acct2-bro]
   DrawEmulationNative();   // [acct2-bro]
-
 }
 
 // [acct2-bro] 2026-11-21 VIDEO > Frame rate's Frame cost section (was PERFORMANCE > Frame cost; owner 09:10).
@@ -5660,9 +5713,8 @@ void SettingsWindow::DrawEmulationSpeedups() {
   }
 }
 
-// SYSTEM > Native code (was EMULATION > Native code): parts of the game's own code that run as hand-written PC
-// code instead of the
-// translated Xbox 360 code. Each one is checked against the game's code; turning one off runs the game's own
+// VIDEO > Native code (was SYSTEM's, before that EMULATION's; acct2-main 2026-11-28): parts of the game's own code
+// that run as hand-written PC code instead of the translated Xbox 360 code. Each one is checked against the game's code; turning one off runs the game's own
 // code there again.
 void SettingsWindow::DrawEmulationNative() {
   Help("Parts of the game's code that run as hand-written PC code, each checked to give exactly what the game's "
@@ -5704,8 +5756,39 @@ void SettingsWindow::DrawEmulationSound() {
 void SettingsWindow::DrawInterface() {
   if (ResetButton("reset_interface", "interface settings")) {
     ResetSettings({"cod3_ui_theme", "cod3_ui_text_size", "cod3_ui_opacity", "cod3_show_version"});
+    // [acct2-main] 2026-11-28 the Prompts subtab's rows (they were reset with GAME) and the prompt pictures' colors
+    for (const char* name : kPromptSettings) restart_needed_ |= ResetSettings({name});
+    ResetGlyphColors();  // [claude-9b-think]
     dirty_ = true;
   }
+  // [acct2-main] 2026-11-28 subtabs (owner 09:01: "the game and interface tabs have a lot of overlapping
+  // categories"): what the game shows on screen and how this window looks. GAME keeps what changes the play.
+  if (!ImGui::BeginTabBar("##interface_views")) return;
+  namespace tabs = f2::layout::ui;
+  // [claude-9b-think] 2026-10-27 the button prompts, the battle actions' prompts and the cutscene skipping (owner
+  // 13:28, 13:29; acct2-bro 11-21, owner 09:01 "the prompts tab should have the glyphs and the cutscene skipping
+  // settings"). [acct2-main] 2026-11-28 moved whole from GAME.
+  if (ImGui::BeginTabItem(tabs::kPrompts)) {
+    DrawInterfacePrompts();
+    ImGui::EndTabItem();
+  }
+  if (ImGui::BeginTabItem(tabs::kOnScreen)) {
+    // [claude-9b] 2026-10-27 owner 18:31 (the version in the top right corner, with a toggle).
+    dirty_ |= CvarCheckbox("Show the version number (top right)", "cod3_show_version", &restart_needed_);
+    ImGui::TextDisabled("This game: %s.", VersionText().c_str());
+    Help("The setup tool version this game was built with, small and faint in the top right corner. The log and "
+         "every report also start with it, so a problem can be matched to its version.");
+    ImGui::EndTabItem();
+  }
+  if (ImGui::BeginTabItem(tabs::kThisWindow)) {
+    DrawInterfaceWindow();
+    ImGui::EndTabItem();
+  }
+  ImGui::EndTabBar();
+}
+
+// [acct2-main] 2026-11-28 INTERFACE > This window: the rows that were the whole INTERFACE page (Look).
+void SettingsWindow::DrawInterfaceWindow() {
   Section("Look");
   size_t count = 0;
   const ThemeInfo* themes = Themes(&count);
@@ -5740,18 +5823,14 @@ void SettingsWindow::DrawInterface() {
     }
     Help("Lower it to see the game behind this window while you change settings.");
   }
-  // [claude-9b] 2026-10-27 owner 18:31 (the version in the top right corner, with a toggle).
-  dirty_ |= CvarCheckbox("Show the version number (top right)", "cod3_show_version", &restart_needed_);
-  ImGui::TextDisabled("This game: %s.", VersionText().c_str());
-  Help("The setup tool version this game was built with, small and faint in the top right corner. The log and "
-       "every report also start with it, so a problem can be matched to its version.");
 }
 
 // F2 > Console: the ~ console itself, the problems logged this session
 // (ui/console_pages.h), and the settings the console saved.
 void SettingsWindow::DrawConsole() {
   if (!ImGui::BeginTabBar("##console_views")) return;
-  if (ImGui::BeginTabItem("Console")) {
+  namespace console = f2::layout::console;  // [acct2-main] 2026-11-28 every game's names (f2/f2_layout.h)
+  if (ImGui::BeginTabItem(console::kConsole)) {
     DrawConsolePage(console_view_);
     ImGui::EndTabItem();
   }
@@ -5760,11 +5839,11 @@ void SettingsWindow::DrawConsole() {
     ImGui::EndTabItem();
   }
   // [acct2-bro] 2026-11-21 the log, the report and the screenshots (were on PERFORMANCE; owner 09:10)
-  if (ImGui::BeginTabItem("Logs and reports")) {
+  if (ImGui::BeginTabItem(console::kLogsAndReports)) {
     DrawLogsAndReports();
     ImGui::EndTabItem();
   }
-  if (ImGui::BeginTabItem("Saved settings")) {
+  if (ImGui::BeginTabItem(console::kSavedSettings)) {
     DrawSavedConsoleSettings();
     ImGui::EndTabItem();
   }
@@ -5822,15 +5901,17 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
       void (SettingsWindow::*draw)();
     };
     static constexpr Tab kTabs[] = {
-        {"VIDEO", &SettingsWindow::DrawVideo},         {"SOUND", &SettingsWindow::DrawSound},
-        {"LANGUAGE", &SettingsWindow::DrawLanguage},  // [acct2-decomp] 2026-11-21 (owner 10:38)
-        {"GAME", &SettingsWindow::DrawGame},
-        {"CROSSHAIR", &SettingsWindow::DrawCrosshair}, {"CONTROLS", &SettingsWindow::DrawControls},
-        {"INTERFACE", &SettingsWindow::DrawInterface},
-        {"SYSTEM", &SettingsWindow::DrawPerformance},  // [acct2-bro] 2026-11-21 was PERFORMANCE (owner 09:10)
-        // [claude-9b] 2026-10-27 EMULATION was here; [acct2-bro] 2026-11-21 its pages are in VIDEO, SYSTEM and
-        // SOUND now (owner 09:01).
-        {"CONSOLE", &SettingsWindow::DrawConsole},
+        // [acct2-main] 2026-11-28 the names and order every game shares (f2/f2_layout.h; owner 09:01 "Consider Cod3
+        // the "MASTER""). SYSTEM (was PERFORMANCE) is VIDEO > Native code now (owner 09:01: "put those options within
+        // emulation under native tab"), next to Renderer and GPU speed-ups, which were EMULATION's.
+        {f2::layout::kVideo, &SettingsWindow::DrawVideo},
+        {f2::layout::kSound, &SettingsWindow::DrawSound},
+        {f2::layout::kLanguage, &SettingsWindow::DrawLanguage},  // [acct2-decomp] 2026-11-21 (owner 10:38)
+        {f2::layout::kGame, &SettingsWindow::DrawGame},
+        {f2::layout::kCrosshair, &SettingsWindow::DrawCrosshair},
+        {f2::layout::kControls, &SettingsWindow::DrawControls},
+        {f2::layout::kInterface, &SettingsWindow::DrawInterface},
+        {f2::layout::kConsole, &SettingsWindow::DrawConsole},
     };
     ImGui::PushFont(BoldFont(), 0.0f);
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {

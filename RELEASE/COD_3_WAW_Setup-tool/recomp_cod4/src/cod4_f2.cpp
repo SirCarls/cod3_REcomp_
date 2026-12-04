@@ -99,68 +99,11 @@ using f2::Help;
 using f2::PageContext;
 using f2::Section;
 
-// ------------------------------------------------------------------------------------------------- VIDEO
-void DrawVideo(PageContext& c) {
-  if (f2::ResetButton("reset_video", "video settings")) {
-    c.restart |= f2::ResetSettings({"fullscreen", "vsync", "cod4_show_fps", "cod4_max_fps", "cod4_fov",
-                                    "cod4_graphics_api"});
-    for (const char* name : f2::kPictureSettings)
-      if (f2::Has(name)) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kResolutionSettings) c.restart |= f2::ResetSettings({name});
-    for (const char* name : f2::kGameDrawSizeSettings) c.restart |= f2::ResetSettings({name});
-    c.dirty = true;
-  }
-  Section("Display");
-  {
-    const char* v[] = {"false", "true"};
-    const char* n[] = {"Windowed", "Fullscreen (borderless)"};
-    c.dirty |= f2::Choice("Display mode", "fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
-    Help("Play in a window, or fill the whole monitor without changing its resolution (borderless).");
-  }
-  f2::DrawDisplayRows(c);  // [f2-menus] 2026-11-11 02:40 Call of Duty 3's Display and Refresh rate rows
-  c.dirty |= f2::Check("V-Sync", "vsync", Applies::kAfterRestart, &c.restart);
-  Help("Waits for the monitor between pictures: no tearing, but no more frames than the monitor's refresh rate. "
-       "Applies after a restart.");
-#ifdef _WIN32
-  {
-    const char* v[] = {"auto", "vulkan", "d3d12"};
-    const char* n[] = {"Automatic (Vulkan, else Direct3D 12)", "Vulkan", "Direct3D 12"};
-    c.dirty |= f2::Choice("Graphics API", "cod4_graphics_api", v, n, 3, Applies::kAfterRestart, &c.restart);
-    Help("Which graphics API draws the game. Applies after a restart.");
-  }
-#endif
-  // [f2-menus] 2026-11-11 05:47 the slider ended at 60: this port's game stopped at 60 frames a second by itself (run
-  // fpsiw0428: a limit of 120 gave 60). [menus-native] 2026-11-24 up to 1000 again, as the other games' (owner
-  // 12:37 "every game needs to be able to function propery regardless of FPS. This is a project wide rule."): the
-  // game's own 60 is the CoD4 port's to lift, and a limit above it then applies as set.
-  c.dirty |= f2::SliderInt("Frame rate limit", "cod4_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart);
-  Help("The most frames a second the game draws, by a wait at the start of each frame; 0 is no limit of this "
-       "window's. The mouse turns the same at any frame rate. With V-Sync on, the monitor's refresh rate is the "
-       "limit when it is lower.");
-  c.dirty |= f2::Check("Show the frame rate", "cod4_show_fps", Applies::kAtOnce, &c.restart);
-  Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
-
-  f2::DrawResolutionSection(c);  // render scale, picture shape, window size (the same in every game)
-  f2::DrawGameDrawSizeRows(c);   // the 3D scene at the console's size or the screen's (IW3 games)
-
-  Section("View");
-  if (f2::Has("cod4_fov")) {
-    bool own = f2::GetDouble("cod4_fov") > 0.0;
-    if (ImGui::Checkbox("Use my own field of view", &own)) {
-      rex::cvar::SetFlagByName("cod4_fov", own ? "80" : "0");
-      c.dirty = true;
-    }
-    if (own)
-      c.dirty |= f2::SliderDouble("Field of view", "cod4_fov", 65.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
-    Help("Off: the game's own (65 on the console). On: your field of view in degrees, beyond the console's 65-80, "
-         "kept every frame so the game's menus and levels can't put it back. Aiming down the sights still zooms "
-         "from it.");
-  }
-
-  Section("Picture");
-  f2::DrawPictureSection(c);  // post-process AA, output scaling and its sharpness, anisotropic filtering
-}
-
+// [acct2-main] 2026-11-28 The pages are the shared ones (f2::PortPages, Call of Duty 3's layout; owner 09:01:
+// "Consider Cod3 the "MASTER""); this game gives only its own rows, each where it goes. Moved, not changed, unless
+// said: V-Sync is the shared present-mode row (the old "V-Sync" row set the SDK's vsync, the emulated console's
+// VBlank: VIDEO > Frame rate, under its own name), field of view is GAME > View, the start-up films INTERFACE >
+// Prompts, PERFORMANCE's rows VIDEO > Frame rate, EMULATION's VIDEO > Renderer, GPU speed-ups and SOUND > Audio engine.
 // The game's own options this game has (indices into f2::kGameOptions; no cg_drawFriendlyNames or
 // cg_drawCrosshairNames in the campaign: run dv1). 9 and 10 (2026-11-10): the weapon in view and the HUD.
 // [f2-menus] 2026-11-10 20:30: 11 to 21 (controller, hints and small effects, the game's picture switches): all in
@@ -179,121 +122,108 @@ const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 1
 #endif
 constexpr int kGameOptionRowCount = int(sizeof(kGameOptionRows) / sizeof(kGameOptionRows[0]));
 
-void DrawGameOptions(PageContext& c) {
-  Section("The game's own options");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 0, 10);
-  f2::DrawGameNumberRows(c);  // the weapon's place on screen, the game crosshair's opacity
-  // [f2-menus] 2026-11-10 20:30 more of the game's own switches, in groups (dev/agents/f2-menus/FEATURES.md)
-  Section("Controller and mouse (the game's own)");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 11, 12);
-  f2::DrawGameInputRows(c, true);  // [f2-menus] 21:00 the stick's look speed, the game's own mouse sensitivity
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 22, 22);  // smooth mouse
-  Section("Hints and small effects");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 13, 16);
-  Section("The game's own picture switches");
-  f2::DrawGameOptionRows(c, kGameOptionRows, kGameOptionRowCount, 17, 21);
-  // [f2-menus] 22:30 gamma and brightness (run g2214: both change the picture). 23:45: both in multiplayer too:
-  // r_brightness carries the cheat flag there, but a local match takes it with cheats off (run c4mp2-map).
-  f2::DrawGamePictureRows(c, true);
-}
-
-// The shared Player rows' settings back to their defaults, for GAME's Reset.
-bool ResetPlayer() {
-  bool restart = false;
-  for (const char* name : f2::kPlayerSettings)
-    if (f2::Has(name)) restart |= f2::ResetSettings({name});
-  for (int row : kGameOptionRows)
-    if (f2::Has(f2::kGameOptions[row].setting)) restart |= f2::ResetSettings({f2::kGameOptions[row].setting});
-  for (const char* name : f2::kGameNumberSettings)
-    if (f2::Has(name)) restart |= f2::ResetSettings({name});
-  for (const char* name : f2::kGameInputSettings)  // [f2-menus] 21:00
-    if (f2::Has(name)) restart |= f2::ResetSettings({name});
-  for (const char* name : f2::kGamePictureSettings)  // [f2-menus] 22:30
-    if (f2::Has(name)) restart |= f2::ResetSettings({name});
-  return restart;
-}
-
+f2::PortSpec Spec() {
+  f2::PortSpec s;
+  s.graphics_api_setting = "cod4_graphics_api";
+  s.pad_shortcut_setting = "cod4_f2_pad_shortcut";
+  s.game_options = kGameOptionRows;
+  s.game_option_count = kGameOptionRowCount;
+  // ---------------------------------------------------------------------------------------------- VIDEO
+  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "cod4_graphics_api"); };
+  s.resolution = [](PageContext& c) { f2::DrawGameDrawSizeRows(c); };  // the 3D scene's own size (IW3 games)
+  s.frame_rate = [](PageContext& c) {
+    // [f2-menus] 2026-11-11 05:47 the slider ended at 60: this port's game stopped at 60 frames a second by itself (run
+    // fpsiw0428: a limit of 120 gave 60). [menus-native] 2026-11-24 up to 1000 again, as the other games' (owner
+    // 12:37 "every game needs to be able to function propery regardless of FPS. This is a project wide rule."): the
+    // game's own 60 is the CoD4 port's to lift, and a limit above it then applies as set.
+    c.dirty |= f2::SliderInt("Frame rate limit", "cod4_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart);
+    // [acct2-main] 2026-11-28 "With V-Sync on" was the old row's name for the console's display signal (below)
+    Help("The most frames a second the game draws, by a wait at the start of each frame; 0 is no limit of this "
+         "window's. The mouse turns the same at any frame rate. With \"Hold the game to the console's display "
+         "signal\" on (below), that signal's rate is the limit when it is lower.");
+    c.dirty |= f2::Check("Show the frame rate", "cod4_show_fps", Applies::kAtOnce, &c.restart);
+    Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
+  };
+  s.video_settings = {"cod4_show_fps", "cod4_max_fps", "cod4_graphics_api", f2::kGameDrawSizeSettings[0],
+                      f2::kGameDrawSizeSettings[1]};
+  // ---------------------------------------------------------------------------------------------- GAME
+  s.view = [](PageContext& c) {
+    if (!f2::Has("cod4_fov")) return;
+    Section("Field of view");
+    bool own = f2::GetDouble("cod4_fov") > 0.0;
+    if (ImGui::Checkbox("Use my own field of view", &own)) {
+      rex::cvar::SetFlagByName("cod4_fov", own ? "80" : "0");
+      c.dirty = true;
+    }
+    if (own)
+      c.dirty |= f2::SliderDouble("Field of view", "cod4_fov", 65.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
+    Help("Off: the game's own (65 on the console). On: your field of view in degrees, beyond the console's 65-80, "
+         "kept every frame so the game's menus and levels can't put it back. Aiming down the sights still zooms "
+         "from it.");
+  };
 #ifdef COD4_MP
-// ------------------------------------------------------------------------------------------------- GAME (multiplayer)
-void DrawGame(PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-    c.restart |= f2::ResetSettings({"cod4_move_snap_hz"});
-    if (f2::Has("cod4_script_folder")) c.restart |= f2::ResetSettings({"cod4_script_folder"});  // [f2-menus] 13:35
-    c.restart |= ResetPlayer();
-    c.dirty = true;
-  }
-  f2::DrawPlayerSection(c);  // the player's name, split-screen names, which player each controller is
-  Section("Movement");
-  {
+  s.movement = [](PageContext& c) {
+    Section("Movement");
     const char* v[] = {"60", "0"};
     const char* n[] = {"The Xbox 360's (the same at any frame rate)", "The game's own (lower at high frame rates)"};
     c.dirty |= f2::Choice("Jump height", "cod4_move_snap_hz", v, n, 2, Applies::kAtOnce, &c.restart);
     Help("Multiplayer rounds the player's speed to whole units after every movement step, so the more frames a "
          "second, the lower a jump. The Xbox 360's keeps the rounding to its 60 Hz display, so a jump is as high as "
          "on the console at any frame rate. (The campaign doesn't round, so it needs nothing.)");
-  }
+  };
   // [f2-menus] 2026-11-11 13:35 waw-decomp's cod4_script_folder (their 13:17; Promod's first step).
-  if (f2::Has("cod4_script_folder")) {  // [f2-menus]
+  s.options = [](PageContext& c) {
+    if (!f2::Has("cod4_script_folder")) return;  // [f2-menus]
     Section("Game scripts");  // [f2-menus]
     c.dirty |= f2::TextRow("Script folder", "cod4_script_folder", &c.restart);  // [f2-menus]
     Help("A folder of game scripts (.gsc) read in place of the game's own where it has them, at the same paths "  // [f2-menus]
          "(for example <folder>/maps/mp/gametypes/_globallogic.gsc), for script mods such as Promod. Empty (the "  // [f2-menus]
          "default) = the game's own scripts only. Scripts are read when a map loads.");  // [f2-menus]
-  }  // [f2-menus]
-  DrawGameOptions(c);
-}
+  };
+  s.game_settings = {"cod4_fov", "cod4_move_snap_hz", "cod4_script_folder"};
 #else
-// ------------------------------------------------------------------------------------------------- GAME (campaign)
-void DrawGame(PageContext& c) {
-  if (f2::ResetButton("reset_game", "game settings")) {
-    c.restart |= f2::ResetSettings({"cod4_skip_intro_movies", "cod4_auto_save_device"});
-    c.restart |= ResetPlayer();
-    c.dirty = true;
-  }
-  f2::DrawPlayerSection(c);  // the player's name, split-screen names, which player each controller is
-  Section("Start");
-  c.dirty |= f2::Check("Skip the start-up films", "cod4_skip_intro_movies", Applies::kAfterRestart, &c.restart);
-  Help("The legal screen, Infinity Ward's logo and the intro are left out, so the main menu comes at once. Applies "
-       "at the next start.");
-  Section("Saves");
-  c.dirty |= f2::Check("Choose the save device by itself", "cod4_auto_save_device", Applies::kAfterRestart,
-                       &c.restart);
-  Help("The game's own select_save_device a few seconds after start, so a level never opens the \"Game save Error\" "
-       "box because no device was chosen. Applies at the next start.");
-  DrawGameOptions(c);
-}
+  s.options = [](PageContext& c) {
+    Section("Saves");
+    c.dirty |= f2::Check("Choose the save device by itself", "cod4_auto_save_device", Applies::kAfterRestart,
+                         &c.restart);
+    Help("The game's own select_save_device a few seconds after start, so a level never opens the \"Game save "
+         "Error\" box because no device was chosen. Applies at the next start.");
+  };
+  s.game_settings = {"cod4_fov", "cod4_auto_save_device"};
+  s.prompts = [](PageContext& c) {
+    Section("Cutscene skipping");
+    c.dirty |= f2::Check("Skip the start-up films", "cod4_skip_intro_movies", Applies::kAfterRestart, &c.restart);
+    Help("The legal screen, Infinity Ward's logo and the intro are left out, so the main menu comes at once. "
+         "Applies at the next start.");
+  };
+  s.interface_settings = {"cod4_skip_intro_movies"};
 #endif
-
-// ------------------------------------------------------------------------------------------------- CONTROLS
-void DrawControls(PageContext& c) {
-  f2::DrawControlsPage(
-      c, "cod4_f2_pad_shortcut",
-      [](PageContext& g) {
-        g.dirty |= f2::Check("Aim with the game's own mouse look", "cod4_mouse_look", Applies::kAtOnce, &g.restart);
-        Help("The mouse turns the view through Call of Duty 4's own PC mouse code: the game's sensitivity in its "
-             "Options, as on the PC, and the pointer is held while you play. Off: the mouse moves the right stick, "
-             "at the mouse sensitivity above.");
-        // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
-        g.dirty |= f2::Check("Even turning at high frame rates", "cod4_mouse_resample", Applies::kAtOnce, &g.restart);
-        Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-             "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-             "Applies at once.");
-      },
-      {"cod4_mouse_look", "cod4_mouse_resample"});
-}
-
-// ------------------------------------------------------------------------------------------------- EMULATION
-// [f2-menus] 2026-11-11 02:10 PERFORMANCE, as Call of Duty 3's and World at War's windows have: the shared rows.
-void DrawPerformance(PageContext& c) { f2::DrawPerformanceRows(c); }
-void DrawEmulation(PageContext& c) { f2::DrawEmulationPage(c, nullptr, {}); }
-
-// ------------------------------------------------------------------------------------------------- CONSOLE
-void DrawConsole(PageContext& c) {
-  (void)c;
-  f2::DrawConsolePage(g_console_page, [](const std::string& command) {
+  // ---------------------------------------------------------------------------------------------- CONTROLS
+  // [acct2-main] 2026-11-28 the game's own mouse look is CONTROLS > Mouse's "Mouse aim" now (f2_mouse_aim.h), as Call
+  // of Duty 3's; these rows show with it.
+  s.mouse_look_setting = "cod4_mouse_look";
+  s.mouse = [](PageContext& c) {
+    Help("Call of Duty 4's own PC mouse code: its sensitivity in Options, as on the PC.");
+    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
+    c.dirty |= f2::Check("Even turning at high frame rates", "cod4_mouse_resample", Applies::kAtOnce, &c.restart);
+    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
+         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
+         "Applies at once.");
+    // [acct2-main] 2026-11-28 input-port's ADS turn (cod4_ads.cpp) had no row
+    f2::DrawAdsRows(c, "cod4_ads_model", "cod4_ads_coefficient", "cod4_ads_percent");
+  };
+  // [acct2-main] 2026-11-28 input-port's cod4_rumble_with_keys (cod4_rumble.cpp) had no row: Call of Duty 3's row
+  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "cod4_rumble_with_keys"); };
+  s.controls_settings = {"cod4_mouse_look", "cod4_mouse_resample", "cod4_ads_model", "cod4_ads_coefficient",
+                         "cod4_ads_percent", "cod4_rumble_with_keys"};
+  // ---------------------------------------------------------------------------------------------- CONSOLE
+  // [menus-native] 2026-11-25 sub-tabs Console, Problems and Logs, as Call of Duty 3's CONSOLE (f2_console.h)
+  s.console_page = &g_console_page;
+  s.run_command = [](const std::string& command) {
     REXLOG_INFO("f2: console command: {}", command);
     g_commands.Push(command);
-  });
+  };
+  return s;
 }
 
 // ------------------------------------------------------------------------------------------------- once a UI frame
@@ -332,6 +262,8 @@ void ConfigureFonts(ImFontAtlas* atlas) {
                                         "highlights, orange titles.",
               &kCod4Colors};
   f2::SetLook(look);
+  f2::version::SetManifest("cod4.json");  // [menus-native] 2026-11-25 INTERFACE's "Show the version number"
+  f2::InstallProblemLog();  // [menus-native] 2026-11-25 CONSOLE > Problems: this session's warnings and errors
   f2::ConfigureFonts(atlas);
   REXLOG_INFO("f2: look {} (text {} px, opacity {:.2f})", f2::CurrentTheme().id, REXCVAR_GET(cod4_ui_text_size),
               REXCVAR_GET(cod4_ui_opacity));
@@ -353,12 +285,7 @@ void Attach(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window, std::filesyst
 #else
   options.spec.id = "cod4_settings";
 #endif
-  options.spec.pages = {
-      {"VIDEO", DrawVideo},           {"SOUND", f2::DrawSoundPage},         {"GAME", DrawGame},
-      {"CROSSHAIR", f2::crosshair::DrawPage},
-      {"CONTROLS", DrawControls},     {"INTERFACE", f2::DrawInterfacePage}, {"PERFORMANCE", DrawPerformance},
-      {"EMULATION", DrawEmulation},   {"CONSOLE", DrawConsole},
-  };
+  options.spec.pages = f2::PortPages(Spec());  // [acct2-main] 2026-11-28 Call of Duty 3's layout (f2_layout.h)
   options.spec.config_path = std::move(config_path);
   options.pad_shortcut_setting = "cod4_f2_pad_shortcut";
   options.defer = std::move(defer);

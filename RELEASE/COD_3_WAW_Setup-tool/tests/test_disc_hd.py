@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import disc_hd, fh, upscale  # noqa: E402
+from c3w import bro, disc_hd, fh, upscale  # noqa: E402
 from c3w.common import Log  # noqa: E402
 
 
@@ -38,9 +38,53 @@ class FolderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = _game(tmp)
             self.assertEqual(disc_hd.GAMES["fh"].source(out), out / "game" / "cod.pak")
+            self.assertIsNone(disc_hd.GAMES["bro"].source(out))   # no level archives or textures, nothing saved
+            (out / "game" / "Textures" / "EN").mkdir(parents=True)
             self.assertIsNone(disc_hd.GAMES["bro"].source(out))
-            (out / "game" / "Textures").mkdir()
-            self.assertEqual(disc_hd.GAMES["bro"].source(out), out / "game" / "Textures")
+            (out / "game" / "Textures" / "EN" / "sicily.DDS").write_bytes(b"DDS 1")
+            self.assertEqual(disc_hd.GAMES["bro"].source(out), out / "game")
+
+    def test_big_red_one_reads_the_disc_and_adds_the_saved_textures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _game(tmp)
+            bro_game = disc_hd.GAMES["bro"]
+            dump = disc_hd.dump_dir(out)
+            dump.mkdir(parents=True)
+            (dump / "7.ppm").write_bytes(b"P6")
+            self.assertIsNone(bro_game.source(out))   # a preview alone isn't a texture
+            (dump / "texload__0123456789abcdef.dds").write_bytes(b"DDS 333")
+            self.assertEqual(bro_game.source(out), dump)  # only what the game saved
+            self.assertEqual(bro_game.extra(out), [])
+            (dump / "disc").mkdir()                       # 2.56.0's copy of the disc's loose textures
+            (dump / "disc" / "sicily.dds").write_bytes(b"DDS 1")
+            (out / "game" / "SP" / "buchholz").mkdir(parents=True)
+            (out / "game" / "SP" / "buchholz" / "buchholz.COD").write_bytes(b"KAPF")
+            self.assertEqual(bro_game.source(out), out / "game")
+            self.assertFalse((dump / "disc").exists())
+            self.assertEqual(bro_game.extra(out), ["--dump", str(dump)])
+            (dump / "texload__0123456789abcdef.dds").unlink()
+            self.assertEqual(bro_game.extra(out), [])
+            self.assertEqual(disc_hd.GAMES["fh"].extra(out), [])
+            # Only what the game saved counts as saved.
+            (dump / "texload__0123456789abcdef.dds").write_bytes(b"DDS 333")
+            self.assertEqual(disc_hd.saved_count(out), 1)
+            self.assertIn("1 textures saved while played", disc_hd.status(out, "bro"))
+
+    def test_big_red_ones_start_saves_textures_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "bro"
+            base = {"BRO_TEX_DUMP_DIR": "/old", "BRO_HD_TEXTURES": "/old"}
+            env = bro.play_env(bro.PlayOptions(), base, game_out=out)
+            self.assertNotIn("BRO_TEX_DUMP_DIR", env)
+            self.assertNotIn("BRO_HD_TEXTURES", env)
+            env = bro.play_env(bro.PlayOptions(save_textures=True), base, game_out=out)
+            self.assertEqual(env["BRO_TEX_DUMP_DIR"], str(disc_hd.dump_dir(out).resolve()))
+            self.assertTrue(disc_hd.dump_dir(out).is_dir())
+            _pack(out, 1)
+            env = bro.play_env(bro.PlayOptions(), base, game_out=out)
+            self.assertEqual(env["BRO_HD_TEXTURES"], str(disc_hd.pack_dir(out).resolve()))
+            s = bro.PlayOptions(hd_textures=False, save_textures=True).to_settings()
+            self.assertEqual(bro.PlayOptions.from_settings(s), bro.PlayOptions(hd_textures=False, save_textures=True))
 
     def test_the_variable_is_set_only_with_a_pack_and_the_option_on(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,7 +139,7 @@ class BuildTests(unittest.TestCase):
                 return rip_rc
         return Runner()
 
-    def build(self, rip_rc: int = 0, upscaled: int = 2, cancel: bool = False):
+    def build(self, rip_rc: int = 0, upscaled: int = 2, cancel: bool = False, game: str = "fh"):
         def upscale_folder(tool, src, dst, staging, settings, runner, log, cancel_event):
             _pack(self.out, upscaled)
             return upscaled, 0
@@ -105,13 +149,23 @@ class BuildTests(unittest.TestCase):
         with mock.patch.object(disc_hd, "_ripper", return_value=Path("rip")), \
                 mock.patch.object(disc_hd.deps, "fetch_portable", return_value=Path("waifu2x")), \
                 mock.patch.object(disc_hd.upscale, "upscale_folder", side_effect=upscale_folder):
-            return disc_hd.build("fh", self.out, Path("tool"), Path("tools"), Path(self.tmp.name) / "scratch",
+            return disc_hd.build(game, self.out, Path("tool"), Path("tools"), Path(self.tmp.name) / "scratch",
                                  upscale.Settings(), 1, self.runner(rip_rc), self.log, event)
 
     def test_rips_the_pak_and_upscales_into_the_pack(self):
         self.assertEqual(self.build(), 2)
         self.assertEqual(self.calls, [["rip", "fh-hd-textures", str(self.out / "game" / "cod.pak"),
                                        str(disc_hd.hd_dir(self.out))]])
+
+    def test_big_red_one_rips_the_disc_with_the_saved_textures(self):
+        (self.out / "game" / "sp").mkdir()
+        (self.out / "game" / "sp" / "frontend.cod").write_bytes(b"KAPF")
+        dump = disc_hd.dump_dir(self.out)
+        dump.mkdir(parents=True)
+        (dump / "texload__0123456789abcdef.dds").write_bytes(b"DDS 333")
+        self.assertEqual(self.build(game="bro"), 2)
+        self.assertEqual(self.calls, [["rip", "bro-hd-textures", str(self.out / "game"),
+                                       str(disc_hd.hd_dir(self.out)), "--dump", str(dump)]])
 
     def test_a_failing_ripper_is_a_warning_and_keeps_the_earlier_pack(self):
         _pack(self.out, 5)

@@ -379,6 +379,32 @@ class PlayTests(unittest.TestCase):
                           "BRO_VK_SIZE": "1600x1200", "BRO_MOUSE_LOOK": "0", "BRO_MOUSE_SPEED": "800",
                           "BRO_SOUND_MUTE": "1"})
 
+    def test_the_language_only_for_the_european_disc(self):
+        # [setup-layout] 2026-11-25: the port's game.language (BRO_LANGUAGE)
+        o = bro.PlayOptions(language="spanish")
+        self.assertEqual(o.problems(), [])
+        self.assertEqual(bro.PlayOptions.from_settings(o.to_settings()), o)
+        self.assertEqual(bro.PlayOptions.from_settings({"bro_language": "klingon"}).language, "")
+        self.assertTrue(bro.PlayOptions(language="german").problems())   # the German disc has only German
+        base = {"BRO_LANGUAGE": "french"}
+        self.assertNotIn("BRO_LANGUAGE", bro.play_env(bro.PlayOptions(), base))
+        self.assertEqual(bro.play_env(o, base)["BRO_LANGUAGE"], "spanish")
+        with tempfile.TemporaryDirectory() as tmp:
+            game_out = Path(tmp)
+            self.assertEqual(bro.disc_languages(game_out), ())          # no build
+            self.assertNotIn("BRO_LANGUAGE", bro.play_env(o, base, game_out=game_out))
+            for xbe, offered in (("3b50372b121dc4e51b2b3dbda7cba19d", False),    # World (Collector's Edition)
+                                 ("43293b5fb91f7f3595a87af2a652474f", False),    # Germany
+                                 ("1eb034b61c1462328f95b2b65205df21", True)):    # Europe
+                (game_out / bro.MANIFEST).write_text(json.dumps({"xbe_md5": xbe}))
+                self.assertEqual(bool(bro.disc_languages(game_out)), offered, xbe)
+                self.assertEqual("BRO_LANGUAGE" in bro.play_env(o, base, game_out=game_out), offered, xbe)
+            self.assertEqual(bro.disc_languages(game_out), ("french", "spanish", "italian"))
+        self.assertEqual(bro.disc_languages(None), ())
+        notes = []
+        self.assertEqual(profiles.clean_settings({"bro_language": "italian"}, notes), {"bro_language": "italian"})
+        self.assertEqual(profiles.clean_settings({"bro_language": "german"}, notes), {})
+
     def test_levels(self):
         keys = [k for k, _ in bro.LEVELS]
         self.assertEqual(keys[0], "")                           # the menus first

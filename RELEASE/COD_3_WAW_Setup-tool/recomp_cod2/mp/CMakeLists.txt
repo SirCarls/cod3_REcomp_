@@ -39,6 +39,7 @@ set(COD2MP_SOURCES
     ${COD2_SRC}/game/dvar_peek.cpp  # [f2-menus] tests: the game's own dvars in the log (cod2_debug_dvars)
     ${COD2_SRC}/game/rumble.cpp  # [input-port] 2026-11-24 no vibration on controller 1 while the keyboard and mouse are in use
     ${COD2_SRC}/game/ads.cpp  # [input-port] 2026-11-24 the turn while aiming down the sights (cod2_ads_*)
+    ${COD2_SRC}/game/tu3_fixes_mp.cpp  # [tu-rebuild] 2026-11-25 title update 3's multiplayer fixes, rebuilt (cod2_tu_*)
 )
 
 if(WIN32)

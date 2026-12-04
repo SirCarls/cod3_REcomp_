@@ -55,6 +55,9 @@
 // by ngl_vk's translation of the game's grass shaders (from 16:10); see GrassFor.
 
 #include "game/ngl_side.h"
+namespace cod3::post_effects {
+int SceneView();  // [rexglue-native thread2] 2026-11-24 post_effects.cpp: whose view's scene is ending (-1: none)
+}  // namespace cod3::post_effects
 
 #include <algorithm>
 #include <array>
@@ -1701,6 +1704,15 @@ REXCVAR_DEFINE_BOOL(cod3_native_decal_list, true, "cod3/Display",
                     "papers and barbed wire, ...) after the opaque ones, pulled toward the eye, blended and writing "
                     "depth as each one's pass does in the game; off: left out, as before")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [rexglue-native thread2 2026-11-24] p47fog: the game's scene render (0x8214F770) runs its fog pass (callback +0x308,
+// a full-screen pass over the depth, pixel shader 1EDE11881875F2A7) after the opaque, far and decal lists and before
+// the blended list (+0x338), so the blended list's surfaces are never fogged: Saint-Lo's P-47s in the fly-over
+// (frames 1260-1380) are drawn dark by the game, and their shaders (E470EE60FDF3D47D, 705528190F584F97,
+// A0DACE8D1D762B5E, FC767C09DBD34C2A) hold no fog constants. Native fogged each one per draw and made them pale.
+REXCVAR_DEFINE_BOOL(cod3_native_fog_like_game, true, "cod3/Display",
+                    "With cod3_native_vulkan, leave the scene fog off the surfaces of each scene's blended list, as "
+                    "the game draws that list after its fog pass; off: every surface fogged, as before")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // [rexglue-native stlo 2026-11-16] (debug, off by default) the decal list's look against the game's (the hedge-top coils and the fence strands
 // came out darker than the game's, 23:05): 0 as the surface's own path draws it; 1 lightmapped without the world's
 // light (the lightmap doubled); 2 unlit (the color map alone)
@@ -3333,6 +3345,7 @@ struct Solid {  // a generic surface node (or an old material class's, side90) a
   uint32_t scene, node;
   int old_class = kNotOld;
   bool decal = false;  // [rexglue-native stlo 2026-11-16] from the scene's decal list (+0x34C)
+  bool after_fog = false;  // [rexglue-native thread2 2026-11-24] p47fog: from the blended list (+0x338), drawn after the fog pass
 };
 
 struct Census {
@@ -3840,8 +3853,8 @@ bool SpecularMapName(const std::string& name) {
 // [rexglue-native] 2026-11-09 rn25: where a surface's pixel shader constants come from, as the game itself binds them
 // (debug only, once per pass, at most 4). Read from the game's own tables, not guessed: the node's technique (+0x1C)
 // holds its passes (+0x0C, 0xE0 bytes each; 0x82143F70 draws the first one when there is one), a pass's compiled
-// uploads at +0xDC (made by 0x82155A90), and in them the pixel shader's float constants at +0xC0 (+0x100 for the
-// unlit variant; 0x82154C08 picks): a SET_CONSTANT packet whose first register x 4 is in +0x1C's low 11 bits, then
+// uploads at +0xDC (made by 0x82155A90), and in them the pixel shader's float constants at +0xC0 (+0x100 is the
+// depth-only variant, ReadPassBinding): a SET_CONSTANT packet whose first register x 4 is in +0x1C's low 11 bits, then
 // +0x08 vectors of {byte offset into the bases, offset} at +0x20 (0x82155EC0; the bases as ShowGrass reads them:
 // slot 1 the state's value block, 2 NGL's globals, 3 0x829118E0, 4 the light block 0x829112A0, 6 0x829124E0). A light
 // block offset tells which of 0x82142360's records a constant is (+0x00 the main light, +0x30 the nearest point
@@ -4596,6 +4609,18 @@ PassBinding ReadPassBinding(uint8_t* base, uint32_t node) {
   const uint32_t compiled = GrassReadable(pass) ? g::ReadU32(base, pass + 0xDC) : 0;
   const uint32_t state = GrassReadable(node) ? g::ReadU32(base, node + kNodeShaderState) : 0;
   if (!GrassReadable(compiled)) return out;
+  // [rexglue-native thread2 helper] 2026-11-25 byname: +0xC0 is right for every draw read here. 0x82155A90 builds the
+  // pass's lists from its four tables: pass +0x90 -> compiled +0x80 (vertex), +0xB0 -> +0xC0 (pixel: the shader object
+  // at pass +0xB4), +0xA0 -> +0x140 (a second vertex shader), +0xC0 -> +0x100 (a second pixel shader, pass +0xC4).
+  // 0x82154C08, which 0x821563A8 (the pass's upload, via 0x82140080) and 0x82155D58 (its shaders) ask, picks +0x100 and
+  // pass +0xC4 only when the scene being drawn has no color target ([0x8290E9AC]+0x328, kSceneColorTarget, is 0) and
+  // pass +0xD0 is 2; a pass whose +0xD0 is 1 isn't drawn at all then (0x82140FD8). Every other case takes +0xC0 with
+  // pass +0xB4, and the draws shown natively come from scenes with a color target (the shadow casters' scenes have a
+  // depth target only; rn43b: a scene with no target is never shown as the world), so the old rn25 comment's "+0x100
+  // for the unlit variant" was the comment's mistake, not the code's: +0x100 is the depth-only variant. (0x82156810
+  // also draws a pass's +0x100 list a second time when the scene's byte +5 is set, +0xD0 is 2 and +0xC4 isn't 0: a
+  // second draw the native side doesn't make.) PassConstantRegister reads the same pass +0xB4 shader's names, so the
+  // two agree.
   const uint32_t at = compiled + 0xC0;  // the pixel shader's float constants (LogPassBinding)
   const uint32_t count = g::ReadU32(base, at + 0x08), rows = g::ReadU32(base, at + 0x20);
   const uint32_t first = (g::ReadU32(base, at + 0x1C) & 0x7FF) / 4;  // from 256: the pixel shader's c0
@@ -4682,6 +4707,41 @@ bool ReadBound(uint8_t* base, const PassBinding& binding, uint32_t constant, flo
   }
   return finite;
 }
+// [rexglue-native thread2 helper] 2026-11-25 byname: a pass's pixel constants by the names its own shader gives them. A
+// material can be drawn with its "NoShadows" technique twin (FUN_82145088 picks it per object: the object's flags 0x100
+// and a technique whose flags have bit 4). The twin's pixel shader drops or moves the sun's shadow constants, so the
+// HLSL compiler packs the later ones at other registers (the water's 99861CE2 has __34_Time c20 ... Opacity c29 and
+// PROJCOLOR c19; its twin, runs/rexglue-native-lvl-al-mace2/shots/ngl-side-draw39-ps-header.bin, has __34_Time c19 ...
+// Opacity c28 and PROJCOLOR c30). A reader that reads fixed register numbers then takes the wrong values. The shader's
+// own constant table (ShaderConstantTable, as ReadWorldBumpPass reads it) says where each one is. PassConstantRegister:
+// the register the pixel shader of the node's first pass (pass +0xB4, the shader whose list is compiled +0xC0, the one
+// ReadPassBinding reads) gives a float constant of that name; -1 when it names none or its table can't be read. Names
+// are compared without case and without the compiler's decorations ("__45_" or "_8_" in front, "_cmn" behind), so
+// "COD_SHADOW_PROJCOLOR" finds __1_, __19_, __73_ and __80_COD_SHADOW_PROJCOLOR_cmn alike. Kept by the shader object
+// (256 places); no allocation once a shader's table is kept.
+// PassRegistersByName: a reader's registers in one go. Each want is a name and the register the reader has always read
+// it from (its "fixed" register: 0 = the shader has none, and then nothing is looked up). into[i] gets the named
+// register; for a name the table lacks, the fixed one only when the table could not be read or every name it does have
+// sits at its fixed register (the layout is the one the fixed numbers were taken from), else 0 (ReadBound reads nothing
+// at 0). So on a shader whose table agrees with the fixed numbers every register is the old one, by construction: the
+// reads, and the picture, stay bit-identical. A shader whose table disagrees, or lacks a name, is logged once a shader
+// and reader (the first 32), with what each name gave.
+struct PassRegisterWant {
+  const char* name;
+  uint32_t fixed;
+};
+#if defined(COD3_NGL_VK)
+[[maybe_unused]] int PassConstantRegister(uint8_t* base, uint32_t node, const char* name);
+void PassRegistersByName(uint8_t* base, uint32_t node, const char* reader, const PassRegisterWant* want, int count,
+                         uint32_t* into);
+void ForgetPassConstantNames();  // byname: for ForgetEverything (a new level's shader objects can reuse the places)
+#else  // a build without ngl_vk has no ShaderConstantTable: no table, so every reader keeps its fixed registers
+[[maybe_unused]] inline int PassConstantRegister(uint8_t*, uint32_t, const char*) { return -1; }
+inline void PassRegistersByName(uint8_t*, uint32_t, const char*, const PassRegisterWant* want, int count,
+                                uint32_t* into) {
+  for (int i = 0; i < count; ++i) into[i] = want[i].fixed;
+}
+#endif
 
 // [rexglue-native] 2026-11-10 rn46q: an object's shadow rows as the game drew it. The passes that read the sun's
 // shadow map bind four vertex registers in a row to the value block's +0x540, +0x550, +0x560, +0x570 (rn46k's lines:
@@ -5392,11 +5452,23 @@ FabricPass ReadFabricPass(uint8_t* base, uint32_t node) {
     if (r.rows == binding.rows_at) registers = &r;
   }
   if (!registers || !binding.values) return out;
-  out.sun_bound = ReadBound(base, binding, registers->color, out.sun_color, 3);   // rn31
-  out.sun_placed = ReadBound(base, binding, registers->place, out.sun_place, 3);
+  // [rexglue-native thread2 helper] 2026-11-25 byname: each register as the pass's own pixel shader names it (a
+  // NoShadows twin packs them elsewhere), kSunRegisters' numbers when it doesn't (PassRegistersByName). The names, from
+  // the shaders' saved tables (the work folder's runs/rexglue-native-lvl-al-mace2/shots: front1, draw33, draw24):
+  // 3BA30872 __1_COD_SHADOW_PROJCOLOR_cmn c27; 21168F53 position_Light0 c28, __73_COD_SHADOW_PROJCOLOR_cmn c29,
+  // __77_SHADOW_FARZ_cmn c30, __63_SHADOW_GREYLEVEL_cmn c31; 3949D29E the same names at c33-c36. (The irradiance rows
+  // need no name: rows_at is where the pass binds the light block's +0xF0, whatever the shader.)
+  const PassRegisterWant want[4] = {{"COD_SHADOW_PROJCOLOR", registers->color},
+                                    {"position_Light0", registers->place},
+                                    {"SHADOW_FARZ", registers->farz},
+                                    {"SHADOW_GREYLEVEL", registers->grey}};
+  uint32_t named[4];
+  PassRegistersByName(base, node, "fabric", want, 4, named);
+  out.sun_bound = ReadBound(base, binding, named[0], out.sun_color, 3);   // rn31
+  out.sun_placed = ReadBound(base, binding, named[1], out.sun_place, 3);
   float fade = 0.0f, floor = 0.0f;
-  if ((out.third_person || out.skin) && ReadBound(base, binding, registers->farz, &fade, 1) &&
-      ReadBound(base, binding, registers->grey, &floor, 1)) {
+  if ((out.third_person || out.skin) && ReadBound(base, binding, named[2], &fade, 1) &&
+      ReadBound(base, binding, named[3], &floor, 1)) {
     out.shadow_fade = fade;
     out.shadow_floor = floor;
   }
@@ -5751,11 +5823,27 @@ MetalPass ReadMetalPass(uint8_t* base, uint32_t node) {
 #endif
   float brightness = 0.0f, reflection = 0.0f, power = 0.0f, hue[3] = {};
   float bias = 0.0f;
-  if (ReadBound(base, binding, 17, &bias, 1)) out.cube_bias = bias;
+  // [rexglue-native thread2 helper] 2026-11-25 byname: every register below as the pass's own pixel shader names it,
+  // the old fixed number when it doesn't (PassRegistersByName: identical wherever the table agrees). Which branch is
+  // taken is still told by the binding's slots, as before. The names are the shaders' saved tables' (the work
+  // folder's runs/rexglue-native-lvl-*/shots/ngl-side-*-ps-header.bin): the cube's bias is "zero" c17 in all of them.
+  const PassRegisterWant bias_want[1] = {{"zero", 17}};
+  uint32_t bias_at[1];
+  PassRegistersByName(base, node, "metal bias", bias_want, 1, bias_at);
+  if (ReadBound(base, binding, bias_at[0], &bias, 1)) out.cube_bias = bias;
   if (binding.slot[33] == 1) {  // [rexglue-native-guns] 5CA91BD2CD3CBA09
     float blur = 0.0f, tint[3] = {};
-    if (!ReadBound(base, binding, 29, &reflection, 1) || !ReadBound(base, binding, 30, &power, 1) ||
-        !ReadBound(base, binding, 31, &blur, 1) || !ReadBound(base, binding, 32, tint, 3) || !(power > 0.0f) ||
+    // byname: 5CA91BD2 (alpha-tested, no shadow map; lvl-r-forest's draw31): Normal_Map_Depth c28, reflectivity c29,
+    // Specular_Power c30, Reflection_Blur c31, _8_Value c32 (the specular map's tint), __19_COD_SHADOW_PROJCOLOR_cmn
+    // c33. Its shadowed sibling (lvl-af-stbert's draw55; the same names one higher: __1_COD_SHADOW_PROJCOLOR_cmn c28,
+    // Normal_Map_Depth c29 ... _8_Value c33) also binds c33 and was read at 5CA91BD2's numbers (Normal_Map_Depth taken
+    // for the reflection).
+    const PassRegisterWant want[4] = {
+        {"reflectivity", 29}, {"Specular_Power", 30}, {"Reflection_Blur", 31}, {"Value", 32}};
+    uint32_t at[4];
+    PassRegistersByName(base, node, "metal alpha-tested", want, 4, at);
+    if (!ReadBound(base, binding, at[0], &reflection, 1) || !ReadBound(base, binding, at[1], &power, 1) ||
+        !ReadBound(base, binding, at[2], &blur, 1) || !ReadBound(base, binding, at[3], tint, 3) || !(power > 0.0f) ||
         !(power < 1000.0f) || !(reflection >= 0.0f) || !(reflection < 16.0f) || !(blur >= 0.0f) || !(blur < 16.0f)) {
       return out;
     }
@@ -5770,7 +5858,13 @@ MetalPass ReadMetalPass(uint8_t* base, uint32_t node) {
     out.ok = true;
     return out;
   }
-  if (binding.slot[30] != 1 && ReadBound(base, binding, 29, &brightness, 1)) {  // [rexglue-native-guns] compiled in
+  // byname: the compiled-in ones (D680A2FF, 565BDF86; lvl-r-forest's front3): __1_COD_SHADOW_PROJCOLOR_cmn c28,
+  // texture_brightness c29
+  const PassRegisterWant compiled_want[2] = {{"COD_SHADOW_PROJCOLOR", 28}, {"texture_brightness", 29}};
+  uint32_t compiled_at[2] = {28, 29};
+  if (binding.slot[30] != 1) PassRegistersByName(base, node, "metal compiled-in", compiled_want, 2, compiled_at);
+  // [rexglue-native-guns] compiled in
+  if (binding.slot[30] != 1 && ReadBound(base, binding, compiled_at[1], &brightness, 1)) {
     const MetalCompiledIn& n = kMetalCompiledInNumbers;
     out.kind = kMetalCompiledIn;
     out.brightness = brightness;
@@ -5840,7 +5934,7 @@ MetalPass ReadMetalPass(uint8_t* base, uint32_t node) {
         if (own_depth > 0.0f && own_depth < 16.0f) out.normal_depth = own_depth;  // [acct2-bro] rn53a
       }
     }
-    out.sun_bound = ReadBound(base, binding, 28, out.sun_color, 3);
+    out.sun_bound = ReadBound(base, binding, compiled_at[0], out.sun_color, 3);  // byname
     out.ok = true;
     return out;
   }
@@ -5925,8 +6019,14 @@ MetalPass ReadMetalPass(uint8_t* base, uint32_t node) {
     }
     brightness = 0.0f;
   }
-  if (!ReadBound(base, binding, 29, &brightness, 1) || !ReadBound(base, binding, 30, &reflection, 1) ||
-      !ReadBound(base, binding, 31, &power, 1) || !ReadBound(base, binding, 32, hue, 3)) {
+  // byname: CFC45995 (the Springfield, the BREN; lvl-al-mace2's model3): __1_COD_SHADOW_PROJCOLOR_cmn c28,
+  // texture_brightness c29, Reflection_Amt c30, SpecularPower c31, Metal_Hue__warm_or_cold_ c32
+  const PassRegisterWant want[5] = {{"COD_SHADOW_PROJCOLOR", 28}, {"texture_brightness", 29}, {"Reflection_Amt", 30},
+                                    {"SpecularPower", 31}, {"Metal_Hue__warm_or_cold_", 32}};
+  uint32_t at[5];
+  PassRegistersByName(base, node, "metal", want, 5, at);
+  if (!ReadBound(base, binding, at[1], &brightness, 1) || !ReadBound(base, binding, at[2], &reflection, 1) ||
+      !ReadBound(base, binding, at[3], &power, 1) || !ReadBound(base, binding, at[4], hue, 3)) {
     return out;
   }
   out.kind = kMetalBound;  // [rexglue-native-guns]
@@ -5934,7 +6034,7 @@ MetalPass ReadMetalPass(uint8_t* base, uint32_t node) {
   out.reflection = reflection;
   out.power = power;
   std::memcpy(out.hue, hue, sizeof hue);
-  out.sun_bound = ReadBound(base, binding, 28, out.sun_color, 3);
+  out.sun_bound = ReadBound(base, binding, at[0], out.sun_color, 3);  // byname
   out.ok = true;
   return out;
 }
@@ -6242,8 +6342,18 @@ K98Pass ReadK98Pass(uint8_t* base, uint32_t node) {
     return out;
   }
   float power[3] = {};
-  if (!ReadBound(base, binding, 27, out.sun_color, 3) || !ReadBound(base, binding, 28, power, 3) ||
-      !ReadBound(base, binding, 29, out.tint, 3) || !ReadBound(base, binding, 30, out.specular, 3)) {
+  // [rexglue-native thread2 helper] 2026-11-25 byname: the registers as the pass's own pixel shader names them, the
+  // fixed ones when it doesn't (PassRegistersByName). BDA4BB84's saved table (the work folder's runs/
+  // rexglue-native-sweep-f1-island/shots/ngl-side-front1-ps-header.bin, samplers k98_Norm / k98_diffuse / k98_Spec):
+  // __1_COD_SHADOW_PROJCOLOR_cmn c27, SpecularPower c28, Diff_tint c29, Spec_tint c30. The tests above, which tell the
+  // K98 from the wheels, stay by number; so does the vertex shader's c29 below (its table is another object's, not pass
+  // +0xB4).
+  const PassRegisterWant want[4] = {
+      {"COD_SHADOW_PROJCOLOR", 27}, {"SpecularPower", 28}, {"Diff_tint", 29}, {"Spec_tint", 30}};
+  uint32_t at[4];
+  PassRegistersByName(base, node, "k98", want, 4, at);
+  if (!ReadBound(base, binding, at[0], out.sun_color, 3) || !ReadBound(base, binding, at[1], power, 3) ||
+      !ReadBound(base, binding, at[2], out.tint, 3) || !ReadBound(base, binding, at[3], out.specular, 3)) {
     out.why = "a register isn't a number";
     return out;
   }
@@ -8905,7 +9015,9 @@ void TakeScene(uint8_t* base, uint32_t scene, int depth, std::vector<Quad>& out,
     for (size_t i = decals_from; i < census.solids.size(); ++i) census.solids[i].decal = true;
     census.decal_solids += static_cast<int>(census.solids.size() - decals_from);
   }
+  const size_t blended_from = census.solids.size();
   TakeList(base, scene, g::ReadU32(base, scene + kSceneBlended), true, out, census, 1);
+  for (size_t i = blended_from; i < census.solids.size(); ++i) census.solids[i].after_fog = true;  // p47fog
   // The third list: the far generic surfaces, and the grass. 0x82145088 (which makes every generic surface's node)
   // puts a surface there instead of in the opaque list when the camera is farther than 0x825A231C times its object's
   // size (object +0x8C, its sphere's radius, scene +0x30), and the scene's render (0x8214F770) draws it right after
@@ -12672,10 +12784,8 @@ void MakeGrassMesh(uint8_t* base, uint32_t manager) {
   REXLOG_INFO("cod3: ngl side: grass: {} vertices and {} indices made", vertices, indices);
 }
 
-GrassFrame GrassFor(uint8_t* base, const Census& census) {
+GrassFrame GrassForNode(uint8_t* base, const Solid& node) {
   GrassFrame frame;
-  if (census.grass.empty()) return frame;
-  const Solid& node = census.grass.front();
   const uint32_t object = g::ReadU32(base, node.node + 0x0C), set = g::ReadU32(base, node.node + 0x10);
   const uint32_t manager = GrassReadable(object) ? g::ReadU32(base, object) : 0;
   const uint32_t ngl = GrassReadable(manager) ? g::ReadU32(base, manager) : 0;
@@ -12855,12 +12965,40 @@ GrassFrame GrassFor(uint8_t* base, const Census& census) {
   return frame;
 }
 
-void SetGrass(const GrassFrame& grass) {
-  if (grass.constants.empty() || grass.patches.empty()) return;
-  ngl_vk_set_grass_scissor(grass.part.scissor_x, grass.part.scissor_y, grass.part.scissor_width,
-                           grass.part.scissor_height);  // [rexglue-native] 2026-11-09
-  ngl_vk_set_grass(grass.constants.data(), grass.bend, grass.blade, grass.patches.data(),
-                   static_cast<uint32_t>(grass.patches.size()));
+// [rexglue-native thread2 2026-11-24] split: each view's grass. The game culls the patches once a view (0x823F2DB0
+// in that view's render, 0x82430210: the nearest 88 through 0x823F10A8), copies the ones it kept into a block of the
+// frame's and puts a GrassRenderNode pointing at that block in the view's scene (dev/agents/acct2-bro/NOTES.md). So
+// every view's node has its own list; only the first view's was drawn, kept to that view's part, and the other
+// players had no grass. Now each view's node (one a scene, up to NGL_VK_GRASS_VIEWS) is read on its own, with its
+// own camera and part, in scene order. A single screen has one, as before.
+std::vector<GrassFrame> GrassFor(uint8_t* base, const Census& census) {
+  std::vector<GrassFrame> frames;
+  std::vector<uint32_t> scenes;
+  for (const Solid& node : census.grass) {
+    if (frames.size() == NGL_VK_GRASS_VIEWS) break;
+    if (std::find(scenes.begin(), scenes.end(), node.scene) != scenes.end()) continue;  // a scene's first node
+    scenes.push_back(node.scene);
+    frames.push_back(GrassForNode(base, node));
+  }
+  return frames;
+}
+
+void SetGrass(const std::vector<GrassFrame>& views) {
+  bool first = true;
+  for (const GrassFrame& grass : views) {
+    if (grass.constants.empty() || grass.patches.empty()) continue;
+    const ngl_vk_mesh_draw& part = grass.part;  // [rexglue-native] 2026-11-09: its player's part (0 x 0: all)
+    if (first) {  // the frame's first: as before (ngl_vk_set_grass and its scissor)
+      ngl_vk_set_grass_scissor(part.scissor_x, part.scissor_y, part.scissor_width, part.scissor_height);
+      ngl_vk_set_grass(grass.constants.data(), grass.bend, grass.blade, grass.patches.data(),
+                       static_cast<uint32_t>(grass.patches.size()));
+      first = false;
+    } else if (part.scissor_width) {  // thread2 split: the other views' (only split views: one screen stays as it was)
+      ngl_vk_add_grass(grass.constants.data(), grass.bend, grass.blade, grass.patches.data(),
+                       static_cast<uint32_t>(grass.patches.size()), part.scissor_x, part.scissor_y,
+                       part.scissor_width, part.scissor_height);
+    }
+  }
 }
 
 // side208: why draws are left out (and what the drawn ones are), counted only on the frames that log it (g_quiet is
@@ -14473,6 +14611,11 @@ std::string WaterVertexBindings(uint8_t* base, uint32_t node) {
 struct Cod3WaterParameters {  // the material's parameters of the names the water's shader takes
   bool color_ok = false, opacity_ok = false, eta_ok = false;
   float color[3] = {}, opacity = 0.0f, eta = 0.0f;
+  // [rexglue-native thread2 2026-11-24] red water: the rest of the shader's own parameters by name (its constant table,
+  // results/acct2-bro-side188/water-ps.txt: Normal_translate_a c21, Normal_scale_a c22, Normal_translate_b c23,
+  // Normal_scale_b c24, HeightScale c25, eta c26, Specular c27, Diffuse_Color c28, Opacity c29)
+  bool specular_ok = false, translate_ok[2] = {}, scale_ok[2] = {}, height_ok = false;
+  float specular[3] = {}, translate[2][2] = {}, scale[2] = {}, height = 0.0f;
   std::string names;  // every parameter, for the log
 };
 Cod3WaterParameters Cod3WaterMaterial(uint8_t* base, uint32_t material) {
@@ -14513,6 +14656,21 @@ Cod3WaterParameters Cod3WaterMaterial(uint8_t* base, uint32_t material) {
     } else if (lower == "eta") {
       out.eta = v[0];
       out.eta_ok = true;
+    } else if (lower == "specular") {  // thread2 red water: the rest by name
+      std::memcpy(out.specular, v, sizeof out.specular);
+      out.specular_ok = true;
+    } else if (lower == "normal_translate_a" || lower == "normal_translate_b") {
+      const int k = lower.back() == 'a' ? 0 : 1;
+      out.translate[k][0] = v[0];
+      out.translate[k][1] = v[1];
+      out.translate_ok[k] = true;
+    } else if (lower == "normal_scale_a" || lower == "normal_scale_b") {
+      const int k = lower.back() == 'a' ? 0 : 1;
+      out.scale[k] = v[0];
+      out.scale_ok[k] = true;
+    } else if (lower == "heightscale") {
+      out.height = v[0];
+      out.height_ok = true;
     }
   }
   return out;
@@ -14525,15 +14683,43 @@ bool Cod3Water(uint8_t* base, uint32_t node, uint32_t scene, uint32_t material, 
   const PassBinding binding = ReadPassBinding(base, node);
   float c[30][4] = {};
   bool bound[30] = {};
-  for (uint32_t r = 16; r < 30; ++r) bound[r] = ReadBound(base, binding, r, c[r], 4);
+  // [rexglue-native thread2 helper] 2026-11-25 byname: c[r] and bound[r] keep 99861CE2's numbering (the code below is
+  // written in it), but each is read from the register the pass's own pixel shader gives that constant's name
+  // (PassRegistersByName; 99861CE2's number when the table can't be read, or lacks the name while agreeing on the
+  // rest). The water's NoShadows twin (the work folder's runs/rexglue-native-lvl-al-mace2/shots/
+  // ngl-side-draw39-ps-header.bin and 12 more copies) has zero c16, LIGHT_COLOR1 c17, LIGHT_COLOR2 c18, __34_Time c19,
+  // Normal_translate_a c20 ... Opacity c28, __48_z_feather_range c29 and __80_COD_SHADOW_PROJCOLOR_cmn c30: everything
+  // after LIGHT_COLOR2 one lower, PROJCOLOR moved to the end. z_feather_range (c30 in 99861CE2) is only looked up, for
+  // the log.
+  const PassRegisterWant water_want[15] = {
+      {"zero", 16},          {"LIGHT_COLOR1", 17},       {"LIGHT_COLOR2", 18},   {"COD_SHADOW_PROJCOLOR", 19},
+      {"Time", 20},          {"Normal_translate_a", 21}, {"Normal_scale_a", 22}, {"Normal_translate_b", 23},
+      {"Normal_scale_b", 24}, {"HeightScale", 25},       {"eta", 26},            {"Specular", 27},
+      {"Diffuse_Color", 28}, {"Opacity", 29},            {"z_feather_range", 30}};
+  uint32_t water_at[15];
+  PassRegistersByName(base, node, "water", water_want, 15, water_at);
+  for (uint32_t r = 16; r < 30; ++r) bound[r] = ReadBound(base, binding, water_at[r - 16], c[r], 4);
   const Cod3WaterParameters own = Cod3WaterMaterial(base, material);
-  // the time: c20.x, else the scene's (+0x420, as the flames' c16 in rn41q)
-  const float seconds = bound[20] ? c[20][0]
+  // [rexglue-native thread2 2026-11-24] red water: the material's own parameters, by name, before the registers. The
+  // registers read through the pass's binding came one off on mp_merv's stream and one of Saint-Lo's waters (c20 held
+  // Normal_translate_a, c27 Diffuse_Color, c28 Opacity: the color took the opacity 0.35 with green and blue from
+  // memory never written, 0xCDCDCDCD, so the water came out red; the ripples' clock stood at 0.02 and the bump took
+  // eta). By name each takes the value the game's own upload puts in its register (the shader's constant table above).
+  // With the names, the time is the scene's (+0x420, as the flames' c16 in rn41q), c20 being one of the shifted ones.
+  const bool by_name = own.translate_ok[0] && own.translate_ok[1] && own.scale_ok[0] && own.scale_ok[1];
+  // the registers are the shadowed shader's (c21 holds Normal_translate_a itself): its c20 is the game's Time, kept as
+  // before; the NoShadows twin's are one lower, so there the scene's clock stands in (its Time register isn't known)
+  const bool registers_right = !by_name || (bound[21] && c[21][0] == own.translate[0][0] &&
+                                            c[21][1] == own.translate[0][1]);
+  const float seconds = registers_right && bound[20] ? c[20][0]
                : Pointer(scene) && GrassReadable(scene + 0x420) ? g::ReadF32(base, scene + 0x420) : 0.0f;
   // the two layers: (uv + time x speed) x scale = uv x scale + time x speed x scale, the offset kept within 0..1
-  const float speed[2][2] = {{bound[21] ? c[21][0] : 0.02f, bound[21] ? c[21][1] : 0.013f},
-                             {bound[23] ? c[23][0] : -0.017f, bound[23] ? c[23][1] : 0.011f}};
-  const float scale[2] = {bound[22] ? c[22][0] : 1.0f, bound[24] ? c[24][0] : 0.63f};
+  const float speed[2][2] = {{by_name ? own.translate[0][0] : bound[21] ? c[21][0] : 0.02f,
+                              by_name ? own.translate[0][1] : bound[21] ? c[21][1] : 0.013f},
+                             {by_name ? own.translate[1][0] : bound[23] ? c[23][0] : -0.017f,
+                              by_name ? own.translate[1][1] : bound[23] ? c[23][1] : 0.011f}};
+  const float scale[2] = {by_name ? own.scale[0] : bound[22] ? c[22][0] : 1.0f,
+                          by_name ? own.scale[1] : bound[24] ? c[24][0] : 0.63f};
   for (int k = 0; k < 2; ++k) {
     d.cod3_water_ripple[k][0] = scale[k];
     for (int axis = 0; axis < 2; ++axis) {
@@ -14541,17 +14727,17 @@ bool Cod3Water(uint8_t* base, uint32_t node, uint32_t scene, uint32_t material, 
       d.cod3_water_ripple[k][1 + axis] = static_cast<float>(offset - std::floor(offset));
     }
   }
-  d.cod3_water_bump = bound[25] ? c[25][0] : 0.35f;
+  d.cod3_water_bump = own.height_ok ? own.height : bound[25] ? c[25][0] : 0.35f;  // thread2: HeightScale by name
   d.cod3_water_cube_bias = bound[16] ? c[16][0] : 0.0f;
   // the Fresnel term: Schlick's, its floor from eta (c26.x, else the material's, else water's 1.333)
-  const float eta = bound[26] && c[26][0] > 1.0f ? c[26][0] : own.eta_ok && own.eta > 1.0f ? own.eta : 1.333f;
+  const float eta = own.eta_ok && own.eta > 1.0f ? own.eta : bound[26] && c[26][0] > 1.0f ? c[26][0] : 1.333f;  // thread2: by name first
   const float f0 = ((eta - 1.0f) / (eta + 1.0f)) * ((eta - 1.0f) / (eta + 1.0f));
   d.cod3_water_fresnel[0] = f0;
   d.cod3_water_fresnel[1] = 1.0f - f0;
   d.cod3_water_fresnel[2] = 5.0f;
-  for (int part = 0; part < 3; ++part) {
-    d.cod3_water_reflection[part] = bound[27] ? c[27][part] : 1.0f;
-    d.cod3_water_color[part] = bound[28] ? c[28][part] : own.color_ok ? own.color[part] : 0.12f;
+  for (int part = 0; part < 3; ++part) {  // thread2 red water: Specular and Diffuse_Color by name first
+    d.cod3_water_reflection[part] = own.specular_ok ? own.specular[part] : bound[27] ? c[27][part] : 1.0f;
+    d.cod3_water_color[part] = own.color_ok ? own.color[part] : bound[28] ? c[28][part] : 0.12f;
   }
   d.cod3_water_opacity = own.opacity_ok ? std::clamp(own.opacity, 0.0f, 1.0f) : 0.5f;
   // [acct2-bro] 2026-11-13 rn86e: mesh.frag forms the game's alpha, 1 - (1 - opacity) x f; a negative opacity asks it
@@ -16079,7 +16265,11 @@ void SolidDraws(uint8_t* base, uint64_t frame, const Census& census, std::vector
       }
     }
     lap.To(7);  // [acct2-bro] 2026-11-13 rn76a: the fog and the checks
-    FogWith(base, s.scene, d);
+    if (s.after_fog && REXCVAR_GET(cod3_native_fog_like_game)) {
+      left_out["(p47fog: of those, after the game's fog pass: not fogged)"]++;
+    } else {
+      FogWith(base, s.scene, d);
+    }
     if (d.fog[1] > d.fog[0]) left_out["(of those, fogged)"]++;
     if (t_drawn.used || t_drawn.late) {  // rn43a: its pass's values (cod3_debug_ngl_side_drawn_values)
       left_out[!t_drawn.late  ? "(rn43a: pass values as the game drew them)"
@@ -17412,10 +17602,16 @@ constexpr float kShadowAhead = 1200.0f;
 constexpr float kShadowDepth = 4000.0f;
 constexpr float kShadowTexels = 2048.0f;  // ngl_vk's map, a side
 
+// [rexglue-native thread2 2026-11-24] split: one map for each view (ngl_vk_set_sun_shadows, up to
+// NGL_VK_SUN_SHADOWS). With one map only the camera most sun-lit draws shared got a shadow, so in split screen the
+// other players had none, and which player had it hopped as the counts changed (848 against 844 draws, 2-12 hops in
+// 120 frames: the shadows flickered on and off). Each view (its scissor rectangle) now gets its own camera's map, at
+// full resolution; a single screen has one view, so it is as before.
 struct SunShadow {
   bool ok = false;
-  float light[16];   // world to the light's clip space (Direct3D row vectors)
-  float camera[16];  // the view-projection of the shadowed draws
+  uint32_t count = 0;
+  float light[NGL_VK_SUN_SHADOWS][16];   // world to each map's light clip space (Direct3D row vectors)
+  float camera[NGL_VK_SUN_SHADOWS][16];  // the view-projection of each map's shadowed draws
 };
 
 bool Inverse4(const float m[16], double out[16]) {
@@ -17444,33 +17640,27 @@ bool Inverse4(const float m[16], double out[16]) {
   return true;
 }
 
-SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
-  SunShadow s;
-  if (!REXCVAR_GET(cod3_debug_ngl_side_shadow)) return s;
+// One map: its light matrix around `camera`'s view, and the draws seen through that camera marked as map `map`'s
+// (shadow_caster and sun_shadowed map + 1). Returns whether any draw takes it.
+bool AimShadow(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame, const float camera[16], uint32_t map,
+               float light_out[16]) {
+  struct {
+    float light[16];
+    float camera[16];
+  } s;
+  std::memcpy(s.camera, camera, sizeof s.camera);
   // side169: the scene's sun (COD_SHADOW_POSITION, the place the game's own shadow cascades look from) first; the last
   // light set's main light only without it. Black Burn's last set was a tank's fixed light (0, -0.707, -0.707) while
   // the sun travels (0.433, 0.250, -0.866), so its shadows fell the wrong way.
   const float* way = g_sun.ok ? g_sun.direction : g_sun_way_known ? g_sun_way : nullptr;
-  if (!way) return s;
-  // the world's camera: the view-projection most of the sun-lit draws share
-  std::map<std::array<float, 16>, int> counts;
-  for (const ngl_vk_mesh_draw& d : draws) {
-    if (d.shading != NGL_VK_SHADE_LIGHT || d.alpha == NGL_VK_ALPHA_BLEND) continue;
-    std::array<float, 16> vp;
-    std::memcpy(vp.data(), d.view_projection, sizeof d.view_projection);
-    counts[vp]++;
-  }
-  if (counts.empty()) return s;
-  const auto best = std::max_element(counts.begin(), counts.end(),
-                                     [](const auto& a, const auto& b) { return a.second < b.second; });
-  std::memcpy(s.camera, best->first.data(), sizeof s.camera);
+  if (!way) return false;
   double inverse[16];
-  if (!Inverse4(s.camera, inverse)) return s;
+  if (!Inverse4(s.camera, inverse)) return false;
   // the eye is where clip x, y and w are 0: clip (0, 0, 1, 0) back into the world, the inverse's third row; the view's
   // middle far away is clip (0, 0, 1, 1), the third and fourth rows
   const double* e = inverse + 8;
   const double far_w = inverse[11] + inverse[15];
-  if (std::fabs(e[3]) < 1e-12 || std::fabs(far_w) < 1e-12) return s;
+  if (std::fabs(e[3]) < 1e-12 || std::fabs(far_w) < 1e-12) return false;
   double eye[3], ahead[3];
   for (int i = 0; i < 3; ++i) {
     eye[i] = e[i] / e[3];
@@ -17485,7 +17675,7 @@ SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
   // the light's frame: forward the way the sun travels, right and up across it
   double f[3] = {way[0], way[1], way[2]};
   const double f_length = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-  if (!(f_length > 1e-6)) return s;
+  if (!(f_length > 1e-6)) return false;
   for (double& v : f) v /= f_length;
   const double up0[3] = {std::fabs(f[2]) < 0.99 ? 0.0 : 1.0, 0.0, std::fabs(f[2]) < 0.99 ? 1.0 : 0.0};
   double r[3] = {up0[1] * f[2] - up0[2] * f[1], up0[2] * f[0] - up0[0] * f[2], up0[0] * f[1] - up0[1] * f[0]};
@@ -17510,7 +17700,8 @@ SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
   // rn46p (a trial): the game's own rows for this frame: x, y, w as they are, the depth as w - depth (the game's
   // grows toward the sun, ngl_vk's map keeps the smallest). rn46q: of the frame's matrices, the one most objects
   // were drawn with (ngl_vk has one map); the first frames' and then every 600th's matrices are logged.
-  if (REXCVAR_GET(cod3_debug_ngl_side_shadow_game) && t_game_shadow.frame == frame && t_game_shadow.count > 0) {
+  if (map == 0 && REXCVAR_GET(cod3_debug_ngl_side_shadow_game) && t_game_shadow.frame == frame &&
+      t_game_shadow.count > 0) {  // (the trial's rows are the one view's)
     const GameShadowRows& kept = t_game_shadow;
     int most = 0;
     for (int k = 1; k < kept.count; ++k) {
@@ -17552,8 +17743,8 @@ SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
     }
   }
   // rn46r: with the game's rows, a draw whose pass binds none takes no shadow (it still casts one)
-  const bool game_rows = REXCVAR_GET(cod3_debug_ngl_side_shadow_game) && t_game_shadow.frame == frame &&
-                         t_game_shadow.count > 0;
+  const bool game_rows = map == 0 && REXCVAR_GET(cod3_debug_ngl_side_shadow_game) &&
+                         t_game_shadow.frame == frame && t_game_shadow.count > 0;
   int marked = 0, ground = 0;
   const bool world_shadowed = REXCVAR_GET(cod3_debug_ngl_side_world_shadow);
   for (ngl_vk_mesh_draw& d : draws) {
@@ -17561,12 +17752,12 @@ SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
         std::memcmp(d.view_projection, s.camera, sizeof s.camera) != 0)
       continue;
     if (d.shading == NGL_VK_SHADE_LIGHTMAP && d.lightmap_scale > 0.0f && world_shadowed) {
-      d.sun_shadowed = 1;  // side165: the lightmapped world takes the shadow, its sun x it (the shaders' DEPTHMAP kin)
+      d.sun_shadowed = map + 1;  // side165: the lightmapped world takes the shadow, its sun x it (the shaders' DEPTHMAP kin)
       ++ground;
       continue;
     }
     if (d.shading != NGL_VK_SHADE_LIGHT) continue;
-    d.shadow_caster = 1;
+    d.shadow_caster = map + 1;
     // rn46s: lvl o (rn46r: such a draw unshadowed) was a little worse than lvl m in Saint-Lo (7.12 against 7.00, the
     // sandbags' and crates' sixteenths 11.35 and 7.40 against 10.66 and 6.90). rn46t found why: no skinned pass's
     // rows were found (they lie past the 64 registers ReadVertexBinding keeps), so every soldier lost its shadow.
@@ -17574,18 +17765,57 @@ SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
     // every lit draw takes the shadow, as before).
     const bool unshadowed_without_rows = REXCVAR_GET(cod3_debug_ngl_side_shadow_rowless);
     const bool without_rows = game_rows && d.sun_shadowed == kNoShadowRows;
-    d.sun_shadowed = unshadowed_without_rows && without_rows ? 0 : 1;
+    d.sun_shadowed = unshadowed_without_rows && without_rows ? 0 : map + 1;
     if (without_rows && REXCVAR_GET(cod3_debug_ngl_side_shadow_rowless_mark)) {  // rn46v: seen by eye
       d.texture = 0;
       d.tint = 0xFF00FFu;
     }
     ++marked;
   }
-  s.ok = marked > 0;
+  std::memcpy(light_out, s.light, sizeof s.light);
   if (!g_quiet || g_live_shot)  // rn42t: and the live frames saved (debug only)
-    REXLOG_INFO("cod3: ngl side: frame {}: the sun's shadow: {} draws cast and take it, {} lightmapped take it; eye "
+    REXLOG_INFO("cod3: ngl side: frame {}: the sun's shadow{}: {} draws cast and take it, {} lightmapped take it; eye "
                 "({:.0f} {:.0f} {:.0f}), map center ({:.0f} {:.0f} {:.0f}), the sun traveling {:.3f} {:.3f} {:.3f}",
-                frame, marked, ground, eye[0], eye[1], eye[2], center[0], center[1], center[2], f[0], f[1], f[2]);
+                frame, map ? fmt::format(" (map {})", map + 1) : std::string(), marked, ground, eye[0], eye[1], eye[2],
+                center[0], center[1], center[2], f[0], f[1], f[2]);
+  return marked > 0;
+}
+
+// side108, split (thread2 2026-11-24): the frame's maps. The sun-lit draws (not blended) are grouped by their view,
+// the scissor rectangle SplitScissor gave them (none: the whole picture, a single screen's one view), in the order
+// of their rectangles' top-left corners (top first, then left), so a view keeps its map from frame to frame. Each
+// view's map follows the view-projection most of its sun-lit draws share: its world camera (the gun's scene, nearer,
+// has far fewer). Up to NGL_VK_SUN_SHADOWS views; ties in a view go to the lower view-projection (std::map's order).
+SunShadow ShadowFor(std::vector<ngl_vk_mesh_draw>& draws, uint64_t frame) {
+  SunShadow s;
+  if (!REXCVAR_GET(cod3_debug_ngl_side_shadow)) return s;
+  using Rect = std::array<int64_t, 4>;  // y, x, height, width: sorted top first, then left
+  std::map<Rect, std::map<std::array<float, 16>, int>> views;
+  for (const ngl_vk_mesh_draw& d : draws) {
+    if (d.shading != NGL_VK_SHADE_LIGHT || d.alpha == NGL_VK_ALPHA_BLEND) continue;
+    const Rect rect = d.scissor_width ? Rect{d.scissor_y, d.scissor_x, d.scissor_height, d.scissor_width}
+                                      : Rect{0, 0, 0, 0};
+    std::array<float, 16> vp;
+    std::memcpy(vp.data(), d.view_projection, sizeof d.view_projection);
+    views[rect][vp]++;
+  }
+  // In split screen a few sun-lit draws come without a player's part (15 in mp_merv's 2-4 player tests: drawn over
+  // the whole picture); they would take a map of their own, the first, and push the fourth player's out. A frame
+  // with players' parts gives maps to those alone (those draws had no map before either: none had their camera).
+  const bool split = views.size() > 1 || (views.size() == 1 && views.begin()->first[3] != 0);
+  for (const auto& [rect, counts] : views) {
+    if (s.count == NGL_VK_SUN_SHADOWS) break;
+    if (split && rect[3] == 0) continue;
+    const auto best = std::max_element(counts.begin(), counts.end(),
+                                       [](const auto& a, const auto& b) { return a.second < b.second; });
+    // a view whose camera is another view's already (the same camera, two rectangles) shares that map
+    bool known = false;
+    for (uint32_t k = 0; k < s.count; ++k) known = known || std::memcmp(s.camera[k], best->first.data(), 64) == 0;
+    if (known) continue;
+    std::memcpy(s.camera[s.count], best->first.data(), sizeof s.camera[0]);
+    if (AimShadow(draws, frame, s.camera[s.count], s.count, s.light[s.count])) ++s.count;
+  }
+  s.ok = s.count > 0;
   return s;
 }
 #endif
@@ -18427,6 +18657,27 @@ bool DepthOfFieldPassDrawn(uint8_t* base) {
 // the state before the native side reads it (side126: state 0 on cod3mp's side selection, which the game blurs).
 std::atomic<uint32_t> g_menu_blur_amount{0};  // the float's bits
 std::atomic<uint32_t> g_menu_blur_calls{0};
+// [rexglue-native thread2] 2026-11-24 N1: each split-screen view's recent post effect 10 calls, by the frame (g_frames)
+// they were made in. The game calls effect 10 in its render job of list N, which runs after nglListSend N, while
+// g_frames is N; the list-send hook waits for that job before list N + 1 counts as sent (side224 / rn62a,
+// cod3_native_effects_whole_list, on by default). So at list send N + 1 every call for N is made and final: OnListSend
+// snapshots them then (SnapshotMenuBlur), before the frame is posted, and the frame drawing them reads that snapshot.
+// The native frame after a list shows its blur: one frame after the game's own picture (50 ms at 20 fps, 7 ms at 144),
+// the same one-list delay native's smoke and fire already have, so the blur sits over the effects of its own list.
+struct MenuBlurCall {
+  uint64_t frame = ~uint64_t{0};
+  float amount = 0.0f;
+  float rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+};
+struct MenuBlurView {
+  static constexpr int kKept = 8;
+  MenuBlurCall calls[kKept];
+  int next = 0;
+};
+std::mutex g_menu_blur_views_mutex;
+MenuBlurView g_menu_blur_views[4];
+std::atomic<int> g_menu_blur_lines{0};  // the debug lines below (calls and native frames), at most kMenuBlurLines
+constexpr int kMenuBlurLines = 600;
 
 float MenuBlurThisFrame(uint64_t frame) {
   static uint64_t frame_seen = ~uint64_t{0};
@@ -18450,6 +18701,64 @@ float MenuBlurThisFrame(uint64_t frame) {
   return blur;
 }
 
+#if defined(COD3_MP)
+// [rexglue-native thread2] 2026-11-24 N1: each view's menus' blur this frame (as MenuBlurThisFrame, per view): a view
+// called since the last frame has its amount and rectangle; one not called for more than 2 frames has none.
+struct ViewBlur {
+  int player;
+  float amount;
+  float rect[4];
+};
+// A list's calls as they were at the next list send (SnapshotMenuBlur), a few kept for the frames that draw them
+struct MenuBlurSnapshot {
+  uint64_t calls_frame = ~uint64_t{0};
+  int count = 0;
+  ViewBlur views[4];
+};
+MenuBlurSnapshot g_menu_blur_snapshots[8];
+int g_menu_blur_snapshot_next = 0;
+
+int MenuBlurViewsThisFrame(uint64_t frame, ViewBlur out[4]) {
+  // the list this frame draws had its calls made in it: frame - 1 for a frame posted at list send (the worker, the
+  // game's thread, a picture), the held frame itself with cod3_native_drawn_list (drawn at the next list send)
+  const uint64_t want = REXCVAR_GET(cod3_native_drawn_list) ? frame : frame - 1;
+  std::lock_guard<std::mutex> lock(g_menu_blur_views_mutex);
+  for (const MenuBlurSnapshot& snap : g_menu_blur_snapshots) {
+    if (snap.calls_frame != want) continue;
+    for (int i = 0; i < snap.count; ++i) out[i] = snap.views[i];
+    return snap.count;
+  }
+  if (REXCVAR_GET(cod3_debug_ngl_side) && g_menu_blur_lines.load(std::memory_order_relaxed) > 0 &&
+      g_menu_blur_lines.fetch_add(1, std::memory_order_relaxed) < kMenuBlurLines)
+    REXLOG_INFO("cod3: ngl side: N1 no snapshot of list {} for frame {}", want, frame);
+  return 0;
+}
+#endif  // COD3_MP
+
+// OnListSend, after the wait for the last list's render job: that list's (g_frames') effect 10 calls, kept for the frame
+// that draws it
+void SnapshotMenuBlur() {
+#if defined(COD3_MP)
+  const uint64_t list = g_frames;
+  std::lock_guard<std::mutex> lock(g_menu_blur_views_mutex);
+  MenuBlurSnapshot& snap = g_menu_blur_snapshots[g_menu_blur_snapshot_next];
+  g_menu_blur_snapshot_next = (g_menu_blur_snapshot_next + 1) % 8;
+  snap.calls_frame = list;
+  snap.count = 0;
+  for (int i = 0; i < 4; ++i) {
+    for (const MenuBlurCall& c : g_menu_blur_views[i].calls) {
+      if (c.frame != list || !(c.amount > 0.0f)) continue;
+      snap.views[snap.count++] = ViewBlur{i, c.amount, {c.rect[0], c.rect[1], c.rect[2], c.rect[3]}};
+      break;
+    }
+  }
+  if (REXCVAR_GET(cod3_debug_ngl_side) && g_menu_blur_lines.load(std::memory_order_relaxed) > 0 &&
+      g_menu_blur_lines.fetch_add(1, std::memory_order_relaxed) < kMenuBlurLines)
+    REXLOG_INFO("cod3: ngl side: N1 snapshot of list {}: {} view(s) (slot {})", list, snap.count,
+                (g_menu_blur_snapshot_next + 7) % 8);
+#endif
+}
+
 }  // namespace
 
 // From the hook on post effect 10's function: the amount it was drawn with.
@@ -18458,6 +18767,39 @@ void KeepMenuBlur(float amount) {
   std::memcpy(&bits, &amount, sizeof bits);
   g_menu_blur_amount.store(bits, std::memory_order_relaxed);
   g_menu_blur_calls.fetch_add(1, std::memory_order_release);
+}
+
+// [rexglue-native thread2] 2026-11-24 N1 (drafts/SPLIT-MENU-BLUR.md): in split screen the game calls post effect 10 once
+// per view, each call blurring only that view's rectangle (cod3mp FUN_821627b0: x0 y0 x1 y1 at [0x82A8C134] + 0x380 in
+// clip space, mapped to (v + 1) / 2 and used as pixels from the top-left). Matched pictures (fps1/wk-n1pic2, frame 1920,
+// 4 players on the side selection): every quarter blurred and darkened behind the menu, native sharp. Each call is kept
+// by the player whose scene is ending (post_effects.cpp SceneView), with its rectangle and amount.
+void KeepMenuBlurView(uint8_t* base, float amount) {
+#if defined(COD3_MP)
+  const int view = cod3::post_effects::SceneView();
+  if (view < 0 || view >= 4 || !std::isfinite(amount)) return;
+  constexpr uint32_t kPostViewRectPointer = 0x82A8C134, kPostViewRect = 0x380;
+  const uint32_t at = g::ReadU32(base, kPostViewRectPointer);
+  if (!Pointer(at) || !Readable(at + kPostViewRect + 12)) return;
+  float rect[4];
+  for (uint32_t i = 0; i < 4; ++i) rect[i] = (g::ReadF32(base, at + kPostViewRect + 4 * i) + 1.0f) * 0.5f;
+  const uint64_t frame = g_frames;  // the list being drawn: its render job runs before the next list send (side224)
+  {
+    std::lock_guard<std::mutex> lock(g_menu_blur_views_mutex);
+    MenuBlurView& v = g_menu_blur_views[view];
+    MenuBlurCall& c = v.calls[v.next];
+    v.next = (v.next + 1) % MenuBlurView::kKept;
+    c.frame = frame;
+    c.amount = std::clamp(amount, 0.0f, 1.0f);
+    std::memcpy(c.rect, rect, sizeof rect);
+  }
+  if (REXCVAR_GET(cod3_debug_ngl_side) && amount > 0.0f &&
+      g_menu_blur_lines.fetch_add(1, std::memory_order_relaxed) < kMenuBlurLines)
+    REXLOG_INFO("cod3: ngl side: N1 call frame {} view {} amount {:.2f}", frame, view + 1, amount);
+#else
+  (void)base;
+  (void)amount;
+#endif
 }
 
 // [acct2-bro] 2026-11-14 rn89c (debug): what post effect 10 is called with besides its amount, and the four players'
@@ -19121,16 +19463,63 @@ void DepthOfField(uint8_t* base, uint64_t frame, bool pictures) {
   // rn48f: with no scene in front drawn this frame (no gun: the death screen, the pause menu), every pixel is blurred
   const bool front_drawn = g_front_drawn_frame.load(std::memory_order_relaxed) == frame;
   const float keep_depth = front_drawn || !REXCVAR_GET(cod3_debug_ngl_side_menu_blur_game) ? kFrontDepth : -1.0f;
+  // [rexglue-native thread2] 2026-11-24 N1: in split screen each view's own menus' blur, exactly the views the game called
+  // effect 10 for in the list this frame draws (the decomp: each call blurs its view in that frame, so no page check
+  // here; rn91a's page check stays for one player, below)
+  int view_blurs = 0;
+  float view_rects[4][4], view_amounts[4], view_dims[4];
+#if defined(COD3_MP) && defined(NGL_VK_BLANKET_RECTS)
+  if (shared_screen) {
+    ViewBlur views[4];
+    const int n = MenuBlurViewsThisFrame(frame, views);
+    for (int i = 0; i < n; ++i) {
+      std::memcpy(view_rects[view_blurs], views[i].rect, sizeof views[i].rect);
+      view_amounts[view_blurs] = views[i].amount;
+      view_dims[view_blurs] = REXCVAR_GET(cod3_debug_ngl_side_menu_blur_game)
+                                  ? 1.0f - views[i].amount * (1.0f - kMenuBlurGain)
+                                  : 1.0f;
+      ++view_blurs;
+    }
+  }
+#endif
 #if defined(NGL_VK_DOF_BANDS)
   if (band_scale > 0.0f) {  // rn64a
     ngl_vk_set_depth_of_field_bands(near_depth, far_depth, keep_depth, blanket, band_scale, front_depth,
                                     front_amount);
-  } else if (dof || blanket > 0.0f) {
+  } else if (dof || blanket > 0.0f || view_blurs > 0) {
     ngl_vk_set_depth_of_field(near_depth, far_depth, keep_depth, blanket);
   }
 #else
-  if (dof || blanket > 0.0f) ngl_vk_set_depth_of_field(near_depth, far_depth, keep_depth, blanket);
+  if (dof || blanket > 0.0f || view_blurs > 0) ngl_vk_set_depth_of_field(near_depth, far_depth, keep_depth, blanket);
 #endif
+#if defined(NGL_VK_BLANKET_RECTS)
+  if (view_blurs > 0) ngl_vk_set_blanket_rects(static_cast<uint32_t>(view_blurs), view_rects, view_amounts, view_dims);
+#endif
+#if defined(COD3_MP)
+  if (shared_screen && REXCVAR_GET(cod3_debug_ngl_side)) {  // [rexglue-native thread2] N1 (debug): each frame near calls
+    static uint64_t last_blurred = 0;
+    if (view_blurs > 0 || (last_blurred && frame <= last_blurred + 3)) {
+      if (view_blurs > 0) last_blurred = frame;
+      if (g_menu_blur_lines.fetch_add(1, std::memory_order_relaxed) < kMenuBlurLines) {
+        std::string list;
+        for (int i = 0; i < view_blurs; ++i)
+          list += fmt::format(" {:.2f},{:.2f}", view_rects[i][0], view_rects[i][1]);
+        REXLOG_INFO("cod3: ngl side: N1 native frame {}{}: {} view(s) blurred{}", frame, pictures ? " (picture)" : "",
+                    view_blurs, list);
+      }
+    }
+  }
+#endif
+  if (view_blurs > 0 && Watching()) {  // [rexglue-native thread2] N1: a line now and then
+    static uint64_t said_views = 0;
+    if (frame >= said_views + 120 || frame < said_views) {
+      said_views = frame;
+      REXLOG_INFO("cod3: ngl side: frame {}: the menus' blur by view: {} view(s), the first {:.3f} {:.3f} {:.3f} {:.3f} "
+                  "at {:.2f} (darkened to {:.4f})",
+                  frame, view_blurs, view_rects[0][0], view_rects[0][1], view_rects[0][2], view_rects[0][3],
+                  view_amounts[0], view_dims[0]);
+    }
+  }
   if (asked > 0.0f && Watching()) {  // rn48f: a line now and then while the menus' blur is up
     static uint64_t said_blur = 0;
     if (frame >= said_blur + 120 || frame < said_blur) {
@@ -19204,7 +19593,7 @@ struct FrameParts {
 FrameParts g_parts;
 
 #if defined(COD3_NGL_VK) && defined(COD3_MP)
-// [rexglue-native-split] 2026-11-11 (owner 12:42: "menu is fucked": cod3mp with 4 players on one screen, each player's
+// [rexglue-native-split] 2026-11-11 (owner 12:42: "menu is [broken]": cod3mp with 4 players on one screen, each player's
 // Side Selection darker the earlier its player, the top left almost black; with cod3_native_vulkan only). The game
 // draws a split view's 2D in whole-screen 640x480 coordinates and its viewport keeps that 2D inside the view:
 // nglSetViewport (cod3mp 0x82144F30, called by 0x8244EA10 with the view's rectangle) keeps the part at a list's
@@ -20021,7 +20410,7 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
   lap(g_parts.effects);
   if (!pictures) g_parts.all_draws += draws.size();  // side229
   const SunShadow shadow = ShadowFor(draws, frame);  // side108
-  const GrassFrame grass = GrassFor(base, census);
+  const std::vector<GrassFrame> grass = GrassFor(base, census);  // thread2 split: one a view
   lap(g_parts.shadow_and_grass);
   // ngl_vk draws the 3D first and the quads over it, so quads of the scenes drawn before the first scene with 3D
   // (the frame's clearing quad, say) are left out when there is 3D: in the game they are under it.
@@ -20301,7 +20690,7 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
     if (REXCVAR_GET(cod3_debug_ngl_side_shot_3d)) {  // rn47p: only when asked for (it disturbs the frame saved)
       const ngl_vk_vertex none{};
       ngl_vk_set_meshes(draws.data(), static_cast<uint32_t>(draws.size()));
-      ngl_vk_set_sun_shadow(shadow.ok ? shadow.light : nullptr, shadow.ok ? shadow.camera : nullptr);
+      ngl_vk_set_sun_shadows(shadow.count, shadow.light, shadow.camera);  // thread2 split: one map a view
       SetGrass(grass);
       DepthOfField(base, frame, false);
       uint32_t width = 0, height = 0;
@@ -20490,7 +20879,7 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
   rebase::Restore(draws);  // rn90a: as they were, for what reads them next
   limits::NoteDraws(draws, frame);  // [rexglue-native-limits] 2026-11-11
   flicker::Note(base, draws, frame);  // [acct2-bro] 2026-11-12 rn57a (debug, off by default)
-  ngl_vk_set_sun_shadow(shadow.ok ? shadow.light : nullptr, shadow.ok ? shadow.camera : nullptr);
+  ngl_vk_set_sun_shadows(shadow.count, shadow.light, shadow.camera);  // thread2 split: one map a view
   SetGrass(grass);
   DepthOfField(base, frame, pictures);  // side125
   // side120: a frame without quads still draws (ngl_vk refuses a null list; side119's first live frame, the menu's,
@@ -20630,7 +21019,7 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
     ngl_vk_set_meshes(without.data(), static_cast<uint32_t>(without.size()));
     pixelcenter::Restore(without);  // [rexglue-native stlo 2026-11-17] patch16
     rebase::Restore(without);
-    ngl_vk_set_sun_shadow(shadow.ok ? shadow.light : nullptr, shadow.ok ? shadow.camera : nullptr);
+    ngl_vk_set_sun_shadows(shadow.count, shadow.light, shadow.camera);  // thread2 split: one map a view
     SetGrass(grass);
     DepthOfField(base, frame, false);
     uint32_t nodecal_width = 0, nodecal_height = 0;
@@ -21434,6 +21823,141 @@ WorldBumpPass ReadWorldBumpPass(uint8_t* base, uint32_t node) {
   }
   out.ok = true;
   return out;
+}
+
+// [rexglue-native thread2 helper] 2026-11-25 byname: PassConstantRegister and PassRegistersByName (declared above
+// ReadFabricPass, which says why). A constant's name made comparable: lower case, without the compiler's number in
+// front ("__45_", "_8_", the irradiance rows' "_cmn_34_") and the common parameters' "_cmn" behind. False when it
+// doesn't fit (then it is never matched: a longer name is no constant a reader asks for).
+constexpr size_t kConstantNameRoom = 48;
+bool PlainConstantName(const char* name, char out[kConstantNameRoom]) {
+  const char* at = name;
+  if (std::strncmp(at, "_cmn_", 5) == 0) at += 4;  // "_cmn_34_IrradianceCoeffs_0": keep "_34_..." for the next step
+  if (at[0] == '_') {  // "__45_" or "_8_": underscores, digits, an underscore
+    const char* p = at;
+    while (*p == '_') ++p;
+    const char* digits = p;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (p != digits && *p == '_') at = p + 1;
+  }
+  size_t n = std::strlen(at);
+  if (n >= 4 && std::strcmp(at + n - 4, "_cmn") == 0) n -= 4;
+  if (n == 0 || n >= kConstantNameRoom) return false;
+  for (size_t i = 0; i < n; ++i) out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(at[i])));
+  out[n] = 0;
+  return true;
+}
+struct KeptConstantNames {
+  static constexpr int kMost = 48;  // float constants kept a shader (the water's 99861CE2 has 15)
+  uint32_t shader = 0, block = 0, bytes = 0;
+  bool read = false;  // the table was read (else every lookup is -1 and the readers keep their fixed registers)
+  int count = 0;
+  char name[kMost][kConstantNameRoom] = {};
+  uint16_t index[kMost] = {};
+};
+std::mutex g_constant_names_mutex;
+KeptConstantNames g_constant_names[256];
+// the kept table of the node's first pass's pixel shader (refilled when the object, its block or its header's size
+// is no longer what was kept, as ReadWorldBumpPass's); null when the pass or its shader can't be read. Called with
+// g_constant_names_mutex held.
+const KeptConstantNames* ConstantNamesOf(uint8_t* base, uint32_t node, uint32_t* shader_out) {
+  const uint32_t technique = GrassReadable(node) ? g::ReadU32(base, node + 0x1C) : 0;
+  const uint32_t pass = GrassReadable(technique) ? g::ReadU32(base, technique + 0x0C) : 0;
+  if (!GrassReadable(pass) || !GrassReadable(pass + 0xDC)) return nullptr;
+  const uint32_t shader = g::ReadU32(base, pass + 0xB4);
+  *shader_out = shader;
+  if (!DeviceReadable(shader)) return nullptr;
+  KeptConstantNames* slot = &g_constant_names[((shader >> 4) * 0x9E3779B1u) >> 24];
+  const uint32_t block = g::ReadU32(base, shader + 0x18);
+  const uint32_t bytes = g::ReadU32(base, shader + 0x28 + kShaderHeaderBytes);
+  if (slot->shader != shader || slot->block != block || slot->bytes != bytes) {
+    slot->shader = shader;
+    slot->block = block;
+    slot->bytes = bytes;
+    slot->count = 0;
+    const std::vector<ShaderConstant> table = ShaderConstantTable(base, shader, 0x28);  // (only here: a new shader)
+    slot->read = !table.empty();
+    for (const ShaderConstant& c : table) {
+      if (c.set != 'c' || slot->count >= KeptConstantNames::kMost) continue;
+      if (!PlainConstantName(c.name.c_str(), slot->name[slot->count])) continue;
+      slot->index[slot->count++] = static_cast<uint16_t>(c.index);
+    }
+  }
+  return slot;
+}
+int FindConstant(const KeptConstantNames& kept, const char* plain) {
+  for (int i = 0; i < kept.count; ++i) {
+    if (std::strcmp(kept.name[i], plain) == 0) return kept.index[i];
+  }
+  return -1;
+}
+int PassConstantRegister(uint8_t* base, uint32_t node, const char* name) {
+  char plain[kConstantNameRoom];
+  if (!PlainConstantName(name, plain)) return -1;
+  std::lock_guard<std::mutex> lock(g_constant_names_mutex);
+  uint32_t shader = 0;
+  const KeptConstantNames* kept = ConstantNamesOf(base, node, &shader);
+  return kept && kept->read ? FindConstant(*kept, plain) : -1;
+}
+void PassRegistersByName(uint8_t* base, uint32_t node, const char* reader, const PassRegisterWant* want, int count,
+                         uint32_t* into) {
+  constexpr int kMostWants = 16;
+  int named[kMostWants];
+  bool read = false, agrees = true, missing = false;
+  uint32_t shader = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_constant_names_mutex);
+    const KeptConstantNames* kept = ConstantNamesOf(base, node, &shader);
+    read = kept && kept->read;
+    for (int i = 0; i < count && i < kMostWants; ++i) {
+      char plain[kConstantNameRoom];
+      named[i] = -1;
+      if (read && want[i].fixed && PlainConstantName(want[i].name, plain)) named[i] = FindConstant(*kept, plain);
+    }
+  }
+  for (int i = 0; i < count; ++i) {
+    if (i >= kMostWants || !want[i].fixed) continue;
+    if (named[i] < 0) missing = missing || read;
+    else if (static_cast<uint32_t>(named[i]) != want[i].fixed) agrees = false;
+  }
+  for (int i = 0; i < count; ++i) {
+    if (i >= kMostWants) into[i] = want[i].fixed;  // (no reader asks for more: kept as it was)
+    else if (!want[i].fixed) into[i] = 0;
+    else if (named[i] >= 0) into[i] = static_cast<uint32_t>(named[i]);
+    else into[i] = !read || agrees ? want[i].fixed : 0;
+  }
+  if (!read || (agrees && !missing)) return;  // the fixed registers, as always: nothing to say
+  static std::mutex mutex;
+  static std::pair<uint32_t, const char*> seen[32] = {};  // once a shader and reader (a reader's name is a literal)
+  static int said = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const std::pair<uint32_t, const char*> key{shader, reader};
+    if (said >= 32 || std::find(seen, seen + said, key) != seen + said) return;
+    seen[said++] = key;
+  }
+  std::string names;
+  char item[96];
+  for (int i = 0; i < count && i < kMostWants; ++i) {
+    if (!want[i].fixed) continue;
+    if (named[i] >= 0) {
+      std::snprintf(item, sizeof item, " %s c%d (fixed c%u)", want[i].name, named[i], want[i].fixed);
+    } else {
+      std::snprintf(item, sizeof item, " %s not named: %s", want[i].name,
+                    into[i] ? "the fixed register kept" : "not read (the layout isn't the fixed one)");
+    }
+    names += item;
+  }
+  REXLOG_INFO("cod3: ngl side: byname {} (node {:08X}, pixel shader object {:08X}): {}:{}", reader, node, shader,
+              agrees ? "a name missing" : "the registers differ from the fixed ones", names);
+}
+void ForgetPassConstantNames() {
+  std::lock_guard<std::mutex> lock(g_constant_names_mutex);
+  for (KeptConstantNames& kept : g_constant_names) {
+    kept.shader = kept.block = kept.bytes = 0;
+    kept.read = false;
+    kept.count = 0;
+  }
 }
 
 // rn56a (debug only): the first 24 different pixel shaders of the lightmapped world's passes that list a normal map:
@@ -23050,6 +23574,7 @@ void ForgetEverything() {
   g_common_sun_key = 0;
   g_sun_counts.clear();
   g_held_suns.clear();  // [acct2-bro] 2026-11-13 rn85a
+  ForgetPassConstantNames();  // [rexglue-native thread2 helper] 2026-11-25 byname: a new level's shaders
   sun_drawn::Forget();   // [rexglue-native] 2026-11-23 rn117a v4
   ++g_forgets;
 }
@@ -24990,6 +25515,7 @@ bool CoronaDepthDetails(uint64_t key, CoronaDepthDetail* out) {  // [rexglue-nat
 
 void OnListSend(uint8_t* base) {
   WaitForWorker();  // side212: the last frame is drawn before this one counts as sent
+  SnapshotMenuBlur();  // [rexglue-native thread2] 2026-11-24 N1: the last list's menus' blur by view, now final
   // [rexglue-native thread2] 2026-11-24: the corona probes asked since the last send are this list's: the native
   // frame that draws it is the next frame number (g_frames + 1 below, held or not)
   depthprobe::Seal(g_frames + 1);
@@ -26119,6 +26645,7 @@ REX_HOOK_RAW(sub_8220D4E8) {
 REX_EXTERN(__imp__sub_821627B0);
 REX_HOOK_RAW(sub_821627B0) {
   cod3::ngl_side::KeepMenuBlur(static_cast<float>(ctx.f1.f64));
+  cod3::ngl_side::KeepMenuBlurView(base, static_cast<float>(ctx.f1.f64));  // [rexglue-native thread2] N1: per view
   cod3::ngl_side::NoteMenuBlurCall(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
                                    static_cast<float>(ctx.f1.f64));  // [acct2-bro] 2026-11-14 rn89c (debug)
   __imp__sub_821627B0(ctx, base);

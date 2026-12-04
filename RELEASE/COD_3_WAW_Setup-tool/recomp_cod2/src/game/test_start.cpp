@@ -43,6 +43,11 @@
 //                             120 ms each, to walk through menus (a 300 ms
 //                             press moved cod2mp's main menu two items: the
 //                             menus repeat a held direction sooner).
+//                             [cod2-native] g11: "SECONDS=pN:button" presses
+//                             it on controller N (1-4; plain: 1), and a
+//                             controller named so answers as connected (at
+//                             rest between presses) from the Press START
+//                             screen on: split screen's players 2 to 4.
 //   cod2_debug_timing_seconds (campaign) every N seconds a log line with the
 //                             frames the game ran (Com_Frame's counter), how
 //                             far the server's clock went (sv.time, 50 ms
@@ -96,7 +101,7 @@ REXCVAR_DEFINE_STRING(cod2_debug_commands, "", "cod2/Debug",
                       "(seconds after the Press START screen opened)");
 REXCVAR_DEFINE_STRING(cod2_debug_buttons, "", "cod2/Debug",
                       "Tests: controller buttons at set times: SECONDS=button;... (seconds after the Press "
-                      "START screen opened; a b x y start back up down left right lb rb)");
+                      "START screen opened; a b x y start back up down left right lb rb; pN:button for controller N, 1-4)");
 REXCVAR_DEFINE_INT32(cod2_debug_timing_seconds, 0, "cod2/Debug",
                      "Tests (campaign): log frames, server time and real time every N s; 0 = off")
     .range(0, 600);
@@ -234,6 +239,7 @@ struct TimedButton {
   uint16_t bits;
   std::string name;
   bool logged = false;
+  uint32_t user = 0;  // [cod2-native] g11: the controller (0-3)
 };
 std::vector<TimedButton> ParseButtons(const std::string& setting) {
   static const std::pair<const char*, uint16_t> kNames[] = {
@@ -264,16 +270,22 @@ std::vector<TimedButton> ParseButtons(const std::string& setting) {
       }
     }
     if (!fraction_digits) tenths *= 10;
-    const std::string name = item.substr(eq + 1);
+    std::string name = item.substr(eq + 1);
+    uint32_t user = 0;  // [cod2-native] g11: "pN:" (N 1-4) names the controller
+    if (name.size() > 3 && name[0] == 'p' && name[1] >= '1' && name[1] <= '4' && name[2] == ':') {
+      user = uint32_t(name[1] - '1');
+      name = name.substr(3);
+    }
     uint16_t bits = 0;
     for (const auto& [n, b] : kNames)
       if (name == n) bits = b;
-    if (ok && bits && tenths < 1000000) out.push_back({tenths * 100, bits, name});
+    if (ok && bits && tenths < 1000000) out.push_back({tenths * 100, bits, name, false, user});
   }
   return out;
 }
 std::vector<TimedButton> g_buttons;
 bool g_buttons_parsed = false;
+uint32_t g_scripted_pads = 0;  // [cod2-native] g11: bit N: controller N+1 is named in cod2_debug_buttons
 
 uint32_t LoadBE32(const uint8_t* p) {
   uint32_t v;
@@ -410,13 +422,20 @@ COD2_HOOK_RAW(COD2_XINPUT_GET_STATE) {
     }
   }
 
-  // Timed buttons (cod2_debug_buttons), each held for kTimedPressMs.
-  if (user == 0 && state) {
-    if (!g_buttons_parsed) {
+  // Timed buttons (cod2_debug_buttons), each held for kTimedPressMs. [cod2-native] g11: on any of the four
+  // controllers; one named there (other than the first) answers as connected and at rest between its presses.
+  if (user < 4 && state) {
+    if (!g_buttons_parsed) {  // the game's main thread reads every controller, so this is parsed once, there
       g_buttons_parsed = true;
       g_buttons = ParseButtons(REXCVAR_GET(cod2_debug_buttons));
+      for (const TimedButton& b : g_buttons) g_scripted_pads |= 1u << b.user;
+    }
+    if (user != 0 && (g_scripted_pads & (1u << user)) && ctx.r3.u32 != 0) {
+      std::memset(base + state, 0, 16);
+      ctx.r3.u64 = 0;
     }
     for (TimedButton& b : g_buttons) {
+      if (b.user != user) continue;
       if (since < b.at_ms || since >= b.at_ms + kTimedPressMs) continue;
       uint8_t* s = base + state;
       if (ctx.r3.u32 != 0) {
@@ -427,7 +446,7 @@ COD2_HOOK_RAW(COD2_XINPUT_GET_STATE) {
       StoreBE16(s + 4, LoadBE16(s + 4) | b.bits);
       if (!b.logged) {
         b.logged = true;
-        REXLOG_INFO("cod2: test: button {} pressed", b.name);
+        REXLOG_INFO("cod2: test: button {} pressed on controller {}", b.name, b.user + 1);
       }
     }
   }
@@ -500,3 +519,64 @@ COD2_HOOK_RAW(COD2_XINPUT_GET_STATE) {
     }
   }
 }
+
+#if defined(COD2_MP)
+// [cod2-native] 2026-11-24 g11: split screen in test runs. The runtime signs in only the first player
+// (rexglue-sdk kernel/xam/xam_user.cpp, XamUserGetSigninState_entry: user 0 only), so the split-screen
+// sign-in screen never lets players 2 to 4 join. The game asks through one thunk, sub_82289990
+// ("b 0x8248e1fc", XamUserGetSigninState; cod2mp_recomp.18.cpp). A controller named in cod2_debug_buttons
+// (pN:...) answers as signed in locally (1) there, so the scripted players can join. Tests only: nothing
+// changes when cod2_debug_buttons names no other controller.
+#define COD2_XAM_USER_GET_SIGNIN_STATE sub_82289990
+COD2_EXTERN(COD2_XAM_USER_GET_SIGNIN_STATE);  // XamUserGetSigninState(user r3) -> state r3
+
+COD2_HOOK_RAW(COD2_XAM_USER_GET_SIGNIN_STATE) {
+  const uint32_t user = ctx.r3.u32;
+  COD2_IMP(COD2_XAM_USER_GET_SIGNIN_STATE)(ctx, base);
+  if (g_scripted_pads > 1 && user < 8) {  // which players the game asks about (tests with scripted pads only)
+    static std::atomic<uint32_t> asked{0};
+    if (!(asked.fetch_or(1u << user) & (1u << user)))
+      REXLOG_INFO("cod2: test: sign-in state of player {} asked: {}", user + 1, ctx.r3.u32);
+  }
+  if (user > 0 && user < 4 && (g_scripted_pads & (1u << user)) && ctx.r3.u32 == 0) {
+    ctx.r3.u64 = 1;  // eXUserSigninState_SignedInLocally
+    static std::atomic<uint32_t> logged{0};
+    if (!(logged.fetch_or(1u << user) & (1u << user)))
+      REXLOG_INFO("cod2: test: controller {} answers as signed in (split screen)", user + 1);
+  }
+}
+
+// The controller's capabilities (XInputGetCapabilities: sub_822897A8, "b 0x8248e19c"; user r3, flags r4,
+// XINPUT_CAPABILITIES* r5) and the keystroke queue (sub_822897F0, "b 0x8248e1cc", XamInputGetKeystrokeEx;
+// user pointer r3, flags r4, XINPUT_KEYSTROKE* r5): a scripted controller answers as a connected gamepad to
+// the first, and what the game asks of both is logged once per player (tests with scripted pads only).
+#define COD2_XINPUT_GET_CAPABILITIES sub_822897A8
+#define COD2_XINPUT_GET_KEYSTROKE sub_822897F0
+COD2_EXTERN(COD2_XINPUT_GET_CAPABILITIES);
+COD2_EXTERN(COD2_XINPUT_GET_KEYSTROKE);
+
+COD2_HOOK_RAW(COD2_XINPUT_GET_CAPABILITIES) {
+  const uint32_t user = ctx.r3.u32, caps = ctx.r5.u32;
+  COD2_IMP(COD2_XINPUT_GET_CAPABILITIES)(ctx, base);
+  if (g_scripted_pads <= 1 || user >= 4) return;
+  static std::atomic<uint32_t> asked{0};
+  if (!(asked.fetch_or(1u << user) & (1u << user)))
+    REXLOG_INFO("cod2: test: capabilities of controller {} asked: {:#x}", user + 1, ctx.r3.u32);
+  if (user != 0 && (g_scripted_pads & (1u << user)) && ctx.r3.u32 != 0 && caps) {
+    std::memset(base + caps, 0, 20);
+    base[caps] = 1;      // Type: XINPUT_DEVTYPE_GAMEPAD
+    base[caps + 1] = 1;  // SubType: XINPUT_DEVSUBTYPE_GAMEPAD
+    ctx.r3.u64 = 0;
+  }
+}
+
+COD2_HOOK_RAW(COD2_XINPUT_GET_KEYSTROKE) {
+  const uint32_t user_ptr = ctx.r3.u32;
+  const uint32_t user = user_ptr >= 0x10000 ? LoadBE32(base + user_ptr) : user_ptr;
+  COD2_IMP(COD2_XINPUT_GET_KEYSTROKE)(ctx, base);
+  if (g_scripted_pads <= 1) return;
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1) < 6)
+    REXLOG_INFO("cod2: test: keystroke asked for user {:#x} (pointer {:#x}): {:#x}", user, user_ptr, ctx.r3.u32);
+}
+#endif

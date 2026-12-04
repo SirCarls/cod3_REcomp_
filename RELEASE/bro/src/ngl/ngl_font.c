@@ -32,6 +32,7 @@
 #include "ngl_quad.h"
 #include "ngl_texture_load.h"
 #include "bro_pad.h"                /* bro_pad_text_drawn: the pad script's waits for a screen */
+#include "bro_settings.h"           /* [waw-decomp/bro1] display.pc_wording */
 
 #define FONT_BYTES          0x54u
 #define FONT_NAME_BYTES     0x20u
@@ -597,8 +598,48 @@ static void screen_log_text(const char *text, float x, float y, uint32_t color)
     screen_log.count++;
 }
 
+/* [waw-decomp/bro1] 2026-11-25 display.pc_wording (BRO_PC_WORDING, false): the console's words in the game's text
+ * said for a PC as it is drawn (and measured, so it stays centred): "Xbox" becomes "PC" ("your Xbox", "the Xbox's hard
+ * disk", "Xbox console"), but not in "Xbox Live" (its menus stay as they are), and "START" in a "Press START" becomes
+ * "ENTER or START". Every string the game draws comes through here (nglListAddText and its measures), in every language
+ * the discs have; the words matched are the English ones, other languages keep theirs. Returns text, or out. */
+static const char *pc_wording(const char *text, char *out, size_t size)
+{
+    static int on = -1;
+    size_t n = 0;
+    const char *at;
+
+    if (on < 0)
+        on = bro_setting_bool("display.pc_wording", "BRO_PC_WORDING", 0);
+    if (!on || !text || (!strstr(text, "Xbox") && !strstr(text, "START")))
+        return text;
+    for (at = text; *at && n + 16 < size;) {
+        if (!strncmp(at, "Xbox console", 12)) {
+            memcpy(out + n, "PC", 2);
+            n += 2;
+            at += 12;
+        } else if (!strncmp(at, "Xbox", 4) && strncmp(at, "Xbox Live", 9) && strncmp(at, "Xbox_", 5)) {
+            memcpy(out + n, "PC", 2);
+            n += 2;
+            at += 4;
+        } else if ((at == text || at[-1] == ' ') && !strncmp(at, "START", 5) && (at[5] == ' ' || at[5] == '\0' ||
+                   at[5] == '.' || at[5] == ',') && at - text >= 6 && !strncmp(at - 6, "Press ", 6)) {
+            memcpy(out + n, "ENTER or START", 14);
+            n += 14;
+            at += 5;
+        } else {
+            out[n++] = *at++;
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
+
 static void add_text(uint32_t font, const char *text, uint32_t at)
 {
+    char worded[MAX_TEXT];
+
+    text = pc_wording(text, worded, sizeof worded);     /* [waw-decomp/bro1] */
     struct font *f = font_for(font);
 
     /* at: x, y, z, color, scale x, scale y, as the guest passed them */
@@ -646,7 +687,9 @@ static void extent(uint32_t font, const char *text, uint32_t width_out, uint32_t
 {
     struct font *f = font_for(font);
     float width = 0, height = 0;
+    char worded[MAX_TEXT];
 
+    text = pc_wording(text, worded, sizeof worded);     /* [waw-decomp/bro1] measured as drawn */
     if (f && text)
         lay_out(f, text, 0, 0, 0, scale_x, scale_y, 0xFFFFFFFFu, 0, &width, &height);
     /* integers, truncated, as the original's _ftol stores them (its callers read them as unsigned ints) */

@@ -84,6 +84,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -109,6 +110,14 @@ extern "C" {
 REXCVAR_DEFINE_BOOL(waw_debug_native_side, false, "waw",
                     "Tests: at frames 600, 1200, ... 4800, draw the frame natively (ngl_vk) and save it beside the "
                     "game's own picture (userdata/logs/screenshots/ngl-side-*), for tools/ngl_side_compare.py");
+// [waw-decomp/waw2] 2026-11-24 round 10 (the split-screen thread's depth audit, via the coordinator 03:05Z)
+REXCVAR_DEFINE_BOOL(waw_debug_native_depth_skips, false, "waw",
+                    "Debug: count the native picture's 3D draws whose depth is left as the game gave it (their "
+                    "projection's z column isn't the infinite one UsualDepth expects), every 600 frames, and log each "
+                    "such material and technique once");
+REXCVAR_DEFINE_INT32(waw_debug_native_side_from, 0, "waw",
+                     "Debug: with waw_debug_native_side, the eight saved frames start this many frames later (frames "
+                     "N+600 to N+4800, every 600)");
 REXCVAR_DEFINE_INT32(waw_debug_native_light_test, 0, "waw",
                      "Tests: one part of the native picture's light changed, to find by pictures where it differs "
                      "from the game's. 0 nothing changed; 1 no sun; 2 the world without its lightmaps; 3 no color "
@@ -157,23 +166,24 @@ constexpr uint32_t kLastLitType = 49;
 // Where the model functions call R_DrawIndexedPrimitive after writing the placement's registers (c4-c7) for the GPU
 // themselves through 0x8245E1E0 (which leaves Direct3D's own copy of the registers as it was): the return addresses
 // of the calls in 0x82449DB0 (rigid models) and 0x8244A818 (static models). At both, r11 points at the four
-// registers just written (`mr r11,r3` after the second 0x8245E1E0, at 0x8244A088 and 0x8244AABC).
+// registers just written (the second 0x8245E1E0's result kept in r11, at 0x8244A088 and 0x8244AABC).
 constexpr uint32_t kRigidModelDrawReturn = 0x8244A0D0u;
 constexpr uint32_t kStaticModelDrawReturn = 0x8244AB04u;
 // [waw-decomp-waw] 2026-11-11 09:35: three more model functions do the same, read in the generated code (gen.py):
-// each sets r4 = 0, r5 = 4 (the first register), r6 = 4 (the count), calls 0x8245E1E0, does `mr r11,r3` and doesn't
-// write r11 again before its R_DrawIndexedPrimitive call, as 0x8244A818 does at 0x8244AAA4-0x8244AB00. The draws they
-// make were left out (counted "for an unknown placement") until now. 0x82449028, 0x82449308 and 0x824495C8 also call
-// R_DrawIndexedPrimitive (returns 0x82449228, 0x824494E8, 0x8244977C) but not 0x8245E1E0 (below).
+// each sets r4 = 0, r5 = 4 (the first register), r6 = 4 (the count), calls 0x8245E1E0, keeps its result in r11 and
+// doesn't write r11 again before its R_DrawIndexedPrimitive call, as 0x8244A818 does at 0x8244AAA4-0x8244AB00. The
+// draws they make were left out (counted "for an unknown placement") until now. 0x82449028, 0x82449308 and
+// 0x824495C8 also call R_DrawIndexedPrimitive (returns 0x82449228, 0x824494E8, 0x8244977C) but not 0x8245E1E0
+// (below).
 constexpr std::array<uint32_t, 5> kPlacedModelDrawReturns = {
     kRigidModelDrawReturn, kStaticModelDrawReturn,
-    0x82449A58u,   // 0x824497C0: 0x8245E1E0 called at 0x82449A08, mr r11,r3 at 0x82449A10, the draw at 0x82449A54
+    0x82449A58u,   // 0x824497C0: 0x8245E1E0 called at 0x82449A08, its result kept at 0x82449A10, the draw at 0x82449A54
     0x82449D5Cu,   // 0x82449B50: 0x82449D0C, 0x82449D14, 0x82449D58
     0x8244A7E4u};  // 0x8244A598: 0x8244A794, 0x8244A79C, 0x8244A7E0
 // [waw-decomp-waw] 2026-11-11 09:40: the one caller run waw-decomp-waw-side3 logged for the left-out draws (rigid
 // models, 16-40 a kept frame): 0x82449028's draw at 0x82449224. It writes the placement less the eye into the source
 // state's first matrix (+0x00, four rows as c4-c7 hold them): 0x8243FE40 bumps the matrices' version numbers and
-// returns the source unchanged, then `mr r11,r3` and four stvx128 at r11 + 0, 16, 32, 48 (0x824491A0-0x824491B8),
+// returns the source unchanged, then four vector stores at the result + 0, 16, 32, 48 (0x824491A0-0x824491B8),
 // the source being its r30 (its third argument; it also reads the eye's place at +0x12FC), the same source the draw
 // list's run hands every draw (waw_native.cpp). 0x82449308 and 0x824495C8 call 0x8243FE40 too but store elsewhere:
 // not read yet.
@@ -205,7 +215,14 @@ constexpr float kModelAmbient = 0.45f;    // the models' light besides the sun: 
 // earlier.
 constexpr uint32_t kStreamLightingCoordsBefore = 0x50;
 
-bool KeptFrame(uint64_t frame) { return frame > 0 && frame % kKeepEvery == 0 && frame <= kKeepLast; }
+// [waw-decomp/waw2] 2026-11-24 round 10 (debug): waw_debug_native_side_from moves the eight kept frames later (frames
+// FROM + 600 .. FROM + 4800), for levels whose first 4800 frames are a cutscene or a fade (see1, ber3, ber3b)
+bool KeptFrame(uint64_t frame) {
+  const int64_t from = std::max<int64_t>(0, REXCVAR_GET(waw_debug_native_side_from));
+  if (frame <= static_cast<uint64_t>(from)) return false;
+  const uint64_t after = frame - static_cast<uint64_t>(from);
+  return after % kKeepEvery == 0 && after <= kKeepLast;
+}
 // [waw-decomp-waw] 2026-11-11 round 5: a frame whose pictures are saved and whose record lines are logged (the check,
 // waw_debug_native_side), and a frame drawn at all: those, or every frame when the native picture is the game's
 // (waw_native_vulkan, waw_native_window.h). With waw_native_vulkan off the two are the same frames.
@@ -261,6 +278,11 @@ struct MeshDraw {
   // sky vertex shaders: uv + uvScroll.xy x gameTime.w, mod tools shader_bin), kept to 0..1; 0 0: none
   // (SkyScrollMeshFor)
   float uv_scroll[2] = {0.0f, 0.0f};
+  // [waw-decomp/waw2] 2026-11-24 round 10 (owner 04:02Z: the water drawn pink): a water technique's draw ("water" in
+  // the technique's name, technique type 8: pel1/pby "water_dynamic_far_w"), drawn unlit in water_rgb (WaterColorOf)
+  // in place of its color map, which is the water's foam texture (wc/water_dynamic_pby: colorMap water_foam_pby)
+  bool water = false;
+  float water_rgb[3] = {0.0f, 0.0f, 0.0f};
   // [waw-decomp/waw2] 2026-11-24 round 8 (draft): a "transition" sky (pby_fly): its second map and the share of it,
   // skyTransition (code constant 0x32, the PC's sky_noncubemap_transition.hlsl: lerp(map 1, map 2, its x)); share < 0:
   // not a transition sky (SkyTransitionDraw)
@@ -430,19 +452,57 @@ void MatrixFrom(const uint8_t* base, uint32_t registers, float out[16]) {
 // model's draws (the player's own weapon and arms) come with a near distance of 0.1 where the scene's is 4, and the
 // game draws them in a depth range of their own, in front of everything: here their depth is pressed into the
 // nearest sixty-fourth.
-void UsualDepth(float view_projection[16]) {
+// [waw-decomp/waw2] 2026-11-24 round 10: what UsualDepth did, for waw_debug_native_depth_skips. (An exclusive range
+// for the world behind the view model's band was dropped, coordinator 03:07Z: near 4, far 65536, the band [0, 1/64]
+// reaches only about 0.06 units past the near plane, closer than player collision lets a wall come.)
+enum class DepthKind { kScene, kViewModel, kNotInfinite, kNearOutOfRange };
+DepthKind UsualDepth(float view_projection[16]) {
   const float near_distance = view_projection[14];
-  if (view_projection[2] != 0.0f || view_projection[6] != 0.0f || view_projection[10] != 0.0f ||
-      !(near_distance > 0.0f) || near_distance >= kFarDistance)
-    return;
+  if (view_projection[2] != 0.0f || view_projection[6] != 0.0f || view_projection[10] != 0.0f)
+    return DepthKind::kNotInfinite;
+  if (!(near_distance > 0.0f) || near_distance >= kFarDistance) return DepthKind::kNearOutOfRange;
   float scale = kFarDistance / (kFarDistance - near_distance);
   float offset = -near_distance * scale;
-  if (near_distance < 1.0f) {
+  const bool view_model = near_distance < 1.0f;
+  if (view_model) {
     scale /= 64.0f;
     offset /= 64.0f;
   }
   for (int i = 0; i < 4; ++i) view_projection[4 * i + 2] = view_projection[4 * i + 3] * scale;
   view_projection[14] += offset;
+  return view_model ? DepthKind::kViewModel : DepthKind::kScene;
+}
+
+// waw_debug_native_depth_skips: draws left with the game's own depth, counted on the game's thread (KeepMesh, under
+// g_side_mutex) and logged every 600 frames (SideFrameEnd); each material / technique pair named once
+struct DepthSkips {
+  uint64_t this_frame = 0, total = 0, frames_with = 0, most_in_a_frame = 0, not_infinite = 0, near_out = 0;
+  std::set<std::string> named;
+};
+DepthSkips g_depth_skips;
+
+void CountDepthSkip(const uint8_t* base, uint32_t material, uint32_t technique, DepthKind kind, float near_distance) {
+  DepthSkips& d = g_depth_skips;
+  ++d.this_frame;
+  ++(kind == DepthKind::kNotInfinite ? d.not_infinite : d.near_out);
+  std::string name = NameOf(base, material) + " / " + NameOf(base, technique);
+  if (d.named.size() < 200 && d.named.insert(name).second)
+    REXLOG_INFO("waw: native side: depth left as the game's ({}): material / technique {}, near {:.3f}",
+                kind == DepthKind::kNotInfinite ? "the z column isn't constant" : "the near distance is out of range",
+                name, near_distance);
+}
+
+void EndDepthSkipFrame(uint64_t frame) {
+  DepthSkips& d = g_depth_skips;
+  d.total += d.this_frame;
+  if (d.this_frame) ++d.frames_with;
+  d.most_in_a_frame = std::max(d.most_in_a_frame, d.this_frame);
+  d.this_frame = 0;
+  if (frame % kKeepEvery != 0) return;
+  REXLOG_INFO("waw: native side: frame {}: depth left as the game's in {} draws over the last {} frames ({} frames "
+              "had any, at most {} in one; {} z column not constant, {} near out of range)", frame, d.total,
+              kKeepEvery, d.frames_with, d.most_in_a_frame, d.not_infinite, d.near_out);
+  d.total = d.frames_with = d.most_in_a_frame = d.not_infinite = d.near_out = 0;
 }
 
 bool SaneMatrix(const float m[16]) {
@@ -764,6 +824,53 @@ void LogLayer(const uint8_t* base, uint32_t state, const MeshDraw& m) {
 // table (kMaterialConstants: 32 bytes an entry, the name's hash, the name's first 12 characters, four floats): the
 // literal the game hands the pixel shader for a material constant argument (type 6). False, out untouched, when the
 // material has none of that name or its numbers are not plausible (outside -64..64).
+bool MaterialConstant(const uint8_t* base, uint32_t material, const char* name, float out[4]);
+
+// [waw-decomp/waw2] 2026-11-24 round 10: the water's color for the native picture, with no refraction and no ripples
+// yet (ngl_vk has no water shader). Worked out from the PC's water pixel shader (mod tools raw/shader_bin
+// ps_3_0_5e0c6e9f, one of the three "water" ones that take waterSkyColor, envMapParms and oceanFoamValues,
+// disassembled with d3d9dis.py):
+//   - the body: the refracted scene (refractSampler = resolvedPostSun, s7) tinted by the corner color v0:
+//     body = refr x v0.rgb + v0.a x v0.rgb x (1 - refr);
+//   - the reflection: waterSkyColor (c24) + the lights' share (lightsSampler s6 x c3.y) + the sun's highlight
+//     (sunDiffuse c18 x waterSunValues c25.x x exp(...));
+//   - mixed by the fresnel f = saturate(exp(|N . V| x envMapParms.z) x envMapParms.y + envMapParms.x) (c7);
+//   - the color map (the foam, s0) only adds foam where oceanFoamValues (c9) asks; then the fog (c0).
+// Here, per material: the body from the material's waterColor (the same tint the artist sets; the corners' color in
+// the shader), the reflection waterSkyColor, mixed by the fresnel at |N . V| = 0.35 (water seen at a low angle, as
+// across a level); the scene behind isn't read. Material constant names are kept in 12 bytes (MaterialConstant), so
+// "waterSkyColor" is looked up as "waterSkyColo". False (drawn as before) when the constants aren't there.
+bool WaterColorOf(const uint8_t* base, uint32_t material, uint32_t technique, bool dynamic, uint32_t corner,
+                  float out[3]) {
+  float body[4], sky[4], env[4];
+  bool has_body = MaterialConstant(base, material, "waterColor", body);
+  if (dynamic) {  // the corners' color x (refraction + alpha x (1 - refraction)): the refraction unknown, its alpha share
+    const float alpha = float(corner >> 24) / 255.0f;
+    for (int k = 0; k < 3; ++k) body[k] = float((corner >> (16 - 8 * k)) & 0xFFu) / 255.0f * alpha;
+    body[3] = alpha;
+    has_body = corner != 0;
+  }
+  const bool has_sky = MaterialConstant(base, material, "waterSkyColo", sky);
+  const bool has_env = MaterialConstant(base, material, "envMapParms", env);
+  if (!has_body && !has_sky) return false;
+  if (!has_body) std::memcpy(body, sky, sizeof body);
+  if (!has_sky) std::memcpy(sky, body, sizeof sky);
+  float fresnel = 0.5f;
+  if (has_env) fresnel = std::clamp(std::exp(0.35f * env[2]) * env[1] + env[0], 0.0f, 1.0f);
+  for (int k = 0; k < 3; ++k) out[k] = std::clamp(body[k] + (sky[k] - body[k]) * fresnel, 0.0f, 1.0f);
+  static int logged = 0;
+  if (logged < 8) {
+    ++logged;
+    REXLOG_INFO("waw: native side: water \"{}\" ({}): {} {} {:.3f} {:.3f} {:.3f} {:.3f}, waterSkyColor {} "
+                "{:.3f} {:.3f} {:.3f}, envMapParms {} {:.3f} {:.3f} {:.3f} {:.3f} -> fresnel {:.3f}, drawn as "
+                "{:.3f} {:.3f} {:.3f}", NameOf(base, material), NameOf(base, technique),
+                dynamic ? "corner color" : "waterColor", has_body ? "" : "(none)",
+                body[0], body[1], body[2], body[3], has_sky ? "" : "(none)", sky[0], sky[1], sky[2],
+                has_env ? "" : "(none)", env[0], env[1], env[2], env[3], fresnel, out[0], out[1], out[2]);
+  }
+  return true;
+}
+
 bool MaterialConstant(const uint8_t* base, uint32_t material, const char* name, float out[4]) {
   const uint32_t count = Load8(base, material + kMaterialConstantCount);
   const uint32_t table = Load32(base, material + kMaterialConstants);
@@ -961,6 +1068,13 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   m.device_alpha = true;
   m.sky = sky;
   m.sky_view_missing = view_register < 0;
+  if (!sky && NameHolds(base, Load32(base, state + kStateTechnique), "water")) {  // round 10
+    // the dynamic water's body is its corners' color (the PC's water_dynamic_far: v0), not waterColor (1 0 0 0.5 in
+    // pel1's wc/water_dynamic, unused by that shader); the corner color is 0xAARRGGBB at +0x10 of a world vertex
+    const bool dynamic = NameHolds(base, Load32(base, state + kStateTechnique), "dynamic");
+    const uint32_t corner = dynamic && stride == kWorldStride ? GpuU32(base, m.vertices + 0x10u) : 0u;
+    m.water = WaterColorOf(base, material, Load32(base, state + kStateTechnique), dynamic, corner, m.water_rgb);
+  }
   if (sky) {
     // [waw-decomp/waw2] 2026-11-24 round 8 (draft): the material's uvScroll and the pass's gameTime (code constant
     // 0x12: the sky pass's vertex c22 in run r4b1, where the PC's sky shaders keep gameTime); none when either is
@@ -1148,7 +1262,13 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
                 m.world[13], m.world[14], m.view_projection[14], m.sunlit ? "yes" : "no", m.sun_direction[0],
                 m.sun_direction[1], m.sun_direction[2], m.sun_color[0], m.sun_color[1], m.sun_color[2]);
   }
-  if (!m.sky_view_missing) UsualDepth(m.view_projection);
+  if (!m.sky_view_missing) {
+    const float near_distance = m.view_projection[14];
+    const DepthKind depth = UsualDepth(m.view_projection);
+    if ((depth == DepthKind::kNotInfinite || depth == DepthKind::kNearOutOfRange) &&
+        REXCVAR_GET(waw_debug_native_depth_skips))
+      CountDepthSkip(base, material, Load32(base, state + kStateTechnique), depth, near_distance);
+  }
   f.meshes.push_back(std::move(m));
 }
 
@@ -1367,6 +1487,7 @@ std::unordered_map<uint64_t, Shape> g_shapes;
 uint64_t g_layer_corners = 0, g_layer_corners_dim = 0;  // the layers' corners made, and those with red under 0xFF
 bool g_forget = false;  // ngl_vk ran out of room: forget everything before the next frame
 uint32_t g_white = 0;   // a 1 x 1 white texture (WhiteTexture)
+std::map<uint32_t, uint32_t> g_solid;  // [waw-decomp/waw2] round 10: one-color textures by color (SolidTexture)
 bool g_logged_lightmap = false;
 
 void ForgetAll() {
@@ -1378,6 +1499,7 @@ void ForgetAll() {
   g_sky_boxes.clear();
   g_shapes.clear();  // [waw-decomp-waw] 2026-11-11 round 5
   g_white = 0;
+  g_solid.clear();  // round 10
   g_forget = false;
 }
 
@@ -1660,6 +1782,21 @@ void AddSkyBox(const SkyBox& box, const float view_projection[16], std::vector<n
 }
 
 // A 1 x 1 white texture, for the lightmaps alone (waw_debug_native_light_test 3).
+// [waw-decomp/waw2] 2026-11-24 round 10: a one-pixel texture of one color (the water's, WaterColorOf), made once per
+// color until ForgetAll (g_solid)
+uint32_t SolidTexture(const float rgb[3]) {
+  uint8_t pixel[4];  // ngl_vk_texture takes blue, green, red, alpha (run water 20:20: red came out blue)
+  for (int k = 0; k < 3; ++k)
+    pixel[2 - k] = static_cast<uint8_t>(std::lround(std::clamp(rgb[k], 0.0f, 1.0f) * 255.0f));
+  pixel[3] = 255;
+  const uint32_t key = uint32_t(pixel[0]) | uint32_t(pixel[1]) << 8 | uint32_t(pixel[2]) << 16;
+  auto found = g_solid.find(key);
+  if (found != g_solid.end()) return found->second;
+  const uint32_t id = ngl_vk_texture(pixel, 1, 1);
+  if (id) g_solid[key] = id;
+  return id;
+}
+
 uint32_t WhiteTexture() {
   if (g_white == 0) {
     const uint8_t pixel[4] = {255, 255, 255, 255};
@@ -2241,7 +2378,7 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
   const int test = REXCVAR_GET(waw_debug_native_light_test);
   // [waw-decomp-waw] 2026-11-11 round 4: the sky box first (KeepSky, SkyBoxFor), with the first world draw's
   // view-projection; not with the light test's 11
-  uint32_t sky_faces = 0, sky_draws = 0;
+  uint32_t sky_faces = 0, sky_draws = 0, water_draws = 0;  // water_draws: round 10
   const float* world_view = nullptr;  // the first world draw's view-projection, for a sky pass without its own
   for (const MeshDraw& m : kept.meshes)
     if (m.stride == kWorldStride && !m.sky) {
@@ -2335,6 +2472,11 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
         std::memcpy(d.view_projection, world_view, sizeof(d.view_projection));
       }
       ++sky_draws;
+    } else if (m.water && m.stride == kWorldStride) {
+      // [waw-decomp/waw2] 2026-11-24 round 10: water in its own color, unlit (WaterColorOf), not its foam texture
+      if (const uint32_t solid = SolidTexture(m.water_rgb)) d.texture = solid;
+      d.shading = NGL_VK_SHADE_UNLIT;
+      ++water_draws;
     } else if (m.stride == kWorldStride) {
       // the world: the lightmap's color plus the sun's by the share the lightmap's alpha gives it (LightmapFor)
       d.lightmap = test == 2 ? 0 : LightmapFor(base, m);
@@ -2417,7 +2559,7 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
     callers += text;
   }
   return std::to_string(draws.size()) + " draws (" + std::to_string(sky_faces) + " sky faces, " +
-         std::to_string(sky_draws) + " of the sky's model, " +
+         std::to_string(sky_draws) + " of the sky's model, " + std::to_string(water_draws) + " of water, " +
          std::to_string(models) + " of models, " +
          std::to_string(model_lit) + " of them by the model lighting texture, " + std::to_string(layers) +
          " second layers (their corners so far " + std::to_string(g_layer_corners) + ", " +
@@ -2437,7 +2579,7 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
 // Read in the generated code (gen.py): 0x823F8E10 (called at 0x824255C8 when r_gamma, the dvar kept at 0x84E4AFE0,
 // changed) builds the ramp (0x823F8D28: 256 entries from r_gamma) and hands it to 0x824227D8, which copies it to red,
 // green and blue and calls Direct3D's SetGammaRamp 0x823588F0 with the device at *(0x84A84E00 + 8). SetGammaRamp makes
-// the ramp's hardware form (0x82363A90), compares it with the 1536 bytes at device + 0x3A9C (`addi r30,r31,15004` at
+// the ramp's hardware form (0x82363A90), compares it with the 1536 bytes at device + 0x3A9C (at
 // 0x82358918) and copies it there when they differ (0x82358998): three runs (red, green, blue) of 256 big-endian
 // 16-bit values, of which the display takes the top 10 bits. Call of Duty 4 keeps it at device + 0x3A8C, Call of Duty 2
 // at + 0x36DC (its ShownColors, step 4z36, which this is). The table: each channel's 8-bit value for each 8-bit value;
@@ -2992,6 +3134,7 @@ void SideFrameEnd(const uint8_t* base) {
     g_frame.Clear();
     return;
   }
+  if (REXCVAR_GET(waw_debug_native_depth_skips)) EndDepthSkipFrame(frame);  // round 10
   if (!DrawnFrame(frame)) return;  // [waw-decomp-waw] 2026-11-11 round 5: every frame with waw_native_vulkan
   if (SavedFrame(frame)) {  // round 5: the record lines on the saved frames only
     LogFrame(frame, g_frame);
@@ -3016,7 +3159,9 @@ void SideStart(const std::filesystem::path& folder, SideCaptureFn capture) {
   g_stop = false;
   g_helper = std::thread(RunHelper);
   if (REXCVAR_GET(waw_debug_native_side)) {
-    REXLOG_INFO("waw: native side: on; frames {} to {}, every {}, saved in {}", kKeepEvery, kKeepLast, kKeepEvery,
+    const int64_t from = std::max<int64_t>(0, REXCVAR_GET(waw_debug_native_side_from));
+    REXLOG_INFO("waw: native side: on; frames {} to {}, every {}, saved in {}", from + int64_t(kKeepEvery),
+                from + int64_t(kKeepLast), kKeepEvery,
                 folder.string());
   } else {  // [waw-decomp-waw] 2026-11-11 round 5
     REXLOG_INFO("waw: native side: on for the native picture in the window (waw_native_vulkan); no pictures saved");

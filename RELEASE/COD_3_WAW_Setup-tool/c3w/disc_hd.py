@@ -4,11 +4,17 @@
 this option to the other games."; owner 13:53 "Please continue working").
 
 The ripper reads every texture the port can replace and writes it as a PNG named the way the port looks it up:
-`rip fh-hd-textures` reads Finest Hour's COD.PAK, `rip bro-hd-textures` reads Big Red One's DDS files
-(docs/formats/fh.md, engine/tools/rip/src/bro_textures.rs). The PNGs and hd_keys.tsv go to <output>/<game>/hd/textures.
-waifu2x upscales them into hd/textures_upscaled, and that folder is the pack itself, because the file names are the
-keys. No pack step is needed, unlike Call of Duty 3's DDS pack. The game is started with its variable
-(FH_HD_TEXTURES or BRO_HD_TEXTURES) set to that folder.
+`rip fh-hd-textures` reads Finest Hour's COD.PAK, `rip bro-hd-textures` reads Big Red One's level archives and DDS
+files (docs/formats/fh.md, engine/tools/rip/src/bro_textures.rs). The PNGs and hd_keys.tsv go to
+<output>/<game>/hd/textures. waifu2x upscales them into hd/textures_upscaled, and that folder is the pack itself,
+because the file names are the keys. No pack step is needed, unlike Call of Duty 3's DDS pack. The game is started
+with its variable (FH_HD_TEXTURES or BRO_HD_TEXTURES) set to that folder.
+
+Big Red One keeps most of its textures in its level archives (the disc's .cod files), and the ripper reads them
+there (2026-11-25, after the Big Red One port traced the game's loader): one run reads the copied disc's archives and
+loose DDS files, plus the textures the game saved while played with "Save the textures the game uses" on
+(BRO_TEX_DUMP_DIR: hd/dump, `--dump`), which adds the few the disc doesn't hold as they are (the start-up font).
+2.56.0 copied the disc's loose textures into hd/dump/disc instead; that copy is removed, as the disc is read in place.
 
 Everything stays under the game's folder in the output folder; the disc's files are only read. Making the pack is
 optional, as Call of Duty 3's upscaling is: a failure is reported, the build still succeeds, and the game keeps an
@@ -18,22 +24,28 @@ from __future__ import annotations
 
 import shutil
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from . import deps, rippers, upscale
 from .common import Install, Log, Runner, SetupError, exe_name
 
 HD_DIR = "hd"                   # <output>/<game>/hd
 TEXTURES_DIR = "textures"       # the ripper's PNGs and hd_keys.tsv
+DUMP_DIR = "dump"               # Big Red One: the textures the game saved (BRO_TEX_DUMP_DIR)
+DISC_COPY = "disc"              # Big Red One: 2.56.0's copy of the disc's loose textures, under DUMP_DIR (removed)
+DUMP_VARIABLE = "BRO_TEX_DUMP_DIR"
 
 
 @dataclass(frozen=True)
 class Game:
     rip_command: str            # the ripper's command for this game
     variable: str               # what the port reads the pack folder from
-    source: Callable[[Path], Optional[Path]]   # what the ripper reads, from the game's folder (<output>/<game>)
+    # What the ripper reads, from the game's folder (<output>/<game>); None when there is nothing.
+    source: Callable[[Path], Optional[Path]]
+    # More of the ripper's arguments, after the output folder (Big Red One's saved textures).
+    extra: Callable[[Path], List[str]] = field(default=lambda game_out: [])
 
 
 def _find_name(folder: Path, name: str) -> Optional[Path]:
@@ -50,15 +62,53 @@ def _fh_source(game_out: Path) -> Optional[Path]:
     return pak if pak and pak.is_file() else None
 
 
+def dump_dir(game_out: Path) -> Path:
+    return hd_dir(game_out) / DUMP_DIR
+
+
+def saved_count(game_out: Path) -> int:
+    """How many textures the game has saved (its .dds files under hd/dump, the disc's copy left out)."""
+    try:
+        return sum(1 for p in dump_dir(game_out).glob("*.dds") if p.is_file())
+    except OSError:
+        return 0
+
+
+def _has_files(folder: Path, suffixes: Tuple[str, ...]) -> bool:
+    """Whether any file under `folder` ends in one of `suffixes` (in any letter case)."""
+    try:
+        return folder.is_dir() and any(p.suffix.lower() in suffixes and p.is_file() for p in folder.rglob("*"))
+    except OSError:
+        return False
+
+
+_BRO_DISC = (".cod", ".dds")    # the level archives and the loose textures
+
+
 def _bro_source(game_out: Path) -> Optional[Path]:
-    """Big Red One's loose DDS textures: the copied disc's textures folder."""
-    folder = _find_name(game_out / "game", "textures")
-    return folder if folder and folder.is_dir() else None
+    """The copied disc (<output>/bro/game: its level archives and loose textures), or hd/dump when only the game's
+    saved textures are there. Removes 2.56.0's copy of the disc's loose textures (hd/dump/disc), which this reads in
+    place now."""
+    old_copy = dump_dir(game_out) / DISC_COPY
+    if old_copy.is_dir():
+        shutil.rmtree(old_copy, ignore_errors=True)
+    game = Path(game_out) / "game"
+    if _has_files(game, _BRO_DISC):
+        return game
+    return dump_dir(game_out) if _has_files(dump_dir(game_out), (".dds",)) else None
+
+
+def _bro_extra(game_out: Path) -> List[str]:
+    """`--dump hd/dump` when the game saved textures and the disc is read too (alone, hd/dump is the source)."""
+    dump = dump_dir(game_out)
+    if _has_files(Path(game_out) / "game", _BRO_DISC) and _has_files(dump, (".dds",)):
+        return ["--dump", str(dump)]
+    return []
 
 
 GAMES: Dict[str, Game] = {
     "fh": Game("fh-hd-textures", "FH_HD_TEXTURES", _fh_source),
-    "bro": Game("bro-hd-textures", "BRO_HD_TEXTURES", _bro_source),
+    "bro": Game("bro-hd-textures", "BRO_HD_TEXTURES", _bro_source, _bro_extra),
 }
 VARIABLES = tuple(g.variable for g in GAMES.values())
 
@@ -83,20 +133,29 @@ def pack_size(game_out: Path) -> int:
         return 0
 
 
-def play_variables(game: str, game_out: Optional[Path], hd_textures: bool) -> Dict[str, str]:
-    """The variable that turns the pack on, when it is wanted and there is one. An absolute folder, so the game's
-    working folder doesn't matter."""
-    if not hd_textures or game_out is None or not pack_size(game_out):
-        return {}
-    return {GAMES[game].variable: str(pack_dir(game_out).resolve())}
+def play_variables(game: str, game_out: Optional[Path], hd_textures: bool, save_textures: bool = False
+                   ) -> Dict[str, str]:
+    """The variables a start sets: the pack, when it is wanted and there is one, and (Big Red One) where the game
+    saves the textures it loads. Absolute folders, so the game's working folder doesn't matter."""
+    env: Dict[str, str] = {}
+    if game_out is None:
+        return env
+    if hd_textures and pack_size(game_out):
+        env[GAMES[game].variable] = str(pack_dir(game_out).resolve())
+    if save_textures and game == "bro":
+        dump_dir(game_out).mkdir(parents=True, exist_ok=True)
+        env[DUMP_VARIABLE] = str(dump_dir(game_out).resolve())
+    return env
 
 
-def status(game_out: Optional[Path]) -> str:
+def status(game_out: Optional[Path], game: str = "fh") -> str:
     """One line for the Play page."""
     count = pack_size(game_out) if game_out else 0
-    if count:
-        return f"HD pack: {count} textures."
-    return "No HD pack yet: build with \"Make HD textures\" on to make it from the disc's textures."
+    text = f"HD pack: {count} textures." if count else (
+        "No HD pack yet: build with \"Make HD textures\" on to make it from the disc's textures.")
+    if game == "bro" and game_out:
+        text += f" {saved_count(game_out)} textures saved while played (a build adds them to the pack)."
+    return text
 
 
 def downloads(tools_dir: Path) -> List[Install]:
@@ -138,7 +197,8 @@ def build(game: str, game_out: Path, tool_root: Path, tools_dir: Path, scratch: 
         rip = _ripper(Path(game_out).parent, tool_root, scratch / "rust-target", jobs, runner, log)
         textures = textures_dir(game_out)
         log.info(f"Reading the disc's textures into {textures}...")
-        rc = runner.run([rip, g.rip_command, source, hd_dir(game_out)], quiet=True, check=False)
+        rc = runner.run([rip, g.rip_command, source, hd_dir(game_out), *g.extra(game_out)], quiet=True,
+                        check=False)
         # Exit code 1 means some files couldn't be read (the ripper printed which); the others are listed.
         if rc not in (0, 1) or not (textures / upscale.KEYS_FILE).is_file():
             raise SetupError(f"the ripper couldn't read the disc's textures (exit code {rc})")
@@ -163,5 +223,5 @@ def build(game: str, game_out: Path, tool_root: Path, tools_dir: Path, scratch: 
     return count
 
 
-__all__ = ["GAMES", "VARIABLES", "hd_dir", "textures_dir", "pack_dir", "pack_size", "play_variables", "status",
-           "downloads", "build"]
+__all__ = ["GAMES", "VARIABLES", "DUMP_VARIABLE", "hd_dir", "textures_dir", "pack_dir", "pack_size", "dump_dir",
+           "saved_count", "play_variables", "status", "downloads", "build"]

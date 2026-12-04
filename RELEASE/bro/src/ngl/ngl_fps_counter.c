@@ -114,9 +114,16 @@ static uint32_t add_quad(struct ngl_vk_vertex *out, float left, float top, float
     return 6;
 }
 
+/* [acct2-bro] 2026-11-28 bro1128 F1: the counter's ngl_vk texture, kept here so ngl_fps_counter_forget can drop it */
+static uint32_t texture;
+
+void ngl_fps_counter_forget(void)
+{
+    texture = 0;    /* ngl_vk_forget gave its number up: made again at the next frame that shows the counter */
+}
+
 uint32_t ngl_fps_counter_vertices(struct ngl_vk_vertex *out, uint32_t room)
 {
-    static uint32_t texture;
     static int failed;
     const float cell_w = CELL_DOTS_X * DOT_SCREEN, glyph_w = GLYPH_DOTS_X * DOT_SCREEN;
     const float glyph_h = GLYPH_DOTS_Y * DOT_SCREEN;
@@ -153,5 +160,9 @@ uint32_t ngl_fps_counter_vertices(struct ngl_vk_vertex *out, uint32_t room)
     (void)out;
     (void)room;
     return 0;
+}
+
+void ngl_fps_counter_forget(void)   /* [acct2-bro] 2026-11-28 bro1128 F1 */
+{
 }
 #endif

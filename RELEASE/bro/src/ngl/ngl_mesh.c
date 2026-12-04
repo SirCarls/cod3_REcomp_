@@ -49,6 +49,7 @@
  * BRO_MESH_CENSUS=1 also reports the first meshes, their sections and matrices, and every material type behind them.
  * Each line can be read against the export: vtable entries are guest function addresses (functions.tsv names them). */
 #include <math.h>
+#include <stdarg.h>                 /* [acct2-bro] 2026-11-28 bro1128 caps: ngl_cap_reached */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -775,10 +776,12 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
     d = &draws[draw_count++];
     d->mesh = mesh;
     d->scene = scene;
+    d->is_world = 0;                /* [acct2-bro] 2026-11-28 bro1128 F7 */
     if (word(mesh + 0x08) && readable(word(mesh + 0x0C)) &&
         section_class(word(word(mesh + 0x0C) + 4)) == CDWORLD_REGISTER) {
         world_fov = real(scene + SCENE_ASPECT_FOV + 4);     /* [acct2-bro] 2026-11-08 ngl_mesh_world_fov */
         world_lists++;
+        d->is_world = 1;
     }
     d->skin_flags = params ? word(params) : 0;
     d->bones = params ? word(params + 8) : 0;
@@ -790,6 +793,8 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
     read_matrix(scene + SCENE_PROJECTION, 0, projection);
     multiply(view, projection, view_screen);
     multiply(view_screen, screen_to_clip, d->view_projection);
+    for (int r = 0; r < 4; r++)     /* [acct2-bro] 2026-11-28 bro1128 F2: nglNode_ViewDepth's column */
+        d->view_z[r] = real(scene + SCENE_VIEW + 16u * (uint32_t)r + 8u);
     {
         /* Run 132: each scene its meshes come in, once, with its render target (+0x2F8: +0x10 width, +0x14 height, +0x28
          * flags) and whether its projection is orthographic (+0x110: row 3 col 3 is 1, col 2 is 0). R_RenderTestShadow
@@ -889,6 +894,8 @@ void ngl_mesh_add_instance_list(void)
     uint32_t list = g_ecx, mesh = word(list), count = word(list + 0x0C), instances = word(list + 0x10);
     static unsigned long lists, added;
 
+    if (count > MAX_INSTANCES && readable(list))    /* [acct2-bro] 2026-11-28 bro1128 caps */
+        NGL_CAP_REACHED("MAX_INSTANCES (%u) reached: an instance list of %u props is not drawn", MAX_INSTANCES, count);
     if (readable(list) && !(word(SIMPLE_INSTANCE_FLAGS) & SIMPLE_INSTANCES_OFF) && readable(mesh) &&
         readable(instances) && word(NGL_FRAME_ARENA_PTR) && count <= MAX_INSTANCES) {
         for (uint32_t i = 0; i < count; i++) {
@@ -1185,6 +1192,53 @@ int ngl_mesh_section_decal(uint32_t section, const struct ngl_mesh_draw *d, floa
         }
     }
     return *steps > 0.0f || *pull != 0.0f;
+}
+
+/* [acct2-bro] 2026-11-28 bro1128 F2, F5: the classes' lists and keys (ngl_mesh.h ngl_mesh_section_sort), read from
+ * their AddToList functions: cdGlass_AddToList 0x00049150, cdSimpleAlpha_AddToList 0x0004A7E0, cdPropeller_AddToList
+ * 0x0004B000 and ShaderPCUV_AddToList 0x000474E0 (when +0x20 is neither 0 nor 1) put the node at the scene's +0x308
+ * with nglNode_ViewDepth as its key; cdSky_AddToList 0x00055330 at +0x308 with 1000 - layer; cdDecal, cdWater, cdOcean,
+ * cdRiver, cdWorld, cdWorldBlend, cdWorldVertexLit, cdBackground, cdChar, cdGun, cdSimple and the rest at +0x304. */
+#define CDGLASS_REGISTER        0x00048920u
+#define CDSIMPLE_ALPHA_REGISTER 0x00049B90u
+#define CDPROPELLER_REGISTER    0x0004ACA0u
+#define SECTION_SORT_BIAS       0x20u       /* a float nglNode_ViewDepth adds to the depth */
+#define PCUV_LIST               0x20u       /* ShaderPCUV's material: 0 or 1 the opaque list */
+#define PCUV_FILTER             0x24u       /* and the filter flags its draw hands nglSetTexture (a byte) */
+#define SKY_SORT_LAYER          0x30u       /* a cdSky material's layer (SKY_LAYER, below) */
+
+int ngl_mesh_section_sort(uint32_t section, const struct ngl_mesh_draw *d, float *key)
+{
+    uint32_t type = section_class(section), material = word(section + 0x04);
+    const float *m = d->world, *v = d->view_z;
+    float c[3], at[3];
+
+    *key = 0.0f;
+    if (type == CDSKY_REGISTER && material && readable(material + SKY_SORT_LAYER)) {
+        *key = 1000.0f - (float)(int32_t)word(material + SKY_SORT_LAYER);
+        return 1;
+    }
+    if (!(type == CDGLASS_REGISTER || type == CDSIMPLE_ALPHA_REGISTER || type == CDPROPELLER_REGISTER ||
+          (type == SHADER_PCUV_REGISTER && material && word(material + PCUV_LIST) > 1u)))
+        return 0;
+    c[0] = real(section + SECTION_CENTER);
+    c[1] = real(section + SECTION_CENTER + 4);
+    c[2] = real(section + SECTION_CENTER + 8);
+    for (int k = 0; k < 3; k++)     /* the record's matrix, row vectors (as the node's +0x0C) */
+        at[k] = c[0] * m[k] + c[1] * m[4 + k] + c[2] * m[8 + k] + m[12 + k];
+    *key = v[3] + v[0] * at[0] + v[1] * at[1] + v[2] * at[2] + real(section + SECTION_SORT_BIAS);
+    if (!isfinite(*key))
+        *key = 0.0f;
+    return 1;
+}
+
+uint32_t ngl_mesh_section_filter(uint32_t section)
+{
+    uint32_t material = word(section + 0x04);
+
+    if (section_class(section) == SHADER_PCUV_REGISTER && material)
+        return word(material + PCUV_FILTER) & 0xFFu;
+    return 2u;      /* nglSetTexture(stage, texture, 2, 3) in every other class's draw and nglQuadBatch_SetMaterial */
 }
 
 uint32_t ngl_mesh_ocean_foam_texture(uint32_t section)
@@ -1544,6 +1598,9 @@ int ngl_mesh_section_triangles(uint32_t section, struct ngl_section_triangles *t
     memset(t, 0, sizeof *t);
     int floats = waves_class(section_class(section)) ? 2 : 3;  /* their z: ngl_mesh_ocean_corners */
 
+    if (corners > MAX_SECTION_CORNERS)  /* [acct2-bro] 2026-11-28 bro1128 caps */
+        NGL_CAP_REACHED("MAX_SECTION_CORNERS (%u) reached: a section of %u corners is not drawn", MAX_SECTION_CORNERS,
+                        corners);
     if (!corners || corners > MAX_SECTION_CORNERS || !data || stride < 12 || stride > 256 ||
         !readable(data + corners * stride - 1))
         return NGL_SECTION_NO_VERTICES;
@@ -1639,6 +1696,18 @@ void ngl_mesh_free_triangles(struct ngl_section_triangles *t)
     memset(t, 0, sizeof *t);
 }
 
+/* [acct2-bro] 2026-11-28 bro1128 caps: the once-a-session line of a limit reached (ngl_mesh.h NGL_CAP_REACHED) */
+void ngl_cap_reached(const char *format, ...)
+{
+    va_list args;
+
+    fputs("[caps] ", stderr);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputs(" (said once a session)\n", stderr);
+}
+
 /* ---- skinning ------------------------------------------------------------------------------------------------ */
 
 unsigned ngl_mesh_section_bone_count(uint32_t section)
@@ -1647,6 +1716,9 @@ unsigned ngl_mesh_section_bone_count(uint32_t section)
 
     if (section_class(section) != CDCHAR_REGISTER || word(section + 0x50) != CDCHAR_STRIDE)
         return 0;
+    if (count > MAX_BONES)  /* [acct2-bro] 2026-11-28 bro1128 caps */
+        NGL_CAP_REACHED("MAX_BONES (%u) reached: a skinned section names %u bones; it is drawn without them",
+                        MAX_BONES, count);
     return count && count <= MAX_BONES && readable(word(section + 0x0C)) ? count : 0;
 }
 

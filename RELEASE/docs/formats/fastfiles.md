@@ -5,7 +5,7 @@ Our own readers open the fastfiles (`.ff`) of every Call of Duty game we have lo
 - **Rust** (the engine and the ripper): `engine/crates/fastfile` (which game, and the zone), `engine/crates/kapf` (`.cod` archives, both games), `engine/crates/ff_t4` (World at War's zones). `rip identify <file | folder> [--open]` prints one line per file and a count per game.
 - **Python** (the setup tool): `COD_3_WAW_Setup-tool/c3w/fastfiles.py`, the same table. The setup tool rips only World at War's fastfiles, names any others it finds and leaves them out, and refuses another game's Xbox 360 disc or custom map.
 
-Status words: **checked** means read from the owner's own files (how many is in the last column); **from a source** means taken from a page in `docs/SOURCES.md` and not yet seen in a file.
+Status words: **checked** means read from real game files (how many is in the last column); **from a source** means taken from a page in `docs/SOURCES.md` and not yet seen in a file.
 
 ## Fastfile headers
 
@@ -33,11 +33,11 @@ Consoles store the version big-endian and PCs little-endian. The byte order ther
 | Advanced Warfare | 0x72E, `S1ff0100`, from a source | 0x72E, from a source | 0x72E, from a source | |
 | Black Ops III | 0x1FB (beta), from a source | 0x253, from a source | 0x25E, from a source | |
 
-The COD Engine Research wiki gives Ghosts on PC as 0x135; the owner's PC copy has 0x235 in every file (`iw6x` copy), so we use that.
+The COD Engine Research wiki gives Ghosts on PC as 0x135; the PC files we checked have 0x235 in every file, so we use that.
 
 **Xbox 360 or PS3.** The two consoles share their numbers. A file is taken for the Xbox 360's when its header shows the Xbox 360 packing: a signed file with its authentication header right after the 12 bytes, or an unsigned one with its zlib stream there (or where Modern Warfare 2 puts it). Otherwise the header alone can't tell, and the readers say "Xbox 360 or PS3" (CoD-FF-Tools describes PS3 files as raw deflate blocks behind 2-byte sizes; not seen by us). Opening a Modern Warfare 2 file can tell more than its first 64 bytes, so `rip identify --open` sometimes names the Xbox 360 where the header alone couldn't.
 
-**Call of Duty 2 (Xbox 360)** has fastfiles without a magic: a big-endian u32 0x68, the zone's size, three block sizes, then one zlib stream from byte 20. On all 111 fastfiles of the owner's disc the stream inflates to exactly the size the header gives. The zone itself starts with the asset list (the `XFile` header is the one in front).
+**Call of Duty 2 (Xbox 360)** has fastfiles without a magic: a big-endian u32 0x68, the zone's size, three block sizes, then one zlib stream from byte 20. On all 111 fastfiles of a retail disc the stream inflates to exactly the size the header gives. The zone itself starts with the asset list (the `XFile` header is the one in front).
 
 ## How each game packs its zone
 
@@ -72,11 +72,11 @@ Call of Duty 3 doesn't use fastfiles: its `.cod` archives are `KAPF` files (`doc
 | Call of Duty 3 (Xbox 360) | 2.06 (`0x4003D70A`) | 0x30 bytes, with the builder name (`CODAUTO30` / `32`) | 0x20 bytes | 64 KB aligned, NCH/LZO1X packed or stored |
 | Big Red One (Xbox) | 2.02 (`0x400147AE`) | 0x1C bytes, no builder name | 0x1C bytes: offset, data size, slot size, a flag, 12 reserved bytes | 32 KB aligned, all stored as they are |
 
-Checked on all 389 archives of the owner's Big Red One disc: every one parses, and every chunk lies inside its file. Its level layout is Call of Duty 3's: `sp/<level>/<level>.cod`, `chars.cod`, `weapons.cod`, vehicles and streamed zones, `sp/global.cod`, `sp/anim.cod`, `mp/global.cod` (and `codmp_xboxf.xbe`, where Call of Duty 3 has `codmp_xenonf.xex`). The sections have Call of Duty 3's names ("", `ANIM`, `AUDIO`, `STRING`). The chunks hold `SBII` banks where Call of Duty 3 has APKF (not decoded yet), DDS textures, `XBXM` data, `WAVE` sound and `TRTS` string tables. `rip cod3-chunks` writes a Big Red One archive's chunks out whole.
+Checked on all 389 archives of a retail Big Red One disc: every one parses, and every chunk lies inside its file. Its level layout is Call of Duty 3's: `sp/<level>/<level>.cod`, `chars.cod`, `weapons.cod`, vehicles and streamed zones, `sp/global.cod`, `sp/anim.cod`, `mp/global.cod` (and `codmp_xboxf.xbe`, where Call of Duty 3 has `codmp_xenonf.xex`). The sections have Call of Duty 3's names ("", `ANIM`, `AUDIO`, `STRING`). The chunks hold `SBII` banks where Call of Duty 3 has APKF (not decoded yet), DDS textures, `XBXM` data, `WAVE` sound and `TRTS` string tables. `rip cod3-chunks` writes a Big Red One archive's chunks out whole.
 
 ## Tools for checking more files
 
-These are in `dev/agents/fastfiles/` (private: they read the owner's disc images):
+These are in `dev/agents/fastfiles/` (private: they read disc images):
 
 - `iso_headers.py`: the header of every fastfile on Xbox 360 disc images, with inflate checks for the small ones;
 - `iso_pick.py`: copies a few small files off a disc image as text, for the samples in `dev/decomp-input/fastfile_samples/`;

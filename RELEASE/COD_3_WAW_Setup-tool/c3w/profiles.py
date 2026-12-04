@@ -43,6 +43,8 @@ SETTING_TYPES: Dict[str, type] = {
     # [acct2-bro] Big Red One's tab: its disc and the Play page's choices (bro.PlayOptions)
     "bro_source": str, "bro_level": str, "bro_fullscreen": bool, "bro_vsync": bool, "bro_size": str,
     "bro_mouse_look": bool, "bro_mouse_speed": int, "bro_mute": bool,
+    "bro_hd_textures": bool, "bro_save_textures": bool, "bro_hd_build": bool,   # [setup-layout] 2026-11-25 disc_hd.py
+    "bro_language": str,                                                       # [setup-layout] 2026-11-25
     # [acct2-decomp] 2026-11-21 Finest Hour's tab: its disc and the Play page's choices (fh.PlayOptions); without
     # these a saved profile left them out ("Left out an unknown setting: fh_source")
     "fh_source": str, "fh_fullscreen": bool, "fh_vsync": bool, "fh_size": str, "fh_language": str,
@@ -81,6 +83,7 @@ ALLOWED: Dict[str, tuple] = {
     "upscale_scale": tuple(upscale.SCALES),
     "bro_level": tuple(key for key, _ in bro.LEVELS),   # [acct2-bro]
     "bro_size": bro.WINDOW_SIZES,
+    "bro_language": tuple(key for key, _ in bro.LANGUAGES),   # [setup-layout] 2026-11-25
     "fh_size": fh.WINDOW_SIZES,                       # [acct2-decomp] 2026-11-21
     "fh_language": tuple(key for key, _ in fh.LANGUAGES),
 }

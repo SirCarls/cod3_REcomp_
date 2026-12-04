@@ -309,7 +309,7 @@ void bro_game_command(const char *text)
 {
     char line[VALUE_CHARS];
 
-    snprintf(line, sizeof line, "%s\n", text);
+    snprintf(line, sizeof line, "%s\n", text);   /* [acct2-bro] 2026-11-28 S2: a level command: SV_Map_f's stand-in */
     queue("", line, 1);
 }
 

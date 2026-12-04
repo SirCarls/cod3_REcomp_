@@ -22,7 +22,9 @@
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/window_listener.h>
 
+#include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 every game's page and subtab names
 #include "f2/f2_pad.h"
+#include "f2/f2_page.h"    // [acct2-main] 2026-11-28 PageContext, SubTab, DrawSubTabs
 
 namespace rex::ui {
 class ImGuiDrawer;
@@ -31,12 +33,8 @@ class Window;
 
 namespace f2 {
 
-// What a page's rows tell the window.
-struct PageContext {
-  bool dirty = false;     // something changed since the last save
-  bool restart = false;   // a change takes effect at the next start
-  bool save_now = false;  // a row asks to be saved at once (the sound output, as Call of Duty 3's)
-};
+// [acct2-main] 2026-11-28 PageContext (what a page's rows tell the window) is in f2_page.h, shared with Big Red One's
+// and Finest Hour's windows; the page names are in f2_layout.h.
 
 struct Page {
   const char* label;  // the tab, in capitals: VIDEO, SOUND, GAME ...

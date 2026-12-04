@@ -4,6 +4,7 @@
 // (recomp/src/ui/hud_overlay.cpp), so a row behaves the same in every game.
 
 #include "f2/f2_rows.h"
+#include "f2/f2_page.h"  // [acct2-main] 2026-11-28 DrawSubTabs
 
 #include <algorithm>
 #include <cstdio>
@@ -19,10 +20,9 @@
 
 namespace f2 {
 
-namespace {
-
 // True when a change to `name` only takes effect at the next start: the row says so, or the setting is registered
-// as needing a restart.
+// as needing a restart. [acct2-main] 2026-11-28 not file-local any more (f2_rows.h): a row that sets two settings
+// (CONTROLS > Mouse aim) uses the same rule.
 bool NeedsRestart(const char* name, Applies applies) {
   if (applies == Applies::kAfterRestart) return true;
   const auto* info = rex::cvar::GetFlagInfo(name);
@@ -32,6 +32,8 @@ bool NeedsRestart(const char* name, Applies applies) {
 void Changed(const char* name, Applies applies, bool* restart) {
   if (restart && NeedsRestart(name, applies)) *restart = true;
 }
+
+namespace {
 
 // A row for a setting this build doesn't have: its label, greyed out, so the page keeps its shape.
 void Missing(const char* label) {
@@ -195,6 +197,17 @@ bool ResetButton(const char* id, const char* what) {
     ImGui::EndPopup();
   }
   return confirmed;
+}
+
+// [acct2-main] 2026-11-28 Call of Duty 3's subtab bar, for every game (f2_page.h). A subtab without rows is left out.
+void DrawSubTabs(const char* id, PageContext& c, std::initializer_list<SubTab> tabs) {
+  if (!ImGui::BeginTabBar(id)) return;
+  for (const SubTab& tab : tabs) {
+    if (!tab.draw || !ImGui::BeginTabItem(tab.label)) continue;
+    tab.draw(c);
+    ImGui::EndTabItem();
+  }
+  ImGui::EndTabBar();
 }
 
 bool ResetSettings(std::initializer_list<const char*> names) {

@@ -32,6 +32,11 @@ struct ngl_mesh_draw {
     /* [waw-decomp/bro1] 2026-11-23 the draw's decal depth bias param (ShaderPCUV_Draw 0x000472E0 hands it to
      * nglSetDecalZBias 0x00047590): steps of the 24-bit depth buffer it is pulled toward the eye; 0 for none */
     float decal_bias;
+    /* [acct2-bro] 2026-11-28 bro1128: the scene's view matrix's third column (+0x158, +0x168, +0x178, +0x188), with
+     * which nglNode_ViewDepth (0x00046DF0) makes a node's sort key (F2); 1 when the mesh is the world's (its first
+     * section cdWorld's, F7) */
+    float view_z[4];
+    uint32_t is_world;
 };
 
 /* This frame's shadow projector (the light set's first, +0x30, as cdWorld_Draw 0x00053440 reads it), when there is
@@ -162,5 +167,34 @@ int ngl_mesh_section_frame(uint32_t section, const struct ngl_mesh_draw *d, uint
  * divide by w, in the same 0..2^24 units). Returns 0 (both 0) when its draw pulls nothing. */
 int ngl_mesh_section_decal(uint32_t section, const struct ngl_mesh_draw *d, float *steps, float *pull);
 
+/* [acct2-bro] 2026-11-28 bro1128 F2: which of its scene's lists a section's class puts it in (its AddToList) and, for
+ * the translucent list, its key (NGL draws that list largest key first, after the whole opaque list): 1 and *key for
+ * cdGlass, cdSimpleAlpha, cdPropeller (nglNode_ViewDepth: the section's center (+0x10) through the draw's world matrix
+ * and the scene's view, its z, plus the section's +0x20), ShaderPCUV when its material's +0x20 is neither 0 nor 1 (the
+ * same key) and cdSky (1000 - its layer, cdSky_AddToList 0x00055330); 0 (the opaque list) for every other class. */
+int ngl_mesh_section_sort(uint32_t section, const struct ngl_mesh_draw *d, float *key);
+
+/* [acct2-bro] 2026-11-28 bro1128 F5: the filter flags its class's draw hands nglSetTexture (0x0006A760) for the base
+ * texture, as nglSetTextureAddressMode (0x0006AD00) reads them: 2 linear with the nearest level (every mesh class's
+ * draw), 4 linear between levels, 8 anisotropic, none of them point. ShaderPCUV_Draw passes its material's +0x24. */
+uint32_t ngl_mesh_section_filter(uint32_t section);
+
 /* A cdOcean section's foam texture (its material's stage 2), or 0 (none, or not cdOcean's). */
 uint32_t ngl_mesh_ocean_foam_texture(uint32_t section);
+
+/* [acct2-bro] 2026-11-28 bro1128 caps: a fixed limit that does its work silently says so once a session: one
+ * "[caps] ..." line the first time it is reached, naming the limit and the count that wanted past it. Nothing the
+ * limit does changes. NGL_CAP_REACHED goes in the limit's own branch: each place has its flag, so all it adds there is
+ * one compare; the line's arguments are only worked out the one time it is written. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void ngl_cap_reached(const char *format, ...);
+#define NGL_CAP_REACHED(...)                                                                                       \
+    do {                                                                                                           \
+        static int said_;                                                                                          \
+        if (!said_) {                                                                                              \
+            said_ = 1;                                                                                             \
+            ngl_cap_reached(__VA_ARGS__);                                                                          \
+        }                                                                                                          \
+    } while (0)

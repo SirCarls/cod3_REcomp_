@@ -154,7 +154,7 @@ Detail GetDetail() {
 }
 
 // [claude-9b] 2026-10-27 the setup tool version (owner 18:31 "please add a version number to the top right corner",
-// 18:33 "make it shit out it's version number when making logs so we can keep track of problems"). The game folder
+// 18:33 "make it [write] its version number when making logs so we can keep track of problems"). The game folder
 // is the one OnConfigurePaths picks: next to the AppImage, the program's folder or the one above it (bin/).
 std::string ToolVersion() {
   static const std::string version = [] {

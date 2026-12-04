@@ -139,6 +139,7 @@ REXCVAR_DEFINE_DOUBLE(cod4_debug_native_light_scale, 0.0, "cod4",
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <string>
@@ -308,6 +309,12 @@ struct MeshDraw {
   float rows[4][4] = {};       // the vertex shader's four registers of the world-view-projection
   bool columns = true;         // the registers are the matrix's columns (dotted with (p, 1)), else its rows
   uint32_t matrix_index = 0;   // the code constant they came from (74, 76, 78 or 80)
+  // [cod4-r19] 2026-11-25: the draw's viewport (state + 0xA5C: x, y, width, height in the game's 3D pixels); split
+  // screen gives each local player's draws their own (SplitView)
+  std::array<int32_t, 4> viewport{};
+  // [cod4-r19f] 2026-11-25: the state's depth range at the draw (+0x130 the depth at the near plane, +0x134 at the far
+  // plane; run cod4r28: the scene 0.984 to 0, the gun and arms 1 to 0.984), for DepthBand
+  float depth_near = 1.0f, depth_far = 0.0f;
   float sun_position[4] = {}, sun_diffuse[4] = {};  // the frame's code constants 35 and 36
   // the world matrix's four registers (code constant 60, its transpose, or 58): the 360's view-projection is relative
   // to the eye, and even the world's surfaces get a world matrix, which moves them by the eye's place (run cod4side7:
@@ -329,6 +336,11 @@ struct MeshDraw {
   std::array<uint32_t, 6> lighting_fetch{};
   float lighting_place[4] = {};
   bool lighting_place_from_packet = false;  // from the command buffer's packet (else the device's copy of c8)
+  // [cod4-r19e] 2026-11-25: split screen: a part kept for the next frames (SplitKeep) has its light texels read at
+  // its own frame's end, as the one-view path reads them: the model lighting texture is one cache for every local
+  // player, and the next player's frame moves blocks (run cod4r27: player 1's gun black in the joined frames)
+  bool light_kept = false, light_found = false;
+  float light_texels[8][4] = {};
   // [cod4-r7] 2026-11-24: a draw whose corners may change from frame to frame at the same address (the skinned
   // models, surface type 4: the soldiers, the player's arms): its corners are copied at the game's draw, in the
   // order its triangles use them, and drawn as this frame's corners (MeshFor), never kept as a mesh
@@ -353,6 +365,9 @@ struct Corner2D {
 struct Draw2D {
   TextureRef texture;
   uint32_t first = 0, count = 0;
+  // [cod4-r17] 2026-11-25: the draw's viewport (x, y, width, height in the screen's pixels); its corners are in the
+  // viewport's own pixels, as the GPU's viewport transform takes them
+  float view[4] = {0, 0, 0, 0};
   uint32_t state0 = 0x800u;
   uint32_t material = 0;
 };
@@ -409,6 +424,7 @@ struct Frame {
   std::vector<Draw2D> draws_2d;
   std::map<std::pair<uint32_t, uint32_t>, uint32_t> tess_kinds;
   std::map<std::array<int32_t, 4>, uint32_t> viewports_2d;
+  std::map<std::array<int32_t, 4>, uint32_t> viewports_3d;  // [cod4-r19] the world draws' viewports
   std::map<uint32_t, uint32_t> materials_2d;
   uint32_t misread_2d = 0, dropped_2d = 0, tess_state = 0;
   // [cod4-r9] omni light passes: attached to a lit draw, with no lit draw found, past two on one draw
@@ -431,6 +447,7 @@ struct Frame {
     draws_2d.clear();
     tess_kinds.clear();
     viewports_2d.clear();
+    viewports_3d.clear();
     materials_2d.clear();
     misread_2d = dropped_2d = tess_state = 0;
     omni_attached = omni_unmatched = omni_full = 0;
@@ -827,6 +844,13 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
   MeshDraw m;
   m.material = material;
   m.technique_type = technique_type;
+  for (uint32_t k = 0; k < 4; ++k) m.viewport[k] = static_cast<int32_t>(LoadU32(base, state + kStateViewport + 4u * k));
+  ++f.viewports_3d[m.viewport];  // [cod4-r19]
+  {  // [cod4-r19f] the draw's depth range (DepthBand); a value outside 0 to 1 leaves the default (1 to 0)
+    const float near_value = LoadF32(base, state + kStateDepthNear), far_value = LoadF32(base, state + kStateDepthFar);
+    if (near_value >= 0.0f && near_value <= 1.0f && far_value >= 0.0f && far_value <= 1.0f)
+      m.depth_near = near_value, m.depth_far = far_value;
+  }
   m.first_index = first_index;
   m.index_count = index_count;
   m.base_vertex = base_vertex;
@@ -2678,6 +2702,67 @@ uint64_t ViewKey(const MeshDraw& m) {
   return key;
 }
 
+// [cod4-r19] 2026-11-25: split screen's 3D (the splitscreen audit; Call of Duty 3's per-player scissor in ngl_side.cpp
+// and ngl_vk.h's scissor fields, its pattern, not its code). Each local player's world draws carry that player's
+// viewport (state + 0xA5C, in the game's 3D pixels), and the GPU puts their clip space there. ngl_vk draws a mesh over
+// its whole target, so round 18 showed every player's 3D over the whole screen, one on top of the other. Now the
+// screen is the viewports' whole extent and a draw whose viewport isn't all of it has its clip space moved into its
+// part (x' = x sx + w ox, y' = y sy + w oy: a viewport's transform in clip space, so depth and clipping are untouched)
+// and is cut to that part by ngl_vk's scissor, in the target's pixels. With one view nothing changes.
+// [cod4-r19d] Runs cod4r22 to cod4r25: the 360 draws split screen one player a frame of the back end: frame n holds
+// player 1's scene alone (every world draw's viewport 0,0 1024x300, the top), frame n + 1 player 2's (0,300 1024x300,
+// the bottom), and the GPU's copy of each to its part keeps the other's. So each frame is joined with the other
+// players' latest scenes before it is drawn (SplitJoin), and the screen is at least the whole 3D screen.
+constexpr int32_t kSplit3DWidth = 1024, kSplit3DHeight = 600;  // the 360's 3D screen (kPictureWidth's comment)
+bool SaneViewport(const std::array<int32_t, 4>& v) {
+  return v[0] >= 0 && v[1] >= 0 && v[0] <= 8192 && v[1] <= 8192 && v[2] >= 64 && v[2] <= 8192 && v[3] >= 64 &&
+         v[3] <= 8192;
+}
+
+// Moves d's clip space into viewport v's part of an extent_w x extent_h screen and sets its scissor; false (d as it
+// was) when v is not sane or covers the whole screen.
+// [cod4-r19f] 2026-11-25: the depth ranges, as the console's viewport gives them (run cod4r28, both programs): the
+// scene's draws go from 0.984 at the near plane to 0 far away, the gun and arms from 1 to 0.984 (IW3's view models in
+// a band of their own in front of everything, so they never go into a wall). Its depth test keeps the larger; ngl_vk
+// keeps the smaller of clip z over w, 0 near to 1 far (t, after the turn above). The console's depth at t is
+// near + t (far - near); as ngl_vk's, 1 - that: d = (1 - near) + (near - far) t, column 2 of the row-vector matrix
+// times (near - far) plus column 3 times (1 - near). A view model's band: d = 0.016 t, 0 to 0.016. Every scene draw
+// takes the scene's band, d = 0.016 + 0.984 t, whatever its own (Killhouse's scene has draws at 1 to 0 as well: the
+// same surfaces must keep one depth). The order this gives is the console's. True for a view model.
+constexpr float kSceneDepthNear = 0.984f;
+bool DepthBand(float depth_near, float depth_far, float view_projection[16]) {
+  const bool view_model = depth_far > 0.5f && depth_near > depth_far;
+  const float scale = view_model ? depth_near - depth_far : kSceneDepthNear;
+  const float lift = view_model ? 1.0f - depth_near : 1.0f - kSceneDepthNear;
+  for (int i = 0; i < 4; ++i)
+    view_projection[4 * i + 2] = scale * view_projection[4 * i + 2] + lift * view_projection[4 * i + 3];
+  return view_model;
+}
+
+bool SplitView(const std::array<int32_t, 4>& v, float extent_w, float extent_h, ngl_vk_mesh_draw& d) {
+  if (!SaneViewport(v) || extent_w <= 0.0f || extent_h <= 0.0f) return false;
+  const float x = static_cast<float>(v[0]), y = static_cast<float>(v[1]);
+  const float w = static_cast<float>(v[2]), h = static_cast<float>(v[3]);
+  if (x <= 0.0f && y <= 0.0f && x + w >= extent_w && y + h >= extent_h) return false;
+  const float sx = w / extent_w, ox = (2.0f * x + w) / extent_w - 1.0f;
+  const float sy = h / extent_h, oy = 1.0f - (2.0f * y + h) / extent_h;  // clip y is up, the screen's y down
+  for (int i = 0; i < 4; ++i) {
+    float* row = d.view_projection + 4 * i;
+    row[0] = sx * row[0] + ox * row[3];
+    row[1] = sy * row[1] + oy * row[3];
+  }
+  const double tw = static_cast<double>(g_picture_width), th = static_cast<double>(g_picture_height);
+  const int32_t x0 = static_cast<int32_t>(std::floor(x * tw / extent_w));
+  const int32_t y0 = static_cast<int32_t>(std::floor(y * th / extent_h));
+  const int32_t x1 = static_cast<int32_t>(std::ceil((x + w) * tw / extent_w));
+  const int32_t y1 = static_cast<int32_t>(std::ceil((y + h) * th / extent_h));
+  d.scissor_x = x0;
+  d.scissor_y = y0;
+  d.scissor_width = static_cast<uint32_t>(std::max(1, x1 - x0));
+  d.scissor_height = static_cast<uint32_t>(std::max(1, y1 - y0));
+  return true;
+}
+
 // Hands the kept frame's world draws to ngl_vk.
 void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode, std::string& summary) {
   std::vector<ngl_vk_mesh_draw> draws;
@@ -2783,12 +2868,31 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     return found->second[0] > found->second[1];
   };
   uint32_t turned_by_view = 0, models_lit = 0, omni_draws = 0, sky_draws = 0;
+  uint32_t view_models = 0;  // [cod4-r19f] draws in the view models' depth band (DepthBand)
   // [cod4-r12] 2026-11-24: the sky's box is drawn after the other draws, through the first world surface's
   // view-projection (the box is in the eye-relative world axes that one takes), not the sky draw's own registers:
   // rounds 7 to 10 drew the sky black both as itself and as the box, the one thing those share being its registers
-  const SkyFaces* sky_faces = nullptr;
-  float sky_own_vp[16] = {}, world_vp[16] = {};
-  bool have_world_vp = false;
+  // [cod4-r19] one sky and one first world surface for each view (split screen: each player's viewport)
+  struct SkyView {
+    const SkyFaces* sky_faces = nullptr;
+    float sky_own_vp[16] = {}, world_vp[16] = {};
+    bool have_world_vp = false;
+    ngl_vk_mesh_draw cut{};  // the view's scissor (SplitView), none with one view
+  };
+  std::map<std::array<int32_t, 4>, SkyView> views;
+  float extent_w = 0.0f, extent_h = 0.0f;  // [cod4-r19] the viewports' whole extent (SplitView)
+  bool part_seen = false;  // [cod4-r19d] a viewport clearly smaller than the 3D screen: a split-screen player's
+  for (const MeshDraw& m : kept.meshes)
+    if (SaneViewport(m.viewport)) {
+      extent_w = std::max(extent_w, static_cast<float>(m.viewport[0] + m.viewport[2]));
+      extent_h = std::max(extent_h, static_cast<float>(m.viewport[1] + m.viewport[3]));
+      part_seen = part_seen || m.viewport[2] * 3 / 2 < kSplit3DWidth || m.viewport[3] * 3 / 2 < kSplit3DHeight;
+    }
+  if (part_seen) {  // [cod4-r19d] the screen is at least the whole 3D screen, also while one player's part is known
+    extent_w = std::max(extent_w, float(kSplit3DWidth));
+    extent_h = std::max(extent_h, float(kSplit3DHeight));
+  }
+  uint32_t split_draws = 0;
   for (const MeshDraw& m : kept.meshes) {
     if (m.model && mode == 6) continue;  // 10:10: mode 6 is mode 0 without the static models
     uint32_t frame_corners = 0, index_count = 0;  // [waw-decomp-cod4] round 6 (g_mesh_room_tight)
@@ -2845,7 +2949,9 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     // unlit, as before); not in mode 3 (nothing lit there)
     if (m.model && mode != 3) {
       float texels[8][4];
-      if (ModelLightTexels(base, m, texels)) {
+      const bool found = m.light_kept ? m.light_found : ModelLightTexels(base, m, texels);  // [cod4-r19e]
+      if (m.light_kept) std::memcpy(texels, m.light_texels, sizeof texels);
+      if (found) {
         d.shading = NGL_VK_SHADE_LIGHT;
         d.lit = 1;
         const bool sun = mode == 0 && m.technique_type >= kSunTechniqueFirst && m.technique_type <= kSunTechniqueLast;
@@ -2876,6 +2982,7 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       for (int i = 0; i < 4; ++i)
         d.view_projection[4 * i + 2] = d.view_projection[4 * i + 3] - d.view_projection[4 * i + 2];
     }
+    view_models += DepthBand(m.depth_near, m.depth_far, d.view_projection);  // [cod4-r19f]
     if (!logged && mode == 0 && !quiet) {  // [waw-decomp-cod4] round 6: saved frames only
       logged = true;
       REXLOG_INFO("cod4: native side: frame {}: the first draw's registers: x {:.4f} {:.4f} {:.4f} {:.2f}, y {:.4f} "
@@ -2887,56 +2994,83 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     }
     // [cod4-r9] 2026-11-24: the sky's draw as the box of its cube's faces (SkyFacesFor), seen through the same
     // view-projection (its depth already turned over), unlit and without fog as the sky's pixel shader is
+    split_draws += SplitView(m.viewport, extent_w, extent_h, d);  // [cod4-r19]
+    SkyView& view = views[m.viewport];
+    if (d.scissor_width > 0) {
+      view.cut.scissor_x = d.scissor_x, view.cut.scissor_y = d.scissor_y;
+      view.cut.scissor_width = d.scissor_width, view.cut.scissor_height = d.scissor_height;
+    }
     if (m.sky) {
       if (const SkyFaces* faces = SkyFacesFor(base, m.cube)) {
-        sky_faces = faces;  // [cod4-r12] drawn after the loop (below)
-        std::memcpy(sky_own_vp, d.view_projection, sizeof sky_own_vp);
+        view.sky_faces = faces;  // [cod4-r12] drawn after the loop (below)
+        std::memcpy(view.sky_own_vp, d.view_projection, sizeof view.sky_own_vp);
         ++sky_draws;
         continue;
       }
     }
-    if (!have_world_vp && !m.model && !m.dynamic && m.surface >= 0) {  // [cod4-r12] the first world surface's
-      std::memcpy(world_vp, d.view_projection, sizeof world_vp);
-      have_world_vp = true;
+    if (!view.have_world_vp && !m.model && !m.dynamic && m.surface >= 0) {  // [cod4-r12] the first world surface's
+      std::memcpy(view.world_vp, d.view_projection, sizeof view.world_vp);
+      view.have_world_vp = true;
     }
     draws.push_back(d);
   }
-  // [cod4-r12] 2026-11-24: the sky's box, unlit and without fog as the sky's pixel shader is, through the first world
-  // surface's view-projection (its own when the frame has none). On saved frames, where the middle of each face lands
-  // (clip x y z w) under both, so a black sky can be told from a box off the screen.
-  if (sky_faces != nullptr) {
-    const float* vp = have_world_vp ? world_vp : sky_own_vp;
-    for (uint32_t face = 0; face < 6; ++face) {
-      const uint32_t box = SkyBoxFace(face);
-      if (box == 0) continue;
-      ngl_vk_mesh_draw s{};
-      s.mesh = box;
-      s.tint = 0x7F7F7Fu;
-      s.texture = sky_faces->faces[face];
-      s.shading = NGL_VK_SHADE_UNLIT;
-      s.alpha = NGL_VK_ALPHA_OPAQUE;
-      for (int i = 0; i < 16; ++i) s.world[i] = (i % 5 == 0) ? 1.0f : 0.0f;
-      std::memcpy(s.view_projection, vp, sizeof s.view_projection);
-      draws.push_back(s);
-    }
-    if (mode == 0 && !quiet) {
-      std::string where;
+  for (auto& entry : views) {
+    SkyView& view = entry.second;
+    const SkyFaces* sky_faces = view.sky_faces;
+    const float* sky_own_vp = view.sky_own_vp;
+    const float* world_vp = view.world_vp;
+    const bool have_world_vp = view.have_world_vp;
+    // [cod4-r12] 2026-11-24: the sky's box, unlit and without fog as the sky's pixel shader is, through the first world
+    // surface's view-projection (its own when the frame has none). On saved frames, where the middle of each face lands
+    // (clip x y z w) under both, so a black sky can be told from a box off the screen.
+    if (sky_faces != nullptr) {
+      const float* vp = have_world_vp ? world_vp : sky_own_vp;
       for (uint32_t face = 0; face < 6; ++face) {
-        float p[3] = {0.0f, 0.0f, 0.0f};
-        p[face / 2] = (face & 1u) ? -kSkyBoxReach : kSkyBoxReach;
-        for (const float* m4 : {world_vp, sky_own_vp}) {
-          float c[4];
-          for (int k = 0; k < 4; ++k) c[k] = p[0] * m4[k] + p[1] * m4[4 + k] + p[2] * m4[8 + k] + m4[12 + k];
-          char text[96];
-          std::snprintf(text, sizeof text, "%s%u%s %.2f %.2f %.6f w %.0f", m4 == world_vp ? (face ? "; " : "") : " / ",
-                        face, m4 == world_vp ? ":" : " own:", c[3] != 0.0f ? c[0] / c[3] : 0.0f,
-                        c[3] != 0.0f ? c[1] / c[3] : 0.0f, c[3] != 0.0f ? c[2] / c[3] : 0.0f, c[3]);
-          where += text;
-        }
+        const uint32_t box = SkyBoxFace(face);
+        if (box == 0) continue;
+        ngl_vk_mesh_draw s{};
+        s.mesh = box;
+        s.tint = 0x7F7F7Fu;
+        s.texture = sky_faces->faces[face];
+        s.shading = NGL_VK_SHADE_UNLIT;
+        s.alpha = NGL_VK_ALPHA_OPAQUE;
+        for (int i = 0; i < 16; ++i) s.world[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+        std::memcpy(s.view_projection, vp, sizeof s.view_projection);
+        s.scissor_x = view.cut.scissor_x, s.scissor_y = view.cut.scissor_y;  // [cod4-r19] its view's part
+        s.scissor_width = view.cut.scissor_width, s.scissor_height = view.cut.scissor_height;
+        draws.push_back(s);
       }
-      REXLOG_INFO("cod4: native side: frame {}: the sky's box through {} view-projection; the faces' middles (x y z "
-                  "over w): {}", frame, have_world_vp ? "the first world surface's" : "its own", where);
+      if (mode == 0 && !quiet) {
+        std::string where;
+        for (uint32_t face = 0; face < 6; ++face) {
+          float p[3] = {0.0f, 0.0f, 0.0f};
+          p[face / 2] = (face & 1u) ? -kSkyBoxReach : kSkyBoxReach;
+          for (const float* m4 : {world_vp, sky_own_vp}) {
+            float c[4];
+            for (int k = 0; k < 4; ++k) c[k] = p[0] * m4[k] + p[1] * m4[4 + k] + p[2] * m4[8 + k] + m4[12 + k];
+            char text[96];
+            std::snprintf(text, sizeof text, "%s%u%s %.2f %.2f %.6f w %.0f", m4 == world_vp ? (face ? "; " : "") : " / ",
+                          face, m4 == world_vp ? ":" : " own:", c[3] != 0.0f ? c[0] / c[3] : 0.0f,
+                          c[3] != 0.0f ? c[1] / c[3] : 0.0f, c[3] != 0.0f ? c[2] / c[3] : 0.0f, c[3]);
+            where += text;
+          }
+        }
+        REXLOG_INFO("cod4: native side: frame {}: the sky's box through {} view-projection; the faces' middles (x y z "
+                    "over w): {}", frame, have_world_vp ? "the first world surface's" : "its own", where);
+      }
     }
+  }  // [cod4-r19] each view
+  if (mode == 0 && !quiet) {  // [cod4-r19] the world draws' viewports, and how many were moved into their part
+    std::string listed_views;
+    for (const auto& [viewport, count] : kept.viewports_3d) {
+      char entry[64];
+      std::snprintf(entry, sizeof entry, " %d,%d %dx%d:%u", viewport[0], viewport[1], viewport[2], viewport[3], count);
+      listed_views += entry;
+    }
+    REXLOG_INFO("cod4: native split 3D: frame {}: viewports:{}; extent {:.0f}x{:.0f}; {} draws moved into their part; "
+                "target {}x{}; {} draws in the view models' depth band", frame,  // [cod4-r19f]
+                listed_views.empty() ? " none" : listed_views, extent_w, extent_h, split_draws, g_picture_width,
+                g_picture_height, view_models);
   }
   ngl_vk_set_meshes(draws.data(), static_cast<uint32_t>(draws.size()));
   ngl_vk_set_sun_shadow(nullptr, nullptr);
@@ -2957,6 +3091,51 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     summary += line;
   }
 }
+
+// [cod4-r17] 2026-11-25: split screen's 2D (the splitscreen audit; Call of Duty 3's SplitScissor and CutToViewports in
+// ngl_side.cpp, its pattern, not its code). A 2D draw's corners are in its viewport's pixels; the GPU puts them at the
+// viewport's place and cuts them to it. Round 8 drew them at the screen's top left on a screen the size of the last
+// viewport, so in split screen every view's HUD landed on the first view's place, stretched. Now each corner is moved
+// by its viewport's x and y, the screen is the viewports' whole extent, and a draw whose viewport isn't the whole
+// screen has its triangles cut to the viewport (ngl_vk_draw_quads has no scissor): each triangle is clipped against
+// the four edges (Sutherland-Hodgman), u, v and the color's four channels interpolated, and the polygon left is put
+// back as a fan. With one view (viewport 0, 0 and the whole screen) nothing changes.
+namespace split2d {
+struct V {
+  float x, y, u, v, c[4];
+};
+V FromCorner(const Corner2D& k, float dx, float dy) {
+  V r{k.x + dx, k.y + dy, k.u, k.v, {}};
+  for (int i = 0; i < 4; ++i) r.c[i] = static_cast<float>((k.color >> (8 * i)) & 0xFFu);
+  return r;
+}
+uint32_t ColorOf(const V& r) {
+  uint32_t color = 0;
+  for (int i = 0; i < 4; ++i) {
+    const float x = std::clamp(r.c[i], 0.0f, 255.0f);
+    color |= static_cast<uint32_t>(x + 0.5f) << (8 * i);
+  }
+  return color;
+}
+V Lerp(const V& a, const V& b, float t) {
+  V r{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t, {}};
+  for (int i = 0; i < 4; ++i) r.c[i] = a.c[i] + (b.c[i] - a.c[i]) * t;
+  return r;
+}
+// keeps the part of poly where side * (axis value - edge) >= 0
+std::vector<V> Clip(const std::vector<V>& poly, int axis, float edge, float side) {
+  std::vector<V> out;
+  const size_t n = poly.size();
+  for (size_t i = 0; i < n; ++i) {
+    const V& a = poly[i];
+    const V& b = poly[(i + 1) % n];
+    const float da = side * ((axis == 0 ? a.x : a.y) - edge), db = side * ((axis == 0 ? b.x : b.y) - edge);
+    if (da >= 0) out.push_back(a);
+    if ((da >= 0) != (db >= 0)) out.push_back(Lerp(a, b, da / (da - db)));
+  }
+  return out;
+}
+}  // namespace split2d
 
 // Draws a kept frame natively and hands the picture to the helper thread. [waw-decomp-cod4] 2026-11-11 round 6: with
 // cod4_native_vulkan every frame, each picture handed to the window (cod4_native_window.h); only the saved frames (the
@@ -3099,9 +3278,15 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   std::vector<ngl_vk_vertex> quads;
   float screen_width = static_cast<float>(kPictureWidth), screen_height = static_cast<float>(kPictureHeight);
   if (REXCVAR_GET(cod4_native_2d) && !kept.draws_2d.empty()) {
-    if (kept.screen_2d[0] > 0 && kept.screen_2d[1] > 0) {
-      screen_width = kept.screen_2d[0];
-      screen_height = kept.screen_2d[1];
+    // [cod4-r17] the screen is the viewports' whole extent (one view: its own size, as before)
+    float extent_w = 0, extent_h = 0;
+    for (const Draw2D& d : kept.draws_2d) {
+      extent_w = std::max(extent_w, d.view[0] + d.view[2]);
+      extent_h = std::max(extent_h, d.view[1] + d.view[3]);
+    }
+    if (extent_w > 0 && extent_h > 0) {
+      screen_width = extent_w;
+      screen_height = extent_h;
     }
     quads.reserve(kept.corners_2d.size());
     for (const Draw2D& d : kept.draws_2d) {
@@ -3109,9 +3294,27 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
       const uint32_t alpha = AlphaOf(d.state0);
       float textured = texture == 0 ? 0.0f : alpha == NGL_VK_ALPHA_OPAQUE ? 1.0f : 2.0f;
       if (texture != 0 && alpha == NGL_VK_ALPHA_BLEND && ((d.state0 >> 4) & 0xFu) == 2) textured += NGL_VK_QUAD_ADD;
-      for (uint32_t i = d.first; i < d.first + d.count && i < kept.corners_2d.size(); ++i) {
-        const Corner2D& c = kept.corners_2d[i];
-        quads.push_back(ngl_vk_vertex{c.x, c.y, c.u, c.v, c.color, textured, texture});
+      const float x0 = d.view[0], y0 = d.view[1], x1 = x0 + d.view[2], y1 = y0 + d.view[3];
+      const bool whole = x0 <= 0 && y0 <= 0 && x1 >= screen_width && y1 >= screen_height;
+      for (uint32_t i = d.first; i + 2 < d.first + d.count && i + 2 < kept.corners_2d.size(); i += 3) {
+        if (whole) {  // one view: as before, the corners as they are
+          for (uint32_t k = 0; k < 3; ++k) {
+            const Corner2D& c = kept.corners_2d[i + k];
+            quads.push_back(ngl_vk_vertex{c.x, c.y, c.u, c.v, c.color, textured, texture});
+          }
+          continue;
+        }
+        std::vector<split2d::V> poly;
+        for (uint32_t k = 0; k < 3; ++k) poly.push_back(split2d::FromCorner(kept.corners_2d[i + k], x0, y0));
+        poly = split2d::Clip(poly, 0, x0, 1.0f);
+        if (poly.size() >= 3) poly = split2d::Clip(poly, 0, x1, -1.0f);
+        if (poly.size() >= 3) poly = split2d::Clip(poly, 1, y0, 1.0f);
+        if (poly.size() >= 3) poly = split2d::Clip(poly, 1, y1, -1.0f);
+        for (size_t k = 1; k + 1 < poly.size(); ++k) {
+          for (const split2d::V* r : {&poly[0], &poly[k], &poly[k + 1]}) {
+            quads.push_back(ngl_vk_vertex{r->x, r->y, r->u, r->v, split2d::ColorOf(*r), textured, texture});
+          }
+        }
       }
     }
   }
@@ -3334,6 +3537,114 @@ void LogFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
               kept.model_light_from_packet, skies.empty() ? std::string(" none") : skies);
 }
 
+#if defined(COD4_NGL_VK)
+// [cod4-r19d] 2026-11-25: split screen's frames (SplitView's comment): each player's latest scene, by its part's
+// top-left corner, and the frame it came in. A part not seen for 8 frames is dropped (a player left, or split screen
+// ended); a frame that isn't a split-screen player's drops them all.
+struct SplitPartKept {
+  Frame frame;
+  uint64_t at = 0;
+  std::array<int32_t, 4> part{};  // [cod4-r19e] its rectangle
+};
+std::map<std::pair<int32_t, int32_t>, SplitPartKept> g_split_parts;
+
+// The part a frame's scene is drawn in: its world draws' one viewport, when that is a split-screen player's (clearly
+// smaller than the 3D screen and inside it); false for one view, or for a frame whose draws have more than one.
+bool SplitPartOf(const Frame& f, std::array<int32_t, 4>& part) {
+  bool any = false;
+  for (const MeshDraw& m : f.meshes) {
+    if (!SaneViewport(m.viewport)) continue;
+    if (!any) {
+      part = m.viewport;
+      any = true;
+    } else if (m.viewport != part) {
+      return false;
+    }
+  }
+  return any && (part[2] * 3 / 2 < kSplit3DWidth || part[3] * 3 / 2 < kSplit3DHeight) &&
+         part[0] + part[2] <= kSplit3DWidth && part[1] + part[3] <= kSplit3DHeight;
+}
+
+// What of a joined frame is its own (the first draws and corners), to be kept for the next frames (SplitKeep).
+struct SplitOwn {
+  bool split = false;
+  std::pair<int32_t, int32_t> key{};
+  std::array<int32_t, 4> part{};  // [cod4-r19e] its rectangle
+  size_t meshes = 0, draws_2d = 0, corners_2d = 0;
+};
+
+// Adds the other players' latest scenes (world draws and 2D) to this frame's, so every frame shows every part.
+SplitOwn SplitJoin(uint64_t frame, Frame& kept) {
+  SplitOwn own;
+  std::array<int32_t, 4> part{};
+  if (!SplitPartOf(kept, part)) {
+    g_split_parts.clear();
+    return own;
+  }
+  own.split = true;
+  own.key = {part[0], part[1]};
+  own.part = part;
+  own.meshes = kept.meshes.size();
+  own.draws_2d = kept.draws_2d.size();
+  own.corners_2d = kept.corners_2d.size();
+  for (auto it = g_split_parts.begin(); it != g_split_parts.end();) {
+    if (frame - it->second.at > 8) {
+      it = g_split_parts.erase(it);
+      continue;
+    }
+    if (it->first != own.key) {
+      const Frame& other = it->second.frame;
+      kept.meshes.insert(kept.meshes.end(), other.meshes.begin(), other.meshes.end());
+      const uint32_t first_corner = static_cast<uint32_t>(kept.corners_2d.size());
+      kept.corners_2d.insert(kept.corners_2d.end(), other.corners_2d.begin(), other.corners_2d.end());
+      for (Draw2D d : other.draws_2d) {
+        d.first += first_corner;
+        kept.draws_2d.push_back(d);
+      }
+      for (const auto& [viewport, count] : other.viewports_3d) kept.viewports_3d[viewport] += count;
+    }
+    ++it;
+  }
+  // [cod4-r19d] run cod4r26: player 1's part had 9 to 1686 draws in the kept frames against about 2500 a frame in
+  // cod4r25. Sixteen frames in a row from the first with 200 draws of its own: its part, its own draws, the joined.
+  static uint64_t joins_from = 0;
+  if (joins_from == 0 && own.meshes >= 200) joins_from = frame;
+  if (joins_from != 0 && frame < joins_from + 16)
+    REXLOG_INFO("cod4: native split join: frame {}: part {},{}: {} draws of its own, {} joined, {} parts kept", frame,
+                own.key.first, own.key.second, own.meshes, kept.meshes.size(), g_split_parts.size());
+  return own;
+}
+
+// Keeps this frame's own scene (moved out of the joined frame, which is dropped after it is drawn) as its part's.
+void SplitKeep(const uint8_t* base, uint64_t frame, Frame& kept, const SplitOwn& own) {
+  if (!own.split) return;
+  // [cod4-r19e] a player joining or leaving changes the layout (2 halves, a half and two quarters, 4 quarters): a
+  // kept part this one overlaps is another layout's, dropped now rather than drawn over this one until it ages out
+  for (auto it = g_split_parts.begin(); it != g_split_parts.end();) {
+    const std::array<int32_t, 4>& o = it->second.part;
+    const bool overlaps = o[0] < own.part[0] + own.part[2] && own.part[0] < o[0] + o[2] &&
+                          o[1] < own.part[1] + own.part[3] && own.part[1] < o[1] + o[3];
+    it = it->first != own.key && overlaps ? g_split_parts.erase(it) : std::next(it);
+  }
+  SplitPartKept& slot = g_split_parts[own.key];
+  slot.part = own.part;
+  slot.at = frame;
+  Frame& f = slot.frame;
+  f.meshes.assign(std::make_move_iterator(kept.meshes.begin()),
+                  std::make_move_iterator(kept.meshes.begin() + static_cast<std::ptrdiff_t>(own.meshes)));
+  f.corners_2d.assign(kept.corners_2d.begin(), kept.corners_2d.begin() + static_cast<std::ptrdiff_t>(own.corners_2d));
+  f.draws_2d.assign(kept.draws_2d.begin(), kept.draws_2d.begin() + static_cast<std::ptrdiff_t>(own.draws_2d));
+  f.viewports_3d.clear();
+  for (MeshDraw& m : f.meshes) {
+    ++f.viewports_3d[m.viewport];
+    if (m.model && !m.light_kept) {  // [cod4-r19e] the light as at this part's own frame's end
+      m.light_found = ModelLightTexels(base, m, m.light_texels);
+      m.light_kept = true;
+    }
+  }
+}
+#endif
+
 // The kept frame's end, on the back end's render thread.
 void FrameEnd(const uint8_t* base) {
   const uint64_t frame = g_frames.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3346,7 +3657,9 @@ void FrameEnd(const uint8_t* base) {
   }
   if (SavedFrame(frame)) LogFrame(base, frame, kept);  // [waw-decomp-cod4] round 6: saved frames only
 #if defined(COD4_NGL_VK)
+  const SplitOwn own = SplitJoin(frame, kept);  // [cod4-r19d] split screen: every player's part in every frame
   DrawFrame(base, frame, kept);
+  SplitKeep(base, frame, kept, own);
 #else
   (void)base;
   if (frame == kKeepEvery && SavedFrame(frame))
@@ -3596,6 +3909,11 @@ void SideTess(const uint8_t* base, uint32_t state, uint32_t counts) {
   Draw2D d;
   d.material = material;
   d.first = static_cast<uint32_t>(f.corners_2d.size());
+  const bool view_ok = viewport[0] >= 0 && viewport[1] >= 0 && viewport[0] <= 8192 && viewport[1] <= 8192;
+  d.view[0] = view_ok ? static_cast<float>(viewport[0]) : 0.0f;
+  d.view[1] = view_ok ? static_cast<float>(viewport[1]) : 0.0f;
+  d.view[2] = width;
+  d.view[3] = height;
   if (IsGuestData(material) && technique_type < 0x20u) {
     const uint32_t entry = LoadU8(base, material + kMaterialStateEntries + technique_type);
     const uint32_t state_table = LoadU32(base, material + kMaterialStateTable);

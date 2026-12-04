@@ -44,6 +44,12 @@
  * INS DEL HOME END PGUP PGDN F1-F12 KP_0-KP_9 KP_ENTER SEMICOLON COMMA MOUSE1-MOUSE5 MWHEELUP MWHEELDOWN, letters,
  * digits, = - . / ` [ \ ] '), or SDL's ("Left Ctrl", "Return", ...).
  *
+ * [input-port] 2026-11-24: the key names, the action table's rules and the text form are the project's shared
+ * inputkit (inputkit/include/inputkit/inputkit.h, the C interface of the code CoD3's binds use), so the two games
+ * read a line the same way, word for word. Key codes here are inputkit's (SHIFT, CTRL and ALT are either side's
+ * key); SDL's scancodes and mouse buttons are turned into them as the keys are read. ` / ~ and ESCAPE are never
+ * bound, as in CoD3.
+ *
  * BRO_BINDS_TEST=<ms>:<command>[:<hold ms>],... sends commands as a key would, at times counted in play only (a load
  * in between doesn't count) ("+lookup" is held for <hold ms> from its press, 150 by default, then let go; others are
  * sent once) and logs the view's angles and the world's field of view at each, so a run without a keyboard checks the
@@ -61,6 +67,7 @@
 #include "recomp_types.h"
 #include "xbox_memory_layout.h"     /* XBOX_PTR */
 #include "bro_binds.h"
+#include "inputkit/inputkit.h"
 #include "bro_settings.h"
 #include "ngl_mesh.h"          /* ngl_mesh_world_lists (in play?), ngl_mesh_world_fov (BRO_BINDS_TEST's log) */
 
@@ -78,18 +85,11 @@
 #define COM_FRAME_TIME      0x00947710u     /* com_frameTime: the frame's time in ms, the base of a key's <time> */
 #define PLAY_IDLE_MS        250
 
-/* The key codes here: 1..511 SDL scancodes; three that stand for either side's key; 1000 + a mouse button (bro_pad.c's
- * MOUSE_KEY_BASE); the wheel. */
-#define KEY_SHIFT           600
-#define KEY_CTRL            601
-#define KEY_ALT             602
-#define KEY_MOUSE_BASE      1000
-#define KEY_WHEEL_UP        1101
-#define KEY_WHEEL_DOWN      1102
-#define KEY_ID_BASE         3000            /* + the key code: the key's id in "+attack <id>" */
+/* bro_pad.c's codes for the controller layer's keys: SDL scancodes, and 1000 + an SDL mouse button. */
+#define PAD_MOUSE_BASE      1000
+#define KEY_ID_BASE         3000            /* + the key's inputkit code: the key's id in "+attack <id>" */
 
-#define SLOTS               2               /* keys an action (CoD3's kSlots) */
-#define MAX_ACTIONS_A_KEY   3               /* CoD3's kMaxActionsPerKey */
+#define SLOTS               IK_SLOTS        /* keys an action (CoD3's kSlots) */
 
 enum delivery { BUTTON, ONCE };
 
@@ -132,35 +132,11 @@ static const struct action {
 };
 #define ACTION_COUNT ((int)(sizeof actions / sizeof actions[0]))
 
-static const struct { const char *name; int code; } key_names[] = {
-#if defined(BRO_HAVE_SDL3)
-    { "SPACE", SDL_SCANCODE_SPACE }, { "TAB", SDL_SCANCODE_TAB }, { "ENTER", SDL_SCANCODE_RETURN },
-    { "RETURN", SDL_SCANCODE_RETURN }, { "ESCAPE", SDL_SCANCODE_ESCAPE }, { "ESC", SDL_SCANCODE_ESCAPE },
-    { "BACKSPACE", SDL_SCANCODE_BACKSPACE }, { "CAPSLOCK", SDL_SCANCODE_CAPSLOCK }, { "PAUSE", SDL_SCANCODE_PAUSE },
-    { "UPARROW", SDL_SCANCODE_UP }, { "DOWNARROW", SDL_SCANCODE_DOWN }, { "LEFTARROW", SDL_SCANCODE_LEFT },
-    { "RIGHTARROW", SDL_SCANCODE_RIGHT }, { "INS", SDL_SCANCODE_INSERT }, { "DEL", SDL_SCANCODE_DELETE },
-    { "HOME", SDL_SCANCODE_HOME }, { "END", SDL_SCANCODE_END }, { "PGUP", SDL_SCANCODE_PAGEUP },
-    { "PGDN", SDL_SCANCODE_PAGEDOWN }, { "KP_ENTER", SDL_SCANCODE_KP_ENTER }, { "KP_STAR", SDL_SCANCODE_KP_MULTIPLY },
-    { "KP_PLUS", SDL_SCANCODE_KP_PLUS }, { "KP_MINUS", SDL_SCANCODE_KP_MINUS }, { "KP_DEL", SDL_SCANCODE_KP_PERIOD },
-    { "KP_SLASH", SDL_SCANCODE_KP_DIVIDE }, { "SEMICOLON", SDL_SCANCODE_SEMICOLON }, { ";", SDL_SCANCODE_SEMICOLON },
-    { "=", SDL_SCANCODE_EQUALS }, { "COMMA", SDL_SCANCODE_COMMA }, { "-", SDL_SCANCODE_MINUS },
-    { ".", SDL_SCANCODE_PERIOD }, { "/", SDL_SCANCODE_SLASH }, { "`", SDL_SCANCODE_GRAVE }, { "~", SDL_SCANCODE_GRAVE },
-    { "[", SDL_SCANCODE_LEFTBRACKET }, { "\\", SDL_SCANCODE_BACKSLASH }, { "]", SDL_SCANCODE_RIGHTBRACKET },
-    { "'", SDL_SCANCODE_APOSTROPHE },
-#endif
-    { "SHIFT", KEY_SHIFT }, { "CTRL", KEY_CTRL }, { "CONTROL", KEY_CTRL }, { "ALT", KEY_ALT },
-    { "MOUSE1", KEY_MOUSE_BASE + 1 }, { "MOUSE2", KEY_MOUSE_BASE + 3 }, { "MOUSE3", KEY_MOUSE_BASE + 2 },
-    { "MOUSE4", KEY_MOUSE_BASE + 4 }, { "MOUSE5", KEY_MOUSE_BASE + 5 },
-    { "LMB", KEY_MOUSE_BASE + 1 }, { "RMB", KEY_MOUSE_BASE + 3 }, { "MMB", KEY_MOUSE_BASE + 2 },
-    { "MWHEELUP", KEY_WHEEL_UP }, { "MWHEELDOWN", KEY_WHEEL_DOWN },
-};
-/* MOUSE2 is the right button and MOUSE3 the middle, as in CoD3 and the PC games; SDL numbers them left 1, middle 2,
- * right 3, and the codes here are SDL's (so bro_pad.c's [keys] "mouse3", SDL's right button, is MOUSE2 here). */
-
 static struct {
     int ready, on;
-    int keys[64][SLOTS];            /* per action, its key codes (0: none) */
-    int down[2048];                 /* per key code: held at the last poll */
+    ik_binds *binds;                /* the actions' keys (inputkit) */
+    int keys[64][SLOTS];            /* per action, its keys' inputkit codes (0: none), from binds */
+    int down[IK_KEY_CODE_COUNT];    /* per key code: held at the last poll */
     int check_catchers;
 } b;
 
@@ -186,40 +162,7 @@ static float mem_float(uint32_t address)
     return v.value;
 }
 
-/* A key's code from its name (CoD3's or SDL's), or 0. */
-static int key_code(const char *name)
-{
-    size_t i;
-
-    for (i = 0; i < sizeof key_names / sizeof key_names[0]; i++)
-        if (!strcasecmp(name, key_names[i].name))
-            return key_names[i].code;
-#if defined(BRO_HAVE_SDL3)
-    if (name[0] && !name[1]) {
-        char c = name[0];
-
-        if (c >= 'a' && c <= 'z')
-            c = (char)(c - 'a' + 'A');
-        if (c >= 'A' && c <= 'Z')
-            return SDL_SCANCODE_A + (c - 'A');
-        if (c >= '1' && c <= '9')
-            return SDL_SCANCODE_1 + (c - '1');
-        if (c == '0')
-            return SDL_SCANCODE_0;
-    }
-    if ((name[0] == 'F' || name[0] == 'f') && atoi(name + 1) >= 1 && atoi(name + 1) <= 12)
-        return SDL_SCANCODE_F1 + atoi(name + 1) - 1;
-    if (!strncasecmp(name, "KP_", 3) && name[3] >= '0' && name[3] <= '9' && !name[4])
-        return name[3] == '0' ? SDL_SCANCODE_KP_0 : SDL_SCANCODE_KP_1 + (name[3] - '1');
-    {
-        SDL_Scancode code = SDL_GetScancodeFromName(name);
-
-        if (code != SDL_SCANCODE_UNKNOWN)
-            return (int)code;
-    }
-#endif
-    return 0;
-}
+static void let_go_of_everything(void);
 
 static int action_by_id(const char *id)
 {
@@ -229,80 +172,70 @@ static int action_by_id(const char *id)
     return -1;
 }
 
-/* The actions that have this key now. */
-static int key_uses(int code, int except_action)
+/* Whether any action has this key now (inputkit code). */
+static int key_has_action(int code)
 {
-    int uses = 0;
+    int found[IK_MAX_ACTIONS_PER_KEY];
 
-    for (int a = 0; a < ACTION_COUNT; a++)
-        for (int s = 0; s < SLOTS; s++)
-            if (a != except_action && b.keys[a][s] == code)
-                uses++;
-    return uses;
+    return code > 0 && ik_binds_actions_of_key(b.binds, (uint16_t)code, found, IK_MAX_ACTIONS_PER_KEY) > 0;
 }
 
-/* "MOUSE1" / "V, MOUSE3" / "" into an action's two slots. A key that has three actions already is left out. */
-static void set_keys(int a, const char *list, const char *where)
+/* Appends "id=keys;" to text (size bytes), when it fits. */
+static void add_entry(char *text, size_t size, const char *id, const char *keys)
 {
-    char copy[96], *name, *save = NULL;
-    int slot = 0;
+    size_t used = strlen(text);
 
-    b.keys[a][0] = b.keys[a][1] = 0;
-    snprintf(copy, sizeof copy, "%s", list);
-    for (name = strtok_r(copy, ",", &save); name && slot < SLOTS; name = strtok_r(NULL, ",", &save)) {
-        int code;
-        char *end;
-
-        while (*name == ' ')
-            name++;
-        end = name + strlen(name);
-        while (end > name && end[-1] == ' ')
-            *--end = '\0';
-        if (!*name)
-            continue;
-        code = key_code(name);
-        if (!code) {
-            fprintf(stderr, "[binds] %s: %s: no key called \"%s\"\n", where, actions[a].id, name);
-            continue;
-        }
-        if (key_uses(code, a) >= MAX_ACTIONS_A_KEY) {
-            fprintf(stderr, "[binds] %s: %s: %s has %d actions already\n", where, actions[a].id, name,
-                    MAX_ACTIONS_A_KEY);
-            continue;
-        }
-        b.keys[a][slot++] = code;
-    }
+    snprintf(text + used, size - used, "%s=%s;", id, keys);
 }
 
-/* CoD3's text: "fire=MOUSE1;aim=MOUSE2;use=F;...;sprint=" (an empty list unbinds). */
-static void read_cod3_text(const char *text, int given[])
+/* One text in CoD3's form for inputkit: input.binds_kbm's entries for Big Red One's actions (CoD3's others, smoke,
+ * binoculars, the vehicles' ..., are left out quietly, as before), each replaced by a [binds] line where there is
+ * one. Actions neither names keep their defaults unless their key went to another action (inputkit's Parse, CoD3's
+ * rule). */
+static void combined_text(char *text, size_t size)
 {
-    char *copy = strdup(text), *entry, *save = NULL;
+    const char *kbm = bro_setting_text("input.binds_kbm", "BRO_BINDS_KBM");
+    const char *line[ACTION_COUNT];
+    char key[48];
+    int a;
 
-    for (entry = strtok_r(copy, ";", &save); entry; entry = strtok_r(NULL, ";", &save)) {
-        char *equals = strchr(entry, '=');
-        int a;
-
-        if (!equals)
-            continue;
-        *equals = '\0';
-        while (*entry == ' ')
-            entry++;
-        a = action_by_id(entry);
-        if (a < 0)
-            continue;               /* a CoD3 action Big Red One hasn't (smoke, binoculars, the vehicles'...) */
-        set_keys(a, equals + 1, "input.binds_kbm");
-        given[a] = 1;
+    text[0] = '\0';
+    for (a = 0; a < ACTION_COUNT; a++) {
+        snprintf(key, sizeof key, "binds.%s", actions[a].id);
+        line[a] = bro_setting_text(key, NULL);
+        /* a ; or = would end the entry early and start another: refused here, as one key name never has them */
+        if (line[a] && (strchr(line[a], ';') || strchr(line[a], '='))) {
+            fprintf(stderr, "[binds] %s: \"%s\" isn't a list of keys; left out\n", key, line[a]);
+            line[a] = NULL;
+        }
     }
-    free(copy);
+    if (kbm && *kbm) {
+        char *copy = strdup(kbm), *entry, *save = NULL;
+
+        for (entry = strtok_r(copy, ";", &save); entry; entry = strtok_r(NULL, ";", &save)) {
+            char *equals = strchr(entry, '=');
+
+            if (!equals)
+                continue;
+            *equals = '\0';
+            while (*entry == ' ')
+                entry++;
+            a = action_by_id(entry);
+            if (a >= 0 && !line[a])
+                add_entry(text, size, actions[a].id, equals + 1);
+        }
+        free(copy);
+    }
+    for (a = 0; a < ACTION_COUNT; a++)
+        if (line[a])
+            add_entry(text, size, actions[a].id, line[a]);
 }
 
 static void read_binds(void)
 {
-    int given[ACTION_COUNT] = { 0 };
-    const char *text;
-    char key[48];
-    int a;
+    static ik_action table[ACTION_COUNT];
+    char text[4096];
+    int a, notes;
 
     b.ready = 1;
     b.on = bro_setting_bool("input.binds", "BRO_BINDS", 1);
@@ -311,36 +244,23 @@ static void read_binds(void)
         fprintf(stderr, "[binds] off (input.binds): every key is the controller's\n");
         return;
     }
-    text = bro_setting_text("input.binds_kbm", "BRO_BINDS_KBM");
-    if (text && *text)
-        read_cod3_text(text, given);
-    for (a = 0; a < ACTION_COUNT; a++) {
-        snprintf(key, sizeof key, "binds.%s", actions[a].id);
-        text = bro_setting_text(key, NULL);
-        if (text) {
-            set_keys(a, text, key);
-            given[a] = 1;
+    let_go_of_everything();         /* what is held goes with the old keys (bro_binds_reload while in play) */
+    if (!b.binds) {
+        for (a = 0; a < ACTION_COUNT; a++) {
+            table[a].id = actions[a].id;
+            table[a].label = actions[a].id;
+            table[a].kind = 0;
+            table[a].defaults = actions[a].defaults;
         }
+        b.binds = ik_binds_new(table, ACTION_COUNT, "input.binds_kbm / [binds]");
     }
-    /* the rest keep CoD3's defaults, unless their key went to another action */
-    for (a = 0; a < ACTION_COUNT; a++) {
-        int s;
-
-        if (given[a])
-            continue;
-        set_keys(a, actions[a].defaults, "default");
-        for (s = 0; s < SLOTS; s++)
-            if (b.keys[a][s] && key_uses(b.keys[a][s], a) > 0) {
-                int taken = 0;
-
-                for (int other = 0; other < ACTION_COUNT && !taken; other++)
-                    for (int t = 0; t < SLOTS; t++)
-                        if (other != a && given[other] && b.keys[other][t] == b.keys[a][s])
-                            taken = 1;
-                if (taken)
-                    b.keys[a][s] = 0;
-            }
-    }
+    combined_text(text, sizeof text);
+    notes = ik_binds_parse(b.binds, text);
+    for (int i = 0; i < notes; i++)
+        fprintf(stderr, "[binds] %s\n", ik_binds_note(b.binds, i));
+    for (a = 0; a < ACTION_COUNT; a++)
+        for (int s = 0; s < SLOTS; s++)
+            b.keys[a][s] = ik_binds_key(b.binds, a, s);
     fprintf(stderr, "[binds] in play the keys do CoD3's actions:");
     for (a = 0; a < ACTION_COUNT; a++)
         if (b.keys[a][0])
@@ -463,19 +383,13 @@ int bro_binds_in_play(void)
 
 int bro_binds_claims(int pad_code)
 {
-#if defined(BRO_HAVE_SDL3)
-    int either = 0;
+    int code;
 
-    if (pad_code == SDL_SCANCODE_LSHIFT || pad_code == SDL_SCANCODE_RSHIFT)
-        either = KEY_SHIFT;
-    else if (pad_code == SDL_SCANCODE_LCTRL || pad_code == SDL_SCANCODE_RCTRL)
-        either = KEY_CTRL;
-    else if (pad_code == SDL_SCANCODE_LALT || pad_code == SDL_SCANCODE_RALT)
-        either = KEY_ALT;
-    if (either && key_uses(either, -1))
-        return 1;
-#endif
-    return pad_code > 0 && key_uses(pad_code, -1) > 0;
+    if (pad_code <= 0)
+        return 0;
+    code = pad_code >= PAD_MOUSE_BASE ? ik_key_from_sdl_mouse_button(pad_code - PAD_MOUSE_BASE)
+                                      : ik_key_from_sdl_scancode(pad_code);
+    return key_has_action(code);
 }
 
 #if defined(BRO_HAVE_SDL3)
@@ -502,19 +416,18 @@ static bool SDLCALL wheel_watch(void *userdata, SDL_Event *event)
     return true;
 }
 
-static int key_held(int code, const bool *keys, uint32_t mouse, int focused)
+/* Every key held now, by inputkit code: SDL's keyboard state and mouse buttons turned into inputkit's codes (both
+ * shift keys are SHIFT, as CoD3's are). The mouse's buttons count only with the window focused. */
+static void keys_held(int *held, const bool *keys, uint32_t mouse, int focused)
 {
-    if (code == KEY_SHIFT)
-        return keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
-    if (code == KEY_CTRL)
-        return keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
-    if (code == KEY_ALT)
-        return keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT];
-    if (code > KEY_MOUSE_BASE && code <= KEY_MOUSE_BASE + 5)
-        return focused && (mouse & SDL_BUTTON_MASK(code - KEY_MOUSE_BASE));
-    if (code > 0 && code < SDL_SCANCODE_COUNT)
-        return keys[code];
-    return 0;
+    memset(held, 0, sizeof(int) * IK_KEY_CODE_COUNT);
+    for (int sc = 1; sc < SDL_SCANCODE_COUNT; sc++)
+        if (keys[sc])
+            held[ik_key_from_sdl_scancode(sc)] = 1;
+    for (int button = 1; focused && button <= 5; button++)
+        if (mouse & SDL_BUTTON_MASK(button))
+            held[ik_key_from_sdl_mouse_button(button)] = 1;
+    held[IK_NO_KEY] = 0;
 }
 #endif
 
@@ -572,7 +485,7 @@ static void run_test(int in_play)
             snprintf(text, sizeof text, "%s %d %u\n", steps[i].command, KEY_ID_BASE + 999, (unsigned)key_time());
             if (!button)
                 snprintf(text, sizeof text, "%s\n", steps[i].command);
-            send_text(text);
+            send_text(text);   /* [acct2-bro] 2026-11-28 bro1128 S2: a level command goes to SV_Map_f's stand-in */
             steps[i].state = 1;
             steps[i].pressed = t;
             fprintf(stderr, "[binds] test %lld ms: %s; view pitch %.2f yaw %.2f, world fov %.1f\n", t,
@@ -606,30 +519,30 @@ void bro_binds_poll(const void *keys_state, uint32_t mouse, int focused)
             SDL_AddEventWatch(wheel_watch, NULL);
         }
         if (b.on && in_play && keys) {
-            for (int a = 0; a < ACTION_COUNT; a++)
-                for (int s = 0; s < SLOTS; s++) {
-                    int code = b.keys[a][s], held;
+            static int held[IK_KEY_CODE_COUNT];
 
-                    if (!code || code == KEY_WHEEL_UP || code == KEY_WHEEL_DOWN || code >= (int)(sizeof b.down /
-                                                                                               sizeof b.down[0]))
-                        continue;
-                    held = key_held(code, keys, mouse, focused);
-                    if (held != b.down[code]) {
-                        b.down[code] = held;
-                        key_changed(code, held);
-                    }
-                }
+            keys_held(held, keys, mouse, focused);
+            /* [input-port] 2026-11-24: each key once, not once per action slot it is in (a key on two actions
+             * changed once, but was looked at twice) */
+            for (int code = 1; code < IK_KEY_CODE_COUNT; code++) {
+                if (code == IK_WHEEL_UP || code == IK_WHEEL_DOWN || held[code] == b.down[code])
+                    continue;
+                if (!key_has_action(code) && !b.down[code])
+                    continue;
+                b.down[code] = held[code];
+                key_changed(code, held[code]);
+            }
         }
         {
             int up = atomic_exchange(&wheel_up_notches, 0), down = atomic_exchange(&wheel_down_notches, 0);
 
             for (; b.on && in_play && focused && up > 0; up--) {
-                key_changed(KEY_WHEEL_UP, 1);
-                key_changed(KEY_WHEEL_UP, 0);
+                key_changed(IK_WHEEL_UP, 1);
+                key_changed(IK_WHEEL_UP, 0);
             }
             for (; b.on && in_play && focused && down > 0; down--) {
-                key_changed(KEY_WHEEL_DOWN, 1);
-                key_changed(KEY_WHEEL_DOWN, 0);
+                key_changed(IK_WHEEL_DOWN, 1);
+                key_changed(IK_WHEEL_DOWN, 0);
             }
         }
     }

@@ -27,7 +27,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Dict, List, Optional
 
-from . import bro, common, games, gui_art, pc_games, theme, waw, widgets
+from . import bro, common, disc_hd, games, gui_art, pc_games, theme, upscale, waw, widgets
 from .common import IS_WINDOWS, SetupError
 from .pipeline import TOOL_VERSION
 from .widgets import hint, px, section, tip
@@ -377,6 +377,12 @@ class Games:
         self.v_bro_mouse_look = tk.BooleanVar()
         self.v_bro_mouse_speed = tk.StringVar()
         self.v_bro_mute = tk.BooleanVar()
+        # [setup-layout] 2026-11-25 HD textures (c3w/disc_hd.py): made by a build, used and added to by a start
+        self.v_bro_hd = tk.BooleanVar()
+        self.v_bro_save_textures = tk.BooleanVar()
+        self.v_bro_hd_build = tk.BooleanVar(value=s.get("bro_hd_build") is True)
+        self.v_bro_hd_status = tk.StringVar(value="")
+        self.v_bro_language = tk.StringVar()   # [setup-layout] 2026-11-25 (bro.LANGUAGES)
         self._bro_set_play(play)
         self.v_bro_status = tk.StringVar(value="")
         self.v_bro_play_reason = tk.StringVar(value="")
@@ -393,6 +399,9 @@ class Games:
         self.v_bro_mouse_look.set(play.mouse_look)
         self.v_bro_mouse_speed.set(str(play.mouse_speed))
         self.v_bro_mute.set(play.mute)
+        self.v_bro_hd.set(play.hd_textures)
+        self.v_bro_save_textures.set(play.save_textures)
+        self.v_bro_language.set(dict(bro.LANGUAGES).get(play.language, bro.LANGUAGES[0][1]))
 
     def _bro_play_options(self) -> "bro.PlayOptions":
         level = next((key for key, label in bro.LEVELS if label == self.v_bro_level.get()), "")
@@ -402,14 +411,20 @@ class Games:
                                fullscreen=bool(self.v_bro_fullscreen.get()), vsync=bool(self.v_bro_vsync.get()),
                                mouse_look=bool(self.v_bro_mouse_look.get()),
                                mouse_speed=bro.DEFAULT_MOUSE_SPEED if speed is None else speed,
-                               mute=bool(self.v_bro_mute.get()))
+                               mute=bool(self.v_bro_mute.get()), hd_textures=bool(self.v_bro_hd.get()),
+                               save_textures=bool(self.v_bro_save_textures.get()),
+                               language=next((key for key, label in bro.LANGUAGES
+                                              if label == self.v_bro_language.get()), ""))
 
     def _bro_settings(self) -> dict:
-        return {"bro_source": self.v_bro_source.get(), **self._bro_play_options().to_settings()}
+        return {"bro_source": self.v_bro_source.get(), "bro_hd_build": bool(self.v_bro_hd_build.get()),
+                **self._bro_play_options().to_settings()}
 
     def _bro_apply_settings(self, s: dict) -> None:
         if isinstance(s.get("bro_source"), str):
             self.v_bro_source.set(s["bro_source"])
+        if isinstance(s.get("bro_hd_build"), bool):
+            self.v_bro_hd_build.set(s["bro_hd_build"])
         merged = {**self._bro_play_options().to_settings(), **{k: v for k, v in s.items() if k.startswith("bro_")}}
         self._bro_set_play(bro.PlayOptions.from_settings(merged))
 
@@ -465,6 +480,12 @@ class Games:
             "Each disc's recompiled C is kept, compressed, in the work folder's tools/lift-cache (cleanup or not), "
             "so the next build of the same disc skips the long recompile. Tick this to delete it first: the next "
             "build recompiles. It unticks itself when that build starts.").pack(anchor="w")
+        tip(ttk.Checkbutton(opts, text="Make HD textures (waifu2x)", variable=self.v_bro_hd_build),
+            "After the build, every texture on the disc (the levels' and the loose ones), with the few the game "
+            "saved while played (Play's \"Save the textures the game uses\"), is upscaled with waifu2x, with the "
+            "style, noise reduction and scale chosen for Call of Duty 3's upscaling, into bro/hd in the output "
+            "folder. Play's \"HD textures\" uses them."
+            ).pack(anchor="w")
         ok, why = bro.supported()
         if not ok:
             hint(b, why, style="Warn.TLabel").pack(anchor="w", pady=(px(8), 0))
@@ -535,7 +556,10 @@ class Games:
                                 work_dir=self.v_work.get().strip() or str(common.default_work_dir()),
                                 jobs=self._jobs(), install_deps=bool(self.v_install.get()),
                                 cleanup=bool(self.v_cleanup.get()), tool_version=TOOL_VERSION,
-                                clear_lift_cache=self._take_clear_lift_cache())   # [waw-decomp/speed1] 2026-11-23
+                                clear_lift_cache=self._take_clear_lift_cache(),   # [waw-decomp/speed1] 2026-11-23
+                                hd_build=bool(self.v_bro_hd_build.get()),   # [setup-layout] 2026-11-25
+                                upscale_settings=upscale.Settings(self._upscale_model_key(),
+                                                                  self._upscale_noise_level(), self._upscale_scale()))
         self._save_quietly()
         common.APPROVAL.reset()
 
@@ -547,10 +571,17 @@ class Games:
                                                      ("Open game folder", lambda: self._open(str(self._bro_out())))])
 
     # ------------------------------------------------------------------ Big Red One: Play
+    def _bro_play_shown(self) -> None:
+        """The Play page shown: the language row is open only for a build from the European disc."""
+        if hasattr(self, "cb_bro_language"):
+            self.cb_bro_language.configure(
+                state="readonly" if bro.disc_languages(self._bro_out()) else "disabled")
+        self._update_actions()
+
     def _page_bro_play(self, t) -> None:
         t.columnconfigure(0, weight=1)
         widgets.page_header(t, "Play", "Start Big Red One, with the port's own settings.", columns=1)
-        self.pages["bro_play"]["on_show"] = self._update_actions
+        self.pages["bro_play"]["on_show"] = self._bro_play_shown
         g = section(t, "Call of Duty 2: Big Red One", 1, columns=1)
         self._grid_cols(g)
         top = ttk.Frame(g)
@@ -575,7 +606,13 @@ class Games:
                  "The size the game draws at (Default: 1280 x 960 in a window)."),
                 ("Mouse speed", ttk.Spinbox(s, from_=bro.MOUSE_SPEED_RANGE[0], to=bro.MOUSE_SPEED_RANGE[1],
                                             increment=100, textvariable=self.v_bro_mouse_speed, width=8),
-                 f"How far the view turns for the mouse ({bro.DEFAULT_MOUSE_SPEED} is the port's own)."))
+                 f"How far the view turns for the mouse ({bro.DEFAULT_MOUSE_SPEED} is the port's own)."),
+                # [setup-layout] 2026-11-25: the port's game.language, for the European disc only
+                ("Language", ttk.Combobox(s, textvariable=self.v_bro_language, state="readonly", width=18,
+                                          values=[label for _, label in bro.LANGUAGES]),
+                 "The game's text and voices: French, Spanish or Italian. Only the European disc has more than "
+                 "one language, so this is greyed out for the others."))
+        self.cb_bro_language = rows[-1][1]
         for r, (label, field, help_text) in enumerate(rows):
             ttk.Label(s, text=label).grid(row=r, column=0, sticky="w", pady=px(3))
             field.grid(row=r, column=1, sticky="w", pady=px(3))
@@ -588,8 +625,21 @@ class Games:
                                       "The mouse turns the view while the window has the focus."),
                                      ("Mute", self.v_bro_mute, "No sound.")):
             tip(ttk.Checkbutton(boxes, text=text, variable=var), help_text).pack(side="left", padx=(0, px(14)))
+        # [setup-layout] 2026-11-25 HD textures (c3w/disc_hd.py), on a row of their own
+        hd = ttk.Frame(s)
+        hd.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+        for text, var, help_text in (("HD textures", self.v_bro_hd,
+                                      "The upscaled textures a build made with \"Make HD textures\" on (Set up)."),
+                                     ("Save the textures the game uses", self.v_bro_save_textures,
+                                      "Each texture the HD pack doesn't have yet is saved into bro/hd/dump the first "
+                                      "time the game loads it; the next build with \"Make HD textures\" on adds "
+                                      "them to the pack. The disc's own textures are read from the disc, so only "
+                                      "the few the game makes as it starts come this way.")):
+            tip(ttk.Checkbutton(hd, text=text, variable=var), help_text).pack(side="left", padx=(0, px(14)))
+        hint(s, var=self.v_bro_hd_status).grid(row=len(rows) + 2, column=0, columnspan=3, sticky="w",
+                                               pady=(px(4), 0))
         hint(s, "Saved for the next start. The game keeps its own options and saves in saves/.").grid(
-            row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+            row=len(rows) + 3, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
 
         f = section(t, "Folders", 5, columns=1)
         bf = ttk.Frame(f)
@@ -643,7 +693,7 @@ class Games:
             with open(log_path, "wb") as f:
                 kwargs = {} if IS_WINDOWS else {"start_new_session": True}
                 self._bro_proc = common.start_and_collect(cmd, on_exit=ended, cwd=str(lay.out),
-                                                          env=bro.play_env(opts), stdout=f,
+                                                          env=bro.play_env(opts, game_out=lay.out), stdout=f,
                                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                                           **kwargs)
         except OSError as e:
@@ -667,6 +717,7 @@ class Games:
             self.btn_bro_play_page.configure(state="disabled" if play_why else "normal")
             self.v_bro_play_reason.set(play_why or "Ready: built from your disc.")
             self.lbl_bro_play_reason.configure(style="Warn.TLabel" if play_why else "Good.TLabel")
+            self.v_bro_hd_status.set(disc_hd.status(self._bro_out(), "bro"))
         return why
 
     # ------------------------------------------------------------------ port status (on each About page)

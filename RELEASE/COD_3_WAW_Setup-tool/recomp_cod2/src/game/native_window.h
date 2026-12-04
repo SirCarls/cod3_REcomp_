@@ -60,4 +60,9 @@ void SetWindow(rex::ui::Window* window);
 // ngl_vk that has no ngl_vk_set_target_size.
 void FollowWindowSize();
 
+// [cod2-native] 2026-11-24 g11: the size ngl_vk draws the picture at, in pixels (its target: FollowWindowSize's, or
+// the size StartNglVkForWindow was given); 0 x 0 when ngl_vk isn't drawing for the window (it then draws at the
+// game's own screen size). For split screen's scissors (native_side.cpp, SetMeshes), which are in target pixels.
+void PictureSize(uint32_t& width, uint32_t& height);
+
 }  // namespace cod2::native

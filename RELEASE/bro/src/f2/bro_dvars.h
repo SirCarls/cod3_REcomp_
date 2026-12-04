@@ -11,7 +11,7 @@ namespace bro_f2 {
 enum class Kind { kCheck, kInt, kFloat, kText };
 
 struct DvarRow {
-  const char* page;     // "VIDEO", "GAME", "CONTROLS", "INTERFACE", "PERFORMANCE"
+  const char* page;     // [acct2-main] 2026-11-28 "PAGE/Subtab" of the shared layout: "VIDEO/Quality", "GAME/View" ...
   const char* section;  // the heading it is under on that page
   const char* name;     // the game's cvar
   const char* label;

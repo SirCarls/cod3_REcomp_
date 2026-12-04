@@ -29,6 +29,8 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the pages' names from before (CurrentPage)
+
 REXCVAR_DEFINE_STRING(cod3_debug_f2_tour, "", "cod3/Debug",
                       "Test only: the F2 window opens by itself and shows its pages in turn, with one log line a view, "
                       "for pictures (ui/f2_tour.h). all, or pages such as VIDEO/Resolution,CROSSHAIR; empty: off");
@@ -49,15 +51,17 @@ using Clock = std::chrono::steady_clock;
 // speed-ups (Native code is on SYSTEM, Audio engine on SOUND), PERFORMANCE is SYSTEM, its logs are CONSOLE/Logs and
 // reports, and GAME/Cutscenes is gone (its rows are on Prompts and View).
 // [acct2-decomp] 2026-11-21 (owner 10:38) LANGUAGE after SOUND: Text, Voices and Console language were on SOUND.
+// [acct2-main] 2026-11-28 the shared layout (f2/f2_layout.h; owner 09:01): SYSTEM is VIDEO/Native code, Prompts is
+// INTERFACE's (with On screen and This window), and GAME/Camos is visited too.
 constexpr const char* kAllPages[] = {
     "VIDEO/Display",       "VIDEO/Resolution",    "VIDEO/Frame rate",      "VIDEO/Colors",
-    "VIDEO/Quality",       "VIDEO/Renderer",      "VIDEO/GPU speed-ups",   "SOUND",
-    "LANGUAGE/Text",       "LANGUAGE/Voices",     "LANGUAGE/Console language",
-    "GAME/View",           "GAME/Weapon",         "GAME/Prompts",          "GAME/Aim",
+    "VIDEO/Quality",       "VIDEO/Renderer",      "VIDEO/GPU speed-ups",   "VIDEO/Native code",
+    "SOUND",               "LANGUAGE/Text",       "LANGUAGE/Voices",       "LANGUAGE/Console language",
+    "GAME/View",           "GAME/Weapon",         "GAME/Camos",            "GAME/Aim",
     "GAME/Movement",       "GAME/Server",         "GAME/Player",           "CROSSHAIR",
     "CONTROLS/Mouse",      "CONTROLS/Controller", "CONTROLS/Per weapon",   "CONTROLS/Key bindings",
-    "INTERFACE",           "SYSTEM",              "CONSOLE/Console",       "CONSOLE/Problems",
-    "CONSOLE/Logs and reports", "CONSOLE/Saved settings",
+    "INTERFACE/Prompts",   "INTERFACE/On screen", "INTERFACE/This window", "CONSOLE/Console",
+    "CONSOLE/Problems",    "CONSOLE/Logs and reports", "CONSOLE/Saved settings",
 };
 
 constexpr int kSettleFrames = 3;     // frames for a new tab or scroll to be drawn and laid out
@@ -214,7 +218,19 @@ std::vector<std::string> ParsePages(const std::string& text) {
     std::string page = text.substr(start, comma - start);
     while (!page.empty() && page.front() == ' ') page.erase(page.begin());
     while (!page.empty() && page.back() == ' ') page.pop_back();
-    if (!page.empty()) pages.push_back(page);
+    if (!page.empty()) {
+      // [acct2-main] 2026-11-28 "PERFORMANCE/...", "SYSTEM", "LOGS/...": the page those rows are on now (a subtab
+      // that is gone is skipped as any tab not found is)
+      const size_t slash = page.find('/');
+      const std::string top = page.substr(0, slash);
+      const std::string now = f2::layout::CurrentPage(top.c_str());
+      if (now != top) {
+        const std::string was = page;
+        page = now + (slash == std::string::npos ? std::string() : page.substr(slash));
+        REXLOG_INFO("cod3: f2 tour: {} is {} now", was, page);
+      }
+      pages.push_back(page);
+    }
     start = comma + 1;
   }
   return pages;

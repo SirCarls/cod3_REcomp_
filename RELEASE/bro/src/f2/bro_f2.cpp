@@ -36,7 +36,9 @@
 #include "bro_f2_store.h"
 #include "f2/f2_accel.h"
 #include "f2/f2_console.h"
+#include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the page and subtab names every game shares
 #include "f2/f2_pad.h"
+#include "f2/f2_page.h"    // [acct2-main] 2026-11-28 PageContext, SubTab, DrawSubTabs
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 #include "ngl_vk_backend.h"
@@ -45,21 +47,15 @@
 extern "C" {
 #include "bro_game_cvars.h"
 #include "bro_settings.h"
+#include "../ngl/bro_screenshot.h"  // [waw-decomp/bro1] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
 // [f2-menus] proposed in ngl_vk_backend.h (BRO-F2.md): something drawn over the finished picture, at the end of the
 // frame, before it is copied out and shown. The target is in target_layout_at_end, and stays so.
 typedef void (*ngl_vk_overlay_fn)(VkCommandBuffer commands, void* user);
 void ngl_vk_set_overlay(ngl_vk_overlay_fn fn, void* user);
 }
 
-namespace f2 {
-// What a page's rows tell the window: the other games' f2_window.h has the same, but that file is built on the
-// rexglue SDK's dialog, so Big Red One has its own copy of this one struct.
-struct PageContext {
-  bool dirty = false;     // something changed since the last save
-  bool restart = false;   // a change takes effect at the next start
-  bool save_now = false;  // a row asks to be saved at once
-};
-}  // namespace f2
+// [acct2-main] 2026-11-28 f2::PageContext, SubTab and DrawSubTabs from f2/f2_page.h (it was copied here: f2_window.h
+// is built on the rexglue SDK's dialog), the page and subtab names from f2/f2_layout.h, as every other game's window.
 
 namespace {
 
@@ -119,12 +115,14 @@ void DrawGameRows(const char* page, f2::PageContext& c) {
   }
 }
 
-// "Reset" for a page's game rows: each back to the game's default.
+// "Reset" for a page's game rows: each back to the game's default. [acct2-main] 2026-11-28 `page` is the page's name
+// ("VIDEO"): its rows are "VIDEO/<subtab>" (bro_dvars.cpp), all of them reset.
 void ResetGameRows(const char* page, f2::PageContext& c) {
   size_t count = 0;
   const DvarRow* rows = bro_f2::DvarRows(&count);
+  const size_t len = std::strlen(page);
   for (size_t i = 0; i < count; ++i) {
-    if (std::strcmp(rows[i].page, page) != 0) continue;
+    if (std::strncmp(rows[i].page, page, len) != 0 || rows[i].page[len] != '/') continue;
     bro_cvar cv;
     if (!bro_game_cvar_find(rows[i].name, &cv) || bro_game_cvar_read_only(cv.flags)) continue;
     if (std::strcmp(f2::Get(rows[i].name).c_str(), cv.reset) != 0) {
@@ -136,141 +134,203 @@ void ResetGameRows(const char* page, f2::PageContext& c) {
 }
 
 // ------------------------------------------------------------------------------------------------ the pages
+// [acct2-main] 2026-11-28 Call of Duty 3's layout (recomp/src/f2/f2_layout.h; owner 09:01 "Consider Cod3 the
+// "MASTER""): its pages and subtabs, the same names and order, each row where Call of Duty 3 has its kind and each
+// page's Reset covering every row on it (they reset only the game's own before). PERFORMANCE is VIDEO > Frame rate and
+// Quality, DVARS is CONSOLE > Dvars, the controller shortcut INTERFACE > This window, the films INTERFACE > Prompts.
+// Rows and help unchanged unless said.
+namespace L = f2::layout;
+
+// A subtab with the port's rows (may be empty) and then the game's rows for "PAGE/subtab".
+f2::SubTab Tab(const char* page, const char* subtab, std::function<void(f2::PageContext&)> own = {}) {
+  std::string key = std::string(page) + "/" + subtab;
+  return {subtab, [key, own](f2::PageContext& c) {
+            if (own) own(c);
+            DrawGameRows(key.c_str(), c);
+          }};
+}
+
 void DrawVideo(f2::PageContext& c) {
-  if (f2::ResetButton("reset_video_game", "game's picture settings")) ResetGameRows("VIDEO", c);
-  Section("Display");
-  {
-    const char* v[] = {"false", "true"};
-    const char* n[] = {"Windowed", "Full screen"};
-    c.dirty |= f2::Choice("Display mode", "display.fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
+  if (f2::ResetButton("reset_video", "video settings")) {
+    c.restart |= f2::ResetSettings({"display.fullscreen", "display.vsync", "display.size", "display.max_fps",
+                                    "display.show_fps", "display.fps_log"});
+    ResetGameRows(L::kVideo, c);
+    c.dirty = true;
   }
-  c.dirty |= f2::Check("V-Sync", "display.vsync", Applies::kAfterRestart, &c.restart);
-  Help("Frames in step with the display. Applies after a restart.");
-  {
-    const char* v[] = {"", "1280x960", "1920x1440", "2560x1920"};
-    const char* n[] = {"Twice the game's 640 x 480", "1280 x 960", "1920 x 1440", "2560 x 1920"};
-    c.dirty |= f2::Choice("Picture size", "display.size", v, n, 4, Applies::kAfterRestart, &c.restart);
-    Help("The size the game is drawn at. Applies after a restart.");
-  }
-  Section("Frame rate");
-  c.dirty |= f2::SliderInt("Frame rate limit", "display.max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart);
-  Help("0 is no limit; empty in bro.toml is the game's own pace (the Xbox's 30). Movies keep their own speed.");
-  c.dirty |= f2::Check("Show the frame rate", "display.show_fps", Applies::kAtOnce, &c.restart);
-  Section("View");
-  c.dirty |= f2::SliderDouble("Field of view", "display.fov", 1.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
-  Help("The angle across the picture, in degrees, kept whatever the game sets. Empty in bro.toml: the game's own.");
-  DrawGameRows("VIDEO", c);
+  f2::DrawSubTabs("##video_views", c, {
+      Tab(L::kVideo, L::video::kDisplay, [](f2::PageContext& c) {
+        Section("Display");
+        const char* v[] = {"false", "true"};
+        const char* n[] = {"Windowed", "Full screen"};
+        c.dirty |= f2::Choice("Display mode", "display.fullscreen", v, n, 2, Applies::kAtOnce, &c.restart);
+        Help("Play in a window, or fill the whole monitor. Applies at once.");
+        // [acct2-main] 2026-11-28 Call of Duty 3's name. Here it is ngl_vk's present mode: on, FIFO (in step with the
+        // display); off, mailbox (ngl_present.c), so unlike the rexglue games it does hold the frame rate down.
+        c.dirty |= f2::Check("V-Sync (no tearing)", "display.vsync", Applies::kAfterRestart, &c.restart);
+        Help("Shows each picture in step with the monitor's refresh: no tearing, and no more frames a second than "
+             "the monitor's refresh rate. Off: the newest picture at each refresh. Applies after a restart.");
+      }),
+      Tab(L::kVideo, L::video::kResolution, [](f2::PageContext& c) {
+        Section("Resolution");
+        const char* v[] = {"", "1280x960", "1920x1440", "2560x1920"};
+        const char* n[] = {"Twice the game's 640 x 480", "1280 x 960", "1920 x 1440", "2560 x 1920"};
+        c.dirty |= f2::Choice("Picture size", "display.size", v, n, 4, Applies::kAfterRestart, &c.restart);
+        Help("The size the game is drawn at. Applies after a restart.");
+      }),
+      Tab(L::kVideo, L::video::kFrameRate, [](f2::PageContext& c) {
+        Section("Frame rate");
+        c.dirty |= f2::SliderInt("Frame rate limit", "display.max_fps", 0, 1000, "%d fps", Applies::kAtOnce,
+                                 &c.restart);
+        Help("0 is no limit; empty in bro.toml is the game's own pace (the Xbox's 30). Movies keep their own speed.");
+        c.dirty |= f2::Check("Show the frame rate", "display.show_fps", Applies::kAtOnce, &c.restart);
+        Section("Frame cost");  // [acct2-main] 2026-11-28 was PERFORMANCE > Logging
+        c.dirty |= f2::SliderDouble("Frame-time log every (s)", "display.fps_log", 0.0, 60.0, "%.0f",
+                                    Applies::kAtOnce, &c.restart);
+        Help("A log line with the frame rate and the frame's parts every this many seconds; 0 = never.");
+      }),
+      Tab(L::kVideo, L::video::kQuality),
+  });
 }
 
 void DrawGame(f2::PageContext& c) {
-  if (f2::ResetButton("reset_game_game", "game's settings on this page")) ResetGameRows("GAME", c);
-  Section("Movies");
-  c.dirty |= f2::Check("Movies at their own speed", "display.movie_pacing", Applies::kAtOnce, &c.restart);
-  Help("The game's 30 pictures a second, whatever the frame rate limit.");
-  c.dirty |= f2::Check("Skip every movie (for tests)", "display.skip_movies", Applies::kAtOnce, &c.restart);
-  DrawGameRows("GAME", c);
+  if (f2::ResetButton("reset_game", "game settings")) {
+    c.restart |= f2::ResetSettings({"display.fov"});
+    ResetGameRows(L::kGame, c);
+    c.dirty = true;
+  }
+  f2::DrawSubTabs("##game_views", c, {
+      Tab(L::kGame, L::game::kView, [](f2::PageContext& c) {
+        Section("Field of view");  // [acct2-main] 2026-11-28 was VIDEO > View (Call of Duty 3: GAME > View)
+        c.dirty |= f2::SliderDouble("Field of view", "display.fov", 1.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
+        Help("The angle across the picture, in degrees, kept whatever the game sets. Empty in bro.toml: the game's "
+             "own.");
+      }),
+      Tab(L::kGame, L::game::kWeapon),
+      Tab(L::kGame, L::game::kMovement),
+      Tab(L::kGame, L::game::kOptions),
+  });
 }
 
 void DrawControls(f2::PageContext& c) {
-  if (f2::ResetButton("reset_controls_game", "game's control settings")) ResetGameRows("CONTROLS", c);
-  Section("Mouse");
-  c.dirty |= f2::Check("Raw mouse (as on the PC)", "input.raw_mouse", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::SliderDouble("Sensitivity", "input.mouse_sensitivity", 0.1, 30.0, "%.2f", Applies::kAtOnce,
-                              &c.restart);
-  Help("As the PC games' sensitivity: each count turns the view 0.022 degrees times this, at any frame rate.");
-  c.dirty |= f2::SliderDouble("Side to side", "input.mouse_scale_x", 0.1, 4.0, "%.2f", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::SliderDouble("Up and down", "input.mouse_scale_y", 0.1, 4.0, "%.2f", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::Check("Invert up and down", "input.invert_y", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::SliderDouble("Zoom sensitivity", "input.zoom_sensitivity", 0.05, 4.0, "%.2f", Applies::kAtOnce,
-                              &c.restart);
-  Help("While aiming down the sights the mouse turns slower by the zoom, as in CoD3; this multiplies that.");
-  {  // [f2-menus] 2026-11-11 the sensitivity scales, the acceleration and the sensitivity randomizer (f2/f2_accel.h)
-    static const f2::accel::Widgets kWidgets = {
-        [](const char* title) { Section(title); },
-        [](const char* label, const char* name, bool* restart) {
-          return f2::Check(label, name, Applies::kAtOnce, restart);
-        },
-        [](const char* label, const char* name, const char* const* values, const char* const* names, int count,
-           bool* restart) { return f2::Choice(label, name, values, names, count, Applies::kAtOnce, restart); },
-        [](const char* label, const char* name, int min, int max, const char* format, bool* restart) {
-          return f2::SliderInt(label, name, min, max, format, Applies::kAtOnce, restart);
-        },
-        [](const char* label, const char* name, double min, double max, const char* format, bool* restart) {
-          return f2::SliderDouble(label, name, min, max, format, Applies::kAtOnce, restart);
-        },
-        [](const char* text) { Help(text); },
-    };
-    c.dirty |= f2::accel::DrawRows(kWidgets, &c.restart);
-    if (f2::ResetButton("reset_controls_mouse", "acceleration, randomizer and sensitivity scale settings")) {
-      const char* const* names = nullptr;
-      const int count = f2::accel::Settings(&names);
-      for (int i = 0; i < count; ++i) c.restart |= f2::ResetSettings({names[i]});
-      c.dirty = true;
-    }
+  if (f2::ResetButton("reset_controls", "control settings")) {
+    c.restart |= f2::ResetSettings({"input.raw_mouse", "input.mouse_sensitivity", "input.mouse_scale_x",
+                                    "input.mouse_scale_y", "input.invert_y", "input.zoom_sensitivity",
+                                    "input.dead_zone", "input.binds"});
+    const char* const* names = nullptr;  // the acceleration, randomizer and scales (had their own reset button)
+    const int count = f2::accel::Settings(&names);
+    for (int i = 0; i < count; ++i) c.restart |= f2::ResetSettings({names[i]});
+    ResetGameRows(L::kControls, c);
+    c.dirty = true;
   }
-  Section("Controller");
-  c.dirty |= f2::SliderDouble("Dead zone", "input.dead_zone", 0.0, 0.9, "%.2f", Applies::kAtOnce, &c.restart);
-  c.dirty |= f2::Check("Back + Start held 1 second opens these settings", "interface.pad_shortcut", Applies::kAtOnce,
-                       &c.restart);
-  Section("Keys");
-  c.dirty |= f2::Check("Keys do Call of Duty 3's actions", "input.binds", Applies::kAtOnce, &c.restart);
-  if (f2::GetBool("input.binds")) {
-    static const char* const kActions[][2] = {
-        {"binds.fire", "Fire"},          {"binds.aim", "Aim"},
-        {"binds.use", "Use"},            {"binds.reload", "Reload"},
-        {"binds.melee", "Melee"},        {"binds.frag", "Grenade"},
-        {"binds.sprint", "Sprint"},      {"binds.leanleft", "Lean left"},
-        {"binds.leanright", "Lean right"}, {"binds.jump", "Jump"},
-        {"binds.crouch", "Crouch"},      {"binds.prone", "Prone"},
-        {"binds.weapnext", "Next weapon"}, {"binds.weapprev", "Previous weapon"},
-        {"binds.scores", "Objectives"},
-    };
-    Help("Up to two keys an action, comma-separated, Call of Duty 3's names (MOUSE1, SPACE, SHIFT, ...).");
-    for (const auto& a : kActions) c.dirty |= f2::TextRow(a[1], a[0], &c.restart);
-  }
-  DrawGameRows("CONTROLS", c);
+  f2::DrawSubTabs("##controls_views", c, {
+      Tab(L::kControls, L::controls::kMouse, [](f2::PageContext& c) {
+        Section("Mouse");
+        c.dirty |= f2::Check("Raw mouse (as on the PC)", "input.raw_mouse", Applies::kAtOnce, &c.restart);
+        c.dirty |= f2::SliderDouble("Sensitivity", "input.mouse_sensitivity", 0.1, 30.0, "%.2f", Applies::kAtOnce,
+                                    &c.restart);
+        Help("As the PC games' sensitivity: each count turns the view 0.022 degrees times this, at any frame rate.");
+        c.dirty |= f2::SliderDouble("Side to side", "input.mouse_scale_x", 0.1, 4.0, "%.2f", Applies::kAtOnce,
+                                    &c.restart);
+        c.dirty |= f2::SliderDouble("Up and down", "input.mouse_scale_y", 0.1, 4.0, "%.2f", Applies::kAtOnce,
+                                    &c.restart);
+        c.dirty |= f2::Check("Invert up and down", "input.invert_y", Applies::kAtOnce, &c.restart);
+        c.dirty |= f2::SliderDouble("Zoom sensitivity", "input.zoom_sensitivity", 0.05, 4.0, "%.2f", Applies::kAtOnce,
+                                    &c.restart);
+        Help("While aiming down the sights the mouse turns slower by the zoom, as in CoD3; this multiplies that.");
+        // [f2-menus] 2026-11-11 the sensitivity scales, the acceleration and the sensitivity randomizer (f2/f2_accel.h)
+        static const f2::accel::Widgets kWidgets = {
+            [](const char* title) { Section(title); },
+            [](const char* label, const char* name, bool* restart) {
+              return f2::Check(label, name, Applies::kAtOnce, restart);
+            },
+            [](const char* label, const char* name, const char* const* values, const char* const* names, int count,
+               bool* restart) { return f2::Choice(label, name, values, names, count, Applies::kAtOnce, restart); },
+            [](const char* label, const char* name, int min, int max, const char* format, bool* restart) {
+              return f2::SliderInt(label, name, min, max, format, Applies::kAtOnce, restart);
+            },
+            [](const char* label, const char* name, double min, double max, const char* format, bool* restart) {
+              return f2::SliderDouble(label, name, min, max, format, Applies::kAtOnce, restart);
+            },
+            [](const char* text) { Help(text); },
+        };
+        c.dirty |= f2::accel::DrawRows(kWidgets, &c.restart);
+      }),
+      Tab(L::kControls, L::controls::kController, [](f2::PageContext& c) {
+        Section("Controller");
+        c.dirty |= f2::SliderDouble("Dead zone", "input.dead_zone", 0.0, 0.9, "%.2f", Applies::kAtOnce, &c.restart);
+        Help("How far a stick must be pushed before it counts, as a share of its travel (0: none). The game's own "
+             "dead zone (joy_threshold) is below.");
+      }),
+      Tab(L::kControls, L::controls::kKeyBindings, [](f2::PageContext& c) {
+        Section("Keys");
+        c.dirty |= f2::Check("Keys do Call of Duty 3's actions", "input.binds", Applies::kAtOnce, &c.restart);
+        if (f2::GetBool("input.binds")) {
+          static const char* const kActions[][2] = {
+              {"binds.fire", "Fire"},          {"binds.aim", "Aim"},
+              {"binds.use", "Use"},            {"binds.reload", "Reload"},
+              {"binds.melee", "Melee"},        {"binds.frag", "Grenade"},
+              {"binds.sprint", "Sprint"},      {"binds.leanleft", "Lean left"},
+              {"binds.leanright", "Lean right"}, {"binds.jump", "Jump"},
+              {"binds.crouch", "Crouch"},      {"binds.prone", "Prone"},
+              {"binds.weapnext", "Next weapon"}, {"binds.weapprev", "Previous weapon"},
+              {"binds.scores", "Objectives"},
+          };
+          Help("Up to two keys an action, comma-separated, Call of Duty 3's names (MOUSE1, SPACE, SHIFT, ...).");
+          for (const auto& a : kActions) c.dirty |= f2::TextRow(a[1], a[0], &c.restart);
+        }
+      }),
+  });
 }
 
 void DrawInterface(f2::PageContext& c) {
   const f2::LookSettings& look = f2::Look();
   if (f2::ResetButton("reset_interface", "interface settings")) {
-    c.restart |= f2::ResetSettings({look.theme_name, look.text_size_name, look.opacity_name});
-    ResetGameRows("INTERFACE", c);
+    c.restart |= f2::ResetSettings({look.theme_name, look.text_size_name, look.opacity_name, "interface.pad_shortcut",
+                                    "display.movie_pacing", "display.skip_movies"});
+    ResetGameRows(L::kInterface, c);
     c.dirty = true;
   }
-  Section("This window");
-  size_t count = 0;
-  const f2::Theme* themes = f2::Themes(&count);
-  const f2::Theme& chosen = f2::CurrentTheme();
-  if (ImGui::BeginCombo("Theme", chosen.label)) {
-    for (size_t i = 0; i < count; ++i) {
-      const bool selected = &themes[i] == &chosen;
-      if (ImGui::Selectable(themes[i].label, selected) && !selected) {
-        rex::cvar::SetFlagByName(look.theme_name, themes[i].id);
-        c.dirty = true;
-      }
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", themes[i].description);
-      if (selected) ImGui::SetItemDefaultFocus();
-    }
-    ImGui::EndCombo();
-  }
-  Help(chosen.description);
-  {
-    const char* v[] = {"14", "16", "18", "20", "24"};
-    const char* n[] = {"Small", "Normal", "Large", "Larger", "Largest"};
-    c.dirty |= f2::Choice("Text size", look.text_size_name, v, n, 5, Applies::kAtOnce, &c.restart);
-  }
-  c.dirty |= f2::SliderDouble("Window opacity", look.opacity_name, 0.6, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
-  Help("Lower it to see the game behind this window while you change settings.");
-  DrawGameRows("INTERFACE", c);
-}
-
-void DrawPerformance(f2::PageContext& c) {
-  Section("Logging");
-  c.dirty |= f2::SliderDouble("Frame-time log every (s)", "display.fps_log", 0.0, 60.0, "%.0f", Applies::kAtOnce,
-                              &c.restart);
-  Help("A log line with the frame rate and the frame's parts every this many seconds; 0 = never.");
-  DrawGameRows("PERFORMANCE", c);
+  f2::DrawSubTabs("##interface_views", c, {
+      Tab(L::kInterface, L::ui::kPrompts, [](f2::PageContext& c) {
+        Section("Films");  // [acct2-main] 2026-11-28 was GAME > Movies (Call of Duty 3: Prompts > Cutscene skipping)
+        c.dirty |= f2::Check("Movies at their own speed", "display.movie_pacing", Applies::kAtOnce, &c.restart);
+        Help("The game's 30 pictures a second, whatever the frame rate limit.");
+        c.dirty |= f2::Check("Skip every movie (for tests)", "display.skip_movies", Applies::kAtOnce, &c.restart);
+      }),
+      Tab(L::kInterface, L::ui::kOnScreen),
+      {L::ui::kThisWindow, [&look](f2::PageContext& c) {
+         Section("This window");
+         size_t count = 0;
+         const f2::Theme* themes = f2::Themes(&count);
+         const f2::Theme& chosen = f2::CurrentTheme();
+         if (ImGui::BeginCombo("Theme", chosen.label)) {
+           for (size_t i = 0; i < count; ++i) {
+             const bool selected = &themes[i] == &chosen;
+             if (ImGui::Selectable(themes[i].label, selected) && !selected) {
+               rex::cvar::SetFlagByName(look.theme_name, themes[i].id);
+               c.dirty = true;
+             }
+             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", themes[i].description);
+             if (selected) ImGui::SetItemDefaultFocus();
+           }
+           ImGui::EndCombo();
+         }
+         Help(chosen.description);
+         {
+           const char* v[] = {"14", "16", "18", "20", "24"};
+           const char* n[] = {"Small", "Normal", "Large", "Larger", "Largest"};
+           c.dirty |= f2::Choice("Text size", look.text_size_name, v, n, 5, Applies::kAtOnce, &c.restart);
+         }
+         c.dirty |= f2::SliderDouble("Window opacity", look.opacity_name, 0.6, 1.0, "%.2f", Applies::kAtOnce,
+                                     &c.restart);
+         Help("Lower it to see the game behind this window while you change settings.");
+         Section("Opening it");  // [acct2-main] 2026-11-28 was CONTROLS > Controller
+         c.dirty |= f2::Check("Back + Start held 1 second opens these settings", "interface.pad_shortcut",
+                              Applies::kAtOnce, &c.restart);
+         Help("Any controller. While this window is open the game gets no input; the D-pad or left stick moves, A "
+              "chooses, B goes back, LB and RB change the page. F2 opens and closes it too.");
+       }},
+  });
 }
 
 // ------------------------------------------------------------------------------------------------ DVARS
@@ -398,22 +458,34 @@ void DrawDvars(f2::PageContext& c) {
 // ------------------------------------------------------------------------------------------------ CONSOLE
 f2::ConsolePage g_console;
 
-void DrawConsole(f2::PageContext&) {
+void DrawConsole(f2::PageContext& c) {
   Help("Lines for the game's own command buffer: set <name> <value>, reset <name>, toggle <name>, cvarlist, ... "
        "The game answers in its log.");
-  f2::DrawConsolePage(g_console, [](const std::string& line) {
-    f2::ConsoleLog::Get().Add(0, "] " + line);
-    bro_game_command(line.c_str());
-  });
+  // [waw-decomp/bro1] 2026-11-25 the shared CONSOLE tabs (Console, Logs: the Screenshots row) instead of the page alone
+  // [acct2-main] 2026-11-28 and the DVARS page as its last subtab (Call of Duty 3 keeps such lists under CONSOLE)
+  c.dirty |= f2::DrawConsoleTabs(
+      g_console,
+      [](const std::string& line) {
+        f2::ConsoleLog::Get().Add(0, "] " + line);
+        bro_game_command(line.c_str());
+      },
+      &c.restart,
+      [&c]() {
+        DrawDvars(c);
+        return false;  // DrawDvars marks the page itself
+      });
 }
 
 struct Page {
   const char* label;
   void (*draw)(f2::PageContext&);
 };
+// [acct2-main] 2026-11-28 the shared names and order (f2/f2_layout.h); Big Red One has no SOUND, LANGUAGE or CROSSHAIR
+// settings yet.
 const Page kPages[] = {
-    {"VIDEO", DrawVideo},           {"GAME", DrawGame},   {"CONTROLS", DrawControls}, {"INTERFACE", DrawInterface},
-    {"PERFORMANCE", DrawPerformance}, {"DVARS", DrawDvars}, {"CONSOLE", DrawConsole},
+    {f2::layout::kVideo, DrawVideo},         {f2::layout::kGame, DrawGame},
+    {f2::layout::kControls, DrawControls},   {f2::layout::kInterface, DrawInterface},
+    {f2::layout::kConsole, DrawConsole},
 };
 
 // ------------------------------------------------------------------------------------------------ the window
@@ -675,6 +747,7 @@ bool MakePass() {
 void DrawOverlay(VkCommandBuffer commands, void*) {
   ImDrawData* data = ImGui::GetDrawData();
   if (!g_ready || !data || data->CmdListsCount == 0) return;  // closed: nothing recorded, nothing spent
+  if (bro_screenshot_this_frame()) return;  // [waw-decomp/bro1] a screenshot's frame: the game's picture alone
   struct ngl_vk_backend now{};
   if (ngl_vk_backend(&now) == 0 && (now.target_view != g_framebuffer_view || now.width != g_vk.width ||
                                     now.height != g_vk.height)) {
@@ -777,6 +850,7 @@ void RunTest() {
     if (a == "open") SetOpen(true);
     else if (a == "close") SetOpen(false);
     else if (a == "save") Save();
+    else if (a == "screenshot") bro_screenshot_request();  // [waw-decomp/bro1] as the Logs row's button does
     else if (a.rfind("page ", 0) == 0) {
       for (int i = 0; i < static_cast<int>(std::size(kPages)); ++i)
         if (a.substr(5) == kPages[i].label) g_wanted_tab = i;
@@ -868,6 +942,11 @@ extern "C" int bro_f2_init(SDL_Window* window) {
   f2::accel::SetGameSensitivity("input.mouse_sensitivity", "input.raw_mouse", 0.022, 0.01, 100.0);
   ReadTestMouse();
   ReadTest();
+  // [waw-decomp/bro1] 2026-11-25 F2 > CONSOLE > Logs > "Take a screenshot": the next frame, as the window shows it
+  f2::SetScreenshotHandler([] {
+    bro_screenshot_request();
+    return std::string("shot-<date>-<time>.png (next frame)");
+  });
   std::atexit(SaveAtExit);
   g_ready = true;
   std::fprintf(stderr, "[f2] ready, drawn at %ux%u (F2, or Back + Start held 1 s on a controller)\n", g_vk.width,

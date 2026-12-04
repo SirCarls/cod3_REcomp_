@@ -15,8 +15,8 @@ The Big Red One tab (games.py) builds it in the same steps as Call of Duty 3's S
    approval first, like every download.
 4. Recompile default.xbe to C with xboxrecomp's own steps: its parser, the disassembly (seeded with
    bro/config/seed_functions.json), function IDs, ABI analysis, then the lift, with bro/config/
-   stand_in_functions.tsv as the manual functions. About 7 minutes on a fast PC (a Ryzen 9 5900X), 3.6 of them the
-   disassembly and 3.3 the lift, and up to 3.6 GB of memory; it was 19 minutes before
+   stand_in_functions.tsv as the manual functions. About 7 minutes on a fast 12-core PC ([acct2-bro] 2026-11-28),
+   3.6 of them the disassembly and 3.3 the lift, and up to 3.6 GB of memory; it was 19 minutes before
    bro/patches/xboxrecomp-speed.patch ([acct2-ocr] 2026-11-12, owner 18:07 "work on making the decompilation
    process for BRO quicker": decode caches and fewer garbage collections, the same C byte for byte on all four discs)
    and 105 before bro/patches/xboxrecomp-lazy-decode.patch ([acct2-bro] 2026-11-08, owner 09:43 "Is there a way to
@@ -63,7 +63,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import bro_windows, common, controller_db, deps
+from . import bro_windows, common, controller_db, deps, disc_hd, upscale
 from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Install, Log, Runner, SetupError, human, is_within
 from .xiso import XisoImage
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 jobs, linker, compiler cache and link pool for this PC
@@ -106,6 +106,25 @@ DISC_LISTS: Dict[str, str] = {
     "43293b5fb91f7f3595a87af2a652474f": "bro_germany",
 }
 DISC_MD5_DIR = Path(__file__).resolve().parent / "disc_md5"
+
+# The language the game is told the console is set to ([setup-layout] 2026-11-25, the Big Red One port's
+# game.language in bro.toml, BRO_LANGUAGE; before it the port always said English). Only the European disc holds
+# more than one: French, Spanish and Italian. The World discs are English only and the German one German only, so
+# the choice is offered for that disc alone (disc_languages) and dropped at a start from any other.
+LANGUAGES: Tuple[Tuple[str, str], ...] = (("", "The game's own"), ("french", "French"), ("spanish", "Spanish"),
+                                          ("italian", "Italian"))
+LANGUAGE_DISCS = {"1eb034b61c1462328f95b2b65205df21"}   # the European disc's default.xbe (KNOWN_XBE)
+
+
+def disc_languages(game_out: Optional[Path]) -> Tuple[str, ...]:
+    """The languages a start can choose for the game built in `game_out` (<output>/bro), from the disc its manifest
+    names; () for a disc with one language, or no build."""
+    if game_out is None:
+        return ()
+    m = common.read_json(Path(game_out) / MANIFEST)
+    xbe = m.get("xbe_md5") if isinstance(m, dict) else None
+    return tuple(key for key, _ in LANGUAGES if key) if xbe in LANGUAGE_DISCS else ()
+
 
 # The levels a start can go straight into (the game's own map names, as its chapter list uses them; the
 # BRO_DEVMAP setting of bro/src/input/bro_pad.c). The first entry is the game's own start: the menus.
@@ -1583,11 +1602,18 @@ class PlayOptions:
     mouse_look: bool = True
     mouse_speed: int = DEFAULT_MOUSE_SPEED
     mute: bool = False
+    # [setup-layout] 2026-11-25 HD textures (c3w/disc_hd.py): the pack a build made, and saving the textures the game
+    # loads (BRO_TEX_DUMP_DIR) so the next build adds them to it
+    hd_textures: bool = True
+    save_textures: bool = False
+    language: str = ""               # LANGUAGES; "" = the game's own ([setup-layout] 2026-11-25)
 
     def problems(self) -> List[str]:
         out = []
         if self.level not in {key for key, _ in LEVELS}:
             out.append(f"Unknown level: {self.level}")
+        if self.language not in {key for key, _ in LANGUAGES}:
+            out.append(f"Unknown language: {self.language}")
         if self.size and not re.fullmatch(r"\d{2,5}x\d{2,5}", self.size):
             out.append(f"Window size: {self.size} isn't WIDTHxHEIGHT")
         if not MOUSE_SPEED_RANGE[0] <= self.mouse_speed <= MOUSE_SPEED_RANGE[1]:
@@ -1607,6 +1633,8 @@ class PlayOptions:
                 setattr(o, k, v)
         if o.level not in {key for key, _ in LEVELS}:
             o.level = ""
+        if o.language not in {key for key, _ in LANGUAGES}:
+            o.language = ""
         if o.size and not re.fullmatch(r"\d{2,5}x\d{2,5}", o.size):
             o.size = ""
         if not MOUSE_SPEED_RANGE[0] <= o.mouse_speed <= MOUSE_SPEED_RANGE[1]:
@@ -1614,11 +1642,14 @@ class PlayOptions:
         return o
 
 
-def play_env(opts: PlayOptions, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def play_env(opts: PlayOptions, base: Optional[Dict[str, str]] = None, game_out: Optional[Path] = None
+             ) -> Dict[str, str]:
+    """The variables a start sets; `game_out` (<output>/bro) is where the HD pack and the saved textures go, and its
+    disc says whether the language can be chosen (without it, the language is set as given)."""
     env = dict(os.environ if base is None else base)
     env["BRO_VK"] = "1"
     for name in ("BRO_DEVMAP", "BRO_FULLSCREEN", "BRO_VSYNC", "BRO_VK_SIZE", "BRO_MOUSE_LOOK", "BRO_MOUSE_SPEED",
-                 "BRO_SOUND_MUTE"):
+                 "BRO_SOUND_MUTE", "BRO_LANGUAGE", disc_hd.GAMES["bro"].variable, disc_hd.DUMP_VARIABLE):
         env.pop(name, None)
     if opts.level:
         env["BRO_DEVMAP"] = opts.level
@@ -1634,6 +1665,9 @@ def play_env(opts: PlayOptions, base: Optional[Dict[str, str]] = None) -> Dict[s
         env["BRO_MOUSE_SPEED"] = str(opts.mouse_speed)
     if opts.mute:
         env["BRO_SOUND_MUTE"] = "1"
+    if opts.language and (game_out is None or opts.language in disc_languages(game_out)):
+        env["BRO_LANGUAGE"] = opts.language
+    env.update(disc_hd.play_variables("bro", game_out, opts.hd_textures, opts.save_textures))
     return env
 
 
@@ -1684,6 +1718,9 @@ class BuildOptions:
     # [acct2-ocr] 2026-11-12: on Linux, also the Windows version (bin/bro.exe and play.bat, for a Windows PC), made
     # with llvm-mingw. On Windows the build is the Windows version anyway.
     windows: bool = False
+    # [setup-layout] 2026-11-25 the HD texture pack (disc_hd.py) and waifu2x's settings (the App's)
+    hd_build: bool = False
+    upscale_settings: upscale.Settings = field(default_factory=upscale.Settings)
 
 
 def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event,
@@ -1746,16 +1783,18 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
     log.info(f"Setup tool {o.tool_version or '?'}, xboxrecomp {XBOXRECOMP_VERSION} ({XBOXRECOMP_COMMIT[:12]}), "
              f"{len(lay.patches)} patches, output {lay.out}, work {lay.work}")
     step(1)
+    hd_downloads = disc_hd.downloads(lay.tools) if o.hd_build else []   # [setup-layout] waifu2x, when wanted
     if IS_WINDOWS:
         # [acct2-ocr] Git, CMake and Ninja on PATH or pinned in tools/; the compiler and the rest: bro_windows
         host = bro_windows.find_host_tools(lay.tools, runner)
         found = Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
-        APPROVAL.require(bro_windows.host_downloads(host, lay.tools) + downloads(lay, found, runner, False), log)
+        APPROVAL.require(bro_windows.host_downloads(host, lay.tools) + downloads(lay, found, runner, False) +
+                         hd_downloads, log)
         host = bro_windows.ensure_host_tools(host, lay.tools, o.install_deps, runner, log, cancel)
         tools = Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
     else:
         found = find_tools(runner, lay.sdk_sdl3)
-        APPROVAL.require(downloads(lay, found, runner, o.install_deps, o.windows), log)   # one list, before anything
+        APPROVAL.require(downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads, log)   # one list
         tools = ensure_tools(runner, log, o.install_deps, found, lay.sdk_sdl3)
         log.info("SDL3: " + (f"Call of Duty 3's SDK's ({tools.sdl3})" if tools.sdl3 else "the system's"))
     step(2)
@@ -1795,6 +1834,12 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         raise
     step(6)
     install(lay, exe, disc, o.tool_version, exe_windows, log)
+    if o.hd_build:
+        # [setup-layout] Before the cleanup: the ripper may be built in the work folder. A failure is only a warning.
+        log.step("Making HD textures")
+        tool_root = lay.repo / Path(__file__).resolve().parent.parent.name
+        disc_hd.build("bro", lay.out, tool_root, lay.tools, lay.work / "hd", o.upscale_settings, o.jobs, runner,
+                      log, cancel)
     if o.cleanup:
         common.safe_rmtree(lay.work, work, [lay.out, disc.path], log)
         log.info(f"Removed the build files in {lay.work}. xboxrecomp and Capstone stay in {lay.tools}.")

@@ -15,11 +15,15 @@
  * The owner's 500 fps tests use 100. */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "recomp_types.h"
 #include "bro_settings.h"
 #include "bro_view.h"
+#include "bro_game_cvars.h"        /* [waw-decomp/bro1] cg_fov's own default */
+
+#include <math.h>
 
 /* The game's data (the campaign program). */
 #define CG_FOV          0x0094C3E0u     /* cg_fov as the client game keeps it */
@@ -56,6 +60,7 @@ void bro_view_apply(void)
 {
     uint32_t bits;
 
+    bro_tweaks_apply();             /* [waw-decomp/bro1] bro_tweaks.c, once */
     if (setting < 0)
         read_setting();
     if (!setting)
@@ -69,4 +74,63 @@ void bro_view_apply(void)
         game_bits = bits;
     }
     MEM32(CG_FOV + VMCVAR_VALUE) = fov_bits;
+}
+
+/* [waw-decomp/bro1] 2026-11-25 The other views kept in step with the player's field of view (the CoD2-BRO-Native-Loader
+ * does the same; nothing of its code is used). CG_GetViewFov (0x0027A7B0) starts from cg_fov but hands back the
+ * weapon's own angles where it has them: aiming down the sights (adsZoomFov, weapon +0x624), a mounted gun or a tank's
+ * turret (turretFov / turretAdsFov, +0x848 ...), each an angle made for the game's own 65 or so. With display.fov
+ * those stayed as narrow as on the console, so the view jumped from the player's wide angle to a narrower one than
+ * intended. Here every angle CG_GetViewFov hands back other than cg_fov itself is widened by the same factor, on the
+ * tangent (the picture's width): angle' = 2 atan(tan(angle / 2) x tan(player / 2) / tan(game's / 2)). Only with
+ * display.fov; display.fov_scale_others = false (BRO_FOV_SCALE_OTHERS=0) leaves them as the game has them. The game's
+ * own angle is the last it set (logged above) or cg_fov's default. */
+void sub_0027A7B0_lifted(void);
+
+static int scale_others = -1;
+
+static double game_fov(void)
+{
+    struct bro_cvar cv;
+    float game;
+
+    if (game_bits) {
+        memcpy(&game, &game_bits, sizeof game);
+        if (game >= FOV_LOWEST && game <= FOV_HIGHEST)
+            return game;
+    }
+    if (bro_game_cvar_find("cg_fov", &cv) && cv.reset && atof(cv.reset) >= FOV_LOWEST)
+        return atof(cv.reset);
+    return 65.0;
+}
+
+/* The factor a picture's width grows by at the player's angle against the game's (1: no display.fov). */
+double bro_view_width_factor(void)
+{
+    const double deg = 3.14159265358979323846 / 360.0;   /* half an angle in radians */
+    double game;
+
+    if (setting < 0)
+        read_setting();
+    if (setting != 1)
+        return 1.0;
+    game = game_fov();
+    return tan((double)fov * deg) / tan(game * deg);
+}
+
+/* CG_GetViewFov (0x0027A7B0): no arguments, the angle in xmm0. */
+void bro_cg_get_view_fov(void)
+{
+    const double deg = 3.14159265358979323846 / 360.0;
+    float angle;
+
+    sub_0027A7B0_lifted();
+    if (scale_others < 0)
+        scale_others = bro_setting_bool("display.fov_scale_others", "BRO_FOV_SCALE_OTHERS", 1);
+    if (!scale_others || setting != 1)
+        return;
+    angle = g_xmm0.f[0];
+    if (!(angle > 0.0f && angle < 179.0f) || angle == fov)
+        return;                     /* cg_fov itself, or nothing sensible */
+    g_xmm0.f[0] = (float)(2.0 * atan(tan((double)angle * deg) * bro_view_width_factor()) / deg / 2.0);
 }

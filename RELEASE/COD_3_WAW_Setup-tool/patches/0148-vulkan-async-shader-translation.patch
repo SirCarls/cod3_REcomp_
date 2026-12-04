@@ -54,7 +54,7 @@ Test (s157, after 0145's runs; FINDINGS-HITCHES recipe: cache and driver cache c
   little longer (translation, then pipeline). A resolution-scale switch in F2 (1x -> 2x) is the big case
   (107 shaders: 62-73 ms on the GPU thread today).
 
-Bases: the files after 0145 v2 (on rexglue-sdk as in COD3-rea-work/build: pipeline_cache.h 5b8859c7,
+Bases: the files after 0145 v2 (on rexglue-sdk as in the work folder's build: pipeline_cache.h 5b8859c7,
 pipeline_cache.cpp 0fb446ee, command_processor.cpp dd12339d), and include/rex/graphics/vulkan/shader.h
 f9eca8e6341aac010962dd5bc87614c1 (not in 0145). Line numbers are those after 0145 v2.
 

@@ -462,12 +462,19 @@ void FollowWindowSize() {
   g_height = height;
 #endif
 }
+// [cod2-native] g11 (native_window.h)
+void PictureSize(uint32_t& width, uint32_t& height) {
+  width = g_width;
+  height = g_height;
+}
+
 #else
 int StartNglVkForWindow(uint32_t, uint32_t) { return -1; }
 bool PictureOnGpu() { return false; }
 void ShowOnGpu(const uint8_t[3][256]) {}
 void ShowPixels(const uint8_t*, uint32_t, uint32_t, const uint8_t[3][256]) {}
 void FollowWindowSize() {}
+void PictureSize(uint32_t& width, uint32_t& height) { width = height = 0; }
 #endif  // COD2_NGL_VK
 
 void SetWindow(rex::ui::Window* window) { g_window.store(window); }  // [cod2-native] g10

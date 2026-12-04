@@ -40,6 +40,8 @@ if(EXISTS "${COD3_RECOMP_SRC}/f2/f2_window.cpp" AND EXISTS "${COD3_RECOMP_SRC}/u
         "${COD3_RECOMP_SRC}/f2/f2_crosshair_cs2.cpp"    # [acct2-ocr] 2026-11-14 CS2's crosshair, every option, one per split-screen player
         "${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp"  # [acct2-decomp] CS2's share codes (copied in by acct2-ocr)
         "${COD3_RECOMP_SRC}/f2/f2_console.cpp"
+        "${COD3_RECOMP_SRC}/ui/problem_log.cpp"  # [menus-native] 2026-11-25 CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+        "${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp"  # [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
         "${COD3_RECOMP_SRC}/f2/f2_pad.cpp"
         "${COD3_RECOMP_SRC}/f2/f2_rows.cpp"
         "${COD3_RECOMP_SRC}/f2/f2_theme.cpp"

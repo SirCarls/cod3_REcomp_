@@ -19,8 +19,8 @@
 // native renderer is the Vulkan one, cod3_native_vulkan, F2 > EMULATION > GPU). Name, values and default unchanged.
 REXCVAR_DEFINE_STRING(cod3_renderer, "xenos", "cod3/Display",
                       "Retired setting: leave it at \"xenos\", the emulated Xbox 360 GPU. The native renderer is "
-                      "the Vulkan one: F2 > Emulation > GPU > Native renderer (Vulkan), the setting "
-                      "cod3_native_vulkan")
+                      "the Vulkan one: F2 > Video > Renderer > Native renderer (Vulkan), the setting "
+                      "cod3_native_vulkan")  // [acct2-main] 2026-11-28 where the row is now
     .allowed({"xenos", "rust"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 

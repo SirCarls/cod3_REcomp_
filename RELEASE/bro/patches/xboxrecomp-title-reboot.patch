@@ -1,0 +1,74 @@
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index bc472e5..84caab5 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -870,6 +870,15 @@ BOOLEAN  __stdcall xbox_KeSynchronizeExecution(PXBOX_KINTERRUPT Interrupt, PVOID
+ 
+ VOID    __stdcall xbox_HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG RegisterNumber, PVOID Buffer, ULONG Length, BOOLEAN WritePCISpace);
+ VOID    __stdcall xbox_HalReturnToFirmware(ULONG Routine);
++/* [Big Red One port, bro/patches/xboxrecomp-title-reboot.patch] a title's quick reboot (HalReturnToFirmware
++ * routine 2, how XLaunchNewImage hands off to an image), for the host program: the hook gets the routine and
++ * the launch data page's guest address (0: none) just before the process ends, and may start the program
++ * again with that page; the new one puts it back with xbox_SetLaunchDataPage (after xbox_kernel_bridge_init,
++ * before the title runs: size bytes into a new page, its guest address returned, 0 without memory). */
++typedef void (*xbox_reboot_hook_fn)(uint32_t routine, uint32_t launch_page);
++void     xbox_SetRebootHook(xbox_reboot_hook_fn fn);
++uint32_t xbox_SetLaunchDataPage(const void *page, uint32_t size);
++uint32_t xbox_GetLaunchDataPage(void);   /* the page's guest address now (0: none) */
+ ULONG   __stdcall xbox_HalReadSMCTrayState(PULONG TrayState, PULONG TrayStateChangeCount);
+ VOID    __stdcall xbox_HalClearSoftwareInterrupt(KIRQL RequestIrql);
+ VOID    __stdcall xbox_HalRequestSoftwareInterrupt(KIRQL RequestIrql);
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index e21fff2..cfd75e0 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1750,6 +1750,9 @@ static void bridge_ExQueryNonVolatileSetting(void)
+     g_eax = (uint32_t)st;
+ }
+ 
++/* [Big Red One port, bro/patches/xboxrecomp-title-reboot.patch] xbox_SetRebootHook (kernel.h) */
++static xbox_reboot_hook_fn g_reboot_hook;
++
+ /* HalReturnToFirmware(Routine) - the title asking to reboot or quit.
+  *
+  * It never returns on hardware. Returning here would let the game run on past
+@@ -1846,9 +1849,39 @@ static void bridge_HalReturnToFirmware(void)
+                     waited);
+     }
+ 
++    /* [Big Red One port, bro/patches/xboxrecomp-title-reboot.patch] the host program's say in a reboot: it may
++     * start the title again with the launch data page (and then the process ends here as before). */
++    if (g_reboot_hook)
++        g_reboot_hook(routine, BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_LAUNCH_DATA_PAGE));
+     xbox_HalReturnToFirmware(routine);
+ }
+ 
++/* [Big Red One port, bro/patches/xboxrecomp-title-reboot.patch] kernel.h */
++void xbox_SetRebootHook(xbox_reboot_hook_fn fn)
++{
++    g_reboot_hook = fn;
++}
++
++uint32_t xbox_SetLaunchDataPage(const void *page, uint32_t size)
++{
++    uint32_t at, i;
++
++    if (!page || !size || size > 0x1000)
++        return 0;
++    at = xbox_HeapAlloc(0x1000 + 0x0C00, 4096);   /* as RECOMP_CMDLINE's page */
++    if (!at)
++        return 0;
++    for (i = 0; i < 0x1000; i++)
++        BRIDGE_MEM8(at + i) = i < size ? ((const uint8_t *)page)[i] : 0;
++    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_LAUNCH_DATA_PAGE) = at;
++    return at;
++}
++
++uint32_t xbox_GetLaunchDataPage(void)
++{
++    return BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_LAUNCH_DATA_PAGE);
++}
++
+ static void bridge_ExAllocatePool(void)
+ {
+     uint32_t size = STACK_ARG(0);

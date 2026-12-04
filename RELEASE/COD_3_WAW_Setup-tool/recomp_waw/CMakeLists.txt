@@ -43,6 +43,7 @@ set(WAW_SOURCES
     src/waw_mods.cpp  # [acct2-mods] 2026-11-14 a converted PC mod's zones after a level's (waw_mod; empty, the default: off)
     src/waw_rumble.cpp  # [input-port] 2026-11-24 no vibration on controller 1 while the keyboard and mouse are in use
     src/waw_ads.cpp  # [input-port] 2026-11-24 the turn while aiming down the sights (monitor distance, a percentage)
+    src/waw_zombies_fixes.cpp  # [waw-decomp/waw2] 2026-11-24 round 9: the Wunderwaffe self-hit keeps Juggernog's maximum health
     ${COD3_RECOMP_SRC}/test_input.cpp
     # [f2-menus] The F2 settings window shared by every game's port (../recomp/src/f2/), built from its own folder.
     ${COD3_RECOMP_SRC}/f2/f2_common.cpp  # [f2-menus] the F2 rows every port shares
@@ -51,6 +52,8 @@ set(WAW_SOURCES
     ${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp  # [acct2-decomp] CS2's share codes (copied in by acct2-ocr)
     ${COD3_RECOMP_SRC}/f2/f2_render_size.cpp  # [f2-menus] the game's own 3D size (game_draw_size)
     ${COD3_RECOMP_SRC}/f2/f2_console.cpp
+    ${COD3_RECOMP_SRC}/ui/problem_log.cpp  # [menus-native] 2026-11-25 CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+    ${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp  # [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
     ${COD3_RECOMP_SRC}/f2/f2_pad.cpp
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp

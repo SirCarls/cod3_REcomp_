@@ -41,6 +41,7 @@
 #include "recomp_types.h"
 #include "xbox_memory_layout.h"     /* xbox_HeapAlloc */
 #include "bro_sound.h"
+#include "bro_settings.h"         /* [waw-decomp/bro1] sound.*_volume */
 
 #if defined(BRO_HAVE_SDL3)
 #include <SDL3/SDL.h>
@@ -386,6 +387,30 @@ static float soft_limit(float x)
     return x < 0.0f ? -a : a;
 }
 
+/* [waw-decomp/bro1] 2026-11-25 the player's volumes, 0 to 1 (1: the game's own level): sound.master_volume
+ * [BRO_MASTER_VOLUME] for everything, sound.effects_volume [BRO_EFFECTS_VOLUME] for the buffers (effects, voices,
+ * speech) and sound.music_volume [BRO_MUSIC_VOLUME] for the streams (music, ambience, the films' sound). Read once
+ * at start(). The game's mix bins are still only logged, so speech can't yet be told apart from the other effects. */
+static float effects_volume = 1.0f, music_volume = 1.0f;
+
+static float volume_setting(const char *key, const char *env)
+{
+    double v = bro_setting_number(key, env, 1.0);
+
+    return (float)(v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v);
+}
+
+static void read_volumes(void)
+{
+    const float master = volume_setting("sound.master_volume", "BRO_MASTER_VOLUME");
+
+    effects_volume = master * volume_setting("sound.effects_volume", "BRO_EFFECTS_VOLUME");
+    music_volume = master * volume_setting("sound.music_volume", "BRO_MUSIC_VOLUME");
+    if (effects_volume != 1.0f || music_volume != 1.0f)
+        fprintf(stderr, "[sound] volumes: effects %.2f, music and streams %.2f (sound.*_volume)\n", effects_volume,
+                music_volume);
+}
+
 static void mix_voice(struct voice *v, float *out, int frames)
 {
     uint32_t total = voice_frames(v);
@@ -393,7 +418,7 @@ static void mix_voice(struct voice *v, float *out, int frames)
     uint32_t loop_start = v->loop_length ? v->loop_start : v->play_start;
     uint32_t loop_end = v->loop_length ? v->loop_start + v->loop_length : end;
     double step = (double)(v->frequency ? v->frequency : v->format.rate) / OUTPUT_RATE;
-    float level = v->gain * v->headroom, left = level * v->left, right = level * v->right;
+    float level = v->gain * v->headroom * effects_volume, left = level * v->left, right = level * v->right;
     int mono = v->mode != NOT_PLACED && v->mode != (int)DS3DMODE_DISABLE;     /* 3D: one source, panned */
     int i;
 
@@ -436,8 +461,8 @@ static void mix_stream(struct stream_voice *s, float *out, int frames)
 
     for (i = 0; i < frames && s->count; i++) {
         if (out) {
-            out[2 * i] += s->ring[s->head][0] * s->gain * s->headroom;
-            out[2 * i + 1] += s->ring[s->head][1] * s->gain * s->headroom;
+            out[2 * i] += s->ring[s->head][0] * s->gain * s->headroom * music_volume;
+            out[2 * i + 1] += s->ring[s->head][1] * s->gain * s->headroom * music_volume;
         }
         s->fraction += step;
         while (s->fraction >= 1.0 && s->count) {
@@ -1031,6 +1056,7 @@ static void start(void)
         return;
 #endif
     started = 1;
+    read_volumes();                 /* [waw-decomp/bro1] */
     muted = getenv("BRO_SOUND_MUTE") && getenv("BRO_SOUND_MUTE")[0] == '1';
     tracing = getenv("BRO_SOUND_TRACE") && getenv("BRO_SOUND_TRACE")[0] == '1';
     if (path && path[0] && (wav = fopen(path, "wb")) != NULL)

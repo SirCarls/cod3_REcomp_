@@ -46,6 +46,8 @@ set(COD4_SOURCES
     ${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp  # [acct2-decomp] CS2's share codes (copied in by acct2-ocr)
     ${COD3_RECOMP_SRC}/f2/f2_render_size.cpp  # [f2-menus] the game's own 3D size (game_draw_size)
     ${COD3_RECOMP_SRC}/f2/f2_console.cpp
+    ${COD3_RECOMP_SRC}/ui/problem_log.cpp  # [menus-native] 2026-11-25 CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+    ${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp  # [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
     ${COD3_RECOMP_SRC}/f2/f2_pad.cpp
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp

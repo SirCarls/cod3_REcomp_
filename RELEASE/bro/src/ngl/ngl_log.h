@@ -31,3 +31,31 @@ void bro_fast_sincos(void);
 /* [waw-decomp/bro1] 2026-11-23: done natively too: G_VehiclePhysicsFrame (0x00233BD0), the game's physics in fixed
  * steps whatever the frame rate (bro/src/runtime/bro_physics_step.c) */
 void bro_physics_frame(void);
+
+/* [waw-decomp/bro1] 2026-11-25: done natively too: Com_ModifyMsec (0x002937A0) and SV_RunGameFrame (0x002F2E40),
+ * the game's update in fixed steps with the moving things drawn between them (bro/src/runtime/bro_server_step.c);
+ * bro_server_step_restore puts the server's own entity values back once a frame is drawn. */
+void bro_modify_msec(void);
+void bro_sv_run_game_frame(void);
+void bro_server_step_restore(void);
+void bro_scr_run_threads(void);           /* Scr_RunThreads (0x0030B9E0): once a step */
+/* [acct2-bro] 2026-11-28: done natively too: SV_Map_f (0x002F3F40), the console's map, devmap and spmap: after
+ * a level, the program starts again on the new one (bro/src/runtime/bro_relaunch.c), else the game's own body runs */
+void bro_sv_map_f(void);
+
+/* [waw-decomp/bro1] 2026-11-25: the game's functions that need SSE rounding toward zero, run that way, and
+ * Sys_Milliseconds (0x002B1CA0) in double (bro/src/runtime/bro_chop_wrappers.c) */
+void bro_chop_aps_sin_cos(void);
+void bro_chop_water_get_height(void);
+void bro_chop_fx_circle_domain(void);
+void bro_chop_pulse_color(void);
+void bro_chop_ocean_wave_constants(void);
+void bro_sys_milliseconds(void);
+
+/* [waw-decomp/bro1] 2026-11-25: XGetLanguage (0x001E6F2A) answers game.language (bro/src/settings/bro_language.c) */
+void bro_x_get_language(void);
+void bro_cg_get_view_fov(void);
+void bro_pm_update_sticky_aim(void);    /* [waw-decomp/bro1] bro/src/settings/bro_tweaks.c */
+void bro_play_front_end_film(void);
+uint32_t bro_ngl_select_video_mode(void);   /* [waw-decomp/bro1] ngl_present.c: display.widescreen */     /* [waw-decomp/bro1] CG_GetViewFov (0x0027A7B0): bro/src/settings/bro_view.c */
+#include "bro_screenshot.h"   /* [waw-decomp/bro1] bro_ngl_save_screenshot (nglSaveScreenshot 0x000634D0) */

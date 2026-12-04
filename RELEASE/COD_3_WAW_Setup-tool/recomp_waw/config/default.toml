@@ -56,11 +56,11 @@ longjmp_address = 0x8244DCD0
 # ---------------------------------------------------------------------------
 # Calls through a table of function pointers that the codegen takes for switches (src/waw_hooks.cpp)
 # ---------------------------------------------------------------------------
-# `lis/addi` (a table's address), `lwzx` (an entry), `mtctr`, `bctr` is also how a jump table looks, so the codegen
-# wrote a switch for these two, with wrong cases: the first run with the disc's files (2026-11-07 15:17) trapped
-# ("Switch case out of range") in sub_82146FD8 on the fastfile thread. Each hook calls CTR's target at the `bctr` and
-# returns, which is what the original does. A scan of the generated code for switches on a table's base register, with
-# 1-2 cases or with function cases, found these two of 266.
+# A table's address, an indexed load from it and a jump through the count register is also how a jump table looks, so
+# the codegen wrote a switch for these two, with wrong cases: the first run with the disc's files (2026-11-07 15:17)
+# trapped ("Switch case out of range") in sub_82146FD8 on the fastfile thread. Each hook calls CTR's target at the jump
+# and returns, which is what the original does. A scan of the generated code for switches on a table's base register,
+# with 1-2 cases or with function cases, found these two of 266.
 [[midasm_hook]]
 address = 0x82146FEC  # bctr of sub_82146FD8: the entry r3 of the table at 0x82493A50 (0x82147080, ..., 0x82146FF0)
 name = "waw_ctr_tail_call"
@@ -77,7 +77,7 @@ return = true
 # The sound callback's processor and floating-point state (src/waw_hooks.cpp)
 # ---------------------------------------------------------------------------
 # 0x82396FB0 is the callback the runtime's audio worker calls. The sound code looks up per-processor state by the
-# processor number in the PCR (`lbz r9,268(r13)` in sub_823B1CD8) and only the sound engine's processor has any. The
+# processor number in the PCR (its byte +268, read in sub_823B1CD8) and only the sound engine's processor has any. The
 # hook gives the worker that processor before the callback runs (MW2's Xbox 360 recomp notes the same need: XAudio2's
 # workers wait by processor), and masks the host's floating-point exceptions on the worker, which the runtime leaves
 # unmasked there.
@@ -578,7 +578,7 @@ name = "waw_fix_stance_idle_skip_flinch_hook"
 registers = ["ctx", "base"]
 jump_address_on_true = 0x820E4104
 
-# waw_fix_dpad_item_firing: PM_Weapon_ShouldBeFiring 0x820EDB80, at the branch after `cmpwi cr6, r4, 0` (r6 = ps,
+# waw_fix_dpad_item_firing: PM_Weapon_ShouldBeFiring 0x820EDB80, at the branch after r4 is compared with 0 (r6 = ps,
 # r5 = should fire), which every path reaches. Not a branch target.
 [[midasm_hook]]
 address = 0x820EDC00
@@ -596,8 +596,9 @@ registers = ["ctx", "base"]
 # [f2-menus] game_draw_size (../recomp/src/f2/f2_render_size.cpp, "console" by default): the size the game draws its 3D
 # scene at. The video setup 0x823F9088 (the same code as Call of Duty 4's 0x82135318)
 # picks 1024x600 (896x680 on 4:3) and stores it into its record (r31) at +8 / +0xC. Here, at the height's store
-# (`stw r10,12(r31)`, the width's store just before it is the branch target), the hook can make it the screen's size
-# (+0x10 / +0x14, 1280x720) and drop the 2x MSAA (+0x18) when that doesn't fit the emulated EDRAM. Not a branch target.
+# (the height's store into +12; the width's store just before it is the branch target), the hook can make it the
+# screen's size (+0x10 / +0x14, 1280x720) and drop the 2x MSAA (+0x18) when that doesn't fit the emulated EDRAM. Not
+# a branch target.
 [[midasm_hook]]
 address = 0x823F9170
 name = "iw3_game_draw_size_hook"
@@ -608,7 +609,8 @@ registers = ["ctx", "base"]
 # waw_debug_native_side draws its check pictures; both settings off by default).
 # ---------------------------------------------------------------------------
 # 0x824224DC: the draw-list loop's (0x824223D0, IW3's R_DrawSurfs) call of a tess function through the table at
-# 0x820ABEC4 (`bctrl`): r31 the run's context, r28 the surface type x 4, r30 the pass index. Not a branch target.
+# 0x820ABEC4 (an indirect call): r31 the run's context, r28 the surface type x 4, r30 the pass index. Not a branch
+# target.
 [[midasm_hook]]
 address = 0x824224DC
 name = "waw_native_run"

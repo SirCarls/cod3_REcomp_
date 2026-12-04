@@ -30,6 +30,7 @@ set(BO1_SOURCES
     src/bo1_app.cpp
     src/bo1_hooks.cpp
     src/bo1_shots.cpp
+    src/bo1_tu_fixes.cpp  # [tu-rebuild] 2026-11-25 title update 11's fixes, rebuilt (bo1_tu_*)
     ${COD3_RECOMP_SRC}/test_input.cpp
     src/bo1_f2.cpp  # [menus-native] the F2 settings window: Black Ops' pages and colors
     # [menus-native] The F2 settings window shared by every game's port (../recomp/src/f2/), built from its own folder,
@@ -40,6 +41,8 @@ set(BO1_SOURCES
     ${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp
     ${COD3_RECOMP_SRC}/f2/f2_render_size.cpp
     ${COD3_RECOMP_SRC}/f2/f2_console.cpp
+    ${COD3_RECOMP_SRC}/ui/problem_log.cpp  # [menus-native] 2026-11-25 CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+    ${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp  # [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
     ${COD3_RECOMP_SRC}/f2/f2_pad.cpp
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp

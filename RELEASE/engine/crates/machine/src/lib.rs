@@ -13,7 +13,7 @@
 //! - [`Profile`]: what the OS reports. Never guessed from the CPU's name: the
 //!   CPUs this process may actually use (its affinity mask, and on Linux a
 //!   container's CPU quota), physical cores, groups of cores sharing a
-//!   last-level cache (the two halves of a Ryzen 9 5900X), efficiency cores
+//!   last-level cache (the two halves of a two-die desktop CPU), efficiency cores
 //!   (Intel hybrid CPUs), memory, and whether a Windows build runs under Wine.
 //! - [`ThreadBudget`]: the ReXGlue port's plan (its frame passes through four
 //!   threads in a row, one of them the SDK's GPU emulation thread).

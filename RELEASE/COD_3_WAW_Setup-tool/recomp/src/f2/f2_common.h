@@ -24,6 +24,8 @@ class Window;
 namespace f2 {
 
 class Overlay;
+struct ConsolePage;
+struct Page;
 struct PageContext;
 
 // Console commands from the UI thread (the CONSOLE page, a row that sets one of the game's dvars) to the game's
@@ -41,9 +43,10 @@ class CommandQueue {
 };
 
 // VIDEO's "Resolution" section, the same in every game on the rexglue SDK (dev/agents/f2-menus/RESOLUTION-PLAN.md,
-// phase 1): the render scale (the SDK's resolution_scale: every picture the game draws, N times larger), the picture's
-// shape in the window (present_letterbox: black bars, or stretched to fill it) and the window's size at start
-// (window_width / window_height). Its settings, for the page's Reset: kResolutionSettings.
+// phase 1): the render scale (the SDK's resolution_scale: every picture the game draws, N times larger) and the
+// window's size at start (window_width / window_height). [acct2-main] 2026-11-28 the black bars row
+// (present_letterbox) is on VIDEO > Display now (DrawPresentRows); the setting stays in kResolutionSettings for the
+// page's Reset.
 void DrawResolutionSection(PageContext& c);
 extern const char* const kResolutionSettings[8];
 
@@ -51,16 +54,38 @@ extern const char* const kResolutionSettings[8];
 // (2026-11-10, owner: "keep adding settings from the other f2 menu to the other titles"): post-process anti-aliasing
 // (swap_post_effect), how the finished picture is fitted to the window (present_effect) with its sharpness as a
 // slider (present_fsr_sharpness_reduction / present_cas_additional_sharpness), and anisotropic filtering. A row whose
-// setting this build's SDK doesn't have is left out. Its settings, for the page's Reset: kPictureSettings.
+// setting this build's SDK doesn't have is left out. Its settings, for the page's Reset: kPictureSettings (with the
+// HDR rows' too). [acct2-main] 2026-11-28 drawn on VIDEO > Quality; the HDR rows are DrawHdrRows, on VIDEO > Colors.
 void DrawPictureSection(PageContext& c);
 extern const char* const kPictureSettings[8];
+void DrawHdrRows(PageContext& c);
 
-// EMULATION: Call of Duty 3's EMULATION rows that belong to the SDK, not to one game, so every game has them: how the
-// Xbox 360's video memory is emulated, resolve readback, the Vulkan speed-ups, shader building, and the sound
-// chip's emulation. `game_rows` (may be empty) come first, under the game's own heading; `game_settings` are their
-// settings, for the page's Reset. Rows whose setting this build's SDK doesn't have are left out.
-void DrawEmulationPage(PageContext& c, const std::function<void(PageContext&)>& game_rows,
-                       const std::vector<const char*>& game_settings);
+// [acct2-main] 2026-11-28 VIDEO > Display: Call of Duty 3's "V-Sync (no tearing)" (the host's present mode:
+// vulkan_allow_present_mode_immediate, d3d12_allow_variable_refresh_rate_and_tearing; the row shows the one of the
+// graphics API `graphics_api_setting` names, both are written) and "Black bars instead of stretching"
+// (present_letterbox). Their settings: kPresentSettings.
+void DrawPresentRows(PageContext& c, const char* graphics_api_setting);
+extern const char* const kPresentSettings[3];
+// [acct2-main] 2026-11-28 VIDEO > Frame rate: the SDK's `vsync`, which is the emulated console's own display signal
+// (VBlank) and so a frame rate limit, not V-Sync. Its label shows the rate it holds the game to; `note` adds a line
+// for this game (may be empty).
+void DrawConsoleVsyncRow(PageContext& c, const char* note);
+
+// Call of Duty 3's EMULATION rows that belong to the SDK, not to one game, so every game has them. [acct2-main]
+// 2026-11-28 EMULATION is gone as it is in Call of Duty 3 (owner 09:01): VIDEO > Renderer has how the Xbox 360's video
+// memory is emulated, resolve readback, memory and shader building (DrawRendererRows); VIDEO > GPU speed-ups the
+// Vulkan speed-ups (DrawSpeedupRows); SOUND > Audio engine the sound chip's emulation (DrawSoundChipRows). Rows whose
+// setting this build's SDK doesn't have are left out. Their settings, for each page's Reset, are listed here.
+inline constexpr int kRendererSettingCount = 12;
+inline constexpr int kSpeedupSettingCount = 8;
+inline constexpr int kSoundChipSettingCount = 2;
+extern const char* const kRendererSettings[kRendererSettingCount];
+extern const char* const kSpeedupSettings[kSpeedupSettingCount];
+extern const char* const kSoundChipSettings[kSoundChipSettingCount];
+void DrawRendererRows(PageContext& c);
+bool HasSpeedupRows();
+void DrawSpeedupRows(PageContext& c);
+void DrawSoundChipRows(PageContext& c);
 
 // [f2-menus] 2026-11-11 02:55 Mouse acceleration inside the game only (owner 02:14: Raw Accel's, "but ONLY in-game"):
 // Raw Accel's curves on the counts a port has already read for its own mouse look. No driver, nothing outside the
@@ -85,14 +110,30 @@ void SetGameWindow(rex::ui::Window* window);
 bool Tick();
 }  // namespace display
 
-// [f2-menus] 2026-11-11 02:10 PERFORMANCE rows every port shares (Call of Duty 3's window has the page): "Show what
-// each frame costs" (f2_frame_cost), whose lines frame_cost::Tick draws. A port puts them on its PERFORMANCE page.
-void DrawPerformanceRows(PageContext& c);
+// [f2-menus] 2026-11-11 02:10 PERFORMANCE rows every port shares: "Show what each frame costs" (f2_frame_cost), whose
+// lines frame_cost::Tick draws, and the low-end PC setup. [acct2-main] 2026-11-28 PERFORMANCE is gone as in Call of
+// Duty 3: the frame cost rows are on VIDEO > Frame rate (DrawFrameCostRows), the low-end button on VIDEO's reset line
+// (DrawLowEndButton).
+void DrawFrameCostRows(PageContext& c);
+void DrawLowEndButton(PageContext& c);
 namespace frame_cost {
 // Once a drawn UI frame (Overlay::OnDraw calls it): refreshes the numbers every second from the SDK's GPU totals,
 // draws the corner lines while f2_frame_cost is on and writes the log line every f2_frame_cost_log seconds.
 void Tick();
 }  // namespace frame_cost
+
+// [menus-native] 2026-11-25 (owner 03:16 "Please start porting over non-game specific settings from F2 to the other
+// games"): Call of Duty 3's "Show the version number", for every port. The setup tool version the game was built
+// with, read once from the manifest the tool writes next to the program (<output>/<game>/<game>.json,
+// "tool_version", as Call of Duty 3 reads cod3_waw.json), or "build <date>" for a build made some other way. Shown
+// small and faint as the top left corner's first line while f2_show_version is on; the frame cost lines start under
+// it. A port calls SetManifest once at start (its ConfigureFonts); nothing is drawn, and INTERFACE has no row, for a
+// game that doesn't (Call of Duty 3 has its own).
+namespace version {
+void SetManifest(const char* file_name);  // "waw.json"
+const std::string& Text();                // "v2.55.1", or "build Nov 25 2026"
+bool Offered();                           // SetManifest was called
+}  // namespace version
 
 // SOUND: the output device (saved at once, as Call of Duty 3's), what the 5.1 sound is mixed for, and mute.
 void DrawSoundPage(PageContext& c);
@@ -102,22 +143,39 @@ void DrawSoundPage(PageContext& c);
 // draws it; a game with a SOUND page of its own calls it after its output row.
 void DrawSpeakersRow(PageContext& c);
 
-// GAME's "Player" rows, as Call of Duty 3's Player tab (2026-11-10): the player's name (user_name, read by the game
-// when it starts), split-screen players 2 to 4 (user_name_2..4) and which player each controller plays as
-// (input_player_order, at once). Rows whose setting this build's SDK doesn't have are left out; nothing at all (not
-// even the heading) when it has none. Its settings, for the page's Reset: kPlayerSettings.
+// GAME > Player, as Call of Duty 3's Player tab (2026-11-10): the player's name (user_name, read by the game when it
+// starts) and split-screen players 2 to 4 (user_name_2..4). Nothing at all (not even the heading) when this build's
+// SDK has none. [acct2-main] 2026-11-28 the controller order (input_player_order) is CONTROLS > Controller
+// (DrawControllerOrderRows) and the console language (user_language) LANGUAGE (DrawConsoleLanguageRows), as in Call
+// of Duty 3. kPlayerSettings still lists all six.
 void DrawPlayerSection(PageContext& c);
+void DrawControllerOrderRows(PageContext& c);
+void DrawConsoleLanguageRows(PageContext& c);
 extern const char* const kPlayerSettings[6];
 
-// INTERFACE: theme, text size and opacity, the settings the game named in SetLook (f2_theme.h).
-void DrawInterfacePage(PageContext& c);
+// [acct2-main] 2026-11-28 INTERFACE's rows (the page is PortPages'): This window, the look the game named in SetLook
+// (f2_theme.h) and the controller shortcut (`pad_shortcut_setting`, "" for none); On screen, the version number.
+void DrawThisWindowRows(PageContext& c, const char* pad_shortcut_setting);
+void DrawOnScreenRows(PageContext& c);
 
-// CONTROLS: keyboard and mouse (the SDK's keyboard pad), then `game_rows` (the game's own, may be empty), the
-// controller shortcut's switch (`pad_shortcut_setting`), and the keys when the keyboard plays. `game_settings` are
-// the game rows' settings, for the page's Reset.
-void DrawControlsPage(PageContext& c, const char* pad_shortcut_setting,
-                      const std::function<void(PageContext&)>& game_rows,
-                      const std::vector<const char*>& game_settings);
+// [acct2-main] 2026-11-28 CONTROLS' rows (the page is PortPages'). Mouse: the keyboard and mouse switch, the SDK's
+// mouse-to-stick rows, `game_rows` (the game's own mouse rows, may be empty), the acceleration. Key bindings: the SDK's
+// keyboard pad, a key for each controller button (`help` replaces the general line when given).
+// [acct2-main] 2026-11-28 `mouse_look`: the game's own mouse look setting ("waw_mouse_look"; empty: none), which with
+// mnk_mouse makes Call of Duty 3's one "Mouse aim" choice (f2_mouse_aim.h); `game_rows` show with that mouse look only.
+void DrawKeyboardMouseRows(PageContext& c, const char* mouse_look, const std::function<void(PageContext&)>& game_rows);
+// CONTROLS > Controller: Call of Duty 3's "Stick sensitivity" (mnk_sensitivity), the mouse-to-stick emulation's speed.
+void DrawStickSensitivityRow(PageContext& c, const char* mouse_look);
+inline constexpr int kPadKeyCount = 24;
+extern const char* const kPadKeySettings[kPadKeyCount][2];  // {setting, label}
+void DrawPadKeyRows(PageContext& c, const char* help);
+
+// [acct2-main] 2026-11-28 Rows several ports share: the graphics API (Windows builds; `setting` "waw_graphics_api"),
+// the turn while aiming down the sights (input-port's "<game>_ads_model", "_coefficient", "_percent") and Call of Duty
+// 3's "Vibrate while using keyboard and mouse" ("<game>_rumble_with_keys"). Nothing when the setting isn't there.
+void DrawGraphicsApiRow(PageContext& c, const char* setting);
+void DrawAdsRows(PageContext& c, const char* model, const char* coefficient, const char* percent);
+void DrawRumbleWithKeysRow(PageContext& c, const char* setting);
 
 // A test run's steps for the window: "<seconds>:<step>|...", the seconds counted from the first UI frame. A step is
 // open, close, page <LABEL>, set <setting> <value> (as a row would, then unsaved), save, or console <command> (as
@@ -142,11 +200,15 @@ class TestScript {
 // settings"; found by asking each dvar on the game's console in a level, changing it and asking again: run dv1).
 // Each row is a setting of ours with three choices: "" leaves the game's own value alone, "1" and "0" force it on
 // or off. `kind` picks which of the known rows a game shows (a game leaves out a row whose dvar it doesn't have).
+// [acct2-main] 2026-11-28 Where a row goes (f2_layout.h), the same in every port: the HUD's and the crosshair's switches
+// on INTERFACE > On screen, the aim assist on GAME > Aim, the picture's on VIDEO > Quality, and so on.
+enum class Place { kView, kWeapon, kAim, kOptions, kOnScreen, kController, kMouse, kQuality };
 struct GameOption {
   const char* setting;  // ours, e.g. "f2_game_subtitles"
   const char* dvar;     // the game's, e.g. "cg_subtitles"
   const char* label;
   const char* help;
+  Place place;          // [acct2-main] 2026-11-28
 };
 // Every known row; a game passes the ones it has (by index into this table, kGameOptionCount in all).
 extern const GameOption kGameOptions[];
@@ -155,6 +217,11 @@ extern const int kGameOptionCount;
 // `last` keep it to the rows whose number in kGameOptions is in that range, so a page can draw its rows in groups
 // (0 to 10 the game's options, 11 and 12 the controller, 13 to 16 hints and small effects, 17 to 21 the picture).
 void DrawGameOptionRows(PageContext& c, const int* indices, int count, int first = 0, int last = 1 << 30);
+// [acct2-main] 2026-11-28 The rows of `indices` that go in `place` (kGameOptions' place), whatever their number; Any...
+// tells whether there is one, Reset... puts them back (true when one needs a restart).
+void DrawGameRowsAt(PageContext& c, const int* indices, int count, Place place);
+bool AnyGameRowAt(const int* indices, int count, Place place);
+bool ResetGameRowsAt(const int* indices, int count, Place place);
 // Once a UI frame: a row whose setting changed since the last call goes to the game as a console line through
 // `push` ("set <dvar> <value>", or "reset <dvar>" when it went back to the game's own). At the first call every row
 // that isn't "" is sent, so a saved choice applies at the start; a forced row is sent again every 3 seconds, because
@@ -173,13 +240,19 @@ void ResetAgainAtLevelStart(const char* dvar);
 // (f2_crosshair_alpha_own with f2_crosshair_alpha -> cg_crosshairAlpha). kGameNumberSettings are their settings,
 // for a page's Reset.
 extern const char* const kGameNumberSettings[6];
-void DrawGameNumberRows(PageContext& c);
+// [acct2-main] 2026-11-28 split by where they go: the weapon (GAME > Weapon) and the crosshair's opacity (INTERFACE >
+// On screen).
+void DrawGameWeaponRows(PageContext& c);
+void DrawGameCrosshairOpacityRows(PageContext& c);
 // [f2-menus] 2026-11-10 21:00 The game's own look numbers as rows: the right stick's look speed (f2_stick_sens_own
 // with f2_stick_sens -> input_viewSensitivity) and, with `mouse`, the sensitivity of the game's own mouse look
 // (f2_mouse_sens_own with f2_mouse_sens -> sensitivity). SendGameNumbers sends them too. kGameInputSettings are
 // their settings, for a page's Reset.
 extern const char* const kGameInputSettings[4];
-void DrawGameInputRows(PageContext& c, bool mouse);
+// [acct2-main] 2026-11-28 split by where they go: the stick (CONTROLS > Controller) and the game's mouse look
+// (CONTROLS > Mouse).
+void DrawGameStickRows(PageContext& c);
+void DrawGameMouseRows(PageContext& c);
 // [f2-menus] 2026-11-10 22:30 The game's own gamma as rows (f2_gamma_own with f2_gamma -> r_gamma) and, with
 // `brightness`, its brightness (f2_brightness_own with f2_brightness -> r_brightness; cheat protected in Call of
 // Duty 4's multiplayer program, so not there). SendGameNumbers sends them too. kGamePictureSettings are their
@@ -273,5 +346,44 @@ void DrawPage(PageContext& c);
 bool ReadGuestColor(const uint8_t* base, uint32_t address, float rgba[4]);
 
 }  // namespace crosshair
+
+// [acct2-main] 2026-11-28 The pages of a ReXGlue port's F2 window, laid out as Call of Duty 3's (f2_layout.h; owner
+// 09:01: "Consider Cod3 the "MASTER""; "look for band-aid fixes we have, and see if we can just implement a better
+// system"). Each port used to build its own VIDEO, GAME, CONTROLS, INTERFACE, PERFORMANCE and EMULATION pages, each a
+// little different; now a port fills in its own rows for each place and PortPages builds every page around them with
+// the shared rows, in the shared order, each page's Reset covering what it shows. Any entry may be left empty.
+struct PortSpec {
+  using Rows = std::function<void(PageContext&)>;
+  const char* graphics_api_setting = "";  // "waw_graphics_api": which present flag the V-Sync row shows
+  const char* pad_shortcut_setting = "";  // "waw_f2_pad_shortcut": INTERFACE > This window's Back + Start row
+  const char* mouse_look_setting = "";    // "waw_mouse_look": the game's own mouse look, for CONTROLS > Mouse aim
+  const int* game_options = nullptr;      // the kGameOptions rows this game has (by index), each shown at its place
+  int game_option_count = 0;
+  bool game_brightness = true;            // the game's own brightness row (Call of Duty 2 has none)
+  const char* console_vsync_note = "";    // a line for this game under the console display signal's row
+  // VIDEO's subtabs
+  Rows display;      // first on Display (the graphics API)
+  Rows resolution;   // after the render resolution, scale and window size
+  Rows frame_rate;   // the frame rate limit and counter, before the console's display signal and the frame cost
+  Rows quality;      // after the anti-aliasing, scaling and filtering and the game's own picture switches
+  Rows renderer;     // before the GPU emulation's rows (the native renderer switch)
+  Rows native_code;  // the game's own native code switches; no subtab when empty
+  // GAME's subtabs
+  Rows view, weapon, aim, movement, options;
+  // CONTROLS' subtabs
+  Rows mouse;        // after the keyboard and mouse rows, before the game's own mouse rows and the acceleration
+  Rows controller;   // after the game's own controller switches, before the controller order
+  Rows keys;         // first on Key bindings (the PC keys), before the keys for the controller's buttons
+  const char* pad_keys_help = "";
+  // INTERFACE's subtabs
+  Rows prompts;      // the start-up films' skip and the like
+  Rows on_screen;    // after the game's own HUD rows, before the version number
+  // each page's own settings (the port's rows above), for its Reset
+  std::vector<const char*> video_settings, game_settings, controls_settings, interface_settings;
+  bool crosshair = true;                  // the CROSSHAIR page (f2::crosshair)
+  ConsolePage* console_page = nullptr;    // with `run_command`: CONSOLE's Console subtab; without, Problems and Logs
+  std::function<void(const std::string&)> run_command;
+};
+std::vector<Page> PortPages(const PortSpec& spec);
 
 }  // namespace f2

@@ -9,8 +9,8 @@
 //     than the machine has;
 //   - physical cores (logical CPUs sharing a core = SMT siblings);
 //   - groups of cores sharing a last-level (L3) cache: the two halves of a
-//     Ryzen 9 5900X are two groups. Threads that trade data every frame go
-//     faster inside one group;
+//     two-die desktop CPU are two groups ([acct2-bro] 2026-11-28). Threads
+//     that trade data every frame go faster inside one group;
 //   - efficiency cores (Intel hybrid CPUs), which the frame's own threads
 //     should avoid;
 //   - memory: total and available now;

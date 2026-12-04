@@ -90,6 +90,7 @@ struct script_thread {
     uint32_t resume_esp;            /* the guest esp its resume sets: its pushed registers */
     int in_wait;                    /* between recording a wait and jumping back to the scheduler */
     int ended;
+    uint32_t wait_base;             /* [acct2-bro] 2026-11-28 S1: its stack's base when it last waited */
 };
 
 static RECOMP_TLS struct script_thread *s_current;     /* the thread running now on this native thread */
@@ -173,6 +174,7 @@ static void coroutine_free(struct coroutine *c)
 enum { TABLE_SIZE = 1024 };
 static struct script_thread *s_table[TABLE_SIZE];
 static unsigned long s_started, s_resumed, s_ended, s_thrown, s_abandoned;
+static unsigned long s_moved;       /* [acct2-bro] 2026-11-28 S1: resumed at another stack base than it waited at */
 
 static struct script_thread **bucket(uint32_t guest)
 {
@@ -220,7 +222,8 @@ static void note(const char *what, unsigned long count, uint32_t guest)
         fprintf(stderr, "[script] %s thread 0x%08X (#%lu)\n", what, guest, count);
     if (count % 1000 == 0)
         fprintf(stderr, "[script] threads: %lu started, %lu resumes, %lu ended, %lu ended by a throw, "
-                "%lu abandoned\n", s_started, s_resumed, s_ended, s_thrown, s_abandoned);
+                "%lu abandoned, %lu resumed at another stack base\n", s_started, s_resumed, s_ended, s_thrown,
+                s_abandoned, s_moved);
 }
 
 /* BRO_SCRIPT_WATCH=ADDRESS: report when the guest word there changes, and at which step of a script thread, to
@@ -428,6 +431,17 @@ void scr_resume_thread(void)
                 MEM32(thread + THREAD_FLAGS) |= FLAG_ENDED;
                 break;
             }
+            {
+                /* [acct2-bro] 2026-11-28 S1: its saved stack holds absolute addresses into the place it waited at
+                 * (saved ebp, pointers to its locals); put back anywhere else, those still point there. The game
+                 * resumes every thread at one depth; bro_server_step.c's run_scripts keeps it so. */
+                struct script_thread *w = find(thread);
+
+                if (w && w->wait_base && w->wait_base != base && (++s_moved <= 8 || s_moved % 100 == 0))
+                    fprintf(stderr, "[script] thread 0x%08X waited with its stack's base at 0x%08X and resumes at "
+                            "0x%08X (%d bytes off; #%lu)\n", thread, w->wait_base, base,
+                            (int)(base - w->wait_base), s_moved);
+            }
             watch("before restore", thread);
             g_ecx = to;
             g_eax = thread + THREAD_SAVED;
@@ -502,6 +516,7 @@ static void scr_suspend(enum wait_kind kind, uint32_t slot, uint32_t record, uin
                     size, saved, base);
     }
     watch("save", t->guest);
+    t->wait_base = MEM32(t->guest + THREAD_STACK_BASE);    /* [acct2-bro] 2026-11-28 S1 */
 
     /* The wait's arguments, then call [Scr_WaitRecordN], which jumps back to the scheduler */
     if (kind == WAIT_KIND_TILL) {

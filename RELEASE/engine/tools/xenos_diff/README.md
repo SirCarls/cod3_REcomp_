@@ -7,7 +7,7 @@ checks that the WGSL computes what the SDK's own shader interpreter computes
 (`src/graphics/pipeline/shader/interpreter.cpp` in rexglue-sdk, Xenia's):
 
 - For each shader of the corpus (`shader_*.ucode.bin.vert|frag`, claude-5d's
-  `COD3-rea-work/results/c5d-xenos-corpus`), it makes random inputs: 512 float constants
+  `<work>/results/c5d-xenos-corpus`), it makes random inputs: 512 float constants
   (ordinary values, small integers, ±0, ±1, huge and tiny numbers, infinities, NaNs), the bool
   and loop constants, 96 vertex fetch constants with buffers in a random memory window, the
   input registers (the vertex index or the 16 interpolators).
@@ -75,6 +75,6 @@ target/release/xenos_diff <corpus> --only <hash> --case K       # every differen
 - naga isn't in the engine workspace: this package has its own `[workspace]`, and the REA build
   uses claude-5d's vendored crates (`results/c5d-vendor-naga.tar.gz`) through a
   `.cargo/config.toml` source replacement. The REA tree acct2-decomp used is
-  `COD3-rea-work/acct2-decomp/xdiff/` (`sync.sh`, `build.sh`).
+  `<work>/acct2-decomp/xdiff/` (`sync.sh`, `build.sh`).
 - Options: `--finite` (no infinities or NaNs in the inputs), `--show N`.
 - The corpus and anything printed from it come from the game: they stay on the PC.

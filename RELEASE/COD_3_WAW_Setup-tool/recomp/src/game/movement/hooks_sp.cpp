@@ -125,7 +125,7 @@ thread_local MoveContext g_move;
 
 // [claude-9b] 2026-10-27 The last Pmove call ran no movement step: a usercmd shorter than what is left
 // of a step (RunHzSteps, RunCod4Steps) runs Pmove with no time and only turns the view. Owner 10-27
-// 03:27: "movement is still fucked. Now it doesn't matter the fps when you move you bounce";
+// 03:27: "movement is still [broken]. Now it doesn't matter the fps when you move you bounce";
 // 03:29: CoD4 movement "doesn't work right either". After Pmove, ClientThink_real (0x8256C260) calls
 // 0x82483C20 (the call returns to 0x8256C644) when the player pressed to move, Pmove left the origin
 // where it was and the player isn't in pm_type 2: the game's fix for a player held in place (relatives:

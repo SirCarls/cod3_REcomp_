@@ -292,13 +292,13 @@ def check_disc(text: str) -> Tuple[Optional[Disc], str]:
 # Where things go
 # ---------------------------------------------------------------------------
 def project_root() -> Path:
-    """The project folder: the one holding bro/, ngl_vk/ and tools/bro_decomp/ next to the setup tool."""
+    """The project folder: the one holding bro/, ngl_vk/, inputkit/ and tools/bro_decomp/ next to the setup tool."""
     return Path(__file__).resolve().parent.parent.parent
 
 
 @dataclass(frozen=True)
 class Layout:
-    repo: Path          # the project folder (bro/, ngl_vk/, tools/bro_decomp/)
+    repo: Path          # the project folder (bro/, ngl_vk/, inputkit/, tools/bro_decomp/)
     out: Path           # <output>/bro
     work: Path          # <work>/bro
     tools: Path         # <work>/tools: kept between builds
@@ -424,7 +424,10 @@ def layout(output: Path, work: Path, repo: Optional[Path] = None) -> Layout:
 def check_project(lay: Layout) -> None:
     """The port's sources are next to the setup tool (a copy with only the tool has none)."""
     need = [lay.bro_src / "CMakeLists.txt", lay.stand_ins, lay.seeds, lay.repo / "ngl_vk" / "CMakeLists.txt",
-            lay.repo / "tools" / "bro_decomp" / "ngl_stubs.py"]
+            lay.repo / "tools" / "bro_decomp" / "ngl_stubs.py",
+            # [acct2-bro] 2026-11-28: bro/CMakeLists.txt stops without the controls' rules next to bro/ (its
+            # INPUTKIT_DIR), and only after the recompiler has run: say so before it does.
+            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake"]
     missing = [str(p.relative_to(lay.repo)) for p in need if not p.is_file()]
     if missing:
         raise SetupError("The Big Red One port's sources aren't in this copy of the project (missing: "

@@ -496,8 +496,8 @@ class TabKit:
             side="left", padx=(px(14), 0))
         hint(w, f"The same steps as Call of Duty 3: your disc is checked and its files copied; the ReXGlue SDK is "
                 f"built (or reused) with the project's patches; the game's programs, {progs}, are translated to C++ "
-                "and compiled. Graphics: Vulkan (and Direct3D 12 on Windows) through the SDK's GPU emulation for "
-                "now; the game's native renderer comes later." +
+                "and compiled. Graphics: the game's native renderer, on Vulkan on "
+                "Windows and Linux." +
                 (" On Windows only the Windows version is made here." if IS_WINDOWS else "")).grid(
             row=2, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
         self._kit_output_row(w, 3, lambda g=pid: self._port_out(g), f"{p.subdir}/")
@@ -540,9 +540,6 @@ class TabKit:
         if p.max_fps:
             display.append(("number", "Frame rate limit", v["max_fps"], (0, p.max_fps_top, 30),   # [setup-layout]
                             f"Frames a second, up to {p.max_fps_top}; 0 = {p.max_fps_zero}."))
-        if IS_WINDOWS:
-            display.append(("choice", "Graphics API", v["graphics_api"], list(x360_ports.GRAPHICS_APIS),
-                            "auto: Vulkan, or Direct3D 12 when Vulkan can't start."))
         groups: List[Tuple[str, List[tuple]]] = [
             ("Display", display),
             ("Sound", [("check", "Mute", v["mute"], "No sound.")])]
@@ -556,7 +553,6 @@ class TabKit:
             v["skip_films"].set(False)
             v["fov"].set(NO_FOV)
             v["max_fps"].set(str(p.max_fps_default) if p.max_fps else "")
-            v["graphics_api"].set("auto")
             v["gs_reason"].set("The game's defaults: Save writes them.")
         files = " and ".join(x360_ports.settings_file_name(p, q.name) for q in p.programs)
         panel.update(self._kit_settings(

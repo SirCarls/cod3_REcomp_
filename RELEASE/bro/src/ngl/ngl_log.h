@@ -38,6 +38,7 @@ void bro_physics_frame(void);
 void bro_modify_msec(void);
 void bro_sv_run_game_frame(void);
 void bro_server_step_restore(void);
+int bro_server_step_skeleton_state(uint32_t bone_ptr);  /* [waw-decomp/bro1] 2026-11-30 */
 void bro_scr_run_threads(void);           /* Scr_RunThreads (0x0030B9E0): once a step */
 /* [acct2-bro] 2026-11-28: done natively too: SV_Map_f (0x002F3F40), the console's map, devmap and spmap: after
  * a level, the program starts again on the new one (bro/src/runtime/bro_relaunch.c), else the game's own body runs */
@@ -54,8 +55,10 @@ void bro_sys_milliseconds(void);
 
 /* [waw-decomp/bro1] 2026-11-25: XGetLanguage (0x001E6F2A) answers game.language (bro/src/settings/bro_language.c) */
 void bro_x_get_language(void);
-void bro_cg_get_view_fov(void);
+void bro_cg_get_view_fov(void);     /* [waw-decomp/bro1] CG_GetViewFov (0x0027A7B0): bro/src/settings/bro_view.c */
 void bro_pm_update_sticky_aim(void);    /* [waw-decomp/bro1] bro/src/settings/bro_tweaks.c */
 void bro_play_front_end_film(void);
-uint32_t bro_ngl_select_video_mode(void);   /* [waw-decomp/bro1] ngl_present.c: display.widescreen */     /* [waw-decomp/bro1] CG_GetViewFov (0x0027A7B0): bro/src/settings/bro_view.c */
+void bro_tank_health_update(void);   /* [waw-decomp/bro1] 2026-11-30 bro_tweaks.c: widescreen_fixes */
+uint32_t bro_ngl_select_video_mode(void);   /* [waw-decomp/bro1] ngl_present.c: display.widescreen */
+#include "bro_menu_mouse.h"     /* [waw-decomp/bro1] bro_ui_handle_input, bro_ui_text_draw (input.menu_mouse) */
 #include "bro_screenshot.h"   /* [waw-decomp/bro1] bro_ngl_save_screenshot (nglSaveScreenshot 0x000634D0) */

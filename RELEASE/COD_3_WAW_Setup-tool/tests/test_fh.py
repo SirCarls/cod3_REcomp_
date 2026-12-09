@@ -148,13 +148,16 @@ class LayoutAndCommands(Folder):
         self.assertEqual([x.name for x in lay.py_patches], list(fh.PY_PATCHES))
         self.assertEqual(fh.PY_PATCHES[0], "xboxrecomp_guest_priority.py")
 
-    def test_the_lift_yields_at_back_edges_and_the_disassembly_has_no_seeds(self):
+    def test_the_lift_yields_at_back_edges_and_the_disassembly_takes_fhs_seeds(self):
         lay = self.lay()
         lift = fh.step_command("recomp", lay, Path("py"))
         self.assertIn("--back-edge-yield", lift)
         self.assertEqual(lift[lift.index("--game-name") + 1], "Finest Hour")
         self.assertEqual(lift[lift.index("--gen-dir") + 1], str(lay.gen))
-        self.assertNotIn("--seed-functions", fh.step_command("disasm", lay, Path("py")))
+        # [acct2-fh] 2026-11-29 Finest Hour's own seeds (fh/config/seed_functions.json), copied into the work folder
+        disasm = fh.step_command("disasm", lay, Path("py"))
+        self.assertEqual(disasm[disasm.index("--seed-functions") + 1], str(lay.work / "seed_functions.json"))
+        self.assertEqual(lay.seeds, self.root / "repo" / "fh" / "config" / "seed_functions.json")
         self.assertEqual([s for s, _, _ in fh.STEPS], [s for s, _, _ in bro.STEPS])
         with self.assertRaises(ValueError):
             fh.step_command("nope", lay, Path("py"))
@@ -295,11 +298,124 @@ class Profiles(unittest.TestCase):
 
 
 class Supported(unittest.TestCase):
-    def test_linux_first(self):
+    def test_linux_and_windows(self):
+        """[acct2-fh] 2026-11-28 (owner 11-28 11:23: every game on Windows and Linux)."""
         ok, why = fh.supported()
-        self.assertEqual(ok, common.IS_LINUX)
+        self.assertEqual(ok, common.IS_LINUX or common.IS_WINDOWS)
         if not ok:
-            self.assertIn("Linux", why)
+            self.assertIn("Windows", why)
+        for linux, windows in ((True, False), (False, True)):
+            with mock.patch.object(fh, "IS_LINUX", linux), mock.patch.object(fh, "IS_WINDOWS", windows):
+                self.assertEqual(fh.supported(), (True, ""))
+        with mock.patch.object(fh, "IS_LINUX", False), mock.patch.object(fh, "IS_WINDOWS", False):
+            self.assertFalse(fh.supported()[0])
+
+
+class WindowsVersion(Folder):
+    """[acct2-fh] 2026-11-28 fh.exe and play.bat (c3w/fh_windows.py on c3w/bro_windows.py)."""
+
+    def lay(self):
+        return fh.layout(self.root / "out", self.root / "work", self.root / "repo")
+
+    def test_configure_names_fh_s_own_options(self):
+        from c3w import bro_windows, fh_windows
+        lay = self.lay()
+        libs = bro_windows.Libraries(Path("sdl/include"), Path("sdl/libSDL3.a"), Path("vk/include"),
+                                     Path("w/libvulkan-1.a"), Path("imgui"))
+        cmd = fh_windows.configure_command(Path("cmake"), Path("ninja"), lay.fh_src, lay.work / "build-windows",
+                                           Path("tc.cmake"), lay.xboxrecomp, lay.gen, libs, Path("glslc"), "py",
+                                           None)
+        for flag in (f"-DFH_GEN_DIR={lay.gen}", f"-DXBOXRECOMP_DIR={lay.xboxrecomp}", "-DCMAKE_TOOLCHAIN_FILE=tc.cmake",
+                     "-DFH_SDL3_INCLUDE_DIR=sdl/include", "-DFH_SDL3_LIBRARY=sdl/libSDL3.a",
+                     "-DVulkan_INCLUDE_DIR=vk/include", "-DNGL_VK_VULKAN_INCLUDE_DIR=vk/include",
+                     "-DVulkan_LIBRARY=w/libvulkan-1.a", "-DFH_GLSLC=glslc", "-DNGL_VK_GLSLC=glslc",
+                     "-DFH_IMGUI_DIR=imgui", "-DCMAKE_EXE_LINKER_FLAGS=-static",
+                     f"-DCMAKE_C_FLAGS={bro_windows.C_FLAGS}"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(cmd[1:3], ["-S", str(lay.fh_src)])
+        self.assertFalse([c for c in cmd if c.startswith(("-DBRO_", "-DFH_FFMPEG"))])   # nothing of Big Red One's
+        with_films = fh_windows.configure_command(Path("cmake"), None, lay.fh_src, lay.work / "b", Path("tc"),
+                                                  lay.xboxrecomp, lay.gen, libs, Path("glslc"), "py", Path("ff"))
+        self.assertIn("-DFH_FFMPEG_SOURCE_DIR=ff", with_films)
+
+    def test_a_cache_without_glslc_or_vulkan_is_turned_down(self):
+        from c3w import fh_windows
+        self.assertEqual(fh_windows.cache_problems("FH_GLSLC:FILEPATH=/x/glslc\n"), [])
+        self.assertEqual(fh_windows.cache_problems("FH_GLSLC:FILEPATH=FH_GLSLC-NOTFOUND\n"
+                                                   "Vulkan_INCLUDE_DIR:PATH=Vulkan_INCLUDE_DIR-NOTFOUND\n"),
+                         ["glslc", "the Vulkan headers"])
+
+    def test_install_both_versions(self):
+        """Linux with --windows: fh and fh.exe, play.sh and play.bat, both in fh.json."""
+        repo = self.root / "repo"
+        (repo / "fh" / "config").mkdir(parents=True)
+        (repo / "fh" / "config" / "fh.toml").write_text("version = 1\n", encoding="utf-8")
+        out = self.root / "out"
+        lay = fh.layout(out, self.root / "work", repo)
+        linux, windows = self.root / "fh", self.root / "fh.exe"
+        linux.write_bytes(b"\x7fELF")
+        windows.write_bytes(b"MZ")
+        disc = fh.Disc("folder", self.disc(), "f" * 32, bro.xbe_info(fake_xbe("Call of Duty: Finest Hour")), 2, 3,
+                       fh.DiscRow("f" * 32, "Europe v3", EDGE, ""))
+        with mock.patch.object(fh, "IS_WINDOWS", False), mock.patch.object(bro, "IS_WINDOWS", False):
+            fh.install(lay, linux, disc, "9.9.9", exe_windows=windows)
+        m = common.read_json(lay.manifest)
+        self.assertEqual((m["exe_linux"], m["exe_windows"]), ("bin/fh", "bin/fh.exe"))
+        self.assertEqual(lay.exe_windows.read_bytes(), b"MZ")
+        bat = lay.launcher_windows.read_bytes()
+        self.assertIn(b"RECOMP_GUEST_LOCK=1", bat)
+        self.assertIn(b'bin\\fh.exe" "%here%game" "%here%saves"', bat)
+        self.assertNotIn(b"\n", bat.replace(b"\r\n", b""))          # CRLF line ends only
+        self.assertIn("RECOMP_GUEST_LOCK", (out / "fh" / "play.sh").read_text(encoding="utf-8"))
+
+    def test_install_on_windows_has_no_linux_program(self):
+        repo = self.root / "repo"
+        (repo / "fh" / "config").mkdir(parents=True)
+        (repo / "fh" / "config" / "fh.toml").write_text("version = 1\n", encoding="utf-8")
+        out = self.root / "out"
+        lay = fh.layout(out, self.root / "work", repo)
+        windows = self.root / "fh.exe"
+        windows.write_bytes(b"MZ")
+        disc = fh.Disc("folder", self.disc(), "f" * 32, bro.xbe_info(fake_xbe("Call of Duty: Finest Hour")), 2, 3,
+                       fh.DiscRow("f" * 32, "Europe v3", EDGE, ""))
+        with mock.patch.object(fh, "IS_WINDOWS", True), mock.patch.object(bro, "IS_WINDOWS", True):
+            fh.install(lay, None, disc, "9.9.9", exe_windows=windows)
+            m = common.read_json(lay.manifest)
+            self.assertNotIn("exe_linux", m)
+            self.assertEqual(m["exe_windows"], "bin/fh.exe")
+            self.assertEqual(fh.installed(out), out / "fh" / "bin" / "fh.exe")
+        self.assertFalse((out / "fh" / "play.sh").exists())
+        with self.assertRaises(common.SetupError):
+            fh.install(lay, None, disc, "9.9.9")
+
+    def test_room_for_the_windows_version(self):
+        lay = self.lay()
+        lay.work.mkdir(parents=True)
+        disc = fh.Disc("folder", self.disc(), "f" * 32, bro.xbe_info(fake_xbe("Call of Duty: Finest Hour")), 2, 3,
+                       fh.DiscRow("f" * 32, "Europe v3", EDGE, ""))
+        need = fh.WORK_ROOM + bro.LIFT_CACHE_ROOM
+        usage = mock.Mock(free=need + 1)
+        with mock.patch.object(fh.shutil, "disk_usage", return_value=usage):
+            fh.check_room(disc, lay)
+            with self.assertRaises(common.SetupError):
+                fh.check_room(disc, lay, windows=True)
+
+    def test_a_failed_windows_version_on_linux_is_only_a_warning(self):
+        lay = self.lay()
+        log = mock.Mock()
+        o = fh.BuildOptions(source="d", output_dir="o", work_dir="w", windows=True)
+        parts = fh.SdkParts(None, None, None)
+        with mock.patch.object(fh, "IS_WINDOWS", False), \
+                mock.patch.object(fh.fh_windows, "build", side_effect=common.SetupError("no compiler")):
+            self.assertIsNone(fh._build_windows(o, lay, bro.Tools(), parts, mock.Mock(), log, mock.Mock()))
+        self.assertIn("no compiler", log.warn.call_args[0][0])
+        with mock.patch.object(fh, "IS_WINDOWS", True), \
+                mock.patch.object(fh.fh_windows, "build", side_effect=common.SetupError("no compiler")):
+            with self.assertRaises(common.SetupError):
+                fh._build_windows(o, lay, bro.Tools(), parts, mock.Mock(), log, mock.Mock())
+        with mock.patch.object(fh.fh_windows, "build", side_effect=common.Cancelled()):
+            with self.assertRaises(common.Cancelled):
+                fh._build_windows(o, lay, bro.Tools(), parts, mock.Mock(), log, mock.Mock())
 
 
 if __name__ == "__main__":

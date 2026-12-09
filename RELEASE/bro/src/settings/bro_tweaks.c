@@ -25,6 +25,55 @@
 
 void sub_002DB7D0_lifted(void);
 void sub_00332230_lifted(void);
+void sub_00318840_lifted(void);
+
+/* [waw-decomp/bro1] 2026-11-30 display.widescreen_fixes (BRO_WIDESCREEN_FIXES, true: it fixes the original's own bug).
+ * The tank health bar (HudCompTankHealth_Update 0x00318840, thiscall, ret 4; the component in ecx): its bar picture
+ * (component +0x0C) holds one quad (picture +0x20 -> [0]; corners at +0x40, 0x14 bytes each, x then y), whose far x
+ * the update sets to x0 + width x scale (+0x34) x health. In the game's widescreen mode (0x00948F64 nonzero, as
+ * cg_widescreen) the bar picture itself is narrowed by UIPicture_ScaleXForAspect's 0.75 (0x0083EB58), but the fill
+ * keeps the 4:3 width, so a full bar runs a third past the frame (the CoD2-BRO-Native-Loader notes found the same;
+ * read for the facts only). Here, after the update, the fill's x's are narrowed toward its left edge by the same
+ * factor. Only when the update wrote new x's (it returns early when hidden or without a tank), so a held frame is
+ * never narrowed twice. Off with display.widescreen off (0x00948F64 0). */
+#define CG_WIDESCREEN       0x00948F64u
+#define ASPECT_NARROWING    0x0083EB58u     /* float 0.75: UIPicture_ScaleXForAspect's */
+
+void bro_tank_health_update(void)
+{
+    static int on = -1;
+    uint32_t self = g_ecx, bar = self ? MEM32(self + 0x0Cu) : 0, pictures = bar ? MEM32(bar + 0x20u) : 0;
+    uint32_t quad = pictures ? MEM32(pictures) + 0x40u : 0;
+    float before[4] = { 0 };
+    int i;
+
+    if (on < 0)
+        on = bro_setting_bool("display.widescreen_fixes", "BRO_WIDESCREEN_FIXES", 1);
+    if (quad > 0x40u)
+        for (i = 0; i < 4; i++)
+            before[i] = MEMF(quad + (uint32_t)i * 0x14u);
+    sub_00318840_lifted();
+    if (!on || !MEM32(CG_WIDESCREEN) || quad <= 0x40u)
+        return;
+    for (i = 0; i < 4 && MEMF(quad + (uint32_t)i * 0x14u) == before[i]; i++)
+        ;
+    if (i == 4)
+        return;                         /* nothing new written this time */
+    {
+        const float left = MEMF(quad), k = MEMF(ASPECT_NARROWING);
+
+        if (!(k > 0.5f && k < 1.0f))
+            return;
+        static unsigned long narrowed;
+        const float right = MEMF(quad + 3u * 0x14u);
+
+        for (i = 1; i < 4; i++)
+            MEMF(quad + (uint32_t)i * 0x14u) = left + (MEMF(quad + (uint32_t)i * 0x14u) - left) * k;
+        if (narrowed++ % 600 == 0)      /* the proof's line: the first time, then every 600th */
+            fprintf(stderr, "[widescreen] tank bar fill %lu: x %.1f..%.1f narrowed to %.1f (x %.2f)\n", narrowed, left,
+                    right, MEMF(quad + 3u * 0x14u), k);
+    }
+}
 
 void bro_pm_update_sticky_aim(void)
 {

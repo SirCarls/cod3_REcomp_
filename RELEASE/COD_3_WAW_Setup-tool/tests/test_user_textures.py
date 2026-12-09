@@ -38,10 +38,11 @@ class FakeRip:
         pack.mkdir(parents=True, exist_ok=True)
         pngs = sorted(p for p in pictures.glob("*.png"))
         lines = [f"{i:016x}\t16\t16\t18\t{p.stem}.dds" for i, p in enumerate(pngs, 1)]
+        for p in pngs:   # [setup-layout] 2026-12-01 the DDS files the index names, as the ripper writes them
+            (pack / f"{p.stem}.dds").write_bytes(b"DDS " + bytes(124))
         index = pack / "index.tsv"
         if lines:
-            index.write_text("# key\twidth\theight\txenos_format\tfile\n" + "\n".join(lines) + "\n",
-                             encoding="utf-8")
+            index.write_bytes(("# key\twidth\theight\txenos_format\tfile\n" + "\n".join(lines) + "\n").encode("utf-8"))
         elif index.exists():
             index.unlink()
         if line_filter:
@@ -175,7 +176,7 @@ class BuildTests(unittest.TestCase):
             data = output_with_rip(Path(tmp))
             pack = user_textures.pack_dir(data)
             pack.mkdir(parents=True)
-            (pack / "index.tsv").write_text("# old\n0000000000000001\t64\t64\t18\tbrick.dds\n", encoding="utf-8")
+            (pack / "index.tsv").write_bytes(("# old\n0000000000000001\t64\t64\t18\tbrick.dds\n").encode("utf-8"))
             fake = FakeRip()
             self.assertEqual(user_textures.build(Path(tmp) / "rip", data, TOOL_ROOT, 1, fake, Log(sinks=[])), 0)
             self.assertEqual(len(fake.calls), 1)
@@ -226,6 +227,21 @@ class PipelineStepTests(unittest.TestCase):
                 p.user_texture_pack()   # a failing ripper only warns
             self.assertEqual(len(fake.calls), 1)
             self.assertTrue(any(k == "warn" and "user texture pack wasn't made" in t for k, t in events))
+
+    def test_the_step_makes_a_censor_chosen_before_any_pack(self):
+        # [acct2-main] 2026-11-28 the insignia censor ticked, no pictures or pack yet: a full build makes them (the
+        # step returned early before, as if there were nothing to pack)
+        from c3w import censor_builtin
+        with tempfile.TemporaryDirectory() as tmp:
+            data = output_with_rip(Path(tmp))
+            out = data.parent.parent
+            censor_builtin.save_settings(data, censor_builtin.Settings(flags="rainbow"))
+            p = Pipeline(BuildOptions(output_dir=str(out), work_dir=str(Path(tmp) / "work"), jobs=2),
+                         Log(sinks=[]), threading.Event())
+            p.rip, p.runner = Path(tmp) / "rip", FakeRip()
+            with mock.patch.object(censor_builtin, "refresh") as refresh:
+                p.user_texture_pack()
+            refresh.assert_called_once()
 
 
 if __name__ == "__main__":

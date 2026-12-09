@@ -76,6 +76,8 @@ static const char *const known_keys[] = {
     "display.brightness", "display.hd_textures", "input.trigger_threshold",     /* [waw-decomp/bro1] */
     "sound.master_volume", "sound.effects_volume", "sound.music_volume",       /* [waw-decomp/bro1] bro_sound.c */
     "display.pc_wording",                                                       /* [waw-decomp/bro1] ngl_font.c */
+    "input.menu_mouse",                                                         /* [waw-decomp/bro1] bro_menu_mouse.c */
+    "display.widescreen_fixes", "display.fill_edges",                           /* [waw-decomp/bro1] 2026-11-30 */
 };
 
 static struct {

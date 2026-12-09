@@ -139,6 +139,16 @@ static int in_list(const char *list, unsigned long frame)
 #if defined(FH_HAVE_SDL3)
 static SDL_Window *window;
 
+/* [fh] 2026-12-01 the mouse's motion: nothing in Finest Hour reads it as events (F2 and the menus ask SDL where the
+ * pointer is, and SDL keeps that place with the event off; the mouse look reads SDL's relative counts). Left on, a
+ * 16,000 Hz mouse moving through a 4.4 s load would queue 70,000 events, over SDL's 65,535, and SDL would drop
+ * whatever came next: a key, a click, the window's close. Off, the queue holds only what is read, at any polling
+ * rate and any frame rate. FH_MOUSE_MOTION_EVENTS=1 keeps them on. */
+static void mouse_motion_events(void)
+{
+    SDL_SetEventEnabled(SDL_EVENT_MOUSE_MOTION, setting_on("FH_MOUSE_MOTION_EVENTS", 0));
+}
+
 /* SDL turns SIGINT and SIGTERM into SDL_EVENT_QUIT once any part of it is started, as it does closing the window.
  * Checked every frame: a quit ends the game. Other events are left for pump_window. */
 static void check_quit(void)
@@ -161,6 +171,26 @@ static void check_quit(void)
 #endif
 
 #if defined(FH_HAVE_SDL3) && defined(FH_HAVE_VULKAN)
+/* [acct2-fh] 2026-11-29 the sub-process host (xplat/subhost; the header ngl_vk/include/subhost_child.h, whose code
+ * fh_relaunch.c holds; claude/acct2-bro/SUBPROCESS-2026-11-29.md): started by it, the window goes inside the host's
+ * window (H1, pump_window), which is the one that fills the screen (H4, apply_display_mode) and keeps its place and
+ * size through every level change. Without the host every call below does nothing. */
+#if defined(__has_include)
+#if __has_include(<subhost_child.h>)
+#include <subhost_child.h>
+#define FH_SUBHOST 1
+#endif
+#endif
+
+static int hosted(void)
+{
+#if defined(FH_SUBHOST)
+    return subhost_child_hosted();
+#else
+    return 0;
+#endif
+}
+
 #if defined(_WIN32)
 /* The SDK builds SDL3 for Windows without its Vulkan part, so on Windows the window is a plain one and its surface is
  * made here from the window's handle, with the two instance extensions a Windows surface needs. */
@@ -318,6 +348,12 @@ static int fullscreen_waits;        /* full screen asked for with FH_START_IN_BA
 enum display_mode { MODE_WINDOW, MODE_BORDERLESS, MODE_EXCLUSIVE };
 static enum display_mode display_mode;
 static uint32_t view_width, view_height;    /* the window's drawable size in pixels (0 x 0 minimized) */
+
+/* [fh] 2026-12-01 1 when the window is FH's own and sized by render_resolution (fh_resolution_set_windowed) */
+static int plan_windowed(void)
+{
+    return display_mode == MODE_WINDOW && !hosted();
+}
 static void keep_window_settings(void);     /* [acct2-fh] 11-14: below, with follow_window_settings */
 
 /* [acct2-fh] 2026-11-14 display.vsync as ngl_vk's present mode: true (the default) 0, in step with the display;
@@ -390,8 +426,21 @@ static int same_sharpness(struct window_sharpness a, struct window_sharpness b)
 
 /* Both handed to ngl_vk (their ngl_vk_set_* keep them across a remake); without the calls in ngl_vk, V-Sync waits
  * for the next start and the scaling stays smooth (and CAS / FSR 1 too, without ngl_vk's window filters). */
-static void apply_present_settings(int present_mode, int scaling, struct window_sharpness sharpness)
+static void apply_present_settings(int present_mode, int scaling, struct window_sharpness sharpness,
+                                   enum fh_fit fit)
 {
+#if defined(NGL_VK_WINDOW_FIT)
+    /* [fh] 2026-12-01 display.fit into ngl_vk's window copy: stretched over the window, fitted with bars, or at its
+     * own size */
+    ngl_vk_set_window_fit(fit == FH_FIT_STRETCH ? NGL_VK_FIT_STRETCH : fit == FH_FIT_CENTER ? NGL_VK_FIT_CENTER
+                                                                                          : NGL_VK_FIT_ASPECT);
+#else
+    static int fit_said;
+
+    if (fit != FH_FIT_BARS && !fit_said++)
+        fprintf(stderr, "[fh] display.fit %s: this ngl_vk has no window fit: a picture of another shape or size is "
+                "fitted with bars\n", fit == FH_FIT_STRETCH ? "stretch" : "center");
+#endif
 #if defined(NGL_VK_HAS_PRESENT_MODE)
     ngl_vk_set_present_mode(present_mode);
 #else
@@ -527,6 +576,21 @@ static void apply_display_mode(void)
 {
     SDL_DisplayID id = SDL_GetDisplayForWindow(window);
 
+#if defined(FH_SUBHOST)
+    if (hosted()) {     /* [acct2-fh] 11-29 H4: the host's window fills the screen; this one stays a window in it */
+        static int told = -1;
+        const int on = display_mode != MODE_WINDOW;
+
+        (void)id;
+        SDL_SetWindowFullscreen(window, false);
+        if (told != on && subhost_child_fullscreen(on) == 0) {
+            told = on;
+            fprintf(stderr, "[fh] display.mode = %s: the window's host %s\n", mode_name(display_mode),
+                    on ? "fills the screen (borderless; exclusive isn't kept inside a host)" : "is a window");
+        }
+        return;
+    }
+#endif
     if (display_mode == MODE_WINDOW) {
         SDL_SetWindowFullscreen(window, false);
         return;
@@ -540,12 +604,23 @@ static void apply_display_mode(void)
 
         if (size && size[0] && !fh_resolution_parse_size(size, 320, 200, FH_MAX_SIZE, &w, &h))
             fprintf(stderr, "[fh] display.fullscreen_size = \"%s\" isn't WxH: the desktop's size\n", size);
+        uint32_t rw = 0, rh = 0;
+        const int render_sized = fh_resolution_window_size(&rw, &rh);
+
+        if ((!size || !size[0]) && render_sized) {  /* [fh] 2026-11-30 audit F6: the mode follows the render size */
+            w = rw;
+            h = rh;
+        }
         if (hz <= 0.0f && desktop)
             hz = desktop->refresh_rate;
         if (id && w && h && SDL_GetClosestFullscreenDisplayMode(id, (int)w, (int)h, hz, true, &mode)) {
             SDL_SetWindowFullscreenMode(window, &mode);
             fprintf(stderr, "[fh] exclusive full screen: %dx%d at %.2f Hz (asked for %ux%u at %.2f Hz)\n", mode.w,
                     mode.h, mode.refresh_rate, w, h, hz);
+            if (render_sized && ((uint32_t)mode.w != rw || (uint32_t)mode.h != rh))
+                fprintf(stderr, "[fh] ... render_resolution is %ux%u and the screen %dx%d: the picture is scaled to "
+                        "the screen%s\n", rw, rh, mode.w, mode.h, size && size[0]
+                        ? " (fullscreen_size \"\" picks the mode nearest the render size)" : " (no mode that size)");
         } else {
             SDL_SetWindowFullscreenMode(window, NULL);
             fprintf(stderr, "[fh] exclusive full screen: no mode near %ux%u at %.2f Hz (%s); borderless instead\n",
@@ -561,6 +636,32 @@ static void apply_display_mode(void)
         SDL_SetWindowFullscreenMode(window, NULL);
     }
     SDL_SetWindowFullscreen(window, true);
+}
+
+/* [fh] 2026-11-30 resolution audit F4: the window made w x h pixels (SDL's size is in points: the pixel density
+ * divides it), so a render_resolution of its own is drawn at the size it is shown. */
+static void set_window_pixels(uint32_t w, uint32_t h)
+{
+    const float density = SDL_GetWindowPixelDensity(window);
+    const float scale = density > 0.0f ? density : 1.0f;
+    const int points_w = (int)((float)w / scale + 0.5f), points_h = (int)((float)h / scale + 0.5f);
+    const SDL_DisplayID id = SDL_GetDisplayForWindow(window);
+    SDL_Rect usable;
+    int got_w = 0, got_h = 0;
+
+    SDL_SetWindowSize(window, points_w, points_h);
+    /* [fh] 2026-11-30 res2: X11 and Wayland apply the size later; wait for it so the plan and the startup line read
+     * the window's real size, not the old one (res1 said "shown in 1280x960" for a window already 640x480) */
+    SDL_SyncWindow(window);
+    SDL_GetWindowSizeInPixels(window, &got_w, &got_h);
+    fprintf(stderr, "[fh] window made %ux%u pixels (%dx%d at %.2fx) for render_resolution: drawn at the size shown\n",
+            w, h, points_w, points_h, scale);
+    if (got_w != (int)w || got_h != (int)h)
+        fprintf(stderr, "[fh] ... the system gave the window %dx%d pixels: the picture is fitted to that\n", got_w,
+                got_h);
+    if (id && SDL_GetDisplayUsableBounds(id, &usable) && (points_w > usable.w || points_h > usable.h))
+        fprintf(stderr, "[fh] ... the monitor's usable area is %dx%d: the window is kept inside it and the "
+                "picture is drawn at the size the window gets\n", usable.w, usable.h);   /* [fh] 2026-12-01 */
 }
 
 /* A window for ngl_vk to show the frames in, when SDL3 has a display and FH_WINDOW isn't 0, on display.monitor, of
@@ -589,9 +690,11 @@ static int open_window(void)
         fprintf(stderr, "[fh] no window (%s): drawing offscreen\n", SDL_GetError());
         return 0;
     }
+    mouse_motion_events();      /* [fh] 2026-12-01 before there is a window to send any */
     display = chosen_display();
     flags |= SDL_WINDOW_HIDDEN;             /* shown below, once it's on its monitor (and sent behind) */
-    fullscreen_waits = background_window && display_mode != MODE_WINDOW;
+    /* [acct2-fh] 11-29: inside the host, full screen is the host's window's, at once */
+    fullscreen_waits = background_window && display_mode != MODE_WINDOW && !hosted();
     {
         SDL_PropertiesID props = SDL_CreateProperties();
 
@@ -613,8 +716,8 @@ static int open_window(void)
         window = NULL;
         return 0;
     }
-    if (!fullscreen_waits && display_mode != MODE_WINDOW)
-        apply_display_mode();
+    if (!fullscreen_waits && (display_mode != MODE_WINDOW || hosted()))
+        apply_display_mode();       /* [acct2-fh] 11-29: inside the host, a window tells the host too */
     if (background_window) {
         SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
         if (SDL_getenv("XDG_ACTIVATION_TOKEN"))
@@ -634,13 +737,23 @@ static int open_window(void)
         SDL_ShowWindow(window);
     }
     SDL_GetWindowSizeInPixels(window, &width, &height);
+    {   /* [fh] 2026-11-30 resolution audit F4: a render_resolution of its own sets the window's size */
+        uint32_t rw = 0, rh = 0;
+
+        if (display_mode == MODE_WINDOW && !hosted() && fh_resolution_window_size(&rw, &rh) &&
+            ((uint32_t)width != rw || (uint32_t)height != rh)) {
+            set_window_pixels(rw, rh);
+            SDL_GetWindowSizeInPixels(window, &width, &height);
+        }
+    }
     view_width = (uint32_t)width;
     view_height = (uint32_t)height;
     say_display("at the start");
     keep_window_settings();     /* [acct2-fh] what follow_window_settings compares with */
     ngl_vk_set_window(extensions, count, make_window_surface, window, (uint32_t)width, (uint32_t)height,
                       present_mode);
-    apply_present_settings(present_mode, scaling_setting(), sharpness_setting());   /* [acct2-fh] 11-14 */
+    apply_present_settings(present_mode, scaling_setting(), sharpness_setting(),   /* [acct2-fh] 11-14 */
+                           fh_resolution_fit());
     return 1;
 }
 
@@ -654,12 +767,25 @@ static void pump_window(void)
 
     if (!window)
         return;
+#if defined(FH_SUBHOST)
+    {   /* [acct2-fh] 11-29 H1: inside the host's window once it's shown; the host's "close" is this window's own */
+        static int inside;
+
+        if (subhost_child_tick() && !inside) {
+            inside = 1;
+            fprintf(stderr, "[fh] the window is inside the sub-process host's window (it stays through level "
+                    "changes)\n");
+        }
+    }
+#endif
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_DOWN) > 0)
         clicked = 1;
     if (clicked && kept_in_background)
         keep_in_background(0);
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_WINDOW_FIRST, SDL_EVENT_WINDOW_LAST) > 0) {
-        if (event.type == SDL_EVENT_WINDOW_SHOWN && background_window && !background_done)
+        /* inside the host, its window takes the focus and stays where it is: this one is under it, not under the
+         * others ([acct2-fh] 11-29) */
+        if (event.type == SDL_EVENT_WINDOW_SHOWN && background_window && !background_done && !hosted())
             keep_in_background(1);
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && fullscreen_waits) {
             fullscreen_waits = 0;
@@ -719,8 +845,10 @@ static unsigned window_generation;
 static struct {
     enum display_mode mode;
     char monitor[128], window_size[64], fullscreen_size[64];
+    uint32_t render_w, render_h;    /* [fh] 2026-11-30 fh_resolution_window_size's, 0 x 0 for none */
     double refresh_rate;
     int present_mode, scaling;      /* [acct2-fh] stage 5 */
+    enum fh_fit fit;                /* [fh] 2026-12-01 display.fit */
     struct window_sharpness sharpness;  /* [acct2-fh] stage 5b */
 } window_kept;
 
@@ -737,9 +865,12 @@ static void keep_window_settings(void)
     text = fh_setting_text("display.fullscreen_size", "FH_FULLSCREEN_SIZE");
     snprintf(window_kept.fullscreen_size, sizeof window_kept.fullscreen_size, "%s", text ? text : "");
     window_kept.refresh_rate = fh_setting_number("display.refresh_rate", "FH_REFRESH_RATE", 0.0);
+    window_kept.render_w = window_kept.render_h = 0;
+    fh_resolution_window_size(&window_kept.render_w, &window_kept.render_h);
     window_kept.present_mode = present_mode_setting();
     window_kept.scaling = scaling_setting();
     window_kept.sharpness = sharpness_setting();
+    window_kept.fit = fh_resolution_fit();
 }
 
 /* display.window_size given to the window (a window only: SDL leaves a full-screen one as it is). */
@@ -748,7 +879,13 @@ static void apply_window_size(void)
     const char *size = fh_setting_text("display.window_size", "FH_WINDOW_SIZE");
     uint32_t w = 0, h = 0;
 
-    if (display_mode != MODE_WINDOW || !size || !size[0])
+    if (display_mode != MODE_WINDOW || hosted())     /* [acct2-fh] 11-29: the host's size */
+        return;
+    if (fh_resolution_window_size(&w, &h)) {        /* [fh] 2026-11-30 audit F4: window_size is for "auto" */
+        set_window_pixels(w, h);
+        return;
+    }
+    if (!size || !size[0])
         return;
     if (!fh_resolution_parse_size(size, 160, 120, FH_MAX_SIZE, &w, &h)) {
         fprintf(stderr, "[fh] display.window_size = \"%s\" isn't WxH: the window keeps its size\n", size);
@@ -763,6 +900,7 @@ static void follow_window_settings(void)
     const char *text;
     int moved, resized, refit, present_mode, scaling;
     struct window_sharpness sharpness;
+    enum fh_fit fit;
 
     if (!window || fh_settings_generation() == window_generation)
         return;
@@ -770,13 +908,15 @@ static void follow_window_settings(void)
     present_mode = present_mode_setting();
     scaling = scaling_setting();
     sharpness = sharpness_setting();
+    fit = fh_resolution_fit();
     if (present_mode != window_kept.present_mode || scaling != window_kept.scaling ||
-        !same_sharpness(sharpness, window_kept.sharpness)) {
+        !same_sharpness(sharpness, window_kept.sharpness) || fit != window_kept.fit) {
         fprintf(stderr, "[fh] display settings changed while playing: V-Sync %s, scaling %s (CAS sharpness %.2f, "
-                "FSR 1 %.2f stops less sharp, at most %d EASU passes)\n",
+                "FSR 1 %.2f stops less sharp, at most %d EASU passes), fit %s\n",
                 present_mode == 0 ? "on" : present_mode == 1 ? "off (mailbox)" : "immediate", scaling_name(scaling),
-                sharpness.cas, sharpness.fsr_reduction, sharpness.fsr_passes);
-        apply_present_settings(present_mode, scaling, sharpness);
+                sharpness.cas, sharpness.fsr_reduction, sharpness.fsr_passes,
+                fit == FH_FIT_STRETCH ? "stretch" : fit == FH_FIT_CENTER ? "center" : "fit");
+        apply_present_settings(present_mode, scaling, sharpness, fit);
     }
     mode = display_mode_setting();
     text = fh_setting_text("display.monitor", "FH_MONITOR");
@@ -788,6 +928,18 @@ static void follow_window_settings(void)
             (mode == MODE_EXCLUSIVE &&
              (strcmp(text ? text : "", window_kept.fullscreen_size) != 0 ||
               fh_setting_number("display.refresh_rate", "FH_REFRESH_RATE", 0.0) != window_kept.refresh_rate));
+    {   /* [fh] 2026-11-30 resolution audit F4/F6: a new render size moves the window, or the exclusive mode when
+         * fullscreen_size is left to follow it */
+        uint32_t rw = 0, rh = 0;
+
+        fh_resolution_window_size(&rw, &rh);
+        if (rw != window_kept.render_w || rh != window_kept.render_h) {
+            if (mode == MODE_WINDOW)
+                resized = 1;
+            else if (mode == MODE_EXCLUSIVE && !(text && text[0]))
+                refit = 1;
+        }
+    }
     display_mode = mode;
     keep_window_settings();
     if (!moved && !resized && !refit)
@@ -795,6 +947,10 @@ static void follow_window_settings(void)
     fprintf(stderr, "[fh] display settings changed while playing:%s%s%s\n", mode != was ? " the mode" : "",
             moved ? " the monitor" : "", resized ? " the window's size" : (refit && mode == was && !moved)
                                                                           ? " the full-screen mode" : "");
+    if (hosted() && (moved || resized)) {     /* [acct2-fh] 11-29: the host's window has the place and the size */
+        fprintf(stderr, "[fh] ... inside the sub-process host, its window keeps its monitor and its size\n");
+        moved = resized = 0;
+    }
     if (moved) {
         SDL_DisplayID id = chosen_display();
 
@@ -826,6 +982,11 @@ static void set_window_title(const char *title)
 #else
 static uint32_t view_width, view_height;
 
+static int plan_windowed(void)  /* [fh] 2026-12-01 no window */
+{
+    return 0;
+}
+
 static int open_window(void)
 {
     return 0;
@@ -853,15 +1014,29 @@ static void follow_window_settings(void)
 /* ------------------------------------------------------------------------------------------------------------------
  * The frame rate (FH_SHOW_FPS) */
 
+/* [acct2-fh] 2026-11-29: display.show_fps (fh.toml, F2's VIDEO > Frame rate, the in-game Options), with FH_SHOW_FPS on
+ * top, read again whenever a setting changes, so turning it on or off in F2 shows at once. The corner number is
+ * fh_f2.cpp's (DrawFrameRateCorner); this is the window title's and the log's. Counts by time, at any frame rate. */
 static void count_frame_rate(void)
 {
     static double second_start, log_start;
     static unsigned long second_frames, log_frames;
     static int show = -1;
+    static unsigned show_generation;
     double now = seconds_now();
 
-    if (show < 0)
-        show = setting_on("FH_SHOW_FPS", 0);
+    if (show < 0 || show_generation != fh_settings_generation()) {
+        int was = show;
+
+        show_generation = fh_settings_generation();
+        show = fh_setting_bool("display.show_fps", "FH_SHOW_FPS", 0);
+        if (show != was) {
+            second_start = log_start = 0.0; /* a new count, not one across the time it was off */
+            second_frames = log_frames = 0;
+            if (was == 1)
+                set_window_title(WINDOW_TITLE);
+        }
+    }
     if (!show)
         return;
     if (second_start == 0.0)
@@ -916,6 +1091,50 @@ static void save_target(const char *path)
     fprintf(stderr, "[fh] Vulkan: frame %lu saved to %s, %ux%u (%lu pixels not black)\n", frames, path, width, height,
             lit);
 }
+
+#if defined(NGL_VK_WINDOW_READBACK)
+/* [fh] 2026-12-01 What the window showed at a dump (FH_VK_DUMP): ngl_vk's last presented frame, with the fit, its bars
+ * and the F2 window over the picture, saved beside the target's dump as <path>.window.ppm. 8-bit RGBA or BGRA only. */
+static void save_window(const char *path)
+{
+    uint32_t width = 0, height = 0, format = 0;
+    const uint8_t *pixels = ngl_vk_window_pixels(&width, &height, &format);
+    int bgr = format == 44 || format == 50;     /* VK_FORMAT_B8G8R8A8_UNORM, _SRGB; 37 and 43 are R8G8B8A8 */
+    char name[1100];
+    FILE *out;
+
+    if (!pixels || !width || !height) {
+        fprintf(stderr, "[fh] Vulkan: frame %lu: no window picture to save\n", frames);
+        return;
+    }
+    if (!bgr && format != 37 && format != 43) {
+        fprintf(stderr, "[fh] Vulkan: frame %lu: the window's format %u isn't 8-bit RGBA or BGRA: not saved\n", frames,
+                format);
+        return;
+    }
+    snprintf(name, sizeof name, "%s.window.ppm", path);
+    out = fh_fopen(name, "wb");
+    if (!out) {
+        fprintf(stderr, "[fh] Vulkan: frame %lu: cannot write %s\n", frames, name);
+        return;
+    }
+    fprintf(out, "P6\n%u %u\n255\n", width, height);
+    for (size_t i = 0; i < (size_t)width * height; i++) {
+        const uint8_t *in = pixels + i * 4;
+        uint8_t rgb[3] = {in[bgr ? 2 : 0], in[1], in[bgr ? 0 : 2]};
+
+        fwrite(rgb, 1, 3, out);
+    }
+    fclose(out);
+    fprintf(stderr, "[fh] Vulkan: frame %lu: the window saved to %s, %ux%u (format %u)\n", frames, name, width, height,
+            format);
+}
+#else
+static void save_window(const char *path)
+{
+    (void)path;     /* [fh] 2026-12-01 an ngl_vk without the window read-back: the target's dump only */
+}
+#endif
 
 /* [acct2-fh] 2026-11-13 The render resolution (fh_resolution.c): the plan ngl_vk's picture was made for, and a new one
  * waiting to be applied (it is, once it has stayed the same for RESIZE_SETTLE_SECONDS: a window being dragged). */
@@ -1015,6 +1234,7 @@ static int follow_plan(void)
     planned_generation = fh_settings_generation();
     if (!fh_resolution_live())
         return 0;
+    fh_resolution_set_windowed(plan_windowed());   /* [fh] 2026-12-01 */
     fh_resolution_plan(view_width, view_height, &plan);
     if (fh_resolution_same_target(&plan, &plan_now)) {
         plan_now = plan;        /* the same size: the view, the note or the picture's shape may differ */
@@ -1055,6 +1275,7 @@ static void show_render_target(void)
             return;
         }
         open_window();
+        fh_resolution_set_windowed(plan_windowed());   /* [fh] 2026-12-01 */
         fh_resolution_plan(view_width, view_height, &plan_now);
         if (make_target(&plan_now) && make_target_again(&plan_now)) {
             struct fh_render_plan game = plan_now;    /* [acct2-fh] too big for this GPU: the game's own size */
@@ -1103,10 +1324,17 @@ static void show_render_target(void)
         have_picture = 0;
     }
     locks = fh_d3d_render_target_locks();
-    written = locks != last_locks;  /* the game wrote its picture by the CPU this frame */
+    /* the game wrote its picture by the CPU this frame, and not only as a film frame already drawn in its place
+     * ([fh-native] 2026-12-07 fh_d3d_cpu_picture_written) */
+    written = locks != last_locks && locks != fh_d3d_render_target_placed();
     last_locks = locks;
     dumping = dump_frames && dump_path && in_list(dump_frames, frames);
     ngl_vk_set_readback(dumping);   /* the window gets its picture on the GPU; copy it back only to save it */
+#if defined(NGL_VK_WINDOW_READBACK)
+    /* [fh] 2026-12-01 the window's picture too, on for the whole run when it dumps (turning it on remakes the
+     * swapchain, so not frame by frame) */
+    ngl_vk_set_window_readback(dump_frames && dump_path);
+#endif
     if (fh_draw_frame_open()) {
         /* a frame with draws of its own: the CPU picture goes on top when the game wrote one */
         if (fh_draw_frame_end(written && have_picture ? pixels : NULL, width, height, pitch)) {
@@ -1141,6 +1369,7 @@ static void show_render_target(void)
         else
             snprintf(path, sizeof path, "%s", dump_path);
         save_target(path);
+        save_window(path);          /* [fh] 2026-12-01 */
         fh_draw_report();
     }
 }

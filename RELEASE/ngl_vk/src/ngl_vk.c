@@ -533,6 +533,15 @@ static struct {
     VkPipeline camo_pipeline[3];
     VkPipeline camo_msaa_pipeline[3];
     uint32_t camo_count;                /* [acct2-bro] 2026-11-22 Camo lane: camo passes drawn (ngl_vk_camo_count) */
+    /* [acct2-bro] 2026-11-28 proven1128 (ngl_vk.h): the four choices, each 0 until a port makes one */
+    float shadow_fade_share;            /* ngl_vk_set_sun_shadow_fade: the maps' outer share faded */
+    float far_fade_far, far_fade_per_unit;  /* ngl_vk_set_far_fade: the far plane's depth, 1 / the band (0: none) */
+    int msaa_layers;                    /* ngl_vk_set_msaa_layers */
+    int msaa_layers_drawn;              /* this frame's second layers went into the multisampled first half */
+    uint32_t msaa_layers_now, msaa_layer_count;     /* drawn so: this frame so far, the last frame */
+    VkPipeline layer_msaa_pipeline;     /* the blended mesh pipeline's state, multisampled (make_layer_msaa) */
+    float world_floor;                  /* ngl_vk_set_world_depth_floor (0: none) */
+    VkViewport mesh_view;               /* the viewport the meshes of the pass being recorded go through */
     VkBuffer warp_buffer;               /* [rexglue-native-fx] 2026-11-11 fx1: the strip as drawn (host memory) */
     VkDeviceMemory warp_memory;         /* [rexglue-native-fx] 2026-11-11 fx1 */
     float *warp_data;                   /* [rexglue-native-fx] 2026-11-11 fx1: warp_buffer, mapped */
@@ -742,6 +751,49 @@ static int block_textures_asked, block_textures_on_borrowed_device;
  * scaled to fit, exactly as before. */
 static int target_size_asked;
 
+/* [rexglue-native thread2] 2026-11-24 rz: reversed depth (ngl_vk.h ngl_vk_set_reversed_depth). reversed_depth_wanted
+ * is the caller's setting (it stays across ngl_vk_shutdown, as MSAA's does); reversed_depth_built is the convention
+ * the pipelines in use were made for. They differ only from the call until the next draw (apply_reversed_depth), so
+ * everything recorded reads reversed_depth_built, never the wanted one. Off (0, the default) every choice below is
+ * the one ngl_vk made before the setting existed, value for value. */
+static int reversed_depth_wanted;
+static int reversed_depth_built;
+static float effect_depth_share = 1.0f;  /* [acct2-bro] 2026-11-28 tents1128 eb: ngl_vk_set_effect_depth_share */
+/* The specialization constant the depth-reading shaders flip on (dof_mix, tint, effect_back, glow_first,
+ * bloom_first, mesh.vert and mesh.frag: `layout(constant_id = 1) const int REVERSED_DEPTH = 0`). ID 0 is mesh.frag's
+ * MSAA_SAMPLES (msaa_twin). Pipelines made without it (pSpecializationInfo NULL, as before) take the default 0. */
+#define REVERSED_DEPTH_CONSTANT_ID 1u
+static const int32_t reversed_depth_one = 1;
+static const VkSpecializationMapEntry reversed_depth_entry = { REVERSED_DEPTH_CONSTANT_ID, 0, sizeof(int32_t) };
+static const VkSpecializationInfo reversed_depth_special = { 1, &reversed_depth_entry, sizeof(int32_t),
+                                                             &reversed_depth_one };
+
+/* The shader stages' specialization for the scene's depth: NULL (as every pipeline had before) unless reversed */
+static const VkSpecializationInfo *reversed_depth_shaders(void)
+{
+    return reversed_depth_built ? &reversed_depth_special : NULL;
+}
+
+/* The scene's depth test: nearer or level passes. Standard Z (near 0): LESS_OR_EQUAL; reversed (near 1): the
+ * mirror, GREATER_OR_EQUAL. (The sun's shadow map is not the scene's: it keeps LESS_OR_EQUAL either way.) */
+static VkCompareOp scene_depth_compare(void)
+{
+    return reversed_depth_built ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+}
+
+/* The scene's far end, what its depth (and the effect layer's) is cleared to: 1 in standard Z, 0 reversed */
+static float scene_depth_far(void)
+{
+    return reversed_depth_built ? 0.0f : 1.0f;
+}
+
+/* The constant depth bias, in steps of the depth format, that pulls a decal one step toward the eye: toward the eye is
+ * a smaller depth in standard Z (-1) and a larger one reversed (+1) */
+static float toward_eye_bias(void)
+{
+    return reversed_depth_built ? 1.0f : -1.0f;
+}
+
 /* [acct2-bro] 2026-11-23 c3camo v2: the GPU samples format with linear filtering in optimal tiling (and, on Vulkan 1.1
  * and later, can copy into it), as ngl_vk_texture_blocks' images need */
 static int block_format_sampled(VkFormat format)
@@ -940,6 +992,13 @@ static int has_swapchain_extension(VkPhysicalDevice gpu)
     return 0;
 }
 
+/* [rexglue-native thread2] 2026-12-01 first frame: the order GPUs are preferred in, by type (higher first); one rule
+ * for choose_gpu and ngl_vk_query_target_limit, so the GPU asked before the start is the one the start picks */
+static int gpu_type_rank(VkPhysicalDeviceType type)
+{
+    return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+}
+
 static int choose_gpu(void)
 {
     VkPhysicalDevice gpus[16];
@@ -969,8 +1028,7 @@ static int choose_gpu(void)
         }
         if (family == family_count || (vk.surface && !has_swapchain_extension(gpus[i])))
             continue;
-        rank = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
-             : properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        rank = gpu_type_rank(properties.deviceType);
         if (rank > best_rank) {
             best_rank = rank;
             vk.gpu = gpus[i];
@@ -1142,6 +1200,65 @@ static int make_device(void)
 }
 
 /* The window's swapchain goes (the GPU is idle first). The surface stays. */
+/* [rexglue-native thread2] 2026-12-01 winfit: the window overlay (ngl_vk.h ngl_vk_set_window_overlay), drawn into
+ * the swapchain image after the target is placed, at the window's resolution (the F2 window, never scaled with the
+ * picture). Its render pass is kept while the swapchain's format is the same (the caller's pipelines are made for
+ * it); the image views and framebuffers belong to one swapchain and are made again with each new one. */
+static struct {
+    ngl_vk_window_overlay_fn fn;    /* NULL: no overlay (a setting, kept across ngl_vk_shutdown) */
+    void *user;
+    VkRenderPass pass;              /* one color attachment of format: loaded, stored, left ready to be shown */
+    VkFormat format;
+    VkImageView views[MAX_SWAP_IMAGES];
+    VkFramebuffer framebuffers[MAX_SWAP_IMAGES];
+    uint32_t count;                 /* views and framebuffers made for the swapchain in use (0: none yet) */
+    int usable;                     /* the swapchain in use was made with COLOR_ATTACHMENT usage */
+    int failed;                     /* couldn't be made for this swapchain: no overlay until the next, said once */
+} window_overlay;
+
+/* [rexglue-native thread2] 2026-12-01 winfit round 3: the debug read-back of the presented window picture (ngl_vk.h
+ * ngl_vk_set_window_readback, for proof of the bars, the stretch and the centering). Off by default; while off
+ * nothing is recorded and the swapchain has no TRANSFER_SRC usage, so it costs nothing. */
+static struct {
+    int wanted;                     /* ngl_vk_set_window_readback (a setting, kept across ngl_vk_shutdown) */
+    int usable;                     /* the swapchain in use was made with TRANSFER_SRC usage */
+    int unusable_said, borrowed_said, format_said, failed_said;     /* each one-line note said once */
+    VkBuffer buffer;                /* host-visible, cached: the last copied frame, rows packed */
+    VkDeviceMemory memory;
+    void *pixels;
+    VkDeviceSize size;
+    uint32_t width, height;         /* the copied frame's size and format (the swapchain's) */
+    VkFormat format;
+    int copied;                     /* a frame has been copied into buffer (readable once that frame is done) */
+} window_readback;
+
+/* The views and framebuffers of the swapchain they were made for, once the GPU is done with them (the callers have
+ * waited for the device: free_swapchain, make_swapchain). */
+static void window_overlay_free_views(void)
+{
+    uint32_t i;
+
+    if (!vk.device)
+        return;
+    for (i = 0; i < window_overlay.count; i++) {
+        vkDestroyFramebuffer(vk.device, window_overlay.framebuffers[i], NULL);
+        vkDestroyImageView(vk.device, window_overlay.views[i], NULL);
+        window_overlay.framebuffers[i] = VK_NULL_HANDLE;
+        window_overlay.views[i] = VK_NULL_HANDLE;
+    }
+    window_overlay.count = 0;
+    window_overlay.failed = 0;      /* tried again with the next swapchain */
+}
+
+/* Everything of the window overlay's but its setting (ngl_vk_shutdown). */
+static void window_overlay_free(void)
+{
+    window_overlay_free_views();
+    if (vk.device && window_overlay.pass)
+        vkDestroyRenderPass(vk.device, window_overlay.pass, NULL);
+    window_overlay.pass = VK_NULL_HANDLE;
+}
+
 static void free_swapchain(void)
 {
     uint32_t i;
@@ -1149,6 +1266,7 @@ static void free_swapchain(void)
     if (!vk.device)
         return;
     vkDeviceWaitIdle(vk.device);
+    window_overlay_free_views();    /* [rexglue-native thread2] 2026-12-01 winfit: they point at its images */
     for (i = 0; i < MAX_SWAP_IMAGES; i++) {
         if (vk.swap_shown[i])
             vkDestroySemaphore(vk.device, vk.swap_shown[i], NULL);
@@ -1257,6 +1375,22 @@ static int make_swapchain(void)
     info.minImageCount = image_count;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    /* [rexglue-native thread2] 2026-12-01 winfit: and drawn into, for the window overlay (ngl_vk_set_window_overlay;
+     * Vulkan requires every surface to have COLOR_ATTACHMENT in supportedUsageFlags; without it, no overlay) */
+    window_overlay.usable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    if (window_overlay.usable)
+        info.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    /* [rexglue-native thread2] 2026-12-01 winfit round 3: and copied out, only while the window read-back is on
+     * (ngl_vk_set_window_readback makes the swapchain again when it changes) */
+    window_readback.usable = 0;
+    if (window_readback.wanted && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        window_readback.usable = 1;
+    } else if (window_readback.wanted) {
+        if (!window_readback.unusable_said)
+            fprintf(stderr, "[ngl_vk] the window's images can't be copied out: no window read-back\n");
+        window_readback.unusable_said = 1;
+    }
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
@@ -1271,6 +1405,7 @@ static int make_swapchain(void)
     info.clipped = VK_TRUE;
     info.oldSwapchain = old;
     vkDeviceWaitIdle(vk.device);
+    window_overlay_free_views();    /* [rexglue-native thread2] 2026-12-01 winfit: made again for the new images */
     CHECK(vkCreateSwapchainKHR(vk.device, &info, NULL, &vk.swapchain));
     if (old)
         vkDestroySwapchainKHR(vk.device, old, NULL);
@@ -1439,6 +1574,8 @@ static int make_half_pass(int second, VkRenderPass *pass)
 static void depth_barrier(VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags from_access,
                           VkAccessFlags to_access, VkPipelineStageFlags from_stage, VkPipelineStageFlags to_stage);
 static int draw_grass(void);
+static void mesh_viewport(const VkViewport *view);  /* [acct2-bro] 2026-11-28 proven1128 (5) */
+static int draw_grass_floored(float *floor_now);     /* [acct2-bro] 2026-11-28 proven1128 (5) */
 
 /* the one-sample pipeline whose twin is vk.msaa_twin[slot]: the first half's (draw_meshes(0)) */
 static VkPipeline *msaa_slot(int slot)
@@ -1474,9 +1611,13 @@ static void msaa_twin(VkGraphicsPipelineCreateInfo *info, VkPipelineMultisampleS
     VkSampleCountFlagBits kept_samples = multisample->rasterizationSamples;
     VkGraphicsPipelineCreateInfo twin = *info;
     VkPipelineShaderStageCreateInfo stages[2];
-    VkSpecializationMapEntry entry = { 0, 0, sizeof(int32_t) };
-    int32_t samples = (int32_t)vk.msaa_samples;
-    VkSpecializationInfo special = { 1, &entry, sizeof samples, &samples };
+    /* [rexglue-native thread2] 2026-11-24 rz: and, reversed, REVERSED_DEPTH after it (the coverage build's stage
+     * replaces the one-sample stage and its specialization); standard Z: one entry, the samples, as before */
+    VkSpecializationMapEntry entries[2] = { { 0, 0, sizeof(int32_t) },
+                                            { REVERSED_DEPTH_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
+    int32_t values[2] = { (int32_t)vk.msaa_samples, 1 };
+    const uint32_t entry_count = reversed_depth_built ? 2u : 1u;
+    VkSpecializationInfo special = { entry_count, entries, entry_count * sizeof(int32_t), values };
 
     if (vk.msaa_samples < 2u || made == VK_NULL_HANDLE || slot < 0 || slot >= MSAA_TWINS)
         return;
@@ -1507,6 +1648,8 @@ static void msaa_free(void)
         vkDestroyPipeline(vk.device, vk.msaa_twin[i], NULL);
         vk.msaa_twin[i] = VK_NULL_HANDLE;
     }
+    vkDestroyPipeline(vk.device, vk.layer_msaa_pipeline, NULL);   /* [acct2-bro] 2026-11-28 proven1128 (3) */
+    vk.layer_msaa_pipeline = VK_NULL_HANDLE;
     vkDestroyPipeline(vk.device, vk.msaa_depth_pipeline, NULL);
     vkDestroyPipelineLayout(vk.device, vk.msaa_depth_layout, NULL);
     vkDestroyDescriptorPool(vk.device, vk.msaa_pool, NULL);     /* and its set */
@@ -1906,8 +2049,8 @@ static void msaa_resolve_depth(const VkViewport *view)
     vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.msaa_depth_layout, 0, 1, &vk.msaa_set, 0,
                             NULL);
     vkCmdDraw(vk.commands, 3, 1, 0, 0);
-    vkCmdSetViewport(vk.commands, 0, 1, view);
-    draw_grass();               /* (the whole target as its scissor, given back) */
+    mesh_viewport(view);        /* [acct2-bro] 2026-11-28 proven1128 (5): (vkCmdSetViewport, kept) */
+    draw_grass_floored(NULL);   /* (the whole target as its scissor, given back; proven1128 (5): with the floor) */
     vkCmdEndRenderPass(vk.commands);
     depth_barrier(vk.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
@@ -2771,6 +2914,9 @@ static int msaa_make_twins(void)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
+    /* [rexglue-native thread2] 2026-11-24 rz: as make_mesh_pipeline's stages (NULL in standard Z, as before) */
+    stages[0].pSpecializationInfo = reversed_depth_shaders();
+    stages[1].pSpecializationInfo = reversed_depth_shaders();
     info.stageCount = 2;
     info.pStages = stages;
     info.pVertexInputState = &msaa_recipe.vertex_input;
@@ -2797,7 +2943,99 @@ static int msaa_make_twins(void)
     return missing ? -1 : 0;
 }
 
-static int make_mesh_pipeline(void)
+/* [acct2-bro] 2026-11-28 proven1128 (3): the second layers' pipeline for the multisampled first half
+ * (ngl_vk_set_msaa_layers): the opaque mesh pipeline's state as kept for the twins (msaa_recipe), blended as
+ * mesh_blend_pipeline is (color: source alpha, one minus source alpha; alpha: one, one minus source alpha), not
+ * writing depth, no culling (as the blended pipeline), at vk.msaa_samples into vk.msaa_opaque_pass, with the twins'
+ * fragment shader (mesh.frag's coverage build with the fabric's sets: every sample, a blended draw being no
+ * cut-out; the four-sets build without them). Not made without MSAA or the kept state: the layers then go into the
+ * blended half, as before. Made with the camo twins (make_camo_pipelines), kept aside with them while MSAA steps
+ * down (msaa_parts), let go with MSAA (msaa_free) and at shutdown. */
+static void make_layer_msaa(void)
+{
+    VkShaderModule vertex_shader = VK_NULL_HANDLE, fragment_shader = VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+    };
+    VkPipelineRasterizationStateCreateInfo raster = msaa_recipe.raster;
+    VkPipelineMultisampleStateCreateInfo multisample = msaa_recipe.multisample;
+    VkPipelineColorBlendAttachmentState blend_attachment = msaa_recipe.blend_attachment;
+    VkPipelineColorBlendStateCreateInfo blend = msaa_recipe.blend;
+    VkPipelineDepthStencilStateCreateInfo depth = msaa_recipe.depth;
+    VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    /* [acct2-bro] 2026-11-28 rz-on-popv: and, reversed, REVERSED_DEPTH after the samples, as msaa_twin's
+     * coverage stage takes them; standard Z: the samples alone, as before */
+    VkSpecializationMapEntry entries[2] = { { 0, 0, sizeof(int32_t) },
+                                            { REVERSED_DEPTH_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
+    int32_t values[2] = { (int32_t)vk.msaa_samples, 1 };
+    const uint32_t entry_count = reversed_depth_built ? 2u : 1u;
+    VkSpecializationInfo special = { entry_count, entries, entry_count * sizeof(int32_t), values };
+
+    if (vk.layer_msaa_pipeline || !vk.device || vk.msaa_samples < 2u || !vk.msaa_opaque_pass || !msaa_recipe.kept)
+        return;
+    if (make_shader(mesh_vert_spirv, sizeof mesh_vert_spirv, &vertex_shader) ||
+        (vk.fabric_sets ? make_shader(mesh_msaa_frag_spirv, sizeof mesh_msaa_frag_spirv, &fragment_shader)
+                        : make_shader(mesh_four_sets_frag_spirv, sizeof mesh_four_sets_frag_spirv, &fragment_shader))) {
+        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+        fprintf(stderr, "[ngl_vk] proven1128: the second layers' MSAA shaders couldn't be made: they stay in the "
+                "blended half\n");
+        return;
+    }
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertex_shader;
+    stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fragment_shader;
+    stages[1].pName = "main";
+    /* [acct2-bro] 2026-11-28 rz-on-popv: the vertex stage and the four-sets build as the twins' (rz's
+     * reversed_depth_shaders: NULL in standard Z, as before) */
+    stages[0].pSpecializationInfo = reversed_depth_shaders();
+    stages[1].pSpecializationInfo = vk.fabric_sets ? &special : reversed_depth_shaders();
+    raster.cullMode = VK_CULL_MODE_NONE;
+    multisample.rasterizationSamples = (VkSampleCountFlagBits)vk.msaa_samples;
+    blend_attachment.blendEnable = VK_TRUE;
+    blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+    blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    blend.pAttachments = &blend_attachment;
+    depth.depthWriteEnable = VK_FALSE;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &msaa_recipe.vertex_input;
+    info.pInputAssemblyState = &msaa_recipe.assembly;
+    info.pViewportState = &msaa_recipe.viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pColorBlendState = &blend;
+    info.pDepthStencilState = &depth;
+    info.pDynamicState = &msaa_recipe.dynamic;
+    info.layout = msaa_recipe.layout;
+    info.renderPass = vk.msaa_opaque_pass;
+    info.subpass = 0;
+    if (vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &info, NULL, &vk.layer_msaa_pipeline) != VK_SUCCESS) {
+        vk.layer_msaa_pipeline = VK_NULL_HANDLE;
+        fprintf(stderr, "[ngl_vk] proven1128: the second layers' MSAA pipeline couldn't be made: they stay in the "
+                "blended half\n");
+    }
+    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+}
+
+/* [acct2-bro] 2026-11-28 proven1128 (3): a world's second layer (ngl_vk.h ngl_vk_set_msaa_layers): blended by its
+ * alpha, its alpha its corners' alone, not of the effect layer or soft */
+static int msaa_layer_kind(const struct ngl_vk_mesh_draw *d)
+{
+    return d->alpha == NGL_VK_ALPHA_BLEND && d->corner_alpha == 1 && d->blend == NGL_VK_BLEND_ALPHA &&
+           !d->effect_layer && !d->soft_depth;
+}
+
+/* [rexglue-native thread2] 2026-11-24 rz: pipelines_only 1: only the pipelines and their MSAA twins, into the layout
+ * made already (apply_reversed_depth makes them again for the other depth convention); 0: all of it, as before */
+static int make_mesh_pipeline_parts(int pipelines_only)
 {
     VkPushConstantRange matrices = { VK_SHADER_STAGE_VERTEX_BIT, 0, 32 * sizeof(float) };
     VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -2836,16 +3074,18 @@ static int make_mesh_pipeline(void)
 
     /* [rexglue-native] 2026-11-09: the fabric's two sets (rn34: and the gun metal's cube) only where the device binds
      * seven (Vulkan promises four; every desktop driver has eight or more); else the shader built without them */
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
-    vk.fabric_sets = properties.limits.maxBoundDescriptorSets >= MESH_SETS_FABRIC;
-    if (!vk.fabric_sets)
-        fprintf(stderr, "[ngl_vk] the device binds %u descriptor sets: the uniforms' fabric is drawn without its "
-                "mask and swatch, and the gun metal without its cube\n", properties.limits.maxBoundDescriptorSets);
-    layout_info.setLayoutCount = vk.fabric_sets ? MESH_SETS_FABRIC : 4u;
-    layout_info.pSetLayouts = set_layouts;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &matrices;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.mesh_layout));
+    if (!pipelines_only) {  /* [rexglue-native thread2] 2026-11-24 rz: (vk.fabric_sets and the layout kept) */
+        vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+        vk.fabric_sets = properties.limits.maxBoundDescriptorSets >= MESH_SETS_FABRIC;
+        if (!vk.fabric_sets)
+            fprintf(stderr, "[ngl_vk] the device binds %u descriptor sets: the uniforms' fabric is drawn without its "
+                    "mask and swatch, and the gun metal without its cube\n", properties.limits.maxBoundDescriptorSets);
+        layout_info.setLayoutCount = vk.fabric_sets ? MESH_SETS_FABRIC : 4u;
+        layout_info.pSetLayouts = set_layouts;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &matrices;
+        CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.mesh_layout));
+    }
 
     if (make_shader(mesh_vert_spirv, sizeof mesh_vert_spirv, &vertex_shader) ||
         (vk.fabric_sets ? make_shader(mesh_frag_spirv, sizeof mesh_frag_spirv, &fragment_shader)
@@ -2862,6 +3102,9 @@ static int make_mesh_pipeline(void)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
+    /* [rexglue-native thread2] 2026-11-24 rz: mesh.vert's and mesh.frag's REVERSED_DEPTH (NULL in standard Z) */
+    stages[0].pSpecializationInfo = reversed_depth_shaders();
+    stages[1].pSpecializationInfo = reversed_depth_shaders();
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
     vertex_input.vertexAttributeDescriptionCount = (uint32_t)(sizeof attributes / sizeof attributes[0]);
@@ -2880,7 +3123,9 @@ static int make_mesh_pipeline(void)
     blend.pAttachments = &blend_attachment;
     depth.depthTestEnable = VK_TRUE;
     depth.depthWriteEnable = VK_TRUE;
-    depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    /* [rexglue-native thread2] 2026-11-24 rz: LESS_OR_EQUAL, or GREATER_OR_EQUAL reversed; every pipeline below and
+     * the MSAA twins (msaa_keep_recipe) inherit it, all but the shadow casters' */
+    depth.depthCompareOp = scene_depth_compare();
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
 
@@ -2955,7 +3200,7 @@ static int make_mesh_pipeline(void)
         /* toward the eye, so it isn't lost in the surface it lies on; no slope part: at a grazing view that would
          * lift it through what covers it (CoD2's decals under the snow on the ground, cod2side15) */
         raster.depthBiasEnable = VK_TRUE;
-        raster.depthBiasConstantFactor = -1.0f;
+        raster.depthBiasConstantFactor = toward_eye_bias();     /* [rexglue-native thread2] 2026-11-24 rz: -1, or +1 */
         raster.depthBiasSlopeFactor = 0.0f;
         result = vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &info, NULL, &vk.mesh_multiply_pipeline);
         raster.depthBiasEnable = VK_FALSE;  /* as the subtracting pipeline left them, for what follows */
@@ -2974,7 +3219,8 @@ static int make_mesh_pipeline(void)
         blend_attachment.blendEnable = VK_FALSE;
         blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
         raster.depthBiasEnable = VK_TRUE;
-        raster.depthBiasConstantFactor = -1.0f;
+        /* [rexglue-native thread2] 2026-11-24 rz: -1, +1 reversed (dynamic below: what is drawn takes the caller's) */
+        raster.depthBiasConstantFactor = toward_eye_bias();
         raster.depthBiasSlopeFactor = 0.0f;
         /* [rexglue-native stlo 2026-11-17] their depth bias set as they are bound (ngl_vk_set_decal_depth_bias) */
         VkDynamicState decal_states[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -3031,6 +3277,12 @@ static int make_mesh_pipeline(void)
             result = VK_ERROR_INITIALIZATION_FAILED;
         } else {
             stages[1].module = shadow_shader;
+            /* [rexglue-native thread2] 2026-11-24 rz: the shadow map is the light's own space, standard Z whatever
+             * the scene's convention (cleared to 1, sampled with LESS_OR_EQUAL, biased away from the sun): its
+             * test and shaders as before, not the scene's */
+            stages[0].pSpecializationInfo = NULL;
+            stages[1].pSpecializationInfo = NULL;
+            depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
             blend.attachmentCount = 0;
             blend.pAttachments = NULL;
             depth.depthWriteEnable = VK_TRUE;
@@ -3050,6 +3302,8 @@ static int make_mesh_pipeline(void)
         fprintf(stderr, "[ngl_vk] vkCreateGraphicsPipelines (meshes) failed (%d)\n", (int)result);
         return -1;
     }
+    if (pipelines_only)     /* [rexglue-native thread2] 2026-11-24 rz: the draws and buffers kept */
+        return 0;
     vk.draws = calloc(MAX_MESH_DRAWS, sizeof *vk.draws);
     if (!vk.draws)
         return -1;
@@ -3061,6 +3315,11 @@ static int make_mesh_pipeline(void)
         return -1;
     return make_host_buffer((VkDeviceSize)MESH_INDICES * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                             &vk.mesh_indices, &vk.mesh_index_memory, (void **)&vk.mesh_index_data);
+}
+
+static int make_mesh_pipeline(void)
+{
+    return make_mesh_pipeline_parts(0);
 }
 
 /* The grass (Call of Duty 3's GrassRenderNode): the game's own vertex and pixel shaders translated (shaders/grass.vert,
@@ -3115,7 +3374,9 @@ static void make_grass_views(void)
     }
 }
 
-static int make_grass_pipeline(void)
+/* [rexglue-native thread2] 2026-11-24 rz: pipeline_only 1: only the pipeline, into the layout made already
+ * (apply_reversed_depth makes it again for the other depth convention); 0: all of it, as before */
+static int make_grass_pipeline_parts(int pipeline_only)
 {
     VkPushConstantRange place = { VK_SHADER_STAGE_VERTEX_BIT, 0, 8 * sizeof(float) };
     VkDescriptorSetLayoutBinding binding = { 0 };
@@ -3153,41 +3414,44 @@ static int make_grass_pipeline(void)
     VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     VkResult result;
 
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    set_layout_info.bindingCount = 1;
-    set_layout_info.pBindings = &binding;
-    CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.grass_set_layout));
-    pool_info.maxSets = NGL_VK_GRASS_VIEWS;
-    pool_info.poolSizeCount = 1;
-    pool_info.pPoolSizes = &pool_size;
-    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.grass_pool));
-    set_info.descriptorPool = vk.grass_pool;
-    set_info.descriptorSetCount = 1;
-    set_info.pSetLayouts = &vk.grass_set_layout;
-    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.grass_set));
-    if (make_host_buffer((NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                         &vk.grass_constants, &vk.grass_constant_memory, &vk.grass_constant_data))
-        return -1;
-    memset(vk.grass_constant_data, 0, (NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float));
-    buffer_info.buffer = vk.grass_constants;
-    write.dstSet = vk.grass_set;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    write.pBufferInfo = &buffer_info;
-    vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
-    make_grass_views();     /* [rexglue-native thread2] 2026-11-24 split: the extra views' (without them: view 0 only) */
+    if (!pipeline_only) {   /* [rexglue-native thread2] 2026-11-24 rz: (the sets, constants and layout kept) */
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        set_layout_info.bindingCount = 1;
+        set_layout_info.pBindings = &binding;
+        CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.grass_set_layout));
+        pool_info.maxSets = NGL_VK_GRASS_VIEWS;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &pool_size;
+        CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.grass_pool));
+        set_info.descriptorPool = vk.grass_pool;
+        set_info.descriptorSetCount = 1;
+        set_info.pSetLayouts = &vk.grass_set_layout;
+        CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.grass_set));
+        if (make_host_buffer((NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                             &vk.grass_constants, &vk.grass_constant_memory, &vk.grass_constant_data))
+            return -1;
+        memset(vk.grass_constant_data, 0, (NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float));
+        buffer_info.buffer = vk.grass_constants;
+        write.dstSet = vk.grass_set;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &buffer_info;
+        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+        /* [rexglue-native thread2] 2026-11-24 split: the extra views' (without them: view 0 only) */
+        make_grass_views();
 
-    set_layouts[0] = set_layouts[1] = set_layouts[2] = vk.set_layout;
-    set_layouts[3] = vk.grass_set_layout;
-    layout_info.setLayoutCount = 4;
-    layout_info.pSetLayouts = set_layouts;
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &place;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.grass_layout));
+        set_layouts[0] = set_layouts[1] = set_layouts[2] = vk.set_layout;
+        set_layouts[3] = vk.grass_set_layout;
+        layout_info.setLayoutCount = 4;
+        layout_info.pSetLayouts = set_layouts;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &place;
+        CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.grass_layout));
+    }
 
     if (make_shader(grass_vert_spirv, sizeof grass_vert_spirv, &vertex_shader) ||
         make_shader(grass_frag_spirv, sizeof grass_frag_spirv, &fragment_shader))
@@ -3217,7 +3481,7 @@ static int make_grass_pipeline(void)
     blend.pAttachments = &blend_attachment;
     depth.depthTestEnable = VK_TRUE;
     depth.depthWriteEnable = VK_TRUE;
-    depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depth.depthCompareOp = scene_depth_compare();  /* [rexglue-native thread2] 2026-11-24 rz: the meshes' test */
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
 
@@ -3243,6 +3507,11 @@ static int make_grass_pipeline(void)
         return -1;
     }
     return 0;
+}
+
+static int make_grass_pipeline(void)
+{
+    return make_grass_pipeline_parts(0);
 }
 
 int ngl_vk_grass_mesh(const void *vertices, uint32_t vertex_count, const uint16_t *indices, uint32_t index_count)
@@ -3942,8 +4211,35 @@ static uint32_t place_draw_lights(const struct ngl_vk_mesh_draw *d)
     return ++vk.draw_light_slots;
 }
 
+/* [acct2-bro] 2026-11-29 C12: the two silent limits of a frame's meshes, logged when first reached and again at the
+ * 10th, 100th, ... frame that reaches them (Big Red One's and ngl_side's [caps] lines): more draws than MAX_MESH_DRAWS
+ * (the rest aren't drawn) and draws that asked for lights of their own once MAX_DRAW_LIGHT_SLOTS were taken (they
+ * are drawn without them). Logging only: what is drawn is unchanged. */
+static uint64_t caps_mesh_frames, caps_light_frames;
+
+static int caps_tenth(uint64_t n)
+{
+    while (n >= 10 && n % 10 == 0)
+        n /= 10;
+    return n == 1;
+}
+
+static void caps_note_meshes(uint32_t asked, uint32_t refused)
+{
+    if (asked > MAX_MESH_DRAWS && caps_tenth(++caps_mesh_frames))
+        fprintf(stderr, "[ngl_vk] [caps] a frame asked for %u mesh draws: MAX_MESH_DRAWS %u drawn, the rest left "
+                "out (%llu frames so far)\n", asked, MAX_MESH_DRAWS, (unsigned long long)caps_mesh_frames);
+    if (refused && caps_tenth(++caps_light_frames))
+        fprintf(stderr, "[ngl_vk] [caps] %u draws of a frame were drawn without their own lights: all "
+                "MAX_DRAW_LIGHT_SLOTS %u taken (%llu frames so far)\n", refused, MAX_DRAW_LIGHT_SLOTS,
+                (unsigned long long)caps_light_frames);
+}
+
 void ngl_vk_set_meshes(const struct ngl_vk_mesh_draw *draws, uint32_t count)
 {
+    const uint32_t asked = count;   /* [acct2-bro] 2026-11-29 C12 */
+    uint32_t light_refused = 0;
+
     if (!vk.draws)
         return;
     finish_frame();     /* the lights' slots */
@@ -3965,8 +4261,11 @@ void ngl_vk_set_meshes(const struct ngl_vk_mesh_draw *draws, uint32_t count)
                        detail_add_draw(&vk.draws[i]);   /* [waw-decomp] and a detail map's */
         uint32_t slot = own ? place_draw_lights(&vk.draws[i]) : 0;
 
+        if (own && !slot && vk.draw_light_slots >= MAX_DRAW_LIGHT_SLOTS)
+            light_refused++;    /* [acct2-bro] 2026-11-29 C12 */
         vk.draws[i].point_light_count = slot << 16 | (vk.draws[i].point_light_count & 0xFFFFu);
     }
+    caps_note_meshes(asked, light_refused);     /* [acct2-bro] 2026-11-29 C12 */
 }
 
 /* The inverse of a 4 x 4 matrix (row by row), in double, by cofactors; 0 when it has none. */
@@ -4049,6 +4348,13 @@ static int set_sun_map(uint32_t map, const float light_view_projection[16], cons
     block[17] = 1.0f / (float)SHADOW_SIZE;
     block[18] = 0.0f;
     block[19] = 0.0f;
+    /* [acct2-bro] 2026-11-28 proven1128: mesh.frag's `fades` (floats 20-23, inside SHADOW_UNIFORM_BYTES): the share
+     * faded at the map's edge, the far plane's depth and 1 / the far fade's band (ngl_vk_set_sun_shadow_fade,
+     * ngl_vk_set_far_fade); 0, 0, 0 until a port asks, as the block was */
+    block[20] = vk.shadow_fade_share;
+    block[21] = vk.far_fade_far;
+    block[22] = vk.far_fade_per_unit;
+    block[23] = 0.0f;
     memcpy(vk.shadow_light[map], light_view_projection, sizeof vk.shadow_light[map]);
     return 1;
 }
@@ -4240,6 +4546,54 @@ void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float ca
         vk.shadow_on = 1u;
 }
 
+/* [acct2-bro] 2026-11-28 proven1128 (1): ngl_vk.h. Taken into each map's block when the maps are set (set_sun_map),
+ * so a frame's shadows and its fade come together; not a number, or outside 0 to 0.5: 0 (none). */
+void ngl_vk_set_sun_shadow_fade(float share)
+{
+    vk.shadow_fade_share = share > 0.0f && share <= 0.5f ? share : 0.0f;
+}
+
+/* [acct2-bro] 2026-11-28 proven1128 (2): ngl_vk.h. Written into every map's block at once (after the last frame's GPU
+ * work, as the maps are), since a draw that isn't shadowed reads whichever map's block is bound; set_sun_map keeps
+ * them. (Not near or far: Windows' headers define those away.) Not numbers, far_depth not above 0 or the band not
+ * within it: none. */
+void ngl_vk_set_far_fade(float far_depth, float band)
+{
+    uint32_t blocks = vk.shadow_layers > 1u ? vk.shadow_layers : 1u;
+
+    finish_frame();
+    if (far_depth > 0.0f && far_depth < 1e30f && band > 0.0f && band <= far_depth) {
+        vk.far_fade_far = far_depth;
+        vk.far_fade_per_unit = 1.0f / band;
+    } else {
+        vk.far_fade_far = 0.0f;
+        vk.far_fade_per_unit = 0.0f;
+    }
+    for (uint32_t map = 0; vk.shadow_uniform_data && map < blocks; map++) {
+        float *block = (float *)((char *)vk.shadow_uniform_data + vk.shadow_uniform_stride * map);
+
+        block[21] = vk.far_fade_far;
+        block[22] = vk.far_fade_per_unit;
+    }
+}
+
+/* [acct2-bro] 2026-11-28 proven1128 (3): ngl_vk.h; draw_meshes reads it as each frame's first half starts */
+void ngl_vk_set_msaa_layers(int on)
+{
+    vk.msaa_layers = on != 0;
+}
+
+uint32_t ngl_vk_msaa_layer_count(void)
+{
+    return vk.msaa_layer_count;
+}
+
+/* [acct2-bro] 2026-11-28 proven1128 (5): ngl_vk.h; outside 0 to 0.25 (or not a number): 0 (none) */
+void ngl_vk_set_world_depth_floor(float depth_floor)
+{
+    vk.world_floor = depth_floor > 0.0f && depth_floor <= 0.25f ? depth_floor : 0.0f;
+}
+
 /* [rexglue-native thread2] 2026-11-24 split: the map a draw's nonzero shadow_caster or sun_shadowed names (ngl_vk.h):
  * n from 1 to NGL_VK_SUN_SHADOWS is map n - 1; any larger value map 0, as every nonzero value was before (the port
  * leaves its 0xFFFFFFFF "no rows" mark on some draws, which were shadowed by the one map and still are) */
@@ -4267,6 +4621,9 @@ static int sun_shadowed_now(const struct ngl_vk_mesh_draw *d)
 /* [waw-decomp] 2026-11-24 (proposal): the slot takes bits 16-28 (MAX_DRAW_LIGHT_SLOTS 4096 + 1); bit 29 is free for
  * corner_alpha 2 and mesh.frag reads the slot through SLOT_MASK. */
 #define PUSH_CORNER_TIMES_MAP   0x20000000u /* its alpha is its corners' times its base texture's (corner_alpha 2) */
+/* [acct2-bro] 2026-11-28 proven1128 (2): dissolved before the far plane (far_fade, while ngl_vk_set_far_fade's far is
+ * set): bit 30, which nothing else uses (the slot ends at bit 28, corner_alpha 2 is bit 29, the billboard bit 31) */
+#define PUSH_FAR_FADE           0x40000000u
 #define PUSH_BILLBOARD          0x80000000u /* [rexglue-native-world] 2026-11-11 w1: a card turned to face the view
                                              * (ngl_vk.h billboard); above the slot's bits (a slot is at most
                                              * MAX_MESH_DRAWS, bits 16-30); mesh.vert clears it before the slot
@@ -4393,6 +4750,11 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
         push[25] = packed_toward(up);
         push[29] = 0;
     }
+    /* [acct2-bro] 2026-11-29 audit C11: the base texture's address code (ngl_vk.h address) in the first light word's
+     * top two bits, which packed_toward leaves 0 and mesh.frag's unpacked_toward never reads; mesh.frag reads the base
+     * texture unwrapped for CLAMP and BORDER (base_addressed) */
+    if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG)
+        push[24] |= ((d->address >> NGL_VK_ADDRESS_AT_TEXTURE) & 3u) << 30;
     if (d->lit)
         flags |= PUSH_SCENE_LIGHT | more << PUSH_MORE_LIGHTS_SHIFT | (d->light_saturate ? PUSH_HELD : 0u);
     if (sun_shadowed_now(d))    /* [rexglue-native thread2] 2026-11-24 split: its own map is set */
@@ -4405,10 +4767,19 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
         flags |= PUSH_CORNER_TIMES_MAP;
     if (d->billboard)                       /* [rexglue-native-world] 2026-11-11 w1 */
         flags |= PUSH_BILLBOARD;
+    if (d->far_fade && vk.far_fade_far > 0.0f)  /* [acct2-bro] 2026-11-28 proven1128 (2) */
+        flags |= PUSH_FAR_FADE;
     /* [acct2-bro] 2026-11-22 rn115a: the draw's own alpha test (alpha_cut) in the fourth light's color, which a draw
      * with fewer than four lights leaves 0 (set above) and no shader reads; mesh.frag and shadow.frag take it there */
     if (more < 3 && d->alpha_cut > 0.0f && d->alpha_cut <= 1.0f)
         memcpy(push + 31, &d->alpha_cut, sizeof d->alpha_cut);
+    /* [acct2-bro] 2026-11-28 bro1128 F3: the final alpha's test (ngl_vk.h final_cut) in the same place, as minus its
+     * cut: mesh.frag tests a negative one after the corners' alpha (shadow.frag never discards for one) */
+    if (more < 3 && (d->final_cut & 0xFFFFFF00u) == NGL_VK_FINAL_CUT && (d->final_cut & 0xFFu)) {
+        const float cut = -(float)(d->final_cut & 0xFFu) / 255.0f;
+
+        memcpy(push + 31, &cut, sizeof cut);
+    }
     push[23] = flags;
     vkCmdPushConstants(vk.commands, vk.mesh_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, push);
 }
@@ -4546,9 +4917,213 @@ static void draw_camo(const struct ngl_vk_mesh_draw *d, VkPipeline *pipeline, Vk
     vk.camo_count++;
 }
 
+/* [acct2-bro] 2026-11-28 proven1128 (5): the meshes' viewport for the pass being recorded, set and kept (so a draw
+ * of the world can take it with its depth floor, ngl_vk_set_world_depth_floor) */
+static void mesh_viewport(const VkViewport *view)
+{
+    vk.mesh_view = *view;
+    vkCmdSetViewport(vk.commands, 0, 1, view);
+}
+
+/* [acct2-bro] 2026-11-28 proven1128 (5): the grass is the world's: with a world depth floor it is drawn through the
+ * meshes' viewport with that floor, which is then given back (*floor_now, when given, is 0 after); without one,
+ * draw_grass alone, as before */
+static int draw_grass_floored(float *floor_now)
+{
+    VkViewport banded = vk.mesh_view;
+    int drew;
+
+    if (!(vk.world_floor > 0.0f))
+        return draw_grass();
+    banded.minDepth = vk.world_floor;
+    vkCmdSetViewport(vk.commands, 0, 1, &banded);
+    drew = draw_grass();
+    vkCmdSetViewport(vk.commands, 0, 1, &vk.mesh_view);
+    if (floor_now)
+        *floor_now = 0.0f;
+    return drew;
+}
+
+/* [acct2-bro] 2026-11-28 bro1128 F5: the draws' own texture filters (ngl_vk.h filter). Made at the first filtered draw
+ * (nothing before: a game that never sets the field gets no sampler, pool or set): a point and a bilinear sampler
+ * (the nearest level), each 2D texture's set for each, written at its first use with that filter and again after
+ * ngl_vk_forget gives the number out anew (forget waits for the GPU first, so no set is rewritten while a frame may
+ * read it). A per-texture free (pools1128's LRU) clears filters.written[.][n] in pool_destroy (integ1128). */
+enum { FILTER_POINT, FILTER_BILINEAR, FILTER_KINDS };
+static struct {
+    VkSampler sampler[FILTER_KINDS];
+    VkDescriptorPool pool;
+    VkDescriptorSet set[FILTER_KINDS][MAX_TEXTURES + 1];
+    uint8_t written[FILTER_KINDS][MAX_TEXTURES + 1];
+    int failed;
+} filters;
+
+static int make_filters(void)
+{
+    VkSamplerCreateInfo sampler_info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, FILTER_KINDS * (MAX_TEXTURES + 1) };
+    VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+
+    for (int k = 0; k < FILTER_KINDS; k++) {
+        sampler_info.magFilter = k == FILTER_POINT ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+        sampler_info.minFilter = sampler_info.magFilter;
+        sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;     /* Direct3D's MIPFILTER POINT */
+        sampler_info.maxLod = VK_LOD_CLAMP_NONE;
+        sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;     /* as vk.sampler (the shader wraps) */
+        sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        CHECK(vkCreateSampler(vk.device, &sampler_info, NULL, &filters.sampler[k]));
+    }
+    pool_info.maxSets = FILTER_KINDS * (MAX_TEXTURES + 1);
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &filters.pool));
+    fprintf(stderr, "[ngl_vk] the draws' own texture filters (point, bilinear with the nearest level) are made\n");
+    return 0;
+}
+
+/* Texture n's set for a draw's filter: its own (as before) unless the filter is one of the tags and n a 2D texture. */
+static VkDescriptorSet filtered_set(uint32_t n, uint32_t filter)
+{
+    VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    VkDescriptorImageInfo image_info;
+    int k = filter == NGL_VK_FILTER_POINT ? FILTER_POINT : filter == NGL_VK_FILTER_BILINEAR ? FILTER_BILINEAR : -1;
+
+    if (k < 0 || !n || n > vk.texture_count || vk.textures[n].cube || !vk.textures[n].view || vk.aniso_sampler ||
+        filters.failed)
+        return vk.textures[n].set;
+    if (!filters.pool && make_filters()) {
+        filters.failed = 1;
+        fprintf(stderr, "[ngl_vk] the draws' own texture filters couldn't be made: every texture as before\n");
+        return vk.textures[n].set;
+    }
+    if (!filters.set[k][n]) {
+        set_info.descriptorPool = filters.pool;
+        set_info.descriptorSetCount = 1;
+        set_info.pSetLayouts = &vk.set_layout;
+        if (vkAllocateDescriptorSets(vk.device, &set_info, &filters.set[k][n]) != VK_SUCCESS) {
+            filters.set[k][n] = VK_NULL_HANDLE;
+            return vk.textures[n].set;
+        }
+    }
+    if (!filters.written[k][n]) {
+        image_info.sampler = filters.sampler[k];
+        image_info.imageView = vk.textures[n].view;
+        image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        write.dstSet = filters.set[k][n];
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image_info;
+        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+        filters.written[k][n] = 1;
+    }
+    return filters.set[k][n];
+}
+
+/* [acct2-bro] 2026-11-29 audit C11: the draws' own addressing (ngl_vk.h address). Made at the first draw that asks
+ * for it (a game that never sets the field gets nothing): a repeating sampler and one that reads transparent black
+ * past the edge, each as vk.sampler otherwise (linear, its levels blended), and each again with ngl_vk_set_anisotropy's
+ * filtering for a texture with smaller levels when that is in use (as the texture's own set chooses, mipped). Each 2D
+ * texture's set for each, written at its first use and again after a per-texture free or ngl_vk_forget, as
+ * filtered_set's. */
+enum { ADDRESS_REPEAT, ADDRESS_BORDER, ADDRESS_KINDS };
+static struct {
+    VkSampler sampler[ADDRESS_KINDS][2];        /* [kind][anisotropic] */
+    VkDescriptorPool pool;
+    VkDescriptorSet set[ADDRESS_KINDS][MAX_TEXTURES + 1];
+    uint8_t written[ADDRESS_KINDS][MAX_TEXTURES + 1];
+    uint8_t mipped[MAX_TEXTURES + 1];           /* written with the texture: it has smaller levels */
+    int failed;
+} addresses;
+
+static int make_addresses(void)
+{
+    VkSamplerCreateInfo sampler_info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                       ADDRESS_KINDS * (MAX_TEXTURES + 1) };
+    VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+
+    for (int k = 0; k < ADDRESS_KINDS; k++) {
+        for (int aniso = 0; aniso < 2; aniso++) {
+            VkSamplerAddressMode mode = k == ADDRESS_REPEAT ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                                                            : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+
+            if (aniso && !vk.aniso_sampler)
+                continue;
+            sampler_info.magFilter = VK_FILTER_LINEAR;      /* as vk.sampler */
+            sampler_info.minFilter = VK_FILTER_LINEAR;
+            sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            sampler_info.maxLod = VK_LOD_CLAMP_NONE;
+            sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = mode;
+            sampler_info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;    /* Direct3D's border color 0 */
+            sampler_info.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
+            sampler_info.maxAnisotropy = aniso ? vk.anisotropy : 0.0f;
+            CHECK(vkCreateSampler(vk.device, &sampler_info, NULL, &addresses.sampler[k][aniso]));
+        }
+    }
+    pool_info.maxSets = ADDRESS_KINDS * (MAX_TEXTURES + 1);
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &addresses.pool));
+    fprintf(stderr, "[ngl_vk] the draws' own texture addressing (repeat, transparent border) is made\n");
+    return 0;
+}
+
+/* Texture n's set for a field's address code: the repeating or the bordered one for WRAP and BORDER (BORDER only
+ * where border is 1: the base texture), else fallback (the set as draw_meshes chose it). */
+static VkDescriptorSet addressed_set(uint32_t n, uint32_t code, int border, VkDescriptorSet fallback)
+{
+    VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    VkDescriptorImageInfo image_info;
+    int k = code == NGL_VK_ADDRESS_WRAP ? ADDRESS_REPEAT : code == NGL_VK_ADDRESS_BORDER && border ? ADDRESS_BORDER
+                                                                                                  : -1;
+
+    if (k < 0 || !n || n > vk.texture_count || vk.textures[n].cube || !vk.textures[n].view || addresses.failed)
+        return fallback;
+    if (!addresses.pool && make_addresses()) {
+        addresses.failed = 1;
+        fprintf(stderr, "[ngl_vk] the draws' own texture addressing couldn't be made: every texture as before\n");
+        return fallback;
+    }
+    if (!addresses.set[k][n]) {
+        set_info.descriptorPool = addresses.pool;
+        set_info.descriptorSetCount = 1;
+        set_info.pSetLayouts = &vk.set_layout;
+        if (vkAllocateDescriptorSets(vk.device, &set_info, &addresses.set[k][n]) != VK_SUCCESS) {
+            addresses.set[k][n] = VK_NULL_HANDLE;
+            return fallback;
+        }
+    }
+    if (!addresses.written[k][n]) {
+        int aniso = addresses.mipped[n] && addresses.sampler[k][1];
+
+        image_info.sampler = addresses.sampler[k][aniso];
+        image_info.imageView = vk.textures[n].view;
+        image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        write.dstSet = addresses.set[k][n];
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image_info;
+        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+        addresses.written[k][n] = 1;
+    }
+    return addresses.set[k][n];
+}
+
+/* A field's code (NGL_VK_ADDRESS_AT_* shift) of a draw whose address carries the tag; AS_BEFORE otherwise */
+static uint32_t address_code(const struct ngl_vk_mesh_draw *d, int at)
+{
+    return (d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG ? (d->address >> at) & 3u : NGL_VK_ADDRESS_AS_BEFORE;
+}
+
 static void draw_meshes(int part)
 {
     VkDeviceSize no_offset = 0;
+    float floor_now = 0.0f;     /* [acct2-bro] 2026-11-28 proven1128 (5): the depth floor the viewport has now */
     VkDescriptorSet bound[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
     /* [rexglue-native] 2026-11-09: sets 4 and 5, the fabric's mask and swatch (any texture for the other draws); rn34:
      * set 6, the gun metal's cube (the empty cube for the other draws) */
@@ -4581,14 +5156,21 @@ static void draw_meshes(int part)
         vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                                 &vk.effect_shadow_set, 0, NULL);                    /* [rexglue-native-fx] */
     }
+    /* [acct2-bro] 2026-11-28 proven1128 (3): this frame's second layers into the multisampled first half (read by the
+     * blended half after it, which then leaves them out) */
+    if (part == 0)
+        vk.msaa_layers_drawn = vk.msaa_swapped && vk.msaa_layers && vk.layer_msaa_pipeline != VK_NULL_HANDLE;
     for (int blended = part == 1 || part == 3; blended < (part == 0 ? 1 : 2); blended++) {
         VkPipeline pipeline = blended ? vk.mesh_blend_pipeline : vk.mesh_pipeline;
+        float decal_slope_now = vk.decal_depth_slope;   /* [acct2-bro] 2026-11-28 bro1128 F4: as last recorded */
 
         if (blended && part == 2 && memcmp(&scissor, &whole, sizeof whole)) {
             vkCmdSetScissor(vk.commands, 0, 1, &whole);     /* [rexglue-native] the grass on the whole target */
             scissor = whole;
         }
-        if (blended && part == 2 && draw_grass()) {   /* the grass after the opaque meshes, own buffers and sets */
+        /* the grass after the opaque meshes, own buffers and sets ([acct2-bro] 2026-11-28 proven1128 (5): with the
+         * world's depth floor) */
+        if (blended && part == 2 && draw_grass_floored(&floor_now)) {
             vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
             vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
             vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
@@ -4636,6 +5218,41 @@ static void draw_meshes(int part)
                                    /* [waw-decomp] a world surface with a highlights' lookup: its specular map */
                                    : world_lookup_draw(d) ? vk.textures[d->specular_map].set : untextured,
             };
+            /* [acct2-bro] 2026-11-28 bro1128 F5: the draw's own filter (ngl_vk.h filter) on its base texture, its
+             * lightmap or second texture and its third; any other value leaves the sets as above */
+            if (d->filter == NGL_VK_FILTER_POINT || d->filter == NGL_VK_FILTER_BILINEAR) {
+                if (textured)
+                    sets[0] = filtered_set(d->texture, d->filter);
+                if (mixed)
+                    sets[1] = filtered_set(d->blend_texture, d->filter);
+                else if (!env && !bumped && lightmapped)
+                    sets[1] = filtered_set(d->lightmap, d->filter);
+                if (third)
+                    sets[2] = filtered_set(d->blend_light, d->filter);
+            } else if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG) {
+                /* [acct2-bro] 2026-11-29 audit C11: the draw's own addressing (ngl_vk.h address), for the field
+                 * that fills each of sets 0 to 2 as chosen above */
+                if (textured)
+                    sets[0] = addressed_set(d->texture, address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), 1, sets[0]);
+                if (mixed)
+                    sets[1] = addressed_set(d->blend_texture, address_code(d, NGL_VK_ADDRESS_AT_BLEND_TEXTURE), 0,
+                                            sets[1]);
+                else if (env)
+                    sets[1] = addressed_set(d->env_texture, address_code(d, NGL_VK_ADDRESS_AT_ENV_TEXTURE), 0,
+                                            sets[1]);
+                else if (bumped)
+                    sets[1] = addressed_set(d->normal_map, address_code(d, NGL_VK_ADDRESS_AT_NORMAL_MAP), 0, sets[1]);
+                else if (lightmapped)
+                    sets[1] = addressed_set(d->lightmap, address_code(d, NGL_VK_ADDRESS_AT_LIGHTMAP), 0, sets[1]);
+                if (third)
+                    sets[2] = addressed_set(d->blend_light, address_code(d, NGL_VK_ADDRESS_AT_BLEND_LIGHT), 0,
+                                            sets[2]);
+                else if (env_masked)
+                    sets[2] = addressed_set(d->env_mask, address_code(d, NGL_VK_ADDRESS_AT_ENV_MASK), 0, sets[2]);
+                else if (specular || world_lookup_draw(d))
+                    sets[2] = addressed_set(d->specular_map, address_code(d, NGL_VK_ADDRESS_AT_SPECULAR_MAP), 0,
+                                            sets[2]);
+            }
             int fabric = fabric_draw(d);    /* [rexglue-native] the uniforms: the mask in set 4, the swatch in set 5 */
             int skin = fabric && skin_draw(d);  /* rn32: the soldiers' skin: nothing in set 4 (rn40x: or the woven
                                                  * swatch, skin_woven), the noise swatch in 5 */
@@ -4687,7 +5304,13 @@ static void draw_meshes(int part)
                                                      : vk.empty_cube_set,
             };
 
-            if (!d->mesh || d->mesh > vk.mesh_count || (d->alpha == NGL_VK_ALPHA_BLEND) != blended)
+            /* [acct2-bro] 2026-11-28 proven1128 (3): a second layer drawn in the multisampled first half, and left
+             * out of the blended half that follows */
+            int layer = part == 0 && !blended && vk.msaa_layers_drawn && msaa_layer_kind(d);
+
+            if (!d->mesh || d->mesh > vk.mesh_count || ((d->alpha == NGL_VK_ALPHA_BLEND) != blended && !layer))
+                continue;
+            if (blended && vk.msaa_layers_drawn && msaa_layer_kind(d))
                 continue;
             /* [rexglue-native] 2026-11-10: the effect layer's draws in part 3 only, the others never in it */
             if (vk.effect_live && blended && (part == 3) != (d->effect_layer != 0))
@@ -4722,11 +5345,25 @@ static void draw_meshes(int part)
                     if (pipeline == vk.mesh_decal_pipeline || pipeline == vk.mesh_decal_alpha_pipeline ||  /* [rexglue-native stlo 2026-11-17] */
                         (pipeline == vk.mesh_decal_depth_pipeline && pipeline))  /* [rexglue-native stlo 2026-11-17] */
                         vkCmdSetDepthBias(vk.commands, vk.decal_depth_constant, 0.0f, vk.decal_depth_slope);
+                    decal_slope_now = vk.decal_depth_slope;     /* [acct2-bro] 2026-11-28 bro1128 F4: as just set */
                     bound[0] = bound[1] = bound[2] = VK_NULL_HANDLE;
                     fabric_bound[0] = fabric_bound[1] = fabric_bound[2] = VK_NULL_HANDLE;
                 }
+                /* [acct2-bro] 2026-11-28 bro1128 F4: a decal draw's own slope (ngl_vk.h decal_slope); a draw
+                 * without one asks for the slope just set, so nothing more is recorded for it */
+                if (pipeline && (pipeline == vk.mesh_decal_pipeline || pipeline == vk.mesh_decal_alpha_pipeline ||
+                                 pipeline == vk.mesh_decal_depth_pipeline)) {
+                    const float slope = d->decal_slope_set == NGL_VK_DECAL_SLOPE_SET ? d->decal_slope
+                                                                                      : vk.decal_depth_slope;
+
+                    if (slope != decal_slope_now) {
+                        vkCmdSetDepthBias(vk.commands, vk.decal_depth_constant, 0.0f, slope);
+                        decal_slope_now = slope;
+                    }
+                }
             } else {    /* [acct2-bro] 2026-11-13 rn69a: an opaque draw drops the faces its game state drops */
-                VkPipeline wanted = d->cull == NGL_VK_CULL_CW && vk.mesh_cull_pipeline[0] ? vk.mesh_cull_pipeline[0]
+                VkPipeline wanted = layer ? vk.layer_msaa_pipeline      /* [acct2-bro] 2026-11-28 proven1128 (3) */
+                                  : d->cull == NGL_VK_CULL_CW && vk.mesh_cull_pipeline[0] ? vk.mesh_cull_pipeline[0]
                                   : d->cull == NGL_VK_CULL_CCW && vk.mesh_cull_pipeline[1] ? vk.mesh_cull_pipeline[1]
                                                                                           : vk.mesh_pipeline;
 
@@ -4790,6 +5427,17 @@ static void draw_meshes(int part)
                     scissor = wanted;
                 }
             }
+            {   /* [acct2-bro] 2026-11-28 proven1128 (5): the world's depth floor (ngl_vk_set_world_depth_floor) */
+                float wanted = d->world_band && vk.world_floor > 0.0f ? vk.world_floor : 0.0f;
+
+                if (wanted != floor_now) {
+                    VkViewport banded = vk.mesh_view;
+
+                    banded.minDepth = wanted;
+                    vkCmdSetViewport(vk.commands, 0, 1, &banded);
+                    floor_now = wanted;
+                }
+            }
             push_mesh_draw(d, mode);
             /* the tint, the shading, whether to sample the texture and the alpha test ride in as the instance number */
             vkCmdDrawIndexed(vk.commands,
@@ -4807,16 +5455,20 @@ static void draw_meshes(int part)
                                                                                                           : 0u) |
                              (d->light_once ? MESH_LIGHT_ONCE : 0u));
             /* [acct2-bro] 2026-11-22 Camo lane: its camo over it (draw_camo); the picture's opaque draws only */
-            if (!blended && part != 3 && part != 4 && d->camo_texture)
+            if (!blended && part != 3 && part != 4 && d->camo_texture && !layer)
                 draw_camo(d, &pipeline, bound);
+            if (layer)          /* [acct2-bro] 2026-11-28 proven1128 (3) */
+                vk.msaa_layers_now++;
         }
     }
     if (memcmp(&scissor, &whole, sizeof whole))
         vkCmdSetScissor(vk.commands, 0, 1, &whole);    /* [rexglue-native] what comes after: the whole target */
+    if (floor_now != 0.0f)      /* [acct2-bro] 2026-11-28 proven1128 (5): what comes after: the meshes' viewport */
+        vkCmdSetViewport(vk.commands, 0, 1, &vk.mesh_view);
     if (part == 0) {
         if (vk.msaa_swapped)    /* [acct2-bro] 2026-11-22 rn113c: with MSAA, after the resolve (msaa_resolve_depth) */
             return;
-        draw_grass();       /* the pass ends after it: nothing to bind again */
+        draw_grass_floored(NULL);   /* the pass ends after it: nothing to bind again (proven1128 (5): the floor) */
         return;
     }
     /* [rexglue-native] 2026-11-10: with the effect layer in use, part 3 follows part 1 and needs the frame's draws
@@ -4828,6 +5480,9 @@ static void draw_meshes(int part)
     vk.draw_count = 0;      /* a frame's meshes are drawn once, with that frame's shadow */
     vk.frame_corners_used = 0;
     vk.shadow_on = 0;
+    vk.msaa_layer_count = vk.msaa_layers_now;  /* [acct2-bro] 2026-11-28 proven1128 (3): the frame's, for the log */
+    vk.msaa_layers_now = 0;
+    vk.msaa_layers_drawn = 0;
 }
 
 static void free_picture(void)
@@ -4884,6 +5539,274 @@ static void levels_barrier(VkImage image, uint32_t levels, VkImageLayout from, V
 static void layers_barrier(VkImage image, uint32_t levels, uint32_t layers, VkImageLayout from, VkImageLayout to,
                            VkAccessFlags from_access, VkAccessFlags to_access, VkPipelineStageFlags from_stage,
                            VkPipelineStageFlags to_stage);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * [acct2-bro] 2026-11-28 pools1128: one texture given back (ngl_vk_texture_free) and, for a caller that opts in
+ * (ngl_vk_set_texture_reuse), the number of the texture named longest ago given to a new texture when the table is
+ * full (ngl_vk.h). A game that calls none of these has nothing on these lists: every number is given out and refused
+ * as before. Frames are counted by vk.frames_done (frames submitted): the frame being built is serial frames_done + 1,
+ * and only the one before it can still be on the GPU (every frame's commands start with finish_frame). A list built at
+ * serial t is submitted as frame t (or t and t + 1: a debug picture, then the frame). So a number given back while
+ * frame R is built keeps its image until frames R and R + 1 are both done (pool_collect, at the start of a frame,
+ * after its wait), and a texture last named at t is reused without a wait only from serial t + 3 on; its set then
+ * names a 1 x 1 grey picture, so a stray draw with a stale number shows grey instead of reading freed memory. */
+enum { POOL_LIVE = 0, POOL_WAITING = 1, POOL_FREE = 2 };
+static struct {
+    uint64_t used[MAX_TEXTURES + 1];        /* the frame serial a caller last named it in (0: never: never reused) */
+    uint64_t freed_at[MAX_TEXTURES + 1];    /* the frame serial it was given back in (POOL_WAITING) */
+    uint64_t bytes[MAX_TEXTURES + 1];       /* its image's memory */
+    uint8_t state[MAX_TEXTURES + 1];
+    uint32_t free_numbers[MAX_TEXTURES];    /* POOL_FREE: destroyed, the set naming the grey picture */
+    uint32_t free_count;
+    uint32_t waiting[MAX_TEXTURES];         /* POOL_WAITING, oldest first */
+    uint32_t waiting_count;
+    uint64_t bytes_held;
+    struct ngl_vk_texture_counts counts;    /* refused, freed, reused, ... (ngl_vk_texture_pool) */
+    ngl_vk_texture_reused_fn reused;        /* ngl_vk_set_texture_reuse; NULL: off */
+    void *reused_user;
+    VkImage grey;
+    VkDeviceMemory grey_memory;
+    VkImageView grey_view;
+} pool;
+
+#define POOL_REFUSE() (pool.counts.refused++, 0u)  /* [acct2-bro] 2026-11-28: a texture call returns 0 */
+
+/* The 1 x 1 grey picture a given-back number's set names. Its clear reuses the draws' command buffer and fence, so it
+ * waits for the last frame first (once a session; ngl_vk_set_texture_reuse makes it before any frame needs it). */
+static int pool_make_grey(void)
+{
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkClearColorValue grey = { { 0.5f, 0.5f, 0.5f, 1.0f } };
+    VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    int failed;
+
+    if (pool.grey_view)
+        return 0;
+    if (!vk.device || vk.low_frame_open)
+        return -1;
+    finish_frame();
+    failed = make_image(1, 1, 1, PICTURE_FORMAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        &pool.grey, &pool.grey_memory, &pool.grey_view) != 0;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &vk.commands;
+    failed = failed || vkResetFences(vk.device, 1, &vk.done) != VK_SUCCESS ||
+             vkResetCommandBuffer(vk.commands, 0) != VK_SUCCESS ||
+             vkBeginCommandBuffer(vk.commands, &begin) != VK_SUCCESS;
+    if (!failed) {
+        levels_barrier(pool.grey, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdClearColorImage(vk.commands, pool.grey, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &all);
+        levels_barrier(pool.grey, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        failed = vkEndCommandBuffer(vk.commands) != VK_SUCCESS || submit_to_queue(&submit, vk.done) != VK_SUCCESS ||
+                 vkWaitForFences(vk.device, 1, &vk.done, VK_TRUE, WAIT_NS) != VK_SUCCESS;
+    }
+    if (failed) {
+        vkDestroyImageView(vk.device, pool.grey_view, NULL);
+        vkDestroyImage(vk.device, pool.grey, NULL);
+        vkFreeMemory(vk.device, pool.grey_memory, NULL);
+        pool.grey_view = VK_NULL_HANDLE;
+        pool.grey = VK_NULL_HANDLE;
+        pool.grey_memory = VK_NULL_HANDLE;
+        fprintf(stderr, "[ngl_vk] the grey picture for given-back textures couldn't be made\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* Texture n's set names the grey picture (when there is one). Only while no frame that may read the set is on the
+ * GPU or being recorded. */
+static void pool_set_grey(uint32_t n)
+{
+    VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    VkDescriptorImageInfo image_info;
+
+    if (!vk.textures[n].set || !pool.grey_view)
+        return;
+    image_info.sampler = vk.sampler;
+    image_info.imageView = pool.grey_view;
+    image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    write.dstSet = vk.textures[n].set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image_info;
+    vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+}
+
+/* Texture n's image, view and memory destroyed (its set kept, naming the grey picture), and any upload of it still
+ * waiting dropped. Only while no frame that may read it is on the GPU or being recorded. */
+static void pool_destroy(uint32_t n)
+{
+    uint32_t i, kept = 0;
+
+    for (i = 0; i < vk.pending_count; i++)     /* batched uploads still waiting for this number's image */
+        if (vk.pending[i].texture != n)
+            vk.pending[kept++] = vk.pending[i];
+    vk.pending_count = kept;
+    vkDestroyImageView(vk.device, vk.textures[n].view, NULL);
+    vkDestroyImage(vk.device, vk.textures[n].image, NULL);
+    vkFreeMemory(vk.device, vk.textures[n].memory, NULL);
+    vk.textures[n].view = VK_NULL_HANDLE;
+    vk.textures[n].image = VK_NULL_HANDLE;
+    vk.textures[n].memory = VK_NULL_HANDLE;
+    vk.textures[n].cube = 0;
+    pool.bytes_held -= pool.bytes[n];
+    pool.bytes[n] = 0;
+    pool.used[n] = 0;
+    /* [acct2-bro] 2026-11-28 integ1128: bro1128 F5's filtered sets name the old view: written again at the
+     * number's next filtered draw (filtered_set gives the grey set while there is no view) */
+    filters.written[FILTER_POINT][n] = filters.written[FILTER_BILINEAR][n] = 0;
+    addresses.written[ADDRESS_REPEAT][n] = addresses.written[ADDRESS_BORDER][n] = 0;   /* [acct2-bro] 2026-11-29 C11 */
+    pool_set_grey(n);
+}
+
+/* At the start of a frame's commands, right after finish_frame: the numbers given back two frames ago or more are
+ * destroyed and free for new textures (no frame on the GPU or being recorded can read them then). */
+static void pool_collect(void)
+{
+    uint64_t now = vk.frames_done + 1;
+    uint32_t i, kept = 0;
+
+    if (!pool.waiting_count || vk.frame_pending || vk.low_frame_open)
+        return;
+    if (!pool.grey_view)
+        pool_make_grey();       /* (finish_frame there waits for nothing: no frame is pending here) */
+    for (i = 0; i < pool.waiting_count; i++) {
+        uint32_t n = pool.waiting[i];
+
+        if (pool.freed_at[n] + 2u <= now) {
+            pool_destroy(n);
+            pool.state[n] = POOL_FREE;
+            pool.free_numbers[pool.free_count++] = n;
+        } else {
+            pool.waiting[kept++] = n;
+        }
+    }
+    pool.waiting_count = kept;
+}
+
+/* Whether a new texture can't have a number: the table full, nothing given back and no reuse asked for (the check
+ * every ngl_vk_texture* call made before; a game that frees nothing and asks no reuse gets the same answer). */
+static int pool_full(void)
+{
+    if (vk.texture_count < MAX_TEXTURES || pool.free_count || pool.reused)
+        return 0;
+    pool.counts.refused_full++;
+    return 1;
+}
+
+/* The number for a new texture: a given-back one, else the next one, else (ngl_vk_set_texture_reuse) the number of the
+ * texture named longest ago that the frame being built hasn't named (its owner told first, then it is destroyed); 0
+ * when there is none (counted). Number 1 is never reused (its set stands in for every untextured draw). */
+static uint32_t pool_number(void)
+{
+    uint64_t now = vk.frames_done + 1, best = 0;
+    uint32_t n, victim = 0;
+
+    if (pool.free_count) {
+        n = pool.free_numbers[--pool.free_count];
+        pool.state[n] = POOL_LIVE;
+        return n;
+    }
+    if (vk.texture_count < MAX_TEXTURES)
+        return vk.texture_count + 1;
+    if (!pool.reused || vk.recording || vk.low_frame_open) {
+        pool.counts.refused_full++;
+        return 0;
+    }
+    for (n = 2; n <= vk.texture_count; n++) {
+        uint64_t u = pool.used[n];
+
+        if (pool.state[n] != POOL_LIVE || !u || u >= now || !vk.textures[n].image)
+            continue;           /* given back, never named, or named in the frame being built */
+        if (!victim || u < best) {
+            best = u;
+            victim = n;
+        }
+    }
+    if (!victim) {
+        pool.counts.refused_full++;
+        return 0;
+    }
+    /* named in one of the two frames before this one (a frame's list can be submitted twice: a debug picture, then
+     * the frame): the GPU may still draw it, so the last frame is waited for first */
+    if (best + 3u > now && vk.frame_pending) {
+        finish_frame();
+        pool.counts.reuse_waits++;
+    }
+    pool.reused(victim, pool.reused_user);
+    pool_destroy(victim);
+    pool.counts.reused++;
+    return victim;
+}
+
+/* A number that a failed ngl_vk_texture* call took (pool_number) goes back: a reused or given-back one to the free
+ * list (its set to the grey picture: nothing reads it now), the next one stays unused as before. */
+static void pool_give_back(uint32_t n)
+{
+    pool.used[n] = 0;
+    if (n > vk.texture_count)
+        return;
+    pool_set_grey(n);
+    pool.state[n] = POOL_FREE;
+    pool.free_numbers[pool.free_count++] = n;
+}
+
+/* A texture made into number n: alive, never named yet, its memory counted. */
+static void pool_made(uint32_t n)
+{
+    VkMemoryRequirements needs;
+
+    vkGetImageMemoryRequirements(vk.device, vk.textures[n].image, &needs);
+    pool.state[n] = POOL_LIVE;
+    pool.used[n] = 0;
+    pool.bytes[n] = needs.size;
+    pool.bytes_held += needs.size;
+}
+
+void ngl_vk_texture_free(uint32_t texture)
+{
+    if (!vk.device || texture < 2 || texture > vk.texture_count || pool.state[texture] != POOL_LIVE ||
+        !vk.textures[texture].image) {
+        pool.counts.free_ignored++;
+        return;
+    }
+    pool.state[texture] = POOL_WAITING;
+    pool.freed_at[texture] = vk.frames_done + 1;
+    pool.used[texture] = 0;
+    pool.waiting[pool.waiting_count++] = texture;
+    pool.counts.freed++;
+}
+
+void ngl_vk_texture_used(uint32_t texture)
+{
+    if (texture && texture <= vk.texture_count && pool.state[texture] == POOL_LIVE)
+        pool.used[texture] = vk.frames_done + 1;
+}
+
+void ngl_vk_set_texture_reuse(ngl_vk_texture_reused_fn reused, void *user)
+{
+    pool.reused = reused;
+    pool.reused_user = user;
+    if (reused && vk.device && !vk.recording && !vk.low_frame_open)
+        pool_make_grey();
+}
+
+void ngl_vk_texture_pool(struct ngl_vk_texture_counts *out)
+{
+    if (!out)
+        return;
+    *out = pool.counts;
+    out->room = MAX_TEXTURES;
+    out->highest = vk.texture_count;
+    out->waiting = pool.waiting_count;
+    out->made = vk.texture_count - pool.free_count;
+    out->bytes = pool.bytes_held;
+}
 
 uint32_t ngl_vk_texture(const void *pixels, uint32_t width, uint32_t height)
 {
@@ -5000,6 +5923,7 @@ uint64_t ngl_vk_take_texture_uploads(uint64_t *flushes)
     return batched;
 }
 
+/* [acct2-bro] 2026-11-28 pools1128: default path unchanged (PROOF.md 1.4): no free/reuse call, numbers as before */
 uint32_t ngl_vk_texture_levels(const void *const *levels, uint32_t level_count, uint32_t width, uint32_t height)
 {
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -5015,8 +5939,8 @@ uint32_t ngl_vk_texture_levels(const void *const *levels, uint32_t level_count, 
     uint32_t n, level, most = 1;
     int failed = 0, batched;
 
-    if (!vk.device || !levels || !levels[0] || !level_count || !width || !height || vk.texture_count == MAX_TEXTURES)
-        return 0;
+    if (!vk.device || !levels || !levels[0] || !level_count || !width || !height || pool_full())
+        return POOL_REFUSE();   /* [acct2-bro] 2026-11-28 pools1128: counted; pool_full as == MAX_TEXTURES before */
     while (most < MAX_TEXTURE_LEVELS && ((width >> most) || (height >> most)))
         most++;                                         /* down to 1 x 1 */
     if (level_count > most)
@@ -5043,7 +5967,9 @@ uint32_t ngl_vk_texture_levels(const void *const *levels, uint32_t level_count, 
     batched = vk.batch_textures && vk.texture_staging_data && bytes <= TEXTURE_STAGING_HALF && !vk.low_frame_open;
     if (!batched)
         finish_frame();     /* its upload reuses the draws' command buffer and fence */
-    n = vk.texture_count + 1;
+    n = pool_number();      /* [acct2-bro] 2026-11-28 pools1128: vk.texture_count + 1 unless one was given back */
+    if (!n)
+        return POOL_REFUSE();
     if (make_image(width, height, level_count, PICTURE_FORMAT,
                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &vk.textures[n].image,
                    &vk.textures[n].memory, &vk.textures[n].view) ||
@@ -5086,6 +6012,7 @@ uint32_t ngl_vk_texture_levels(const void *const *levels, uint32_t level_count, 
         image_info.sampler = vk.sampler;
         if (level_count > 1 && vk.aniso_sampler)    /* [acct2-bro] 2026-11-12: ngl_vk_set_anisotropy */
             image_info.sampler = vk.aniso_sampler;
+        addresses.mipped[n] = level_count > 1;      /* [acct2-bro] 2026-11-29 C11: as this set chooses */
         image_info.imageView = vk.textures[n].view;
         image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         write.dstSet = vk.textures[n].set;
@@ -5111,10 +6038,13 @@ uint32_t ngl_vk_texture_levels(const void *const *levels, uint32_t level_count, 
         memset(&vk.textures[n], 0, sizeof vk.textures[n]);
         vk.textures[n].set = set;
         fprintf(stderr, "[ngl_vk] a %ux%u texture couldn't be made\n", width, height);
-        return 0;
+        pool_give_back(n);      /* [acct2-bro] 2026-11-28 pools1128 */
+        return POOL_REFUSE();
     }
     vk.textures[n].cube = 0;    /* [rexglue-native] rn34: the number may have been a cube's before ngl_vk_forget */
-    vk.texture_count = n;
+    if (n > vk.texture_count)   /* [acct2-bro] 2026-11-28 pools1128: a given-back number is below it */
+        vk.texture_count = n;
+    pool_made(n);
     return n;
 }
 
@@ -5157,6 +6087,7 @@ static int stage_blocks(uint32_t n, const void *const *levels, uint32_t level_co
 
 /* [acct2-bro] 2026-11-23 c3camo v2: see ngl_vk.h. ngl_vk_texture_levels' steps with a block format: the levels'
  * sizes in blocks, a BC7 UNORM image, the same copies, barriers, descriptor set and sampler. */
+/* [acct2-bro] 2026-11-28 pools1128: default path unchanged (PROOF.md 1.4): no free/reuse call, numbers as before */
 uint32_t ngl_vk_texture_blocks(uint32_t format, const void *const *levels, uint32_t level_count, uint32_t width,
                                uint32_t height)
 {
@@ -5175,8 +6106,8 @@ uint32_t ngl_vk_texture_blocks(uint32_t format, const void *const *levels, uint3
     int failed = 0, batched;
 
     if (format != NGL_VK_BLOCKS_BC7 || !vk.device || !vk.block_textures || !levels || !levels[0] || !level_count ||
-        !width || !height || vk.texture_count == MAX_TEXTURES)
-        return 0;
+        !width || !height || pool_full())
+        return POOL_REFUSE();   /* [acct2-bro] 2026-11-28 pools1128: counted; pool_full as == MAX_TEXTURES before */
     while (most < MAX_TEXTURE_LEVELS && ((width >> most) || (height >> most)))
         most++;                                         /* down to 1 x 1 */
     if (level_count > most)
@@ -5202,7 +6133,9 @@ uint32_t ngl_vk_texture_blocks(uint32_t format, const void *const *levels, uint3
     batched = vk.batch_textures && vk.texture_staging_data && bytes <= TEXTURE_STAGING_HALF && !vk.low_frame_open;
     if (!batched)
         finish_frame();     /* its upload reuses the draws' command buffer and fence */
-    n = vk.texture_count + 1;
+    n = pool_number();      /* [acct2-bro] 2026-11-28 pools1128: vk.texture_count + 1 unless one was given back */
+    if (!n)
+        return POOL_REFUSE();
     if (make_image(width, height, level_count, VK_FORMAT_BC7_UNORM_BLOCK,
                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &vk.textures[n].image,
                    &vk.textures[n].memory, &vk.textures[n].view) ||
@@ -5243,6 +6176,7 @@ uint32_t ngl_vk_texture_blocks(uint32_t format, const void *const *levels, uint3
         image_info.sampler = vk.sampler;
         if (level_count > 1 && vk.aniso_sampler)
             image_info.sampler = vk.aniso_sampler;
+        addresses.mipped[n] = level_count > 1;      /* [acct2-bro] 2026-11-29 C11: as this set chooses */
         image_info.imageView = vk.textures[n].view;
         image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         write.dstSet = vk.textures[n].set;
@@ -5267,10 +6201,13 @@ uint32_t ngl_vk_texture_blocks(uint32_t format, const void *const *levels, uint3
         memset(&vk.textures[n], 0, sizeof vk.textures[n]);
         vk.textures[n].set = set;
         fprintf(stderr, "[ngl_vk] a %ux%u BC7 texture couldn't be made\n", width, height);
-        return 0;
+        pool_give_back(n);      /* [acct2-bro] 2026-11-28 pools1128 */
+        return POOL_REFUSE();
     }
     vk.textures[n].cube = 0;
-    vk.texture_count = n;
+    if (n > vk.texture_count)   /* [acct2-bro] 2026-11-28 pools1128: a given-back number is below it */
+        vk.texture_count = n;
+    pool_made(n);
     return n;
 }
 
@@ -5333,6 +6270,7 @@ int ngl_vk_texture_rewrite(uint32_t texture, const void *pixels, uint32_t width,
 
 /* [rexglue-native] 2026-11-09 rn34: a cube texture (ngl_vk.h), copied in and waited for now (never batched: a level
  * has a few), with a descriptor set of the textures' one-sampler layout whose view is a cube. */
+/* [acct2-bro] 2026-11-28 pools1128: default path unchanged (PROOF.md 1.4): no free/reuse call, numbers as before */
 uint32_t ngl_vk_texture_cube(const void *const *faces, uint32_t level_count, uint32_t size)
 {
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -5348,11 +6286,11 @@ uint32_t ngl_vk_texture_cube(const void *const *faces, uint32_t level_count, uin
     uint32_t n, level, face, copies = 0, most = 1;
     int failed = 0;
 
-    if (!vk.device || !faces || !level_count || !size || vk.texture_count == MAX_TEXTURES)
-        return 0;
+    if (!vk.device || !faces || !level_count || !size || pool_full())
+        return POOL_REFUSE();   /* [acct2-bro] 2026-11-28 pools1128: counted; pool_full as == MAX_TEXTURES before */
     for (face = 0; face < 6; face++)
         if (!faces[face])
-            return 0;
+            return POOL_REFUSE();
     while (most < MAX_TEXTURE_LEVELS && (size >> most))
         most++;                                         /* down to 1 x 1 */
     if (level_count > most)
@@ -5382,7 +6320,9 @@ uint32_t ngl_vk_texture_cube(const void *const *faces, uint32_t level_count, uin
         }
     }
     finish_frame();     /* its upload reuses the draws' command buffer and fence */
-    n = vk.texture_count + 1;
+    n = pool_number();      /* [acct2-bro] 2026-11-28 pools1128: vk.texture_count + 1 unless one was given back */
+    if (!n)
+        return POOL_REFUSE();
     if (make_image_or_cube(size, size, level_count, 1, PICTURE_FORMAT,
                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &vk.textures[n].image,
                            &vk.textures[n].memory, &vk.textures[n].view) ||
@@ -5443,10 +6383,13 @@ uint32_t ngl_vk_texture_cube(const void *const *faces, uint32_t level_count, uin
         memset(&vk.textures[n], 0, sizeof vk.textures[n]);
         vk.textures[n].set = set;
         fprintf(stderr, "[ngl_vk] a %ux%u cube couldn't be made\n", size, size);
-        return 0;
+        pool_give_back(n);      /* [acct2-bro] 2026-11-28 pools1128 */
+        return POOL_REFUSE();
     }
     vk.textures[n].cube = 1;
-    vk.texture_count = n;
+    if (n > vk.texture_count)   /* [acct2-bro] 2026-11-28 pools1128: a given-back number is below it */
+        vk.texture_count = n;
+    pool_made(n);
     return n;
 }
 
@@ -5469,6 +6412,15 @@ void ngl_vk_forget(void)
         vk.textures[n].cube = 0;    /* [rexglue-native] rn34 */
     }
     vk.texture_count = 0;
+    /* [acct2-bro] 2026-11-28 pools1128: every number made again from 1 (images all destroyed above); counts kept */
+    memset(pool.used, 0, sizeof pool.used);
+    memset(pool.bytes, 0, sizeof pool.bytes);
+    memset(pool.state, 0, sizeof pool.state);
+    pool.free_count = 0;
+    pool.waiting_count = 0;
+    pool.bytes_held = 0;
+    memset(filters.written, 0, sizeof filters.written);    /* [acct2-bro] 2026-11-28 bro1128 F5: their new views */
+    memset(addresses.written, 0, sizeof addresses.written);    /* [acct2-bro] 2026-11-29 C11: the same */
     vk.mesh_count = 0;
     vk.corners_used = 0;
     vk.indices_used = 0;
@@ -5721,7 +6673,7 @@ static void make_camo_pipelines(int msaa_only)
     raster.frontFace = VK_FRONT_FACE_CLOCKWISE;     /* as the mesh pipelines */
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = VK_TRUE;               /* as the multiplied decals: toward the eye, no slope part */
-    raster.depthBiasConstantFactor = -1.0f;
+    raster.depthBiasConstantFactor = toward_eye_bias();    /* [rexglue-native thread2] 2026-11-24 rz: -1, +1 reversed */
     raster.depthBiasSlopeFactor = 0.0f;
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     blend_attachment.blendEnable = VK_TRUE;
@@ -5736,7 +6688,7 @@ static void make_camo_pipelines(int msaa_only)
     blend.pAttachments = &blend_attachment;
     depth.depthTestEnable = VK_TRUE;
     depth.depthWriteEnable = VK_FALSE;
-    depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depth.depthCompareOp = scene_depth_compare();  /* [rexglue-native thread2] 2026-11-24 rz: the meshes' test */
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
     info.stageCount = 2;
@@ -5771,6 +6723,7 @@ static void make_camo_pipelines(int msaa_only)
     vkDestroyShaderModule(vk.device, fragment_shader, NULL);
     if (!msaa_only && made < 3)
         fprintf(stderr, "[ngl_vk] camo: %d of its 3 pipelines made: the draws without one get no camo\n", made);
+    make_layer_msaa();      /* [acct2-bro] 2026-11-28 proven1128 (3): with MSAA's other blended twins */
 }
 
 static void make_camo(void)
@@ -5785,6 +6738,7 @@ uint32_t ngl_vk_camo_count(void)    /* [acct2-bro] 2026-11-22 Camo lane (ngl_vk.
 
 static int make_drawing(void)
 {
+    reversed_depth_built = reversed_depth_wanted;   /* [rexglue-native thread2] 2026-11-24 rz: made as asked */
     if (make_target() || make_pipeline() || make_quad_pipeline() || make_shadow() || make_mesh_pipeline() ||
         (vk.fabric_sets && make_empty_cube()))     /* [rexglue-native] rn34 */
         return -1;
@@ -5803,6 +6757,52 @@ static int make_drawing(void)
     msaa_finish();          /* [acct2-bro] 2026-11-22 rn113: every twin made, or MSAA let go */
     make_effect_count();    /* [acct2-bro] 2026-11-22 rn114: the effect layer's samples, when asked */
     make_camo();            /* [acct2-bro] 2026-11-22 Camo lane: after msaa_finish (its twins need MSAA kept) */
+    return 0;
+}
+
+/* [win-builds] 2026-11-30 res-fix rev 3.2 (the CoD3 thread: "don't rely on ngl_vk_init's own handling"): the
+ * largest target this GPU makes, min(maxImageDimension2D, maxFramebufferWidth/Height) */
+/* [rexglue-native thread2] 2026-12-01 first frame: the rule itself, from a GPU's properties however they were read
+ * (device_target_limit: ngl_vk's device; ngl_vk_query_target_limit: a temporary instance's) */
+static void target_limit_of(const VkPhysicalDeviceProperties *properties, uint32_t *most_width, uint32_t *most_height)
+{
+    *most_width = properties->limits.maxImageDimension2D < properties->limits.maxFramebufferWidth
+                      ? properties->limits.maxImageDimension2D
+                      : properties->limits.maxFramebufferWidth;
+    *most_height = properties->limits.maxImageDimension2D < properties->limits.maxFramebufferHeight
+                       ? properties->limits.maxImageDimension2D
+                       : properties->limits.maxFramebufferHeight;
+}
+
+static void device_target_limit(VkPhysicalDevice gpu, uint32_t *most_width, uint32_t *most_height)
+{
+    VkPhysicalDeviceProperties properties;
+
+    vkGetPhysicalDeviceProperties(gpu, &properties);
+    target_limit_of(&properties, most_width, most_height);
+}
+
+/* rev 3.2: the first target is chosen against the GPU's limit before any of it is made. Until now ngl_vk_init and
+ * ngl_vk_init_on_device took the asked size as it was: make_drawing made images larger than the device allows (a
+ * Vulkan valid-usage error; vkCreateImage fails or the driver misbehaves), then ngl_vk_shutdown and -1, so the native
+ * renderer didn't start at all. Now a size over the limit is made smaller with its shape kept, said on stderr; the
+ * port reads the size it got with ngl_vk_target_size. Always 0 (it can't fail). */
+static int fit_first_target(void)
+{
+    uint32_t most_width, most_height;
+    double shrink;
+
+    device_target_limit(vk.gpu, &most_width, &most_height);
+    if (vk.width <= most_width && vk.height <= most_height)
+        return 0;
+    shrink = (double)most_width / vk.width < (double)most_height / vk.height ? (double)most_width / vk.width
+                                                                           : (double)most_height / vk.height;
+    fprintf(stderr, "[ngl_vk] a %u x %u first target is more than this device makes (%u x %u): made %u x %u, its "
+            "shape kept\n", vk.width, vk.height, most_width, most_height,
+            (uint32_t)(vk.width * shrink) ? (uint32_t)(vk.width * shrink) : 1u,
+            (uint32_t)(vk.height * shrink) ? (uint32_t)(vk.height * shrink) : 1u);
+    vk.width = (uint32_t)(vk.width * shrink) ? (uint32_t)(vk.width * shrink) : 1u;
+    vk.height = (uint32_t)(vk.height * shrink) ? (uint32_t)(vk.height * shrink) : 1u;
     return 0;
 }
 
@@ -5839,7 +6839,8 @@ int ngl_vk_init(uint32_t width, uint32_t height)
     if (!vk.instance)
         CHECK(vkCreateInstance(&info, NULL, &vk.instance));
     /* [rexglue-native] 2026-11-09: the instance's functions first */
-    if (ngl_vk_load_instance(vk.instance) || choose_gpu() || make_device() || make_drawing()) {
+    if (ngl_vk_load_instance(vk.instance) || choose_gpu() || make_device() || fit_first_target() ||
+        make_drawing()) {   /* rev 3.2: fit_first_target */
         ngl_vk_shutdown();
         return -1;
     }
@@ -5883,6 +6884,7 @@ int ngl_vk_init_on_device(uint32_t width, uint32_t height, void *instance, void 
     vkGetDeviceQueue(vk.device, queue_family, queue_index, &vk.queue);
     vkGetPhysicalDeviceProperties(vk.gpu, &properties);
     snprintf(device_name, sizeof device_name, "%s", properties.deviceName);
+    fit_first_target();     /* [win-builds] 2026-11-30 res-fix rev 3.2: before any of the target is made */
     if (make_commands() || make_drawing()) {
         ngl_vk_shutdown();
         return -1;
@@ -6004,14 +7006,107 @@ static struct {
     int32_t x, y, width, height;
     int scaling, passes, ramp;
     uint32_t window_width, window_height;   /* [rexglue-native thread2] 2026-11-24: the swapchain's size */
+    int fit;                                /* [rexglue-native thread2] 2026-12-01 winfit: the fit in effect */
 } window_copy_said;
-/* [rexglue-native thread2] 2026-11-24: the warning that a sized target is larger than the window has been given */
-static int window_too_small_said;
+
+/* [rexglue-native thread2] 2026-12-01 winfit: the window fit (ngl_vk.h ngl_vk_set_window_fit). window_fit_chosen is
+ * the caller's value and window_fit_set whether it has been given at all: a flag of its own, not a magic enum value,
+ * because until it is given the fit in effect depends on target_size_asked (CENTER for a port that sizes its target,
+ * ASPECT for one that doesn't, which is what each had before), and once given it always wins. Both are settings,
+ * kept across ngl_vk_shutdown, as the scaling is. */
+static int window_fit_chosen = NGL_VK_FIT_ASPECT;
+static int window_fit_set = 0;
+/* the one-line notes, each said once until the case goes away: CENTER fell back to ASPECT in the window copy and in
+ * ngl_vk_output (a target larger than its place), INTEGER was taken as SHARP under STRETCH, and CAS / FSR were left
+ * out under CENTER */
+static int window_center_fallback_said, output_center_fallback_said, window_integer_stretch_said;
+static int window_center_filter_said;
 
 void ngl_vk_set_window_scaling(int scaling)
 {
     window_scaling = scaling == NGL_VK_SCALE_SHARP || scaling == NGL_VK_SCALE_INTEGER || scaling == NGL_VK_SCALE_CAS ||
                      scaling == NGL_VK_SCALE_FSR ? scaling : NGL_VK_SCALE_SMOOTH;
+}
+
+void ngl_vk_set_window_fit(int fit)     /* [rexglue-native thread2] 2026-12-01 winfit */
+{
+    window_fit_chosen = fit == NGL_VK_FIT_STRETCH || fit == NGL_VK_FIT_CENTER ? fit : NGL_VK_FIT_ASPECT;
+    window_fit_set = 1;
+}
+
+int ngl_vk_window_fit(void)             /* [rexglue-native thread2] 2026-12-01 winfit: the fit in effect */
+{
+    if (window_fit_set)
+        return window_fit_chosen;
+    return target_size_asked ? NGL_VK_FIT_CENTER : NGL_VK_FIT_ASPECT;
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit: the place of a src_w x src_h picture in an out_w x out_h image, in
+ * whole pixels and integer arithmetic only, so both window copies and a caller mapping the mouse get exactly the same
+ * numbers on every platform. ASPECT's rounding is the window copy's since 2026-11-24 (nearest, halves up), so a
+ * picture whose fitted size is its own size is found exactly (1440 x 1080 into 1920 x 1080: 240,0 1440 x 1080). */
+void ngl_vk_fit_rect(int fit, uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h, int32_t *x,
+                     int32_t *y, uint32_t *w, uint32_t *h)
+{
+    uint32_t place_w, place_h;
+
+    if (!src_w || !src_h || !out_w || !out_h) {     /* nothing to place, or nowhere to put it */
+        *x = *y = 0;
+        *w = *h = 0;
+        return;
+    }
+    if (fit == NGL_VK_FIT_STRETCH) {
+        place_w = out_w;
+        place_h = out_h;
+    } else if (fit == NGL_VK_FIT_CENTER && src_w <= out_w && src_h <= out_h) {
+        place_w = src_w;
+        place_h = src_h;
+    } else if ((uint64_t)out_w * src_h <= (uint64_t)out_h * src_w) {    /* ASPECT (or CENTER's fallback): the width */
+        place_w = out_w;                                                /* limits, the height rounded to nearest */
+        place_h = (uint32_t)(((uint64_t)src_h * out_w * 2u + src_w) / (2u * (uint64_t)src_w));
+    } else {                                                            /* the height limits */
+        place_h = out_h;
+        place_w = (uint32_t)(((uint64_t)src_w * out_h * 2u + src_h) / (2u * (uint64_t)src_h));
+    }
+    *w = place_w;
+    *h = place_h;
+    *x = (int32_t)((out_w - place_w) / 2u);   /* place_w <= out_w in every branch, so no wrap */
+    *y = (int32_t)((out_h - place_h) / 2u);
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit: the place ngl_vk really uses (ngl_vk.h), the one source of truth for
+ * both window copies and the ports' mouse mapping: the fit in effect, and INTEGER's whole multiple under ASPECT (the
+ * multiple is worked out here only, so no caller derives it again). Under CENTER INTEGER changes nothing (1:1 is a
+ * whole multiple; the fallback is ASPECT's place, shown nearest), under STRETCH it is SHARP (record_window_copy). */
+void ngl_vk_window_rect(uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h, int32_t *x, int32_t *y,
+                        uint32_t *w, uint32_t *h)
+{
+    const int fit = ngl_vk_window_fit();
+
+    if (window_scaling == NGL_VK_SCALE_INTEGER && fit == NGL_VK_FIT_ASPECT && src_w && src_h && src_w <= out_w &&
+        src_h <= out_h) {
+        uint32_t times_x = out_w / src_w, times_y = out_h / src_h;     /* both at least 1: src fits */
+        uint32_t times = times_x < times_y ? times_x : times_y;
+
+        *w = src_w * times;
+        *h = src_h * times;
+        *x = (int32_t)((out_w - *w) / 2u);
+        *y = (int32_t)((out_h - *h) / 2u);
+        return;
+    }
+    ngl_vk_fit_rect(fit, src_w, src_h, out_w, out_h, x, y, w, h);
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit: CENTER asked but the target is larger than its place: ASPECT is used
+ * (ngl_vk_fit_rect does that itself); this says so once per episode, for whichever copy (*said is that copy's flag). */
+static void say_center_fallback(int fit, const char *copy, uint32_t out_w, uint32_t out_h, int *said)
+{
+    int falls_back = fit == NGL_VK_FIT_CENTER && (vk.width > out_w || vk.height > out_h);
+
+    if (falls_back && !*said)
+        fprintf(stderr, "[ngl_vk] the target (%u x %u) is larger than %s (%u x %u): CENTER shows it fitted "
+                "(ASPECT) until it fits\n", vk.width, vk.height, copy, out_w, out_h);
+    *said = falls_back;
 }
 
 /* [acct2-fh] 2026-11-14 The window through AMD FidelityFX CAS or FSR 1 (ngl_vk.h NGL_VK_SCALE_CAS / NGL_VK_SCALE_FSR;
@@ -6053,92 +7148,355 @@ void ngl_vk_set_window_sharpness(float cas_sharpness, float fsr_sharpness_reduct
  * of window_fx's images at width x height; returns which (left in TRANSFER_SRC_OPTIMAL), or -1 */
 static int window_fx_record(uint32_t width, uint32_t height, int passes, int from_ramp);
 
-/* The finished target (in TRANSFER_SRC_OPTIMAL) into the acquired image: black, then the target scaled to fit and
- * centered, then ready to be shown. [acct2-fh] With NGL_VK_SCALE_INTEGER the scale is the largest whole number that
- * fits (a target bigger than the window is still shrunk to fit); SHARP and INTEGER copy each pixel as it is; CAS and
- * FSR draw the picture at its place's size first (window_fx_record) and that is copied in as it is. FSR scales up
- * only: a picture not smaller than its place goes through CAS. */
+/* [rexglue-native thread2] 2026-12-01 winfit: a non-dispatchable Vulkan handle as the 64-bit value ngl_vk.h passes
+ * it as (HANDLE_FROM_BITS's other way) */
+#if UINTPTR_MAX > 0xFFFFFFFFu
+#define HANDLE_TO_BITS(handle) ((uint64_t)(uintptr_t)(handle))
+#else
+#define HANDLE_TO_BITS(handle) ((uint64_t)(handle))
+#endif
+
+void ngl_vk_set_window_overlay(ngl_vk_window_overlay_fn fn, void *user)    /* [rexglue-native thread2] winfit */
+{
+    window_overlay.fn = fn;
+    window_overlay.user = user;
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit: the window overlay's render pass for the swapchain's format, and a view
+ * and framebuffer for each of its images. Returns 0 when they are there; -1 (said once per swapchain) when they can't
+ * be: the frame is then shown without the overlay. */
+static int window_overlay_make(void)
+{
+    VkAttachmentDescription attachment = { 0 };
+    VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpass = { 0 };
+    VkSubpassDependency after_copy = { 0 };
+    VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    const char *what = NULL;
+
+    if (window_overlay.failed || !window_overlay.usable) {
+        if (!window_overlay.failed)
+            fprintf(stderr, "[ngl_vk] the window's images can't be drawn into: no window overlay\n");
+        window_overlay.failed = 1;
+        return -1;
+    }
+    if (window_overlay.count == vk.swap_count && window_overlay.pass && window_overlay.format == vk.swap_format)
+        return 0;
+    if (window_overlay.pass && window_overlay.format != vk.swap_format) {  /* a new format: a new pass (the */
+        window_overlay_free_views();                                         /* views were freed with the old */
+        vkDestroyRenderPass(vk.device, window_overlay.pass, NULL);           /* swapchain, nothing uses it) */
+        window_overlay.pass = VK_NULL_HANDLE;
+    }
+    if (!window_overlay.pass) {
+        attachment.format = vk.swap_format;
+        attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;         /* the placed picture and its bars */
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;    /* shown straight after */
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color;
+        /* the window copy's blit (a transfer, made visible by window_image_done's barrier) before the draws */
+        after_copy.srcSubpass = VK_SUBPASS_EXTERNAL;
+        after_copy.dstSubpass = 0;
+        after_copy.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        after_copy.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        after_copy.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        pass_info.attachmentCount = 1;
+        pass_info.pAttachments = &attachment;
+        pass_info.subpassCount = 1;
+        pass_info.pSubpasses = &subpass;
+        pass_info.dependencyCount = 1;
+        pass_info.pDependencies = &after_copy;
+        if (vkCreateRenderPass(vk.device, &pass_info, NULL, &window_overlay.pass) != VK_SUCCESS) {
+            window_overlay.pass = VK_NULL_HANDLE;
+            what = "its render pass";
+        }
+        window_overlay.format = vk.swap_format;
+    }
+    while (!what && window_overlay.count < vk.swap_count) {
+        uint32_t i = window_overlay.count;
+
+        view_info.image = vk.swap_images[i];
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = vk.swap_format;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.layerCount = 1;
+        if (vkCreateImageView(vk.device, &view_info, NULL, &window_overlay.views[i]) != VK_SUCCESS) {
+            window_overlay.views[i] = VK_NULL_HANDLE;
+            what = "an image view";
+            break;
+        }
+        framebuffer_info.renderPass = window_overlay.pass;
+        framebuffer_info.attachmentCount = 1;
+        framebuffer_info.pAttachments = &window_overlay.views[i];
+        framebuffer_info.width = vk.swap_extent.width;
+        framebuffer_info.height = vk.swap_extent.height;
+        framebuffer_info.layers = 1;
+        if (vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &window_overlay.framebuffers[i]) != VK_SUCCESS) {
+            vkDestroyImageView(vk.device, window_overlay.views[i], NULL);
+            window_overlay.views[i] = VK_NULL_HANDLE;
+            window_overlay.framebuffers[i] = VK_NULL_HANDLE;
+            what = "a framebuffer";
+            break;
+        }
+        window_overlay.count++;
+    }
+    if (what) {
+        fprintf(stderr, "[ngl_vk] the window overlay's %s couldn't be made: frames are shown without it\n", what);
+        window_overlay.failed = 1;      /* (what was made is freed with the swapchain) */
+        return -1;
+    }
+    return 0;
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit round 3: the window read-back's buffer freed (the GPU done with it). */
+static void window_readback_free(void)
+{
+    if (!vk.device)
+        return;
+    finish_frame();     /* a frame in flight may still be copying into it */
+    if (window_readback.memory)
+        vkUnmapMemory(vk.device, window_readback.memory);
+    vkDestroyBuffer(vk.device, window_readback.buffer, NULL);
+    vkFreeMemory(vk.device, window_readback.memory, NULL);
+    window_readback.buffer = VK_NULL_HANDLE;
+    window_readback.memory = VK_NULL_HANDLE;
+    window_readback.pixels = NULL;
+    window_readback.size = 0;
+    window_readback.copied = 0;
+}
+
+void ngl_vk_set_window_readback(int on)     /* [rexglue-native thread2] 2026-12-01 winfit round 3 */
+{
+    on = on != 0;
+    if (on == window_readback.wanted)
+        return;
+    window_readback.wanted = on;
+    if (vk.swapchain)
+        vk.swap_stale = 1;      /* made again at the next frame, with or without TRANSFER_SRC */
+    if (!on)
+        window_readback_free(); /* nothing kept while off */
+}
+
+const void *ngl_vk_window_pixels(uint32_t *width, uint32_t *height, uint32_t *format)
+{
+    if (!window_readback.wanted)
+        return NULL;
+    if (vk.borrowed || !vk.surface) {   /* no window of ngl_vk's: its owner presents (CoD3: the SDK presenter) */
+        if (!window_readback.borrowed_said)
+            fprintf(stderr, "[ngl_vk] the window read-back has no window of ngl_vk's to read (a borrowed device or "
+                    "none): nothing to give\n");
+        window_readback.borrowed_said = 1;
+        return NULL;
+    }
+    if (!window_readback.usable || !window_readback.copied)     /* (an unusable surface was said once already) */
+        return NULL;
+    finish_frame();     /* the copy out is done */
+    *width = window_readback.width;
+    *height = window_readback.height;
+    *format = (uint32_t)window_readback.format;
+    return window_readback.pixels;
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit round 3: the bytes of one pixel of a swapchain format ngl_vk may get
+ * (make_swapchain asks for 8-bit, but takes the surface's first format otherwise); 0 for one it doesn't copy. */
+static uint32_t window_format_bytes(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return 4;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit round 3: with the read-back on, the swapchain image index (in
+ * PRESENT_SRC_KHR, the window overlay drawn) copied into window_readback.buffer before it is shown, and left in
+ * PRESENT_SRC_KHR again. Nothing at all while it is off. */
+static void window_readback_record(uint32_t index)
+{
+    VkImage image = vk.swap_images[index];
+    VkBufferImageCopy copy = { 0 };
+    VkBufferMemoryBarrier to_host = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+    const uint32_t bytes = window_format_bytes(vk.swap_format);
+    VkDeviceSize size;
+
+    if (!window_readback.wanted || !window_readback.usable)
+        return;
+    if (!bytes) {
+        if (!window_readback.format_said)
+            fprintf(stderr, "[ngl_vk] the window read-back can't copy the window's format %d\n", (int)vk.swap_format);
+        window_readback.format_said = 1;
+        return;
+    }
+    size = (VkDeviceSize)vk.swap_extent.width * vk.swap_extent.height * bytes;
+    if (size != window_readback.size) {         /* a new swapchain size: a new buffer (the last frame is done) */
+        window_readback_free();
+        if (make_host_buffer_cached(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, &window_readback.buffer,
+                                    &window_readback.memory, &window_readback.pixels)) {
+            if (!window_readback.failed_said)
+                fprintf(stderr, "[ngl_vk] the window read-back's buffer (%llu bytes) couldn't be made\n",
+                        (unsigned long long)size);
+            window_readback.failed_said = 1;
+            window_readback_free();
+            return;
+        }
+        window_readback.size = size;
+    }
+    image_barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1;
+    copy.imageExtent.width = vk.swap_extent.width;
+    copy.imageExtent.height = vk.swap_extent.height;
+    copy.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(vk.commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, window_readback.buffer, 1, &copy);
+    image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, 0,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_host.buffer = window_readback.buffer;
+    to_host.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(vk.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1,
+                         &to_host, 0, NULL);
+    window_readback.width = vk.swap_extent.width;
+    window_readback.height = vk.swap_extent.height;
+    window_readback.format = vk.swap_format;
+    window_readback.copied = 1;
+}
+
+/* [rexglue-native thread2] 2026-12-01 winfit: the end of the window copy (the swapchain image index in
+ * TRANSFER_DST_OPTIMAL, its picture at x, y, width x height): the window overlay drawn over it at the window's
+ * resolution when there is one, and the image left ready to be shown either way. */
+static void window_image_done(uint32_t index, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    VkImage image = vk.swap_images[index];
+    VkRenderPassBeginInfo pass = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    struct ngl_vk_window_overlay_frame frame;
+
+    if (!window_overlay.fn || window_overlay_make() != 0) {     /* as before: straight to the screen */
+        image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        window_readback_record(index);  /* [rexglue-native thread2] round 3: the picture as shown (when on) */
+        return;
+    }
+    image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    pass.renderPass = window_overlay.pass;
+    pass.framebuffer = window_overlay.framebuffers[index];
+    pass.renderArea.extent = vk.swap_extent;
+    vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    frame.commands = (void *)vk.commands;
+    frame.render_pass = HANDLE_TO_BITS(window_overlay.pass);
+    frame.format = (uint32_t)vk.swap_format;
+    frame.width = vk.swap_extent.width;
+    frame.height = vk.swap_extent.height;
+    frame.image_index = index;
+    frame.image_count = vk.swap_count;
+    frame.picture_x = x;
+    frame.picture_y = y;
+    frame.picture_width = width > 0 ? (uint32_t)width : 0u;
+    frame.picture_height = height > 0 ? (uint32_t)height : 0u;
+    window_overlay.fn(&frame, window_overlay.user);
+    vkCmdEndRenderPass(vk.commands);    /* the pass leaves the image in PRESENT_SRC_KHR */
+    window_readback_record(index);      /* [rexglue-native thread2] round 3: with the overlay, as shown (when on) */
+}
+
+/* The finished target (in TRANSFER_SRC_OPTIMAL) into the acquired image: black, then the target at its place, then
+ * ready to be shown. [rexglue-native thread2] 2026-12-01 winfit: the place is the window fit's (ngl_vk_window_rect, the
+ * same numbers the ports map the mouse with): ASPECT fitted with bars, STRETCH over the whole image (one non-uniform
+ * blit), CENTER 1:1 with bars, or fitted when the target is larger. The transitional crop of 2026-11-24 is gone: a
+ * larger target always takes the fit. A place the target's own size is the same-size path under every fit (a nearest
+ * blit of equal extents: each pixel as it is). [acct2-fh] The filter stays separate: with NGL_VK_SCALE_INTEGER the
+ * scale is the largest whole number that fits (ASPECT; CENTER is already 1:1; a target bigger than the window is still
+ * shrunk to fit, sharp; under STRETCH INTEGER is SHARP); SHARP and INTEGER copy each pixel as it is; CAS and FSR draw
+ * the picture at its place's size first (window_fx_record) and that is copied in as it is (never under CENTER: exactly
+ * the drawn pixels). FSR scales up only: a picture not smaller than its place goes through CAS. Then the window
+ * overlay, if any (window_image_done). */
 static void record_window_copy(uint32_t index)
 {
     VkImage image = vk.swap_images[index];
     VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
     VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     VkImageBlit blit = { { 0 } };
-    /* [rexglue-native thread2] 2026-11-24: the place worked out in whole pixels (no float rounding), so a target
-     * whose fitted size is its own size is known exactly: then it takes the same-size path (a nearest blit of equal
-     * extents: each pixel as it is) at a whole-pixel offset, e.g. 1440x1080 into 1920x1080 at x 240. Before, that
-     * case was a linear blit at 1:1, which gives the same pixels; for every port the result is unchanged. */
     const uint32_t window_width = vk.swap_extent.width, window_height = vk.swap_extent.height;
-    const int fits = vk.width <= window_width && vk.height <= window_height;
+    const int fit = ngl_vk_window_fit();        /* [rexglue-native thread2] 2026-12-01 winfit */
+    int scaling = window_scaling;               /* the filter as used this frame (INTEGER under STRETCH: SHARP) */
     int32_t width, height, x, y;
-    int32_t src_x = 0, src_y = 0;   /* [rexglue-native thread2] 2026-11-24: the crop's corner in the target */
-    int same_size, one_to_one, filtered, passes = 0, fx = -1, crop = 0;
+    uint32_t place_width, place_height;
+    int same_size, filtered, passes = 0, fx = -1;
     VkFilter filter;
 
-    if (window_scaling == NGL_VK_SCALE_INTEGER && fits) {   /* [acct2-fh] the largest whole multiple that fits */
-        uint32_t times_x = window_width / vk.width, times_y = window_height / vk.height;
-        uint32_t times = times_x < times_y ? times_x : times_y;
-
-        width = (int32_t)(vk.width * times);
-        height = (int32_t)(vk.height * times);
-    } else if ((uint64_t)window_width * vk.height <= (uint64_t)window_height * vk.width) {   /* the width limits */
-        width = (int32_t)window_width;
-        height = (int32_t)(((uint64_t)vk.height * window_width * 2u + vk.width) / (2u * (uint64_t)vk.width));
-    } else {                                                                                 /* the height limits */
-        height = (int32_t)window_height;
-        width = (int32_t)(((uint64_t)vk.width * window_height * 2u + vk.height) / (2u * (uint64_t)vk.height));
+    /* [rexglue-native thread2] 2026-12-01 winfit: INTEGER keeps whole multiples, which a non-uniform stretch can't
+     * have, so under STRETCH it is SHARP (nearest), said once while that lasts */
+    if (scaling == NGL_VK_SCALE_INTEGER && fit == NGL_VK_FIT_STRETCH) {
+        if (!window_integer_stretch_said)
+            fprintf(stderr, "[ngl_vk] whole-multiple scaling (INTEGER) with the STRETCH fit: shown sharp "
+                    "(as SHARP), stretched\n");
+        window_integer_stretch_said = 1;
+        scaling = NGL_VK_SCALE_SHARP;
+    } else {
+        window_integer_stretch_said = 0;
     }
+    /* [rexglue-native thread2] 2026-12-01 winfit (owner's decision 12-01): CENTER means exactly the drawn pixels, so
+     * CAS and FSR, which change them, are left out under CENTER: 1:1 is a plain copy, the ASPECT fallback linear */
+    if ((scaling == NGL_VK_SCALE_CAS || scaling == NGL_VK_SCALE_FSR) && fit == NGL_VK_FIT_CENTER) {
+        if (!window_center_filter_said)
+            fprintf(stderr, "[ngl_vk] AMD %s is not used with the CENTER fit (the drawn pixels exactly)\n",
+                    scaling == NGL_VK_SCALE_CAS ? "CAS" : "FSR 1");
+        window_center_filter_said = 1;
+        scaling = NGL_VK_SCALE_SMOOTH;
+    } else {
+        window_center_filter_said = 0;
+    }
+    say_center_fallback(fit, "the window", window_width, window_height, &window_center_fallback_said);
+    /* the place, INTEGER's whole multiple included: the one function the ports map the mouse with too */
+    ngl_vk_window_rect(vk.width, vk.height, window_width, window_height, &x, &y, &place_width, &place_height);
+    width = (int32_t)place_width;
+    height = (int32_t)place_height;
     same_size = width == (int32_t)vk.width && height == (int32_t)vk.height;
-    /* (owner 07:48: no upscaling or downscaling) once the port sizes the target itself (ngl_vk_set_target_size), a
-     * target that fits the window is also copied one to one, centered with black bars, rather than scaled up; it is
-     * scaled only when it is larger than the window (said once). Ports that never call it keep the scale to fit. */
-    one_to_one = same_size || (target_size_asked && fits);
-    if (one_to_one) {
-        width = (int32_t)vk.width;
-        height = (int32_t)vk.height;
-    }
-    /* [rexglue-native thread2] 2026-11-24 (coordinator 18:14Z, from the BRO run): a port that sizes the target itself
-     * can have a frame where the swapchain was just remade smaller and its next ngl_vk_set_target_size hasn't run
-     * yet. That frame shows the target's centre at its own size (a crop, nearest), never a rescale; the next frame
-     * has the new target. An acquired image must be presented, and black would flash, so a crop it is. */
-    if (target_size_asked && !fits) {
-        crop = 1;
-        one_to_one = 1;
-        width = (int32_t)(vk.width < window_width ? vk.width : window_width);
-        height = (int32_t)(vk.height < window_height ? vk.height : window_height);
-        src_x = ((int32_t)vk.width - width) / 2;
-        src_y = ((int32_t)vk.height - height) / 2;
-    }
-    filter = one_to_one || window_scaling == NGL_VK_SCALE_SHARP || window_scaling == NGL_VK_SCALE_INTEGER
-                 ? VK_FILTER_NEAREST
-                 : VK_FILTER_LINEAR;
-    x = ((int32_t)window_width - width) / 2;
-    y = ((int32_t)window_height - height) / 2;
+    filter = same_size || scaling == NGL_VK_SCALE_SHARP || scaling == NGL_VK_SCALE_INTEGER ? VK_FILTER_NEAREST
+                                                                                         : VK_FILTER_LINEAR;
     /* [acct2-fh] CAS or FSR 1 (window_fx): FSR when the picture is scaled up, with an EASU pass for each doubling
      * (at most fsr_passes); passes 0 is CAS. With a color table on (window_ramp) the table comes first, at the
-     * picture's size, and CAS / FSR 1 work from its image (11-14 stage 5c; before, a table meant smooth). */
-    filtered = (window_scaling == NGL_VK_SCALE_CAS || window_scaling == NGL_VK_SCALE_FSR) && !window_fx.failed &&
-               width > 0 && height > 0 && !crop;   /* the crop's one frame goes as it is */
-
-    if (target_size_asked && !fits) {   /* [rexglue-native thread2] 2026-11-24: the last resort, said once */
-        if (!window_too_small_said)
-            fprintf(stderr, "[ngl_vk] the target (%u x %u) is larger than the window (%u x %u): a transitional "
-                    "frame shows its centre at its own size (a crop, not scaled) until the port's next "
-                    "ngl_vk_set_target_size\n", vk.width, vk.height, vk.swap_extent.width, vk.swap_extent.height);
-        window_too_small_said = 1;
-    } else {
-        window_too_small_said = 0;  /* (said again if it happens again) */
-    }
-    if (filtered && window_scaling == NGL_VK_SCALE_FSR)
+     * picture's size, and CAS / FSR 1 work from its image (11-14 stage 5c; before, a table meant smooth). Under
+     * STRETCH the place's two axes scale differently; EASU and RCAS take each axis's size on its own. */
+    filtered = (scaling == NGL_VK_SCALE_CAS || scaling == NGL_VK_SCALE_FSR) && !window_fx.failed && width > 0 &&
+               height > 0;
+    if (filtered && scaling == NGL_VK_SCALE_FSR)
         while (passes < window_fx.fsr_passes &&
                ((vk.width << passes) < (uint32_t)width || (vk.height << passes) < (uint32_t)height))
             passes++;
     if (vk.width != window_copy_said.from_width || vk.height != window_copy_said.from_height ||
         x != window_copy_said.x || y != window_copy_said.y || width != window_copy_said.width ||
-        height != window_copy_said.height || window_scaling != window_copy_said.scaling ||
+        height != window_copy_said.height || scaling != window_copy_said.scaling ||
         passes != window_copy_said.passes || window_ramp.on != window_copy_said.ramp ||
-        window_width != window_copy_said.window_width || window_height != window_copy_said.window_height) {
+        window_width != window_copy_said.window_width || window_height != window_copy_said.window_height ||
+        fit != window_copy_said.fit) {
         /* [acct2-fh] 2026-11-14 said once for each new placement, so a run's log shows where the picture went */
+        static const char *const fit_names[] = { "fitted", "stretched", "centered" };
         char how[96];
 
         if (passes)
@@ -6146,18 +7504,17 @@ static void record_window_copy(uint32_t index)
                      window_ramp.on ? ", after the color table" : "");
         else if (filtered && window_ramp.on)
             snprintf(how, sizeof how, "%s, after the color table",
-                     window_scaling == NGL_VK_SCALE_CAS ? "AMD CAS" : "AMD FSR 1 asked, not scaled up: AMD CAS");
+                     scaling == NGL_VK_SCALE_CAS ? "AMD CAS" : "AMD FSR 1 asked, not scaled up: AMD CAS");
         else
             snprintf(how, sizeof how, "%s",
-                     crop ? "its centre, cropped at its own size (transitional)"
-                     : one_to_one && !filtered ? "same size, exact (nearest)"   /* [rexglue-native thread2] */
-                     : window_scaling == NGL_VK_SCALE_SHARP   ? "sharp"
-                     : window_scaling == NGL_VK_SCALE_INTEGER ? "whole multiples, sharp"
-                     : window_scaling == NGL_VK_SCALE_CAS && filtered ? "AMD CAS"
-                     : window_scaling == NGL_VK_SCALE_FSR && filtered ? "AMD FSR 1 asked, not scaled up: AMD CAS"
-                                                                      : "smooth");
-        fprintf(stderr, "[ngl_vk] the picture (%u x %u) shown at %d,%d as %d x %d in the window's %u x %u, %s\n",
-                vk.width, vk.height, (int)x, (int)y, (int)width, (int)height, vk.swap_extent.width,
+                     same_size && !filtered ? "same size, exact (nearest)"   /* [rexglue-native thread2] */
+                     : scaling == NGL_VK_SCALE_SHARP   ? "sharp"
+                     : scaling == NGL_VK_SCALE_INTEGER ? "whole multiples, sharp"
+                     : scaling == NGL_VK_SCALE_CAS && filtered ? "AMD CAS"
+                     : scaling == NGL_VK_SCALE_FSR && filtered ? "AMD FSR 1 asked, not scaled up: AMD CAS"
+                                                               : "smooth");
+        fprintf(stderr, "[ngl_vk] the picture (%u x %u) shown %s at %d,%d as %d x %d in the window's %u x %u, %s\n",
+                vk.width, vk.height, fit_names[fit], (int)x, (int)y, (int)width, (int)height, vk.swap_extent.width,
                 vk.swap_extent.height, how);
         window_copy_said.from_width = vk.width;
         window_copy_said.from_height = vk.height;
@@ -6165,18 +7522,25 @@ static void record_window_copy(uint32_t index)
         window_copy_said.y = y;
         window_copy_said.width = width;
         window_copy_said.height = height;
-        window_copy_said.scaling = window_scaling;
+        window_copy_said.scaling = scaling;
         window_copy_said.passes = passes;
         window_copy_said.ramp = window_ramp.on;
         window_copy_said.window_width = window_width;      /* [rexglue-native thread2]: and again after a */
         window_copy_said.window_height = window_height;    /* new swapchain */
+        window_copy_said.fit = fit;                        /* [rexglue-native thread2] 2026-12-01 winfit */
     }
     image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    vkCmdClearColorImage(vk.commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-    image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    /* [rexglue-native thread2] 2026-12-01 winfit: with bars, the whole image black every present first, so a bar
+     * never shows an older frame (vkCmdClearColorImage clears whole images only; one clear is a fast clear on most
+     * GPUs, cheaper than up to four rectangles drawn). With none (STRETCH, or a place the window's size) the blit
+     * writes every pixel and the clear is left out. */
+    if (x > 0 || y > 0 || width < (int32_t)window_width || height < (int32_t)window_height) {
+        vkCmdClearColorImage(vk.commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     if (filtered)                                                                  /* [acct2-fh] 2026-11-14 */
         fx = window_fx_record((uint32_t)width, (uint32_t)height, passes,
                               window_ramp.on && !window_ramp.failed && window_ramp_record() == 0);
@@ -6194,18 +7558,14 @@ static void record_window_copy(uint32_t index)
         blit.dstOffsets[1].z = 1;
         vkCmdBlitImage(vk.commands, window_fx.image[fx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-        image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                      VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        window_image_done(index, x, y, width, height);   /* [rexglue-native thread2] 2026-12-01 winfit */
         return;
     }
     if (window_ramp.on && !window_ramp.failed && window_ramp_record() == 0) {     /* [acct2-ocr] 2026-11-13 */
         blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;                /* [acct2-ocr] as below, from */
         blit.srcSubresource.layerCount = 1;                                        /* the target through the */
-        blit.srcOffsets[0].x = src_x;                                              /* window's color table */
-        blit.srcOffsets[0].y = src_y;                                              /* (a crop: its centre) */
-        blit.srcOffsets[1].x = crop ? src_x + width : (int32_t)vk.width;
-        blit.srcOffsets[1].y = crop ? src_y + height : (int32_t)vk.height;
+        blit.srcOffsets[1].x = (int32_t)vk.width;                                  /* window's color table */
+        blit.srcOffsets[1].y = (int32_t)vk.height;
         blit.srcOffsets[1].z = 1;
         blit.dstSubresource = blit.srcSubresource;
         blit.dstOffsets[0].x = x;
@@ -6215,17 +7575,13 @@ static void record_window_copy(uint32_t index)
         blit.dstOffsets[1].z = 1;
         vkCmdBlitImage(vk.commands, window_ramp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);     /* [acct2-fh] was LINEAR */
-        image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                      VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        window_image_done(index, x, y, width, height);   /* [rexglue-native thread2] 2026-12-01 winfit */
         return;                                                                    /* [acct2-ocr] */
     }
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.layerCount = 1;
-    blit.srcOffsets[0].x = src_x;     /* [rexglue-native thread2] 2026-11-24: a crop's corner, else 0 */
-    blit.srcOffsets[0].y = src_y;
-    blit.srcOffsets[1].x = crop ? src_x + width : (int32_t)vk.width;
-    blit.srcOffsets[1].y = crop ? src_y + height : (int32_t)vk.height;
+    blit.srcOffsets[1].x = (int32_t)vk.width;   /* [rexglue-native thread2] 2026-12-01 winfit: the whole target */
+    blit.srcOffsets[1].y = (int32_t)vk.height;  /* (no crop any more), to the fit's place */
     blit.srcOffsets[1].z = 1;
     blit.dstSubresource = blit.srcSubresource;
     blit.dstOffsets[0].x = x;
@@ -6235,9 +7591,7 @@ static void record_window_copy(uint32_t index)
     blit.dstOffsets[1].z = 1;
     vkCmdBlitImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);             /* [acct2-fh] was LINEAR */
-    image_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    window_image_done(index, x, y, width, height);       /* [rexglue-native thread2] 2026-12-01 winfit */
 }
 
 /* A depth image's layout change. */
@@ -6579,6 +7933,10 @@ static int make_fullscreen_pipeline(const uint32_t *fragment_code, size_t fragme
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
+    /* [rexglue-native thread2] 2026-11-24 rz: the scene depth readers' REVERSED_DEPTH (dof_mix, tint, effect_back,
+     * glow_first, bloom_first); NULL in standard Z, as before. Reversed, the other full-screen shaders get it too and
+     * ignore it: a map entry whose constant a shader doesn't declare changes nothing (Vulkan, Specialization) */
+    stages[1].pSpecializationInfo = reversed_depth_shaders();
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
@@ -8004,6 +9362,120 @@ static int submit_and_show(int showing, uint32_t window_image)
     return 0;
 }
 
+/* [rexglue-native thread2] 2026-11-24 rz: ngl_vk_set_reversed_depth's change, at the start of the next draw (nothing
+ * is recorded yet, and the GPU is idle first, so no pipeline in use is destroyed). Every pipeline whose state or
+ * shaders depend on the scene's depth convention is made again from its own make_ code, which reads
+ * reversed_depth_built: the mesh pipelines (their MSAA twins and, unchanged, the shadow casters' with them), the
+ * grass, the camo and its twins, and the five full-screen passes that read the scene's depth. All or nothing: when
+ * one that was made before can't be made again, every new one is dropped, the old ones stay, and the convention
+ * stays the old one (said on stderr; ngl_vk_reversed_depth then says so). A pipeline never made (its part off or
+ * missing) stays unmade; one made later (make_bloom, the MSAA step-down's twins) reads the convention then. */
+static void apply_reversed_depth(void)
+{
+    VkPipeline *const remade[] = {
+        &vk.mesh_pipeline, &vk.mesh_cull_pipeline[0], &vk.mesh_cull_pipeline[1], &vk.mesh_blend_pipeline,
+        &vk.mesh_premultiplied_pipeline, &vk.mesh_add_pipeline, &vk.mesh_subtract_pipeline,
+        &vk.mesh_multiply_pipeline, &vk.mesh_decal_pipeline, &vk.mesh_decal_depth_pipeline,
+        &vk.mesh_decal_alpha_pipeline, &vk.mesh_heat_pipeline, &vk.mesh_shadow_pipeline,
+        &vk.msaa_twin[MSAA_MESH], &vk.msaa_twin[MSAA_CULL_CW], &vk.msaa_twin[MSAA_CULL_CCW], &vk.grass_pipeline,
+        &vk.camo_pipeline[0], &vk.camo_pipeline[1], &vk.camo_pipeline[2],
+        &vk.camo_msaa_pipeline[0], &vk.camo_msaa_pipeline[1], &vk.camo_msaa_pipeline[2],
+        /* [acct2-bro] 2026-11-28 rz-on-popv: proven1128 (3)'s second layers' pipeline (its depth test is
+         * msaa_recipe's), made again by make_camo_pipelines(0) below, from the recipe the new meshes keep */
+        &vk.layer_msaa_pipeline,
+    };
+    const struct {
+        VkPipeline *pipeline;
+        const uint32_t *code;
+        size_t bytes;
+        VkPipelineLayout layout;
+        VkRenderPass pass;
+        int blended;
+    } screen[5] = {     /* as make_dof, make_tint, make_effect_layer, make_glow and make_bloom make them */
+        { &vk.dof_mix_pipeline, dof_mix_frag_spirv, sizeof dof_mix_frag_spirv, vk.dof_mix_layout, vk.render_pass, 1 },
+        { &vk.tint_pipeline, tint_frag_spirv, sizeof tint_frag_spirv, vk.tint_layout, vk.render_pass, 0 },
+        { &vk.effect_back_pipeline, effect_back_frag_spirv, sizeof effect_back_frag_spirv, vk.dof_mix_layout,
+          vk.render_pass, 2 },
+        { &vk.glow_first_pipeline, glow_first_frag_spirv, sizeof glow_first_frag_spirv, vk.glow_layout,
+          vk.dof_blur_pass, 0 },
+        { &vk.bloom_first_pipeline, bloom_first_frag_spirv, sizeof bloom_first_frag_spirv, vk.bloom_layout,
+          vk.dof_blur_pass, 0 },
+    };
+    VkPipeline old[sizeof remade / sizeof remade[0]];
+    VkPipeline made_screen[5] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+    unsigned char kept_recipe[sizeof msaa_recipe];  /* (its pointers point into itself: a byte copy restores it) */
+    const int was = reversed_depth_built, kept_coverage = vk.msaa_coverage;
+    const int had_grass = vk.grass_pipeline != VK_NULL_HANDLE;
+    const size_t count = sizeof remade / sizeof remade[0];
+    int failed;
+
+    if (!vk.device || reversed_depth_wanted == reversed_depth_built)
+        return;
+    wait_until_idle();
+    if (vk.msaa_swapped)    /* (a draw cut short with the twins in the one-sample places: put them back first) */
+        msaa_swap_pipelines();
+    memcpy(kept_recipe, &msaa_recipe, sizeof msaa_recipe);
+    for (size_t i = 0; i < count; i++) {
+        old[i] = *remade[i];
+        *remade[i] = VK_NULL_HANDLE;
+    }
+    reversed_depth_built = reversed_depth_wanted;
+    failed = make_mesh_pipeline_parts(1) != 0;
+    for (int slot = 0; slot < MSAA_TWINS && !failed && vk.msaa_samples > 1u; slot++)
+        failed = *msaa_slot(slot) && !vk.msaa_twin[slot];      /* (as msaa_finish asks of the first ones) */
+    if (!failed && had_grass)
+        failed = make_grass_pipeline_parts(1) != 0;
+    if (!failed)
+        make_camo_pipelines(0);     /* (one not made: that culling's camo is left out, as at init) */
+    for (int k = 0; k < 5 && !failed; k++) {
+        if (*screen[k].pipeline)
+            failed = make_fullscreen_pipeline(screen[k].code, screen[k].bytes, screen[k].layout, screen[k].pass,
+                                              screen[k].blended, &made_screen[k]) != 0;
+    }
+    if (failed) {
+        for (size_t i = 0; i < count; i++) {
+            vkDestroyPipeline(vk.device, *remade[i], NULL);
+            *remade[i] = old[i];
+        }
+        for (int k = 0; k < 5; k++)
+            vkDestroyPipeline(vk.device, made_screen[k], NULL);
+        memcpy(&msaa_recipe, kept_recipe, sizeof msaa_recipe);
+        vk.msaa_coverage = kept_coverage;
+        reversed_depth_built = reversed_depth_wanted = was;
+        fprintf(stderr, "[ngl_vk] rz: the pipelines for %s depth couldn't all be made: the depth stays %s\n",
+                was ? "standard" : "reversed", was ? "reversed" : "standard");
+        return;
+    }
+    for (size_t i = 0; i < count; i++)
+        vkDestroyPipeline(vk.device, old[i], NULL);
+    for (int k = 0; k < 5; k++) {
+        if (made_screen[k]) {
+            vkDestroyPipeline(vk.device, *screen[k].pipeline, NULL);
+            *screen[k].pipeline = made_screen[k];
+        }
+    }
+    fprintf(stderr, "[ngl_vk] rz: %s depth (the scene cleared to %g, nearer passing %s)\n",
+            reversed_depth_built ? "reversed" : "standard", (double)scene_depth_far(),
+            reversed_depth_built ? "GREATER_OR_EQUAL" : "LESS_OR_EQUAL");
+}
+
+/* [rexglue-native thread2] 2026-11-24 rz: see ngl_vk.h */
+void ngl_vk_set_reversed_depth(int on)
+{
+    reversed_depth_wanted = on != 0;
+}
+
+int ngl_vk_reversed_depth(void)
+{
+    return reversed_depth_wanted;
+}
+
+/* [acct2-bro] 2026-11-28 tents1128 eb: see ngl_vk.h */
+void ngl_vk_set_effect_depth_share(float share)
+{
+    effect_depth_share = share > 0.0f && share <= 1.0f ? share : 1.0f;
+}
+
 static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, uint32_t pitch,
                          const struct ngl_vk_vertex *quad_vertices, uint32_t vertex_count,
                          float screen_width, float screen_height)
@@ -8044,6 +9516,8 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
     if (!vk.device || !pixels || !width || !height || pitch < width * BYTES_PER_PIXEL)
         return -1;
     finish_frame();     /* the last draw's, when frames overlap */
+    pool_collect();     /* [acct2-bro] 2026-11-28 pools1128: given-back textures two frames old (none: nothing) */
+    apply_reversed_depth();     /* [rexglue-native thread2] 2026-11-24 rz: a change since the last draw, if any */
     effect_count_read();    /* [acct2-bro] 2026-11-22 rn114: the last frame's effect samples, now it is done */
     if ((width != vk.picture_width || height != vk.picture_height) && make_picture(width, height))
         return -1;
@@ -8089,7 +9563,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
     pass.renderPass = vk.render_pass;
     pass.framebuffer = vk.framebuffer;
     pass.renderArea = whole;
-    clear[1].depthStencil.depth = 1.0f;
+    clear[1].depthStencil.depth = scene_depth_far();   /* [rexglue-native thread2] 2026-11-24 rz: 1, or 0 reversed */
     clear[1].depthStencil.stencil = 0;
     pass.clearValueCount = 2;
     pass.pClearValues = clear;
@@ -8112,7 +9586,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
         msaa_swap_pipelines();
     }
     vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, &view);
+    mesh_viewport(&view);       /* [acct2-bro] 2026-11-28 proven1128 (5): (vkCmdSetViewport, kept) */
     vkCmdSetScissor(vk.commands, 0, 1, &whole);
     if (!quad_vertices) {
         vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline);
@@ -8133,7 +9607,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
             copy_soft_depth(&view);     /* [rexglue-native thread2] 2026-11-24: the probes' viewport */
             pass.renderPass = vk.blend_pass;
             vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdSetViewport(vk.commands, 0, 1, &view);
+            mesh_viewport(&view);       /* [acct2-bro] 2026-11-28 proven1128 (5) */
             vkCmdSetScissor(vk.commands, 0, 1, &whole);
             /* [rexglue-native] 2026-11-10: the effect layer (ngl_vk.h effect_layer), when this frame has draws for it */
             vk.effect_live = 0;
@@ -8167,7 +9641,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                 vkCmdEndRenderPass(vk.commands);
                 effect_count_reset();   /* [acct2-bro] 2026-11-22 rn114 */
                 /* its color cleared, its depth from the opaque depth's copy at every second pixel */
-                layer_clear[1].depthStencil.depth = 1.0f;
+                layer_clear[1].depthStencil.depth = scene_depth_far();     /* [rexglue-native thread2] 2026-11-24 rz */
                 layer_clear[1].depthStencil.stencil = 0;
                 layer_pass.renderPass = vk.effect_fill_pass;
                 layer_pass.framebuffer = vk.effect_framebuffer;
@@ -8185,7 +9659,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                 /* its draws, tested against that depth and fading by it */
                 layer_pass.renderPass = vk.effect_pass;
                 vkCmdBeginRenderPass(vk.commands, &layer_pass, VK_SUBPASS_CONTENTS_INLINE);
-                vkCmdSetViewport(vk.commands, 0, 1, &layer_view);
+                mesh_viewport(&layer_view);     /* [acct2-bro] 2026-11-28 proven1128 (5) */
                 vkCmdSetScissor(vk.commands, 0, 1, &layer_whole);
                 effect_count_begin(&view);  /* [acct2-bro] 2026-11-22 rn114: the layer's samples, counted */
                 vk.soft_live = 1;
@@ -8214,7 +9688,7 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                     layer_pass.renderPass = vk.effect_pass;
                     layer_pass.framebuffer = vk.heat_framebuffer;
                     vkCmdBeginRenderPass(vk.commands, &layer_pass, VK_SUBPASS_CONTENTS_INLINE);
-                    vkCmdSetViewport(vk.commands, 0, 1, &layer_view);
+                    mesh_viewport(&layer_view);     /* [acct2-bro] 2026-11-28 proven1128 (5) */
                     vkCmdSetScissor(vk.commands, 0, 1, &layer_whole);
                     vk.soft_live = 1;
                     draw_meshes(4);
@@ -8230,6 +9704,10 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                 vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.effect_back_pipeline);
                 vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.dof_mix_layout, 0, 2,
                                         back_sets, 0, NULL);
+                /* [acct2-bro] 2026-11-28 tents1128 eb: the world's share (effect_back.frag reads it only with reversed
+                 * depth; 1 unless the game gives it), pushed every time so the shader never reads an unset value */
+                vkCmdPushConstants(vk.commands, vk.dof_mix_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   sizeof effect_depth_share, &effect_depth_share);
                 vkCmdDraw(vk.commands, 3, 1, 0, 0);
                 vkCmdSetViewport(vk.commands, 0, 1, &view);
                 /* [rexglue-native-fx] 2026-11-11 fx1: the screen warp over the picture as the layer left it, blended by
@@ -8264,7 +9742,10 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                 /* [rexglue-native thread2] 2026-11-24: by view (the menus' blur in split screen): the whole picture's
                  * mix only when it has something to draw (depth of field or its own blanket), then each view's mix
                  * under a scissor of its rectangle in the meshes' viewport, with its blanket and darkening */
-                if (!vk.blanket_rect_count || vk.dof_focus[3] > 0.0f || vk.dof_focus[0] <= 1.0f)
+                /* [rexglue-native thread2] 2026-11-24 rz: depth of field is on while near_depth is within the depth
+                 * range from its far side: at most 1 in standard Z (ngl_vk.h: above 1 none), at least 0 reversed */
+                if (!vk.blanket_rect_count || vk.dof_focus[3] > 0.0f ||
+                    (reversed_depth_built ? vk.dof_focus[0] >= 0.0f : vk.dof_focus[0] <= 1.0f))
                     vkCmdDraw(vk.commands, 3, 1, 0, 0);
                 for (uint32_t i = 0; i < vk.blanket_rect_count; i++) {
                     const float *r = vk.blanket_rects[i];
@@ -8321,7 +9802,9 @@ static int draw_recorded(const void *pixels, uint32_t width, uint32_t height, ui
                 /* rn41b: post effect 7 not in this draw: its own after it (film_constants: the tint pass's
                  * neutral numbers, nothing kept in front, and its own) */
                 memset(film_constants, 0, sizeof film_constants);
-                film_constants[7] = -1.0f;
+                /* [rexglue-native thread2] 2026-11-24 rz: keep_depth past every depth on the far side of the
+                 * test (tint.frag: in front is under it, or over it reversed), so nothing is kept */
+                film_constants[7] = reversed_depth_built ? 2.0f : -1.0f;
                 film_constants[8] = 1.0f;
                 film_constants[9] = 1.0f;
                 memcpy(film_constants + 12, vk.tint + 12, 12 * sizeof(float));
@@ -8543,6 +10026,7 @@ VkCommandBuffer ngl_vk_begin_frame(void)
     if (!vk.device || !vk.target || vk.low_frame_open)
         return VK_NULL_HANDLE;
     finish_frame();     /* the last frame's commands and memory are free again */
+    pool_collect();     /* [acct2-bro] 2026-11-28 pools1128: given-back textures two frames old (none: nothing) */
     vk.low_showing = acquire_window_image(&vk.low_window_image);
     if (vkResetFences(vk.device, 1, &vk.done) != VK_SUCCESS || vkResetCommandBuffer(vk.commands, 0) != VK_SUCCESS)
         return VK_NULL_HANDLE;
@@ -8683,7 +10167,13 @@ static int make_output_pass(VkFormat format)
     }
     attachment.format = format;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;   /* every pixel is drawn */
+    /* [rexglue-native thread2] 2026-12-01 winfit: cleared (to the black each begin gives), no longer DONT_CARE:
+     * ngl_vk_output now draws only the fit's place, and the bars around it must be black every time, never what the
+     * image held. window_ramp_record, the pass's other user, draws every pixel and gives black too. Pipelines made
+     * for the pass are unaffected: a load op is not part of render pass compatibility. A clear at the pass's start
+     * costs next to nothing on most GPUs (a fast clear, or free on tiled ones), less than clearing only the bars
+     * with vkCmdClearAttachments, which ngl_vk's loader table doesn't have. */
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -8738,14 +10228,30 @@ int ngl_vk_output(uint64_t image, uint64_t view, uint32_t format, uint32_t width
     VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
     VkRenderPassBeginInfo pass = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    VkViewport viewport = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
     VkRect2D whole = { { 0, 0 }, { width, height } };
+    /* [rexglue-native thread2] 2026-12-01 winfit: the picture's place in the image (the window fit); the viewport
+     * and scissor are that place, so the full-screen triangle's picture_uv runs 0..1 across it alone */
+    VkRect2D place = { { 0, 0 }, { 0, 0 } };
+    VkViewport viewport;
+    VkClearValue black = { { { 0.0f, 0.0f, 0.0f, 1.0f } } };
     VkDescriptorSet sets[OUTPUT_SETS];
     VkCommandBuffer commands;
     uint32_t i;
+    int fit;
 
     if (!vk.borrowed || !vk.drawn || !output || !output_view || !width || !height)
         return -1;
+    fit = ngl_vk_window_fit();
+    say_center_fallback(fit, "the output image", width, height, &output_center_fallback_said);
+    /* the same place a port maps the mouse with (INTEGER's whole multiple too; drawn by this pipeline's filter) */
+    ngl_vk_window_rect(vk.width, vk.height, width, height, &place.offset.x, &place.offset.y, &place.extent.width,
+                       &place.extent.height);
+    viewport.x = (float)place.offset.x;
+    viewport.y = (float)place.offset.y;
+    viewport.width = (float)place.extent.width;
+    viewport.height = (float)place.extent.height;
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
     if (make_output_parts() || make_output_pass((VkFormat)format))
         return -1;
     if (!identity[255])
@@ -8808,10 +10314,12 @@ int ngl_vk_output(uint64_t image, uint64_t view, uint32_t format, uint32_t width
                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     pass.renderPass = vk.output_pass;
     pass.framebuffer = vk.output_framebuffer;
-    pass.renderArea = whole;
+    pass.renderArea = whole;                /* the whole image cleared to black (the pass's load op), bars and all */
+    pass.clearValueCount = 1;
+    pass.pClearValues = &black;
     vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdSetViewport(commands, 0, 1, &viewport);
-    vkCmdSetScissor(commands, 0, 1, &whole);
+    vkCmdSetScissor(commands, 0, 1, &place);    /* [rexglue-native thread2] 2026-12-01 winfit: the place only */
     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.output_pipeline);
     sets[0] = vk.output_target_set;
     sets[1] = vk.output_table_set;
@@ -8864,6 +10372,7 @@ static int window_ramp_record(void)
     VkRenderPassBeginInfo pass = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     VkViewport viewport = { 0.0f, 0.0f, (float)vk.width, (float)vk.height, 0.0f, 1.0f };
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } };
+    VkClearValue black = { { { 0.0f, 0.0f, 0.0f, 1.0f } } };   /* [rexglue-native thread2] 2026-12-01 winfit */
     VkDescriptorSet sets[OUTPUT_SETS];
 
     if (make_output_parts() || make_output_pass(TARGET_FORMAT)) {
@@ -8936,6 +10445,10 @@ static int window_ramp_record(void)
     pass.renderPass = vk.output_pass;
     pass.framebuffer = window_ramp.framebuffer;
     pass.renderArea = whole;
+    /* [rexglue-native thread2] 2026-12-01 winfit: the pass now clears (make_output_pass); every pixel here is drawn
+     * over the black, so the picture is unchanged */
+    pass.clearValueCount = 1;
+    pass.pClearValues = &black;
     vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdSetViewport(vk.commands, 0, 1, &viewport);
     vkCmdSetScissor(vk.commands, 0, 1, &whole);
@@ -9393,6 +10906,7 @@ struct msaa_parts {
     VkRenderPass opaque_pass;
     VkPipeline twins[MSAA_TWINS];
     VkPipeline camo[3];
+    VkPipeline layer;           /* [acct2-bro] 2026-11-28 proven1128 (3) */
 };
 
 static void msaa_parts_take(struct msaa_parts *parts)
@@ -9409,6 +10923,8 @@ static void msaa_parts_take(struct msaa_parts *parts)
         parts->camo[k] = vk.camo_msaa_pipeline[k];
         vk.camo_msaa_pipeline[k] = VK_NULL_HANDLE;
     }
+    parts->layer = vk.layer_msaa_pipeline;     /* [acct2-bro] 2026-11-28 proven1128 (3) */
+    vk.layer_msaa_pipeline = VK_NULL_HANDLE;
 }
 
 static void msaa_parts_put(const struct msaa_parts *parts)
@@ -9420,6 +10936,7 @@ static void msaa_parts_put(const struct msaa_parts *parts)
         vk.msaa_twin[i] = parts->twins[i];
     for (int k = 0; k < 3; k++)
         vk.camo_msaa_pipeline[k] = parts->camo[k];
+    vk.layer_msaa_pipeline = parts->layer;     /* [acct2-bro] 2026-11-28 proven1128 (3) */
 }
 
 static void msaa_parts_free(struct msaa_parts *parts)
@@ -9429,6 +10946,7 @@ static void msaa_parts_free(struct msaa_parts *parts)
         vkDestroyPipeline(vk.device, parts->twins[i], NULL);
     for (int k = 0; k < 3; k++)
         vkDestroyPipeline(vk.device, parts->camo[k], NULL);
+    vkDestroyPipeline(vk.device, parts->layer, NULL);  /* [acct2-bro] 2026-11-28 proven1128 (3) */
 }
 
 /* the stepped-down parts made so far freed (vk's fields emptied for msaa_parts_put) */
@@ -9438,6 +10956,87 @@ static void msaa_parts_free_new(void)
 
     msaa_parts_take(&made);
     msaa_parts_free(&made);
+}
+
+/* [win-builds] 2026-11-30 res-fix (ngl_vk.h) */
+int ngl_vk_max_target_size(uint32_t *width, uint32_t *height)
+{
+    if (!vk.device || !vk.gpu)
+        return -1;
+    device_target_limit(vk.gpu, width, height);
+    return 0;
+}
+
+/* [rexglue-native thread2] 2026-12-01 first frame (ngl_vk.h): the limit of the GPU ngl_vk_init would pick, before it
+ * has started. Everything here is local: a temporary instance and its functions in local pointers (never ngl_vk's
+ * own, which ngl_vk_init loads for its instance), destroyed before returning; no device is made. The GPU is
+ * choose_gpu's without a window surface: the first of the best type (gpu_type_rank) with a queue that can draw. */
+int ngl_vk_query_target_limit(uint32_t *width, uint32_t *height)
+{
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+    VkInstanceCreateInfo info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance instance = VK_NULL_HANDLE;
+    PFN_vkDestroyInstance destroy_instance;
+    PFN_vkEnumeratePhysicalDevices enumerate_gpus;
+    PFN_vkGetPhysicalDeviceProperties get_properties;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families;
+    VkPhysicalDevice gpus[16];
+    uint32_t count = 16, i;
+    int best_rank = -1;
+    VkResult result;
+
+    if (!width || !height || ngl_vk_open_loader())  /* (no loader: said on stderr once, as for ngl_vk_init) */
+        return -1;
+    app.pApplicationName = "ngl_vk";
+    app.pEngineName = "ngl_vk";
+    app.apiVersion = VK_API_VERSION_1_0;
+    info.pApplicationInfo = &app;
+    if (vkCreateInstance(&info, NULL, &instance) != VK_SUCCESS) {
+        fprintf(stderr, "[ngl_vk] no Vulkan instance to ask the GPU's largest target before the start\n");
+        return -1;
+    }
+    destroy_instance = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(instance, "vkDestroyInstance");
+    enumerate_gpus = (PFN_vkEnumeratePhysicalDevices)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+    get_properties = (PFN_vkGetPhysicalDeviceProperties)vkGetInstanceProcAddr(instance,
+                                                                              "vkGetPhysicalDeviceProperties");
+    get_families = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)vkGetInstanceProcAddr(
+        instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    if (!destroy_instance)  /* (a loader without it can't be: nothing to free the instance with, so it stays) */
+        return -1;
+    result = enumerate_gpus && get_properties && get_families ? enumerate_gpus(instance, &count, gpus)
+                                                              : VK_ERROR_INITIALIZATION_FAILED;
+    for (i = 0; (result == VK_SUCCESS || result == VK_INCOMPLETE) && i < count; i++) {
+        VkPhysicalDeviceProperties properties;
+        VkQueueFamilyProperties families[16];
+        uint32_t family_count = 16, family;
+        int rank;
+
+        get_properties(gpus[i], &properties);
+        get_families(gpus[i], &family_count, families);
+        for (family = 0; family < family_count; family++)
+            if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
+                break;
+        if (family == family_count)
+            continue;
+        rank = gpu_type_rank(properties.deviceType);
+        if (rank > best_rank) {  /* the first of the best type, as choose_gpu */
+            best_rank = rank;
+            target_limit_of(&properties, width, height);
+        }
+    }
+    destroy_instance(instance, NULL);
+    return best_rank < 0 ? -1 : 0;
+}
+
+/* [win-builds] 2026-11-30 res-fix rev 3.2 (ngl_vk.h): the target's size now (the first one may be smaller than asked,
+ * fit_first_target) */
+int ngl_vk_target_size(uint32_t *width, uint32_t *height)
+{
+    if (!vk.device)
+        return -1;
+    *width = vk.width;
+    *height = vk.height;
+    return 0;
 }
 
 int ngl_vk_set_target_size(uint32_t width, uint32_t height)
@@ -9560,6 +11159,8 @@ void ngl_vk_shutdown(void)
     if (vk.device) {
         wait_until_idle();
         free_swapchain();
+        window_overlay_free();  /* [rexglue-native thread2] 2026-12-01 winfit: its render pass (the setting stays) */
+        window_readback_free(); /* [rexglue-native thread2] winfit round 3: its buffer (the setting stays) */
         free_picture();
         window_ramp_free();     /* [acct2-ocr] 2026-11-13: the window's color table image (made only when used) */
         window_fx_free();       /* [acct2-fh] 2026-11-14: the window's CAS / FSR 1 parts (made only when used) */
@@ -9583,6 +11184,18 @@ void ngl_vk_shutdown(void)
             vkDestroyImageView(vk.device, vk.textures[row].view, NULL);
             vkDestroyImage(vk.device, vk.textures[row].image, NULL);
             vkFreeMemory(vk.device, vk.textures[row].memory, NULL);
+        }
+        {   /* [acct2-bro] 2026-11-28 pools1128: the grey picture (null handles when not made), the lists; the reuse
+             * callback stays for a restart */
+            ngl_vk_texture_reused_fn reused = pool.reused;
+            void *reused_user = pool.reused_user;
+
+            vkDestroyImageView(vk.device, pool.grey_view, NULL);
+            vkDestroyImage(vk.device, pool.grey, NULL);
+            vkFreeMemory(vk.device, pool.grey_memory, NULL);
+            memset(&pool, 0, sizeof pool);
+            pool.reused = reused;
+            pool.reused_user = reused_user;
         }
         if (vk.mesh_corner_data)
             vkUnmapMemory(vk.device, vk.mesh_corner_memory);
@@ -9617,6 +11230,8 @@ void ngl_vk_shutdown(void)
             vkDestroyPipeline(vk.device, vk.camo_pipeline[k], NULL);
             vkDestroyPipeline(vk.device, vk.camo_msaa_pipeline[k], NULL);
         }
+        vkDestroyPipeline(vk.device, vk.layer_msaa_pipeline, NULL);   /* [acct2-bro] 2026-11-28 proven1128 (3) */
+        vk.layer_msaa_pipeline = VK_NULL_HANDLE;
         vkDestroyPipeline(vk.device, vk.mesh_shadow_pipeline, NULL);
         vkDestroyPipelineLayout(vk.device, vk.mesh_layout, NULL);
         if (vk.shadow_uniform_memory)
@@ -9675,6 +11290,19 @@ void ngl_vk_shutdown(void)
         vkDestroySampler(vk.device, vk.sampler, NULL);
         if (vk.aniso_sampler)   /* [acct2-bro] 2026-11-12 */
             vkDestroySampler(vk.device, vk.aniso_sampler, NULL);
+        if (filters.pool)       /* [acct2-bro] 2026-11-28 bro1128 F5: the draws' own filters, when made */
+            vkDestroyDescriptorPool(vk.device, filters.pool, NULL);
+        for (int k = 0; k < FILTER_KINDS; k++)
+            if (filters.sampler[k])
+                vkDestroySampler(vk.device, filters.sampler[k], NULL);
+        memset(&filters, 0, sizeof filters);
+        if (addresses.pool)     /* [acct2-bro] 2026-11-29 C11: the draws' own addressing, when made */
+            vkDestroyDescriptorPool(vk.device, addresses.pool, NULL);
+        for (int k = 0; k < ADDRESS_KINDS; k++)
+            for (int aniso = 0; aniso < 2; aniso++)
+                if (addresses.sampler[k][aniso])
+                    vkDestroySampler(vk.device, addresses.sampler[k][aniso], NULL);
+        memset(&addresses, 0, sizeof addresses);
         if (vk.readback_memory)
             vkUnmapMemory(vk.device, vk.readback_memory);
         vkDestroyBuffer(vk.device, vk.readback, NULL);

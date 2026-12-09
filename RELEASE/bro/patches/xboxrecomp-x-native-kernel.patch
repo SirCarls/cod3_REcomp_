@@ -1,0 +1,3483 @@
+[bro1-native1] 2026-12-08 xboxrecomp: Big Red One's kernel layer answering from the host (applied last, after the
+other bro/patches; made against xboxrecomp with all of them applied).
+- Clock (WS1a): KeQuerySystemTime, KeStallExecutionProcessor and the HAL's performance counter read
+  xplat/xnative_clock.h directly (XBOX_NATIVE_CLOCK, default on).
+- Memory protection (WS1a): MmQueryAddressProtect / MmSetAddressProtect from a table of the protections the game set,
+  the same answer on both systems, no VirtualQuery per call (XBOX_NATIVE_MEMPROT, default on).
+- Synchronization (WS1): events, semaphores, mutants, timers and waits over xplat/xnative_sync.h
+  (XBOX_NATIVE_SYNC, default on); the build adds xplat/src/xnative_sync.c to xbox_kernel (bro/CMakeLists.txt).
+- kernel_bridge: a guest buffer inside the 64 MB contiguous window (0x80000000) counts as mapped, as it already did
+  for the old file path (the native file layer's reads into it failed without this).
+Proof: results/waw-decomp-bro1/proof/PROOF-native-ws1a.md and NATIVE-LOG.md (Linux build and the Windows build under
+Wine, gameplay at 20/30/60/144/uncapped on troina, oran and gela, 12-07/12-08).
+2026-12-08 16:40 UTC: xbox_QueueIoApc's declaration moved into the native block of kernel.h, so that file's part has
+no context from BRO's deferred-APC patch and applies unchanged to Finest Hour's copy too.
+2026-12-08 17:00 UTC: guest thread suspension, one change for Big Red One and Finest Hour. NtSuspendThread,
+NtResumeThread, KeSuspendThread, KeResumeThread and CreateSuspended work on native guest threads: each guest thread has
+a suspend count, and parks at its next safe point (its start, a kernel call's return, a guest callback, a loop back edge
+in code lifted with --back-edge-yield) while the count is above 0; a suspend returns once the target is out of guest
+code. kernel_bridge.c's "Guest thread suspension" section says why and how; kernel_guest_cpu.c gets the back-edge and
+callback safe points. Made against xboxrecomp with the other bro/patches and xboxrecomp-wz-create-suspended.patch.
+Host test: results/waw-decomp-bro1/proof/gs-test/harness.c.
+2026-12-08 18:05 UTC: the hunk that adds xbox_QueueIoApc starts its context after the line that differs between the
+games (BRO's deferred-APC `return n;`, FH's `return 1;`), so git apply takes it with no fuzz on both; and the first
+successful NtSuspendThread writes one "[KERNEL] first NtSuspendThread succeeded" line to the run's log.
+2026-12-08 18:55 UTC: PsCreateSystemThreadEx writes its ThreadId (a second handle to the new thread, its own token), as
+the Xbox does: Finest Hour suspends and resumes its streamer through the id CreateThread gave it (0x00069450), and
+nothing had been written there, so every suspend named stack garbage. The first failed NtSuspendThread also writes one
+"[KERNEL] first NtSuspendThread failure" line (handle, gs_adjust's answer, sync kind, status).
+
+diff -ruN base2/src/kernel/kernel_bridge.c new2/src/kernel/kernel_bridge.c
+--- base2/src/kernel/kernel_bridge.c	2026-12-08 08:38:05.335623242 -0800
++++ new2/src/kernel/kernel_bridge.c	2026-12-08 10:49:41.970325964 -0800
+@@ -31,6 +31,10 @@
+ #include "xbox_memory_layout.h"
+ #include "platform/host_time.h"
+ #include "recomp_icall_feedback.h"
++/* [waw-decomp/bro1-native1] 2026-12-01: native threads and synchronization (xplat/xnative_sync.h). Each wired
++ * bridge reads XBOX_NATIVE_SYNC first (xbox_NativeSyncOn, kernel_sync.c) and runs its previous code, kept as a
++ * static old_* function, when it is 0. proof/NATIVE-WS1-SYNC.md sections 6 and 9. */
++#include "xplat/xnative_sync.h"
+ #include <stdio.h>
+ /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
+  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
+@@ -471,9 +475,12 @@
+ 
+ static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
+ 
++struct guest_suspend;
++
+ struct bridge_thread_start {
+     recomp_func_t fn;
+     uint32_t ctx1, ctx2, stack_top, obj_va, tls_size;
++    struct guest_suspend *gs;   /* [bro1-native1] its suspend record (native path; NULL on the Win32 path) */
+ };
+ 
+ /* Lay out a thread's TLS the way the Xbox kernel does.
+@@ -707,6 +714,212 @@
+     xbox_GuestCpuLeaveCallback(took);
+ }
+ 
++/* [bro1-native1] 2026-12-08 Guest thread suspension: NtSuspendThread (231), NtResumeThread (224), KeSuspendThread
++ * (152), KeResumeThread (140) and PsCreateSystemThreadEx's CreateSuspended, for guest threads on the native path
++ * (XBOX_NATIVE_SYNC; with it off the Win32 calls below run as before).
++ *
++ * On the Xbox a suspend is a kernel APC the target runs at its next return to PASSIVE_LEVEL. With one CPU the target
++ * isn't running while another thread suspends it, so from the caller's side it stops at once, and it runs none of its
++ * own code until resumes bring its count back to 0. Finest Hour relies on that: its RenderWare code at 0x000DCB90
++ * suspends the level streamer (thread routine 0x00068D90, whose request loop makes no kernel call) around work on
++ * lists the two share, and resumes it at 0x000DCED4; its Bink timer thread is created suspended (0x00254460). Big Red
++ * One's image imports none of the four (its kernel thunk table names PsCreateSystemThreadEx only), so for it this
++ * code is never reached.
++ *
++ * Here guest threads are host threads, so each one has a record: its suspend count and where it is - running guest
++ * code, outside it (in a kernel call, waiting for the guest CPU, not started yet) or parked. Its safe points are where
++ * it goes into guest code (its start, every kernel call's return, a guest callback's entry) and its loop back edges
++ * (RECOMP_BACK_EDGE, in code lifted with --back-edge-yield; a suspender raises the preempt flag so the edges look).
++ * At a safe point at PASSIVE_LEVEL a thread whose count is above 0 parks, without the guest CPU, until the count is 0
++ * again. A suspend of another thread returns once that thread is outside guest code, so the caller sees what it sees
++ * on the console: the target runs no more of its code. With RECOMP_GUEST_LOCK=1 a thread only counts as running
++ * while it holds the guest CPU, so a suspender that held it up to its call normally waits for nothing.
++ * The target stores its place and then reads the count; a suspender adds to the count and then reads the place; both
++ * through Interlocked calls (full barriers), so one of the two always sees the other's write.
++ * A title lifted without --back-edge-yield has no back-edge safe points: a suspend of a thread spinning in guest code
++ * with no kernel call then waits until it makes one. */
++#define GS_OUTSIDE 0            /* not in guest code: in a kernel call, waiting for the guest CPU, not started */
++#define GS_RUNNING 1
++#define GS_PARKED  2
++#define GS_MAX_SUSPEND 0x7F     /* MAXIMUM_SUSPEND_COUNT */
++#define GS_RECORDS 128
++#define GS_RESERVED ((void *)&g_gs_records)   /* a record taken for a thread whose object doesn't exist yet */
++
++struct guest_suspend {
++    volatile LONG count;        /* written under g_gs_lock; read anywhere */
++    volatile LONG place;        /* GS_*: written by its own thread only */
++    void *thread;               /* the xnative thread object, for lookups only (never dereferenced); NULL: free */
++};
++
++static struct guest_suspend g_gs_records[GS_RECORDS];
++static CRITICAL_SECTION g_gs_lock;
++static CONDITION_VARIABLE g_gs_cv;      /* a count fell to 0, or a thread asked to stop left guest code */
++static INIT_ONCE g_gs_once = INIT_ONCE_STATIC_INIT;
++static RECOMP_TLS struct guest_suspend *t_gs;
++
++static BOOL CALLBACK gs_init_once(PINIT_ONCE o, PVOID p, PVOID *c)
++{
++    (void)o; (void)p; (void)c;
++    InitializeCriticalSection(&g_gs_lock);
++    InitializeConditionVariable(&g_gs_cv);
++    return TRUE;
++}
++
++static void gs_init(void)
++{
++    InitOnceExecuteOnce(&g_gs_once, gs_init_once, NULL, NULL);
++}
++
++static LONG gs_read(volatile LONG *v)
++{
++    return InterlockedCompareExchange(v, 0, 0);
++}
++
++/* A record for a thread about to be made, its count 1 when it is created suspended; NULL when all are taken (the
++ * thread then can't be suspended, and is said so). */
++static struct guest_suspend *gs_alloc(int suspended)
++{
++    struct guest_suspend *r = NULL;
++    int i;
++
++    gs_init();
++    EnterCriticalSection(&g_gs_lock);
++    for (i = 0; i < GS_RECORDS; i++)
++        if (!g_gs_records[i].thread) {
++            r = &g_gs_records[i];
++            r->thread = GS_RESERVED;
++            InterlockedExchange(&r->count, suspended ? 1 : 0);
++            InterlockedExchange(&r->place, GS_OUTSIDE);
++            break;
++        }
++    LeaveCriticalSection(&g_gs_lock);
++    if (!r) {
++        fprintf(stderr, "  [KERNEL] more than %d guest threads: this one can't be suspended%s\n", GS_RECORDS,
++                suspended ? " and starts now" : "");
++        fflush(stderr);
++    }
++    return r;
++}
++
++static void gs_bind(struct guest_suspend *r, void *thread)
++{
++    if (!r)
++        return;
++    EnterCriticalSection(&g_gs_lock);
++    r->thread = thread;
++    LeaveCriticalSection(&g_gs_lock);
++}
++
++/* The thread ends (or never started): suspenders stop waiting for it and the record is free. */
++static void gs_free(struct guest_suspend *r)
++{
++    if (!r)
++        return;
++    EnterCriticalSection(&g_gs_lock);
++    r->thread = NULL;
++    InterlockedExchange(&r->count, 0);
++    InterlockedExchange(&r->place, GS_OUTSIDE);
++    WakeAllConditionVariable(&g_gs_cv);
++    LeaveCriticalSection(&g_gs_lock);
++}
++
++static void gs_exit(void)
++{
++    gs_free(t_gs);
++    t_gs = NULL;
++}
++
++static void gs_park_wait(void *param)
++{
++    struct guest_suspend *r = (struct guest_suspend *)param;
++
++    EnterCriticalSection(&g_gs_lock);
++    WakeAllConditionVariable(&g_gs_cv);         /* its suspender may be waiting for it to stop */
++    while (gs_read(&r->count) > 0)
++        SleepConditionVariableCS(&g_gs_cv, &g_gs_lock, INFINITE);
++    LeaveCriticalSection(&g_gs_lock);
++}
++
++int xbox_GuestSuspendPending(void)
++{
++    struct guest_suspend *r = t_gs;
++
++    return r && gs_read(&r->count) > 0;
++}
++
++/* Out of guest code: a kernel call, a hand-over of the guest CPU, a callback's end. */
++void xbox_GuestSuspendLeave(void)
++{
++    struct guest_suspend *r = t_gs;
++
++    if (!r)
++        return;
++    InterlockedExchange(&r->place, GS_OUTSIDE);
++    if (gs_read(&r->count) > 0) {               /* a suspender may be waiting for exactly this */
++        EnterCriticalSection(&g_gs_lock);
++        WakeAllConditionVariable(&g_gs_cv);
++        LeaveCriticalSection(&g_gs_lock);
++    }
++}
++
++/* Into guest code (holding the guest CPU when the lock is on): a suspended thread parks here until it is resumed. Not
++ * at DISPATCH_LEVEL, where the console delivers no suspend; the thread's next safe point at PASSIVE_LEVEL parks it. */
++void xbox_GuestSuspendEnter(void)
++{
++    struct guest_suspend *r = t_gs;
++
++    if (!r)
++        return;
++    for (;;) {
++        InterlockedExchange(&r->place, GS_RUNNING);
++        if (gs_read(&r->count) <= 0 || xbox_IrqlThisThreadBlocksDpcs())
++            return;
++        InterlockedExchange(&r->place, GS_PARKED);
++        xbox_GuestCpuPark(gs_park_wait, r);
++    }
++}
++
++/* Add one to r's count; the count before, or -1 past MAXIMUM_SUSPEND_COUNT. thread is the object r was looked up
++ * for: a record freed and taken again by another thread while we wait is not waited for. Returns once the target is
++ * outside guest code (at once for this thread itself, which is in this kernel call and parks on its return). */
++static LONG gs_suspend(struct guest_suspend *r, void *thread)
++{
++    LONG prev;
++
++    EnterCriticalSection(&g_gs_lock);
++    prev = gs_read(&r->count);
++    if (prev >= GS_MAX_SUSPEND) {
++        LeaveCriticalSection(&g_gs_lock);
++        return -1;
++    }
++    InterlockedIncrement(&r->count);
++    if (r != t_gs) {
++        while (r->thread == thread && gs_read(&r->place) == GS_RUNNING) {
++            /* its next loop back edge looks (xbox_GuestCpuPreempt); raised again each millisecond, as the guest
++             * CPU's holder clears it when it has nobody to hand over to */
++            InterlockedExchange((volatile LONG *)&g_xbox_guest_cpu_preempt, 1);
++            SleepConditionVariableCS(&g_gs_cv, &g_gs_lock, 1);
++        }
++        if (!xbox_GuestCpuOn())         /* with the lock off nothing else raises it: back edges stop calling out */
++            InterlockedExchange((volatile LONG *)&g_xbox_guest_cpu_preempt, 0);
++    }
++    LeaveCriticalSection(&g_gs_lock);
++    return prev;
++}
++
++/* Take one off r's count; the count before. The thread goes on when it reaches 0. */
++static LONG gs_resume(struct guest_suspend *r)
++{
++    LONG prev;
++
++    EnterCriticalSection(&g_gs_lock);
++    prev = gs_read(&r->count);
++    if (prev > 0 && InterlockedDecrement(&r->count) == 0)
++        WakeAllConditionVariable(&g_gs_cv);
++    LeaveCriticalSection(&g_gs_lock);
++    return prev;
++}
++
+ void guest_cpu_join(void);
+ void guest_cpu_part(void);
+ 
+@@ -723,6 +936,7 @@
+      * for every thread, which is how two of them ended up inside _lock() each
+      * holding the lock the other wanted. */
+     g_is_spawned_thread = 1;
++    t_gs = s->gs;                       /* [bro1-native1] guest thread suspension */
+     g_esp = s->stack_top;
+     g_thread_stack_top = s->stack_top;
+     g_thread_obj_va = s->obj_va;
+@@ -751,8 +965,11 @@
+     xbox_DpcMarkGuestThread();
+     xbox_GuestThreadPin("guest-worker");
+     guest_cpu_join();
++    xbox_GuestSuspendEnter();           /* [bro1-native1] created suspended: parks here until resumed */
+     bridge_run_thread_inline(fn, ctx1, ctx2);
++    xbox_GuestSuspendLeave();
+     guest_cpu_part();
++    gs_exit();
+ 
+     fprintf(stderr, "  [KERNEL] worker thread returned (eax=0x%08X)\n", g_eax);
+     fflush(stderr);
+@@ -785,6 +1002,7 @@
+     s->fn = fn; s->ctx1 = ctx1; s->ctx2 = ctx2; s->stack_top = stack_top;
+     s->obj_va = obj_va;
+     s->tls_size = tls_size;
++    s->gs = NULL;
+ 
+     th = CreateThread(NULL, 0, bridge_thread_main, s,
+                       suspended ? CREATE_SUSPENDED : 0, NULL);
+@@ -800,7 +1018,7 @@
+  * an extra reference until the handle token owns one, so a worker that ends
+  * at once cannot free it underneath us. The KE shadow gets its own duplicate
+  * of the host thread handle, which is what KeWaitForSingleObject waits on. */
+-static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
++static HANDLE old_bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
+                                         uint32_t ctx2, uint32_t stack_top,
+                                         uint32_t handle_va, uint32_t tls_size,
+                                         int suspended)
+@@ -826,6 +1044,80 @@
+     return th;
+ }
+ 
++/* Native: the worker runs on an xnative thread (NATIVE-WS1-SYNC.md section 6, bridge_spawn_thread and
++ * bridge_spawn_guest_thread). Its thread object is a sync handle: the handle token and the KE shadow entry for the
++ * guest thread object each hold one, so NtWaitForSingleObject on the token and KeWaitForSingleObject on the object
++ * wait on the same xnative thread, which is signaled when the routine returns or PsTerminateSystemThread ends it. */
++static uint32_t bridge_thread_entry(void *param)
++{
++#ifdef _WIN32
++    /* The watchdog samples the game thread through an OS thread handle (xbox_set_game_thread), which the xnative
++     * object isn't: give it this thread's own (NATIVE-WS1-SYNC.md risk 5). */
++    HANDLE self = NULL;
++
++    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE,
++                        DUPLICATE_SAME_ACCESS))
++        xbox_set_game_thread(self);
++#endif
++    return (uint32_t)bridge_thread_main(param);
++}
++
++static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
++                                        uint32_t ctx2, uint32_t stack_top,
++                                        uint32_t handle_va, uint32_t tls_size,
++                                        int suspended)
++{
++    struct bridge_thread_start *s;
++    struct guest_suspend *gs;
++    xnative_thread *t;
++    uint32_t obj;
++    HANDLE th;
++
++    if (!xbox_NativeSyncOn())
++        return old_bridge_spawn_guest_thread(fn, ctx1, ctx2, stack_top, handle_va, tls_size, suspended);
++    obj = thobj_alloc();
++    thobj_ref(obj);                     /* ours until the token owns one */
++    s = malloc(sizeof(*s));
++    t = NULL;
++    /* [bro1-native1] its suspend record: created suspended, the count starts at 1 and the thread parks before its
++     * first guest instruction until the resume that brings it to 0 (guest thread suspension, above) */
++    gs = s ? gs_alloc(suspended) : NULL;
++    if (s) {
++        s->fn = fn; s->ctx1 = ctx1; s->ctx2 = ctx2; s->stack_top = stack_top;
++        s->obj_va = obj;
++        s->tls_size = tls_size;
++        s->gs = gs;
++        /* 0: the system's default stack, what CreateThread(NULL, 0, ...) gave */
++        t = xnative_thread_create(bridge_thread_entry, s, 0);
++    }
++    if (!t) {
++        gs_free(gs);
++        free(s);
++        thobj_unref(obj);               /* the thread's own: it never ran */
++        thobj_unref(obj);
++        return NULL;
++    }
++    gs_bind(gs, t);                     /* before the guest can see a handle to it */
++    th = xbox_SyncHandleNew(t, XBOX_SYNC_THREAD);   /* the creator's reference; the thread holds its own */
++    if (th) {
++        HANDLE shadow = obj ? xbox_SyncHandleDup(th) : NULL;
++
++        if (shadow)
++            ke_shadow_insert(obj, shadow);
++        if (handle_va) {
++            bridge_write_handle(handle_va, th);
++            thobj_attach_token(BRIDGE_MEM32(handle_va), obj);
++        }
++    } else {
++        fprintf(stderr, "  [KERNEL] worker thread started without a handle (sync-handle pool full)\n");
++        fflush(stderr);
++        if (handle_va)
++            BRIDGE_MEM32(handle_va) = 0;
++    }
++    thobj_unref(obj);
++    return th;
++}
++
+ /* Two ways a title expects its first PsCreateSystemThreadEx to behave.
+  *
+  * INLINE (default): the first call IS the game starting -- run the routine
+@@ -841,6 +1133,20 @@
+ static int g_thread_mode = XBOX_THREAD_MODE_INLINE;
+ void xbox_SetThreadMode(int mode) { g_thread_mode = mode; }
+ 
++/* [bro1-native1] 2026-12-08 PsCreateSystemThreadEx's ThreadId: a second handle to the new thread (see there), its own
++ * token, so closing the thread handle leaves the id usable, as on the Xbox. Native threads only: on the Win32 path the
++ * id stays unwritten, as before. */
++static void bridge_write_thread_id(uint32_t thread_id_va, HANDLE th)
++{
++    HANDLE id;
++
++    if (!thread_id_va || !th || xbox_SyncKind(th) != XBOX_SYNC_THREAD)
++        return;
++    id = xbox_SyncHandleDup(th);
++    if (id)
++        bridge_write_handle(thread_id_va, id);
++}
++
+ static void bridge_PsCreateSystemThreadEx(void)
+ {
+     uint32_t xbox_handle_ptr = STACK_ARG(0);
+@@ -854,6 +1160,12 @@
+      * A BOOLEAN: only its low byte counts. */
+     uint32_t create_suspended = STACK_ARG(7) & 0xFFu;
+     uint32_t start_routine   = STACK_ARG(9);
++    /* [bro1-native1] 2026-12-08 OUT PHANDLE ThreadId: on the Xbox a thread's id is a handle to it as well (the
++     * kernel's one handle table names the thread's client id), and titles use it as one: Finest Hour's streamer
++     * thread is made by 0x00069450 (CreateThread, then SetThreadPriority and ResumeThread on the handle), which
++     * returns the id, and the game suspends and resumes the streamer through that id. Nothing was written here
++     * before, so those calls named whatever the caller's stack held. */
++    uint32_t thread_id_ptr   = STACK_ARG(4);
+     /* In SPAWN mode there is no privileged "first call": every thread is real,
+      * so the entry can return. In INLINE mode the first call runs the game. */
+     int is_first_call = (g_thread_mode == XBOX_THREAD_MODE_INLINE)
+@@ -958,9 +1270,11 @@
+                     fflush(stderr);
+                     bridge_run_thread_inline(fn, start_context1, start_context2);
+                 } else {
+-                    bridge_spawn_guest_thread(fn, start_context1, start_context2,
+-                                              stack_top, xbox_handle_ptr,
+-                                              tls_size, create_suspended != 0);
++                    HANDLE th = bridge_spawn_guest_thread(fn, start_context1, start_context2,
++                                                          stack_top, xbox_handle_ptr,
++                                                          tls_size, create_suspended != 0);
++
++                    bridge_write_thread_id(thread_id_ptr, th);
+                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
+                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X%s)\n",
+                             start_routine, start_context1, stack_top,
+@@ -1008,7 +1322,7 @@
+     /* Close real handles but skip fake/synthetic ones */
+     if (raw_handle && raw_handle != 0xDEAD0001u && raw_handle != 0xBEEF0010u) {
+         HANDLE h = bridge_take_handle(raw_handle);
+-        if (h && h != INVALID_HANDLE_VALUE)
++        if (h && h != INVALID_HANDLE_VALUE && !xbox_SyncHandleClose(h))  /* a sync handle: its reference */
+             xbox_NtClose(h);   /* settles a pending overwrite; drops a dir context */
+     }
+     g_eax = 0; /* STATUS_SUCCESS */
+@@ -2034,6 +2348,10 @@
+ static void ke_shadow_insert(uint32_t guest_va, HANDLE host);
+ static HANDLE bridge_resolve_handle(uint32_t token);
+ static HANDLE ke_guest_event(uint32_t guest_va, int *type);
++/* Native (defined with the KE shadow table): the sync handle a Ke call's object names, and the NT header for one. */
++static HANDLE ke_native_handle(uint32_t guest_va);
++static void ke_native_note(const char *what);
++static void ke_native_other(HANDLE h, void (*old_bridge)(void));
+ 
+ /* Bring a header-owned host event in line with guest SignalState before a
+  * wait. Explicitly initialized shadows keep their existing host-state policy. */
+@@ -2053,7 +2371,7 @@
+ }
+ 
+ /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
+-static void bridge_KeSetEvent(void)
++static void old_bridge_KeSetEvent(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t increment = STACK_ARG(1);
+@@ -2084,8 +2402,30 @@
+         g_eax = 0;
+ }
+ 
++/* Native: the VA's event (KE shadow, a token, or one the title built), with any SignalState the game stored at +4
++ * taken first; returns the previous state, as KeSetEvent does (the old path returned SetEvent's TRUE). Anything
++ * the native lookup doesn't know goes the old way. */
++static void bridge_KeSetEvent(void)
++{
++    HANDLE h;
++    LONG prev = 0;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeSetEvent();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_EVENT) {
++        ke_native_other(h, old_bridge_KeSetEvent);
++        return;
++    }
++    xnative_object_adopt_mirror(xbox_SyncObject(h));
++    xbox_SyncEventSet(h, &prev);
++    g_eax = (uint32_t)prev;
++}
++
+ /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
+-static void bridge_KeWaitForSingleObject(void)
++static void old_bridge_KeWaitForSingleObject(void)
+ {
+     uint32_t object = STACK_ARG(0);
+     uint32_t wait_reason = STACK_ARG(1);
+@@ -2120,6 +2460,27 @@
+         (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+ }
+ 
++/* Native: one xnative wait on the VA's object (xbox_KeWaitForSingleObject takes the game's SignalState first); a
++ * synchronization event is consumed inside the wait and its +4 cleared through the mirror, so the old post-wait
++ * write is gone. */
++static void bridge_KeWaitForSingleObject(void)
++{
++    HANDLE h;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeWaitForSingleObject();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (!h) {
++        old_bridge_KeWaitForSingleObject();
++        return;
++    }
++    g_eax = (uint32_t)xbox_KeWaitForSingleObject(
++        h, STACK_ARG(1), (KPROCESSOR_MODE)STACK_ARG(2),
++        (BOOLEAN)STACK_ARG(3), XBOX_TO_NATIVE(STACK_ARG(4)));
++}
++
+ /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
+ /*
+  * The synchronous sibling of ...Ex. Halo's synchronous ReadFile issues the read
+@@ -2127,7 +2488,7 @@
+  * "return 0" default (STATUS_SUCCESS = "already signalled"), so the read handshake
+  * completed before the data arrived and the UI-map precache never made progress.
+  */
+-static void bridge_NtWaitForSingleObject(void)
++static void old_bridge_NtWaitForSingleObject(void)
+ {
+     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
+     uint32_t alertable   = STACK_ARG(1);
+@@ -2139,6 +2500,25 @@
+         handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+ }
+ 
++/* Native: queued I/O APCs run inside the wait (the layer's apc hooks, APCs first as before), so the bridge's own
++ * bridge_run_io_apcs call goes. A handle that isn't a sync handle (a file) keeps the old path, APCs included. */
++static void bridge_NtWaitForSingleObject(void)
++{
++    HANDLE handle;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_NtWaitForSingleObject();
++        return;
++    }
++    handle = bridge_resolve_handle(STACK_ARG(0));
++    if (!xbox_SyncObject(handle)) {
++        old_bridge_NtWaitForSingleObject();
++        return;
++    }
++    g_eax = (uint32_t)xbox_NtWaitForSingleObject(
++        handle, (BOOLEAN)STACK_ARG(1), XBOX_TO_NATIVE(STACK_ARG(2)));
++}
++
+ /* ── NtClearEvent (ordinal 186) ──────────────────────────── */
+ /* Resets an event to non-signalled. Halo clears the read-completion event
+  * before each async map read; a no-op here left the event stuck signalled. */
+@@ -2165,13 +2545,41 @@
+  * non-signalled. Same unbridged-no-op hazard as NtSetEvent in the map-load
+  * handoff chain. PulseEvent carries the (deprecated, lossy) Xbox semantics
+  * faithfully -- a waiter not yet blocked misses it, exactly as on hardware. */
+-static void bridge_NtPulseEvent(void)
++static void old_bridge_NtPulseEvent(void)
+ {
+     HANDLE handle = bridge_resolve_handle(STACK_ARG(0));
+     if (handle) PulseEvent(handle);
+     g_eax = 0;
+ }
+ 
++/* Native: NT's pulse, which wakes the threads waiting now. win32_compat's PulseEvent woke nobody on Linux (it set,
++ * broadcast and cleared under one lock, and each waiter saw the event clear again). PreviousState (arg 1) is real. */
++static void bridge_NtPulseEvent(void)
++{
++    HANDLE handle;
++    uint32_t prev_va = STACK_ARG(1);
++    int32_t prev;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_NtPulseEvent();
++        return;
++    }
++    handle = bridge_resolve_handle(STACK_ARG(0));
++    if (xbox_SyncObject(handle) && xbox_SyncKind(handle) != XBOX_SYNC_EVENT) {
++        g_eax = 0xC0000024u;            /* STATUS_OBJECT_TYPE_MISMATCH */
++        return;
++    }
++    if (!xbox_SyncObject(handle)) {
++        old_bridge_NtPulseEvent();
++        return;
++    }
++    ke_native_note("pulse (wakes the threads waiting now)");
++    prev = xnative_event_pulse(xbox_SyncObject(handle));
++    if (prev_va)
++        BRIDGE_MEM32(prev_va) = (uint32_t)prev;
++    g_eax = 0;
++}
++
+ /* ── NtWaitForSingleObjectEx (ordinal 234) ───────────────── */
+ /*
+  * Unbridged, this fell through to the "no bridge, returning 0" default -- and 0
+@@ -2182,7 +2590,7 @@
+  */
+ static HANDLE bridge_resolve_handle(uint32_t token);
+ 
+-static void bridge_NtWaitForSingleObjectEx(void)
++static void old_bridge_NtWaitForSingleObjectEx(void)
+ {
+     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
+     uint32_t wait_mode   = STACK_ARG(1);
+@@ -2204,6 +2612,25 @@
+         XBOX_TO_NATIVE(timeout_ptr));
+ }
+ 
++/* Native: see bridge_NtWaitForSingleObject. */
++static void bridge_NtWaitForSingleObjectEx(void)
++{
++    HANDLE handle;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_NtWaitForSingleObjectEx();
++        return;
++    }
++    handle = bridge_resolve_handle(STACK_ARG(0));
++    if (!xbox_SyncObject(handle)) {
++        old_bridge_NtWaitForSingleObjectEx();
++        return;
++    }
++    g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
++        handle, (KPROCESSOR_MODE)STACK_ARG(1), (BOOLEAN)STACK_ARG(2),
++        XBOX_TO_NATIVE(STACK_ARG(3)));
++}
++
+ /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
+ /* NtWaitForMultipleObjectsEx (ordinal 235, 6 args = 24 bytes)
+  *
+@@ -2239,7 +2666,7 @@
+  * bogus Count would otherwise read arbitrary guest memory onto the stack;
+  * MAXIMUM_WAIT_OBJECTS is the real kernel's own limit.
+  */
+-static void bridge_NtWaitForMultipleObjectsEx(void)
++static void old_bridge_NtWaitForMultipleObjectsEx(void)
+ {
+     uint32_t count       = STACK_ARG(0);
+     uint32_t handles_va  = STACK_ARG(1);
+@@ -2277,6 +2704,33 @@
+         XBOX_TO_NATIVE(timeout_ptr));
+ }
+ 
++/* Native: every handle a sync handle -> one xnative wait: a WaitAll takes all of its objects at once or none (the
++ * Linux path took each signaled member as it found it, eating auto-reset signals and semaphore counts), no 1 ms poll,
++ * the WaitMode honored for APCs. Any other handle among them -> the old bridge (APCs first), whose
++ * xbox_NtWaitForMultipleObjectsEx polls a mix of sync and Win32 handles. */
++static void bridge_NtWaitForMultipleObjectsEx(void)
++{
++    uint32_t count      = STACK_ARG(0);
++    uint32_t handles_va = STACK_ARG(1);
++    HANDLE   handles[MAXIMUM_WAIT_OBJECTS];
++    uint32_t i;
++
++    if (!xbox_NativeSyncOn() || count == 0 || count > MAXIMUM_WAIT_OBJECTS || !handles_va) {
++        old_bridge_NtWaitForMultipleObjectsEx();
++        return;
++    }
++    for (i = 0; i < count; i++) {
++        handles[i] = bridge_resolve_handle(BRIDGE_MEM32(handles_va + i * 4));
++        if (!xbox_SyncObject(handles[i])) {
++            old_bridge_NtWaitForMultipleObjectsEx();
++            return;
++        }
++    }
++    g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsExMode(
++        count, handles, STACK_ARG(2), (KPROCESSOR_MODE)STACK_ARG(3),
++        (BOOLEAN)STACK_ARG(4), XBOX_TO_NATIVE(STACK_ARG(5)));
++}
++
+ /*
+  * Takes an Xbox VA, so the native pointer has to be formed before the query --
+  * an unbridged 0 return reads as PAGE_NOACCESS. Halo walks all 22 MB of its
+@@ -2373,7 +2827,7 @@
+ /* ── KeDelayExecutionThread (ordinal 99) ─────────────────── */
+ /* Unbridged this returned instantly, turning every "sleep and retry" in the
+  * title into a hot spin. Halo's cache-partition setup retries this way. */
+-static void bridge_KeDelayExecutionThread(void)
++static void old_bridge_KeDelayExecutionThread(void)
+ {
+     uint32_t wait_mode    = STACK_ARG(0);
+     uint32_t alertable    = STACK_ARG(1);
+@@ -2387,6 +2841,19 @@
+         XBOX_TO_NATIVE(interval_ptr));
+ }
+ 
++/* Native: xbox_KeDelayExecutionThread sleeps to a 100 ns deadline; its alertable form runs queued APCs through the
++ * layer's hooks (first, as before) and an APC queued meanwhile ends it. */
++static void bridge_KeDelayExecutionThread(void)
++{
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeDelayExecutionThread();
++        return;
++    }
++    g_eax = (uint32_t)xbox_KeDelayExecutionThread(
++        (KPROCESSOR_MODE)STACK_ARG(0), (BOOLEAN)STACK_ARG(1),
++        XBOX_TO_NATIVE(STACK_ARG(2)));
++}
++
+ /* ── KeBugCheck (ordinal 95) / KeBugCheckEx (96) ─────────── */
+ /*
+  * The title asking the kernel to die. Unbridged this returned 0 and execution
+@@ -2530,6 +2997,12 @@
+         g_thread_stack_top = 0;
+         thobj_exit(g_thread_obj_va, exit_status);
+         g_thread_obj_va = 0;
++        /* Native: the xnative thread ends here (owned mutants abandoned, its object signaled); the line above is the
++         * same cleanup either way. */
++        xbox_GuestSuspendLeave();
++        gs_exit();                      /* [bro1-native1] suspenders stop waiting for it */
++        if (xbox_NativeSyncOn())
++            xnative_thread_exit(exit_status);
+         ExitThread(exit_status);
+     }
+ }
+@@ -2731,7 +3204,7 @@
+     EnterCriticalSection(&g_dpc_lock);
+ }
+ 
+-int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
++static int old_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
+ {
+     LONG tail, next;
+ 
+@@ -2764,7 +3237,7 @@
+     return 1;
+ }
+ 
+-int xbox_DpcPending(void)
++static int old_DpcPending(void)
+ {
+     return g_dpc_head != g_dpc_tail;
+ }
+@@ -2775,7 +3248,7 @@
+ }
+ 
+ /* Cancel a queued DPC: take it out of the queue if it is still there. */
+-static void bridge_KeRemoveQueueDpc(void)
++static void old_bridge_KeRemoveQueueDpc(void)
+ {
+     uint32_t dpc = STACK_ARG(0);
+     LONG i;
+@@ -2794,6 +3267,126 @@
+     LeaveCriticalSection(&g_dpc_lock);
+ }
+ 
++/* ── Native DPCs ([waw-decomp/bro1-native1] 2026-12-01) ──
++ *
++ * Each guest KDPC gets one xnative_dpc, made the first time its VA is seen
++ * (KeInitializeDpc, KeInsertQueueDpc, a KeSetTimer that names it) and kept
++ * for good: the routine and its context are read from the guest KDPC when it
++ * runs (kernel_run_dpc), so a KDPC initialized again at the same VA needs
++ * nothing new, and the record is never freed under a routine that is running.
++ * The layer keeps the queue (no 64-entry cap) and the Inserted byte at +2,
++ * runs what no guest thread drains on its service thread through the one-CPU
++ * gate, and a guest thread's raise and release points drain it here
++ * (xbox_DpcDrainHere). */
++#define NATIVE_DPC_SLOTS 4096
++typedef struct {
++    uint32_t va;                        /* the guest KDPC; 0 = free */
++    xnative_dpc *dpc;
++    volatile LONG counted;              /* this queueing is in g_native_dpc_pending */
++} NativeDpc;
++static NativeDpc g_native_dpc[NATIVE_DPC_SLOTS];
++static SRWLOCK g_native_dpc_lock = SRWLOCK_INIT;
++/* Queued through xbox_DpcQueue and not yet run or removed: the cheap look xbox_DpcPending gives kernel_hal.c's
++ * drain points. A timer's own DPC isn't counted (the service thread runs it), and a count left over by a race only
++ * costs one empty drain. */
++static volatile LONG g_native_dpc_pending;
++
++static void native_run_dpc(xnative_dpc *dpc, void *context, uintptr_t arg1, uintptr_t arg2)
++{
++    NativeDpc *d = (NativeDpc *)context;
++
++    (void)dpc;
++    if (InterlockedExchange(&d->counted, 0))
++        InterlockedDecrement(&g_native_dpc_pending);
++    if (!g_esp) {                       /* the service thread found no guest stack (see its start hook) */
++        static int said;
++        if (!said++) {
++            fprintf(stderr, "  [KERNEL] DPC 0x%08X not run: this thread has no guest stack\n", d->va);
++            fflush(stderr);
++        }
++        return;
++    }
++    kernel_run_dpc(d->va, (uint32_t)arg1, (uint32_t)arg2);
++}
++
++/* The record for a guest KDPC, made when create is set; NULL when not found (or the table is full). */
++static NativeDpc *native_dpc_for(uint32_t va, int create)
++{
++    size_t home, i;
++    NativeDpc *found = NULL;
++
++    if (!va)
++        return NULL;
++    home = (size_t)((va >> 2) % NATIVE_DPC_SLOTS);
++    AcquireSRWLockShared(&g_native_dpc_lock);
++    for (i = 0; i < NATIVE_DPC_SLOTS; i++) {
++        NativeDpc *d = &g_native_dpc[(home + i) % NATIVE_DPC_SLOTS];
++        if (d->va == va) { found = d; break; }
++        if (!d->va) break;
++    }
++    ReleaseSRWLockShared(&g_native_dpc_lock);
++    if (found || !create)
++        return found;
++    AcquireSRWLockExclusive(&g_native_dpc_lock);
++    for (i = 0; i < NATIVE_DPC_SLOTS; i++) {
++        NativeDpc *d = &g_native_dpc[(home + i) % NATIVE_DPC_SLOTS];
++        if (d->va == va) { found = d; break; }
++        if (!d->va) {
++            d->dpc = xnative_dpc_create(native_run_dpc, d);
++            if (d->dpc) {
++                xnative_dpc_set_mirror(d->dpc, (volatile uint8_t *)XBOX_TO_NATIVE(va + 2));
++                d->va = va;             /* published last, under the lock */
++                found = d;
++            }
++            break;
++        }
++    }
++    ReleaseSRWLockExclusive(&g_native_dpc_lock);
++    if (!found) {
++        static int said;
++        if (!said++) {
++            fprintf(stderr, "  [KERNEL] native DPC table full (%d); DPC 0x%08X dropped\n", NATIVE_DPC_SLOTS, va);
++            fflush(stderr);
++        }
++    }
++    return found;
++}
++
++int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
++{
++    NativeDpc *d;
++
++    if (!xbox_NativeSyncOn())
++        return old_DpcQueue(dpc, arg1, arg2);
++    if (!dpc || !(d = native_dpc_for(dpc, 1)))
++        return 0;
++    if (InterlockedExchange(&d->counted, 1) == 0)
++        InterlockedIncrement(&g_native_dpc_pending);
++    /* 0 while it is queued (the first queueing's arguments stand); the layer wakes its service thread. */
++    return xnative_dpc_insert(d->dpc, arg1, arg2);
++}
++
++int xbox_DpcPending(void)
++{
++    if (!xbox_NativeSyncOn())
++        return old_DpcPending();
++    return g_native_dpc_pending > 0;
++}
++
++static void bridge_KeRemoveQueueDpc(void)
++{
++    NativeDpc *d;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeRemoveQueueDpc();
++        return;
++    }
++    d = native_dpc_for(STACK_ARG(0), 0);
++    g_eax = d ? (uint32_t)xnative_dpc_remove(d->dpc) : 0;
++    if (g_eax && InterlockedExchange(&d->counted, 0))
++        InterlockedDecrement(&g_native_dpc_pending);
++}
++
+ /* Call a connected interrupt service routine.
+  *
+  * BOOLEAN ServiceRoutine(PKINTERRUPT, PVOID ServiceContext), __stdcall: its
+@@ -3411,7 +4004,7 @@
+  * below DISPATCH; kernel_run_dpc raises for the routine where it is not
+  * there already. The routine runs on this thread's own guest stack, as the
+  * kernel runs a DPC on the interrupted thread's. */
+-int xbox_DpcDrainHere(void)
++static int old_DpcDrainHere(void)
+ {
+     int ran = 0;
+     PendingDpc d;
+@@ -3422,6 +4015,14 @@
+     return ran;
+ }
+ 
++/* Native: the layer's queue, on this thread (the caller holds the gate). */
++int xbox_DpcDrainHere(void)
++{
++    if (!xbox_NativeSyncOn())
++        return old_DpcDrainHere();
++    return xnative_dpc_drain(0);
++}
++
+ /* ── KeInitializeDpc (ordinal 107) ────────────────────────
+  * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
+  *                       PVOID DeferredContext)
+@@ -3429,7 +4030,7 @@
+  * Initializes a DPC object. The Xbox KDPC structure is 32 bytes.
+  * We zero it and set the routine and context pointers.
+  */
+-static void bridge_KeInitializeDpc(void)
++static void old_bridge_KeInitializeDpc(void)
+ {
+     uint32_t dpc_va = STACK_ARG(0);
+     uint32_t routine = STACK_ARG(1);
+@@ -3454,6 +4055,23 @@
+     g_eax = 0;
+ }
+ 
++/* Native: the same guest KDPC, plus its xnative_dpc; the Inserted byte the memset cleared is written back from the
++ * layer (still 1 if the title re-initializes a KDPC that is queued). */
++static void bridge_KeInitializeDpc(void)
++{
++    uint32_t dpc_va = STACK_ARG(0);
++    NativeDpc *d;
++
++    if (!xbox_NativeSyncOn() || !bridge_buf_ok(dpc_va, 32, "KeInitializeDpc")) {
++        old_bridge_KeInitializeDpc();
++        return;
++    }
++    old_bridge_KeInitializeDpc();
++    d = native_dpc_for(dpc_va, 1);
++    if (d)
++        xnative_dpc_set_mirror(d->dpc, (volatile uint8_t *)XBOX_TO_NATIVE(dpc_va + 2));
++}
++
+ /* ── NV2A interrupt plumbing (ordinals 44, 98, 109) ───────
+  *
+  * The D3D8 library linked into a title installs an ISR for the GPU's vblank /
+@@ -3590,7 +4208,7 @@
+ /* ── KeInitializeTimerEx (ordinal 113) ────────────────────
+  * VOID KeInitializeTimerEx(PKTIMER Timer, TIMER_TYPE Type)
+  */
+-static void bridge_KeInitializeTimerEx(void)
++static void old_bridge_KeInitializeTimerEx(void)
+ {
+     uint32_t timer_va = STACK_ARG(0);
+     uint32_t type     = STACK_ARG(1);
+@@ -3622,6 +4240,36 @@
+     g_eax = 0;
+ }
+ 
++/* Native: an xnative timer in the KE shadow, its SignalState (+4) and Inserted (+3) mirrored, and an NT header
++ * (Size 10 dwords, WaitListHead empty: pointing at itself). */
++static void ke_native_header(uint32_t va, uint8_t type, uint8_t size_dwords);
++static HANDLE ke_native_new(uint32_t va, xnative_object *obj, int kind, int timer);
++
++static void bridge_KeInitializeTimerEx(void)
++{
++    uint32_t timer_va = STACK_ARG(0);
++    uint32_t type     = STACK_ARG(1);
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeInitializeTimerEx();
++        return;
++    }
++    g_eax = 0;
++    if (!timer_va)
++        return;
++    {
++        uint32_t off;
++
++        for (off = 0; off < 40; off += 4)   /* the KTIMER, zeroed */
++            BRIDGE_MEM32(timer_va + off) = 0;
++    }
++    ke_native_header(timer_va, (uint8_t)(0x08 + (type & 1)), 10);
++    if (!ke_native_new(timer_va, xnative_timer_create((int)(type & 1)), XBOX_SYNC_TIMER, 1)) {
++        fprintf(stderr, "  [KERNEL] KeInitializeTimerEx: no native timer for 0x%08X\n", timer_va);
++        fflush(stderr);
++    }
++}
++
+ /* -- KeSetTimer / KeSetTimerEx (ordinal 149/150) ----------
+  * BOOLEAN KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
+  * BOOLEAN KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime, LONG Period,
+@@ -3849,7 +4497,7 @@
+ }
+ 
+ /* Shared by KeSetTimer and KeSetTimerEx; period is 0 for the former. */
+-static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
++static void old_kernel_set_timer(uint32_t timer_va, long long due_100ns,
+                              long period_ms, uint32_t dpc_va)
+ {
+     long long delay_ms = (due_100ns < 0) ? (-due_100ns) / 10000 : 0;
+@@ -3884,6 +4532,47 @@
+     g_eax = was_set;
+ }
+ 
++/* Native: the layer's timer list and service thread. The due time is honored as given: relative to the 100 ns, and
++ * an absolute one against KeQuerySystemTime (it was "immediate"); a periodic timer runs on its own grid (due +
++ * period, no drift); no 10 ms tick. A timer the title built itself (no KeInitializeTimerEx) gets one here, as the
++ * old table took any VA. The old timer thread is still started: it is the vblank source. */
++static HANDLE ke_native_timer(uint32_t timer_va);
++
++static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
++                             long period_ms, uint32_t dpc_va)
++{
++    NativeDpc *d = NULL;
++    uint64_t system_now = 0;
++    HANDLE h;
++
++    if (!xbox_NativeSyncOn()) {
++        old_kernel_set_timer(timer_va, due_100ns, period_ms, dpc_va);
++        return;
++    }
++    if (!g_timer_started) {
++        InitializeCriticalSection(&g_timer_lock);
++        g_timer_started = 1;
++        CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
++    }
++    g_eax = 0;
++    h = ke_native_timer(timer_va);
++    if (!h)
++        return;
++    if (dpc_va)
++        d = native_dpc_for(dpc_va, 1);
++    if (due_100ns > 0) {
++        LARGE_INTEGER now;
++
++        ke_native_note("absolute KeSetTimer due time (honored; it was immediate)");
++        xbox_KeQuerySystemTime(&now);
++        system_now = (uint64_t)now.QuadPart;
++    }
++    g_eax = (uint32_t)xnative_timer_set(xbox_SyncObject(h),
++                                        xnative_deadline_from_nt(1, (int64_t)due_100ns, system_now),
++                                        period_ms > 0 ? (uint64_t)period_ms * 10000u : 0,
++                                        d ? d->dpc : NULL);
++}
++
+ static void bridge_KeSetTimer(void)
+ {
+ /* LARGE_INTEGER is two stack slots. */
+@@ -3900,7 +4589,7 @@
+ }
+ 
+ /* Drop a timer so it stops firing. Returns whether it was armed. */
+-int xbox_kernel_cancel_timer(uint32_t timer_va)
++static int old_kernel_cancel_timer(uint32_t timer_va)
+ {
+     int i, was_set = 0;
+ 
+@@ -3916,6 +4605,17 @@
+     return was_set;
+ }
+ 
++/* Native: KeCancelTimer's result is whether it was armed; the signal state is left as it is. */
++int xbox_kernel_cancel_timer(uint32_t timer_va)
++{
++    HANDLE h;
++
++    if (!xbox_NativeSyncOn())
++        return old_kernel_cancel_timer(timer_va);
++    h = ke_shadow_lookup(timer_va);
++    return xbox_SyncKind(h) == XBOX_SYNC_TIMER ? xnative_timer_cancel(xbox_SyncObject(h)) : 0;
++}
++
+ /* ── ExQueryPoolBlockSize (ordinal 24) ────────────────────
+  * ULONG ExQueryPoolBlockSize(PVOID PoolBlock)
+  *
+@@ -4531,7 +5231,8 @@
+ {
+     if (event_token) {
+         HANDLE ev = bridge_resolve_handle(event_token);
+-        if (ev) SetEvent(ev);
++        if (ev && !xbox_SyncEventSet(ev, NULL))   /* a sync event (native) or a Win32 one */
++            SetEvent(ev);
+     }
+     if (apc_routine) {
+         if (g_defer_io_apc && g_io_apc_count < IO_APC_QUEUE) {
+@@ -4580,5 +5281,58 @@
+ }
+ 
++/* [waw-decomp/bro1-native1] 2026-12-01 see kernel.h: native file code's completions take the same path as NtReadFile's */
++void xbox_QueueIoApc(uint32_t apc_routine, uint32_t apc_context, uint32_t iostatus)
++{
++    bridge_complete_file_io(0, apc_routine, apc_context, iostatus);
++}
++
++/* Native: the layer's APC hooks over this queue (NATIVE-WS1-SYNC.md section 6). An alertable UserMode wait asks
++ * whether this thread holds deferred APCs, runs them through here on the waiting thread and returns USER_APC: what
++ * bridge_run_io_apcs did before each wait, now inside the wait (and an APC queued while it sleeps ends it). The
++ * copy-out is the same; the wait's own result goes to g_eax in its bridge. */
++static int native_apc_pending(void)
++{
++    return g_io_apc_count > 0;
++}
++
++static void native_apc_run(void)
++{
++    uint32_t q[IO_APC_QUEUE][3];
++    int n = g_io_apc_count, i;
++
++    if (n <= 0)
++        return;
++    memcpy(q, g_io_apc, sizeof(q[0]) * n);
++    g_io_apc_count = 0;
++    for (i = 0; i < n; i++)
++        deliver_one_apc(q[i][0], q[i][1], q[i][2]);
++}
++
++/* The layer's service thread runs timer expiries and the DPCs no guest thread drained: it needs what the timer
++ * thread had for them, a guest stack and a TIB of its own. It stays a host thread (not xbox_DpcMarkGuestThread). */
++static void native_service_thread_start(void)
++{
++    int slot = xbox_worker_stack_alloc();
++    uint32_t tib;
++
++    if (slot < 0) {
++        fprintf(stderr, "  [KERNEL] sync service thread has no worker stack; "
++                        "timer DPCs will not run\n");
++        fflush(stderr);
++        return;
++    }
++    g_esp = XBOX_WORKER_STACK_TOP(slot);
++    tib = xbox_AllocThreadTib();
++    if (!tib) {
++        fprintf(stderr, "  [KERNEL] sync service thread has no TIB; "
++                        "timer DPCs will not run\n");
++        fflush(stderr);
++        g_esp = 0;                      /* native_run_dpc skips rather than run on no stack */
++        return;
++    }
++    g_fs_base = tib;
++}
++
+ /* -- XeLoadSection / XeUnloadSection (ordinals 327/328, 1 arg = 4 bytes) --
+  *
+  * NTSTATUS XeLoadSection(PXBE_SECTION_HEADER Section);
+@@ -5575,7 +6329,7 @@
+ 
+ /* ── KeCancelTimer (ordinal 97, 1 arg)
+  * BOOLEAN KeCancelTimer(PKTIMER Timer) -- returns whether it was set. */
+-static void bridge_KeCancelTimer(void)
++static void old_bridge_KeCancelTimer(void)
+ {
+ /* Both halves: the shadow object this runtime keeps, and the firing
+      * table above, or a cancelled timer keeps calling its DPC. */
+@@ -5584,6 +6338,15 @@
+     g_eax = (uint32_t)xbox_KeCancelTimer(XBOX_TO_NATIVE(timer_va)) || armed;
+ }
+ 
++static void bridge_KeCancelTimer(void)
++{
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeCancelTimer();
++        return;
++    }
++    g_eax = (uint32_t)xbox_kernel_cancel_timer(STACK_ARG(0));
++}
++
+ /* ── KeDisconnectInterrupt (ordinal 100, 1 arg) */
+ static void bridge_KeDisconnectInterrupt(void)
+ {
+@@ -5691,18 +6454,133 @@
+  * does that on a worker, and the "suspended" thread spun through 289 million
+  * kernel calls while the title thought it was idle.
+  */
++/* [bro1-native1] 2026-12-08 Guest thread suspension (see the section above bridge_thread_main): the record for a
++ * guest thread named by a handle (Nt*, ke 0) or by its thread object (Ke*, ke 1), or by NtCurrentThread(). *thread
++ * gets the object it was found for; *native says the name is a native thread at all (or this thread's own pseudo
++ * handle on the native path), so the caller doesn't fall back to the Win32 path. Under g_gs_lock. */
++static struct guest_suspend *gs_lookup(uint32_t arg, int ke, void **thread, int *native)
++{
++    HANDLE h;
++    void *obj;
++    int i;
++
++    *thread = NULL;
++    *native = 0;
++    if (arg == 0xFFFFFFFEu && t_gs) {           /* NtCurrentThread() */
++        *thread = t_gs->thread;
++        *native = 1;
++        return t_gs;
++    }
++    h = bridge_resolve_handle(arg);
++    if (ke && xbox_SyncKind(h) != XBOX_SYNC_THREAD) {
++        HANDLE shadow = ke_shadow_lookup(arg);  /* the guest thread object's own sync handle */
++
++        if (shadow)
++            h = shadow;
++    }
++    obj = xbox_SyncKind(h) == XBOX_SYNC_THREAD ? (void *)xbox_SyncObject(h) : NULL;
++    if (!obj)
++        return NULL;
++    *native = 1;
++    *thread = obj;
++    for (i = 0; i < GS_RECORDS; i++)
++        if (g_gs_records[i].thread == obj)
++            return &g_gs_records[i];
++    return NULL;                                /* it has ended, or never had a record */
++}
++
++/* Suspend (+1) or resume (-1) by name: the count before; -1 count exceeded; -2 a native thread that has ended or has
++ * no record; -3 not a native thread (the Win32 path's). */
++static LONG gs_adjust(uint32_t arg, int ke, int delta)
++{
++    struct guest_suspend *r;
++    void *thread;
++    int native;
++    LONG prev;
++
++    gs_init();
++    EnterCriticalSection(&g_gs_lock);
++    r = gs_lookup(arg, ke, &thread, &native);
++    LeaveCriticalSection(&g_gs_lock);
++    if (!native)
++        return -3;
++    if (!r)
++        return -2;
++    /* gs_suspend and gs_resume take the lock again; a record freed in between is caught by gs_suspend's thread
++     * check, and a resume of it finds a count of 0 */
++    prev = delta > 0 ? gs_suspend(r, thread) : gs_resume(r);
++    return prev;
++}
++
++/* [bro1-native1] 2026-12-08 one line in the run's log the first time a guest thread is suspended, so a run shows the
++ * suspension path was exercised (Finest Hour's level streamer; Big Red One never imports it). */
++static void gs_log_first_suspend(const char *how, uint32_t handle, LONG prev)
++{
++    static volatile LONG logged;
++
++    if (InterlockedExchange(&logged, 1) == 0) {
++        fprintf(stderr, "  [KERNEL] first NtSuspendThread succeeded: handle 0x%08X (%s, previous count %ld)\n",
++                (unsigned)handle, how, (long)prev);
++        fflush(stderr);
++    }
++}
++
++/* and one line the first time a suspend fails: the handle, gs_adjust's answer (-1 count exceeded, -2 a native thread
++ * with no record, -3 not a native thread: the Win32 path's), what the handle resolves to and the status returned */
++static void gs_log_first_suspend_failure(uint32_t handle, LONG why, uint32_t status)
++{
++    static volatile LONG logged;
++
++    if (InterlockedExchange(&logged, 1) == 0) {
++        HANDLE h = bridge_resolve_handle(handle);
++
++        fprintf(stderr, "  [KERNEL] first NtSuspendThread failure: handle 0x%08X, gs_adjust %ld, sync kind %d, "
++                "status 0x%08X\n", (unsigned)handle, (long)why, xbox_SyncKind(h), (unsigned)status);
++        fflush(stderr);
++    }
++}
++
+ static void bridge_NtSuspendThread(void)
+ {
+     uint32_t count_va = STACK_ARG(1);
++    LONG prev = gs_adjust(STACK_ARG(0), 0, +1);   /* [bro1-native1] a native thread: really suspended */
++
++    if (prev != -3) {
++        if (prev == -2)
++            g_eax = 0xC000004Bu;            /* STATUS_THREAD_IS_TERMINATING */
++        else if (prev < 0)
++            g_eax = 0xC000004Au;            /* STATUS_SUSPEND_COUNT_EXCEEDED */
++        if (prev < 0)
++            gs_log_first_suspend_failure(STACK_ARG(0), prev, g_eax);
++        else {
++            if (count_va)
++                BRIDGE_MEM32(count_va) = (uint32_t)prev;
++            g_eax = 0;
++            gs_log_first_suspend("native guest thread", STACK_ARG(0), prev);
++        }
++        return;
++    }
+ 
+     g_eax = (uint32_t)xbox_NtSuspendThread(
+         bridge_resolve_handle(STACK_ARG(0)),
+         count_va ? (PULONG)XBOX_TO_NATIVE(count_va) : NULL);
++    if (g_eax == 0)
++        gs_log_first_suspend("Win32 thread", STACK_ARG(0), -1);
++    else
++        gs_log_first_suspend_failure(STACK_ARG(0), -3, g_eax);
+ }
+ 
+ /* ── NtResumeThread (ordinal 224, 2 args) */
+ static void bridge_NtResumeThread(void)
+ {
++    LONG prev = gs_adjust(STACK_ARG(0), 0, -1);   /* [bro1-native1] a native thread: count - 1, on at 0 */
++
++    if (prev != -3) {
++        if (STACK_ARG(1))
++            BRIDGE_MEM32(STACK_ARG(1)) = prev < 0 ? 0u : (uint32_t)prev;
++        g_eax = 0;                          /* an ended thread's count is 0, as NT reports it */
++        return;
++    }
+     g_eax = (uint32_t)xbox_NtResumeThread(
+         bridge_resolve_handle(STACK_ARG(0)),
+         (PULONG)XBOX_TO_NATIVE(STACK_ARG(1)));
+@@ -5904,7 +6782,7 @@
+  * before the native wait sees it. */
+ #define BRIDGE_MAXIMUM_WAIT_OBJECTS 64
+ 
+-static void bridge_KeWaitForMultipleObjects(void)
++static void old_bridge_KeWaitForMultipleObjects(void)
+ {
+     uint32_t count      = STACK_ARG(0);
+     uint32_t objects_va = STACK_ARG(1);
+@@ -5950,6 +6828,45 @@
+     }
+ }
+ 
++/* Native: one xnative wait over the objects' sync handles (each object's game-written SignalState taken first): a
++ * WaitAll is atomic and the synchronization events it or a WaitAny is satisfied by are consumed inside the wait
++ * (the old post-wait +4 writes go: the mirrors do it). No sync handle among them -> the old path. */
++static void bridge_KeWaitForMultipleObjects(void)
++{
++    uint32_t count      = STACK_ARG(0);
++    uint32_t objects_va = STACK_ARG(1);
++    HANDLE handles[BRIDGE_MAXIMUM_WAIT_OBJECTS];
++    uint32_t i, native = 0;
++
++    if (!xbox_NativeSyncOn() || count == 0) {
++        old_bridge_KeWaitForMultipleObjects();
++        return;
++    }
++    if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
++        count = BRIDGE_MAXIMUM_WAIT_OBJECTS;
++    for (i = 0; i < count; i++) {
++        uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
++
++        handles[i] = ke_native_handle(object);
++        if (handles[i]) {
++            native++;
++        } else {
++            handles[i] = ke_shadow_lookup(object);
++            if (!handles[i])
++                handles[i] = bridge_resolve_handle(object);
++        }
++    }
++    if (!native) {
++        old_bridge_KeWaitForMultipleObjects();
++        return;
++    }
++    g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
++        count, (PVOID *)handles, STACK_ARG(2),
++        STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
++        (BOOLEAN)STACK_ARG(5), XBOX_TO_NATIVE(STACK_ARG(6)),
++        XBOX_TO_NATIVE(STACK_ARG(7)));
++}
++
+ #undef BRIDGE_MAXIMUM_WAIT_OBJECTS
+ 
+ /* ── NtSetSystemTime (ordinal 228, 2 args)
+@@ -6561,7 +7478,7 @@
+  * token -- same shape as NtCreateEvent. DUPLICATE_CLOSE_SOURCE also closes
+  * the native handle behind the source token, which is why the source token is
+  * NOT consumed here (the OS handle it wraps is gone after this call). */
+-static void bridge_NtDuplicateObject(void)
++static void old_bridge_NtDuplicateObject(void)
+ {
+     uint32_t target_va = STACK_ARG(1);
+     HANDLE src = bridge_resolve_handle(STACK_ARG(0));
+@@ -6603,6 +7520,36 @@
+     g_eax = 0;
+ }
+ 
++/* Native: a sync handle duplicates to a new sync handle on the same object (a fresh token, its own reference);
++ * DUPLICATE_CLOSE_SOURCE closes the source token's handle and frees its slot. Win32 handles: the old path. */
++static void bridge_NtDuplicateObject(void)
++{
++    uint32_t target_va = STACK_ARG(1);
++    HANDLE src, dup;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_NtDuplicateObject();
++        return;
++    }
++    src = bridge_resolve_handle(STACK_ARG(0));
++    if (!target_va || !xbox_SyncObject(src)) {
++        old_bridge_NtDuplicateObject();
++        return;
++    }
++    dup = xbox_SyncHandleDup(src);
++    if (!dup) {
++        g_eax = 0xC000009Au;   /* STATUS_INSUFFICIENT_RESOURCES */
++        return;
++    }
++    BRIDGE_MEM32(target_va) = bridge_handle_token_ex(dup, 1);
++    thobj_attach_token(BRIDGE_MEM32(target_va), thobj_from_token(STACK_ARG(0)));
++    if (STACK_ARG(2) & 0x1) {           /* DUPLICATE_CLOSE_SOURCE */
++        thobj_detach_token(STACK_ARG(0));
++        xbox_SyncHandleClose(bridge_take_handle(STACK_ARG(0)));
++    }
++    g_eax = 0;
++}
++
+ /* ── Dispatch table: ordinal → bridge function + stack arg bytes ── */
+ 
+ typedef void (*bridge_func_t)(void);
+@@ -7478,13 +8425,25 @@
+ }
+ 
+ /* 306: BOOLEAN RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION) */
+-static void bridge_RtlTryEnterCriticalSection(void)
++static void old_bridge_RtlTryEnterCriticalSection(void)
+ {
+     CRITICAL_SECTION *cs = bridge_try_cs_shadow(STACK_ARG(0));
+     if (!cs) { g_eax = 0; return; }
+     g_eax = TryEnterCriticalSection(cs) ? 1 : 0;
+ }
+ 
++/* Native: the same shadow lock RtlEnter/LeaveCriticalSection take (kernel_rtl.c), so a TryEnter excludes an Enter
++ * on the same guest lock and a Leave after it releases what it took; bridge_try_cs_shadow is the old path's. */
++static void bridge_RtlTryEnterCriticalSection(void)
++{
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_RtlTryEnterCriticalSection();
++        return;
++    }
++    g_eax = xbox_RtlTryEnterCriticalSection(
++        (PRTL_CRITICAL_SECTION)XBOX_TO_NATIVE(STACK_ARG(0))) ? 1 : 0;
++}
++
+ /* ── Rtl Misc stubs (ordinals 288, 297, 319, 321) ─────────── */
+ 
+ /* 288: VOID RtlGetCallersAddress(PVOID *CallersAddress, PVOID *CallersCaller) */
+@@ -7563,6 +8522,13 @@
+ }
+ 
+ 
++/* A shadow's handle is a Win32 HANDLE, or a sync handle with the switch on (it holds a reference on its object). */
++static void ke_shadow_close(HANDLE h)
++{
++    if (!xbox_SyncHandleClose(h))
++        CloseHandle(h);
++}
++
+ /* --- Ke Object Shadow Table --- */
+ #define KE_SHADOW_SIZE 4096
+ typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SHADOW_SLOT;
+@@ -7597,7 +8563,7 @@
+     for (i = 0; i < KE_SHADOW_SIZE; i++) {
+         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
+             if (g_ke_shadow[i].host_handle && g_ke_shadow[i].host_handle != host)
+-                CloseHandle(g_ke_shadow[i].host_handle);
++                ke_shadow_close(g_ke_shadow[i].host_handle);
+             g_ke_shadow[i].host_handle = host;
+             LeaveCriticalSection(&g_ke_shadow_cs);
+             return;
+@@ -7620,7 +8586,7 @@
+     fprintf(stderr, "  [KERNEL] Ke shadow table full; dropping VA 0x%08X\n",
+             guest_va);
+     LeaveCriticalSection(&g_ke_shadow_cs);
+-    CloseHandle(host);
++    ke_shadow_close(host);
+ }
+ 
+ /* Look up the host HANDLE for a guest object VA. Returns NULL if not found. */
+@@ -7659,7 +8625,7 @@
+     for (i = 0; i < KE_SHADOW_SIZE; i++) {
+         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
+             if (g_ke_shadow[i].host_handle)
+-                CloseHandle(g_ke_shadow[i].host_handle);
++                ke_shadow_close(g_ke_shadow[i].host_handle);
+             g_ke_shadow[i].in_use      = 0;
+             g_ke_shadow[i].guest_va    = 0;
+             g_ke_shadow[i].host_handle = NULL;
+@@ -7740,6 +8706,150 @@
+     return h;
+ }
+ 
++/* ── Native Ke objects ([waw-decomp/bro1-native1] 2026-12-01) ──
++ *
++ * The KE shadow table is the VA map of NATIVE-WS1-SYNC.md section 6: guest
++ * dispatcher object VA -> sync handle (kernel_sync.c). KeInitialize* at a VA
++ * replaces the entry (the old object's mirrors are detached when its handle
++ * closes); every object made for a guest object mirrors SignalState into +4,
++ * and a timer Inserted into +3; headers are written as NT has them. */
++
++static void ke_native_note(const char *what)
++{
++    static const char *seen[16];
++    static volatile LONG n;
++    LONG i, k = n;
++
++    for (i = 0; i < k && i < 16; i++)
++        if (seen[i] == what)
++            return;
++    i = InterlockedIncrement(&n) - 1;
++    if (i < 16)
++        seen[i] = what;
++    fprintf(stderr, "  [sync] first %s\n", what);
++    fflush(stderr);
++}
++
++/* A Ke call whose object isn't of the kind it wants. A sync handle of another kind: said once, 0 returned (the old
++ * path would hand the sync handle to Win32 as if it were one of its own). Nothing native at all: the old path, as
++ * before (a Win32 handle token, or the guest address itself). */
++static void ke_native_other(HANDLE h, void (*old_bridge)(void))
++{
++    if (xbox_SyncObject(h)) {
++        ke_native_note("Ke call on an object of another kind (ignored, 0 returned)");
++        g_eax = 0;
++        return;
++    }
++    old_bridge();
++}
++
++/* NT's DISPATCHER_HEADER: Type, Absolute 0, Size in dwords, Inserted 0, WaitListHead empty (pointing at itself).
++ * SignalState (+4) is the mirror's. */
++static void ke_native_header(uint32_t va, uint8_t type, uint8_t size_dwords)
++{
++    BRIDGE_MEM8(va + 0)  = type;
++    BRIDGE_MEM8(va + 1)  = 0;
++    BRIDGE_MEM8(va + 2)  = size_dwords;
++    BRIDGE_MEM8(va + 3)  = 0;
++    BRIDGE_MEM32(va + 8)  = va + 8;
++    BRIDGE_MEM32(va + 12) = va + 8;
++}
++
++/* obj (one reference, may be NULL) becomes the object at va: a sync handle in the shadow, mirrors on. */
++static HANDLE ke_native_new(uint32_t va, xnative_object *obj, int kind, int timer)
++{
++    HANDLE h;
++
++    if (!obj || !(h = xbox_SyncHandleNew(obj, kind)))
++        return NULL;
++    xbox_SyncHandleSetMirrors(h, (volatile int32_t *)XBOX_TO_NATIVE(va + 4),
++                              timer ? (volatile uint8_t *)XBOX_TO_NATIVE(va + 3) : NULL);
++    ke_shadow_insert(va, h);
++    return h;
++}
++
++/* Does the guest header's Type still say what the shadow entry is? */
++static int ke_native_type_matches(uint32_t va, int kind)
++{
++    uint8_t type = BRIDGE_MEM8(va);
++
++    switch (kind) {
++    case XBOX_SYNC_EVENT:     return type == 0 || type == 1;
++    case XBOX_SYNC_SEMAPHORE: return type == 5;
++    case XBOX_SYNC_MUTANT:    return type == 2;
++    case XBOX_SYNC_TIMER:     return type == 8 || type == 9;
++    case XBOX_SYNC_THREAD:    return type == 6;
++    default:                  return 1;
++    }
++}
++
++/* An event the title built itself by writing its header (RECOMP_TITLE_KEVENTS=1, as ke_guest_event): Type 0 or 1,
++ * Size 4 dwords, in RAM or the contiguous window. Made now, with the SignalState it has. */
++static HANDLE ke_native_title_event(uint32_t guest_va)
++{
++    static int enabled = -1;
++    uint32_t hdr;
++    HANDLE h;
++
++    if (enabled < 0) {
++        const char *e = getenv("RECOMP_TITLE_KEVENTS");
++        enabled = e && *e == '1';
++    }
++    if (!enabled || guest_va < 0x10000u || (guest_va & 3u))
++        return NULL;
++    if (guest_va >= 0x04000000u && (guest_va < 0x80000000u || guest_va >= 0x84000000u))
++        return NULL;
++    hdr = BRIDGE_MEM32(guest_va);
++    if (((hdr & 0xFFu) != 0 && (hdr & 0xFFu) != 1) || ((hdr >> 16) & 0xFFu) != 4)
++        return NULL;
++    h = ke_native_new(guest_va, xnative_event_create((hdr & 0xFFu) == 0, BRIDGE_MEM32(guest_va + 4) != 0),
++                      XBOX_SYNC_EVENT, 0);
++    if (h) {
++        static int shown;
++        if (shown++ < 16)
++            fprintf(stderr, "  [KERNEL] event 0x%08X built by the title: native event created (%s)\n",
++                    guest_va, (hdr & 0xFFu) ? "synchronization" : "notification");
++    }
++    return h;
++}
++
++static HANDLE ke_native_handle(uint32_t guest_va)
++{
++    HANDLE h = ke_shadow_lookup(guest_va);
++
++    if (h && xbox_SyncObject(h)) {
++        if (ke_native_type_matches(guest_va, xbox_SyncKind(h)))
++            return h;
++        /* The VA holds something else now (a stack object reused without a KeInitialize*): an event header the
++         * title wrote replaces the entry; anything else keeps it, said once. */
++        {
++            HANDLE ev = ke_native_title_event(guest_va);
++            if (ev)
++                return ev;
++        }
++        ke_native_note("Ke object whose guest header Type no longer matches it (kept)");
++        return h;
++    }
++    if (!h) {
++        HANDLE t = bridge_resolve_handle(guest_va);     /* a handle token passed as an object */
++        if (xbox_SyncObject(t))
++            return t;
++    }
++    return ke_native_title_event(guest_va);
++}
++
++/* A timer for KeSetTimer: the shadow's, else one made from the header (Type 9 = synchronization). */
++static HANDLE ke_native_timer(uint32_t timer_va)
++{
++    HANDLE h = ke_shadow_lookup(timer_va);
++
++    if (!timer_va)
++        return NULL;
++    if (xbox_SyncKind(h) == XBOX_SYNC_TIMER)
++        return h;
++    return ke_native_new(timer_va, xnative_timer_create(BRIDGE_MEM8(timer_va) == 9), XBOX_SYNC_TIMER, 1);
++}
++
+ /* ═══════════════════════════════════════════════════════════════════════════
+  * Data Exports (102, 120, 154, 240, 245, 249)
+  *
+@@ -8396,7 +9506,7 @@
+  */
+ 
+ /* --- KeInitializeEvent (ordinal 108, 3 args = 12 bytes) --- */
+-static void bridge_KeInitializeEvent(void)
++static void old_bridge_KeInitializeEvent(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t event_type = STACK_ARG(1); /* 0=Notification(manual-reset), 1=Synchronization(auto-reset) */
+@@ -8430,7 +9540,7 @@
+ }
+ 
+ /* --- KeInitializeMutant (ordinal 110, 2 args = 8 bytes) --- */
+-static void bridge_KeInitializeMutant(void)
++static void old_bridge_KeInitializeMutant(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t initial_owner = STACK_ARG(1);
+@@ -8460,7 +9570,7 @@
+ }
+ 
+ /* --- KeInitializeSemaphore (ordinal 112, 3 args = 12 bytes) --- */
+-static void bridge_KeInitializeSemaphore(void)
++static void old_bridge_KeInitializeSemaphore(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t count = STACK_ARG(1);
+@@ -8488,7 +9598,7 @@
+ }
+ 
+ /* --- KePulseEvent (ordinal 123, 3 args = 12 bytes) --- */
+-static void bridge_KePulseEvent(void)
++static void old_bridge_KePulseEvent(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t increment = STACK_ARG(1);
+@@ -8518,7 +9628,7 @@
+ }
+ 
+ /* --- KeReleaseMutant (ordinal 131, 4 args = 16 bytes) --- */
+-static void bridge_KeReleaseMutant(void)
++static void old_bridge_KeReleaseMutant(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t increment = STACK_ARG(1);
+@@ -8540,7 +9650,7 @@
+ }
+ 
+ /* --- KeReleaseSemaphore (ordinal 132, 4 args = 16 bytes) --- */
+-static void bridge_KeReleaseSemaphore(void)
++static void old_bridge_KeReleaseSemaphore(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t increment = STACK_ARG(1);
+@@ -8561,7 +9671,7 @@
+ }
+ 
+ /* --- KeResetEvent (ordinal 138, 1 arg = 4 bytes) --- */
+-static void bridge_KeResetEvent(void)
++static void old_bridge_KeResetEvent(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     HANDLE h;
+@@ -8585,10 +9695,171 @@
+     g_eax = 0;
+ }
+ 
++
++/* ── Native KeInitialize* / KePulse / KeRelease* / KeReset / KeSetEventBoostPriority ──
++ * ([waw-decomp/bro1-native1] 2026-12-01). The object goes in the KE shadow as a sync handle with its SignalState
++ * mirrored at +4; headers are NT's: event Type 0/1, mutant 2 (the old path wrote 19, which is DpcObject),
++ * semaphore 5 (old: 18), Size in dwords as NT's KeInitialize* write it (event 4, semaphore 5, mutant 8; the old
++ * path wrote 16 bytes for all three), Inserted 0, WaitListHead empty, a semaphore's Limit at +0x10. A mutant's SignalState is NT's
++ * too: 1 free, 0 owned once (the old path wrote 1 for an owned one). Each Ke operation takes a SignalState the game
++ * stored at +4 first (xnative_object_adopt_mirror) and returns what NT returns; an object the native lookup doesn't
++ * know takes the old path. */
++
++static void bridge_KeInitializeEvent(void)
++{
++    uint32_t guest_va = STACK_ARG(0);
++    uint32_t event_type = STACK_ARG(1);   /* 0 = notification (manual reset), 1 = synchronization */
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeInitializeEvent();
++        return;
++    }
++    g_eax = 0;
++    if (!guest_va)
++        return;
++    ke_native_header(guest_va, (uint8_t)(event_type ? 1 : 0), 4);
++    if (!ke_native_new(guest_va, xnative_event_create(event_type == 0, STACK_ARG(2) != 0), XBOX_SYNC_EVENT, 0)) {
++        fprintf(stderr, "  [KERNEL] KeInitializeEvent: no native event for 0x%08X\n", guest_va);
++        fflush(stderr);
++    }
++}
++
++static void bridge_KeInitializeMutant(void)
++{
++    uint32_t guest_va = STACK_ARG(0);
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeInitializeMutant();
++        return;
++    }
++    g_eax = 0;
++    if (!guest_va)
++        return;
++    ke_native_header(guest_va, 2, 8);     /* MutantObject; Size = sizeof(KMUTANT) / 4 */
++    if (!ke_native_new(guest_va, xnative_mutant_create(STACK_ARG(1) != 0), XBOX_SYNC_MUTANT, 0)) {
++        fprintf(stderr, "  [KERNEL] KeInitializeMutant: no native mutant for 0x%08X\n", guest_va);
++        fflush(stderr);
++    }
++}
++
++static void bridge_KeInitializeSemaphore(void)
++{
++    uint32_t guest_va = STACK_ARG(0);
++    LONG count = (LONG)STACK_ARG(1), limit = (LONG)STACK_ARG(2);
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeInitializeSemaphore();
++        return;
++    }
++    g_eax = 0;
++    if (!guest_va)
++        return;
++    ke_native_header(guest_va, 5, 5);     /* SemaphoreObject; Size = sizeof(KSEMAPHORE) / 4 */
++    BRIDGE_MEM32(guest_va + 4) = (uint32_t)count;
++    BRIDGE_MEM32(guest_va + 16) = (uint32_t)limit;   /* KSEMAPHORE.Limit */
++    if (!ke_native_new(guest_va, xnative_semaphore_create(count, limit), XBOX_SYNC_SEMAPHORE, 0)) {
++        fprintf(stderr, "  [KERNEL] KeInitializeSemaphore: no native semaphore for 0x%08X (count %d, limit %d)\n",
++                guest_va, (int)count, (int)limit);
++        fflush(stderr);
++    }
++}
++
++static void bridge_KePulseEvent(void)
++{
++    HANDLE h;
++    xnative_object *ev;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KePulseEvent();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_EVENT) {
++        ke_native_other(h, old_bridge_KePulseEvent);
++        return;
++    }
++    ev = xbox_SyncObject(h);
++    ke_native_note("pulse (wakes the threads waiting now)");
++    xnative_object_adopt_mirror(ev);
++    g_eax = (uint32_t)xnative_event_pulse(ev);   /* the previous state */
++}
++
++static void bridge_KeReleaseMutant(void)
++{
++    HANDLE h;
++    int32_t prev = 0;
++    uint32_t st;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeReleaseMutant();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_MUTANT) {
++        ke_native_other(h, old_bridge_KeReleaseMutant);
++        return;
++    }
++    if (STACK_ARG(3))
++        ke_native_note("KeReleaseMutant(Abandoned = TRUE) (the next owner's wait reports ABANDONED)");
++    st = xnative_mutant_release(xbox_SyncObject(h), STACK_ARG(3) != 0, &prev);
++    if (st != XNATIVE_STATUS_SUCCESS)     /* NT raises STATUS_MUTANT_NOT_OWNED here */
++        ke_native_note("KeReleaseMutant by a thread that doesn't own it (NT raises; ignored)");
++    g_eax = (uint32_t)prev;               /* the previous signal state */
++}
++
++static void bridge_KeReleaseSemaphore(void)
++{
++    HANDLE h;
++    int32_t prev = 0;
++    uint32_t st;
++    xnative_object *sem;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeReleaseSemaphore();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_SEMAPHORE) {
++        ke_native_other(h, old_bridge_KeReleaseSemaphore);
++        return;
++    }
++    sem = xbox_SyncObject(h);
++    xnative_object_adopt_mirror(sem);
++    st = xnative_semaphore_release(sem, (LONG)STACK_ARG(2), &prev);
++    if (st == XNATIVE_STATUS_SEMAPHORE_LIMIT_EXCEEDED)   /* NT raises; the count is unchanged */
++        ke_native_note("KeReleaseSemaphore past its limit (SEMAPHORE_LIMIT_EXCEEDED, count unchanged)");
++    g_eax = (uint32_t)prev;               /* the previous count */
++}
++
++static void bridge_KeResetEvent(void)
++{
++    HANDLE h;
++    xnative_object *ev;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeResetEvent();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_EVENT) {
++        ke_native_other(h, old_bridge_KeResetEvent);
++        return;
++    }
++    ev = xbox_SyncObject(h);
++    xnative_object_adopt_mirror(ev);
++    g_eax = (uint32_t)xnative_event_reset(ev);   /* the previous state */
++}
++
+ /* --- KeResumeThread (ordinal 140, 1 arg = 4 bytes) --- */
+ static void bridge_KeResumeThread(void)
+ {
+     HANDLE hThread = bridge_resolve_handle(STACK_ARG(0));
++    LONG prev = gs_adjust(STACK_ARG(0), 1, -1);   /* [bro1-native1] a native thread: count - 1, on at 0 */
++
++    if (prev != -3) {
++        g_eax = prev < 0 ? 0u : (uint32_t)prev;
++        return;
++    }
+     if (!hThread)
+         hThread = XBOX_TO_NATIVE(STACK_ARG(0));
+ 
+@@ -8602,6 +9873,14 @@
+ static void bridge_KeSuspendThread(void)
+ {
+     HANDLE hThread = bridge_resolve_handle(STACK_ARG(0));
++    LONG prev = gs_adjust(STACK_ARG(0), 1, +1);   /* [bro1-native1] a native thread: really suspended */
++
++    if (prev != -3) {
++        /* the count before; KeSuspendThread raises STATUS_SUSPEND_COUNT_EXCEEDED past the limit, which a title
++         * never reaches: it is reported as the limit */
++        g_eax = prev == -1 ? (uint32_t)GS_MAX_SUSPEND : prev < 0 ? 0u : (uint32_t)prev;
++        return;
++    }
+     if (!hThread)
+         hThread = XBOX_TO_NATIVE(STACK_ARG(0));
+ 
+@@ -8800,7 +10079,7 @@
+ }
+ 
+ /* --- KeSetEventBoostPriority (ordinal 146, 2 args = 8 bytes) --- */
+-static void bridge_KeSetEventBoostPriority(void)
++static void old_bridge_KeSetEventBoostPriority(void)
+ {
+     uint32_t guest_va = STACK_ARG(0);
+     uint32_t increment = STACK_ARG(1);
+@@ -8817,6 +10096,24 @@
+     g_eax = 0;
+ }
+ 
++static void bridge_KeSetEventBoostPriority(void)
++{
++    HANDLE h;
++
++    if (!xbox_NativeSyncOn()) {
++        old_bridge_KeSetEventBoostPriority();
++        return;
++    }
++    h = ke_native_handle(STACK_ARG(0));
++    if (xbox_SyncKind(h) != XBOX_SYNC_EVENT) {
++        ke_native_other(h, old_bridge_KeSetEventBoostPriority);
++        return;
++    }
++    xnative_object_adopt_mirror(xbox_SyncObject(h));
++    xbox_SyncEventSet(h, NULL);
++    g_eax = 0;
++}
++
+ /* --- KeSetPriorityProcess (ordinal 147, 2 args = 8 bytes) --- */
+ static void bridge_KeSetPriorityProcess(void)
+ {
+@@ -8954,6 +10251,10 @@
+     HANDLE h = bridge_resolve_handle(STACK_ARG(0));
+     (void)STACK_ARG(1);
+ 
++    if (xbox_SyncObject(h)) {           /* not a waitable timer: a native event or the like */
++        g_eax = 0xC0000024u;            /* STATUS_OBJECT_TYPE_MISMATCH */
++        return;
++    }
+     if (h)
+         CancelWaitableTimer(h);
+     g_eax = 0;  /* STATUS_SUCCESS */
+@@ -10857,12 +12158,17 @@
+ static void kernel_thunk_dispatch(void)
+ {
+     int slot = g_kernel_dispatch_slot;
+-    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL,
+-                                    slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
+-                                    ? g_slot_ordinals[slot] : 0);
++    int held;
++
++    /* [bro1-native1] guest thread suspension: out of guest code for the call; a suspended thread parks at its return */
++    xbox_GuestSuspendLeave();
++    held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL,
++                                slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
++                                ? g_slot_ordinals[slot] : 0);
+     kernel_thunk_dispatch_body();
+     if (held)
+         xbox_GuestCpuAcquire();
++    xbox_GuestSuspendEnter();
+ }
+ 
+ static void kernel_thunk_dispatch_body(void)
+@@ -11127,6 +12433,15 @@
+      * other thread. */
+     xbox_DpcMarkGuestThread();
+     guest_cpu_join();
++    if (xbox_NativeSyncOn()) {          /* [bro1-native1] guest thread suspension: the main thread's own record */
++        t_gs = gs_alloc(0);
++        gs_bind(t_gs, GS_RESERVED);
++        if (t_gs)
++            InterlockedExchange(&t_gs->place, GS_RUNNING);
++    }
++    /* [bro1-native1] the native layer's hooks that need this file: the deferred I/O APC queue and the service
++     * thread's guest stack (the rest are installed when the switch is read). Nothing with XBOX_NATIVE_SYNC=0. */
++    xbox_NativeSyncInstallHooks(native_apc_pending, native_apc_run, native_service_thread_start);
+     fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
+             g_thunk_table_count, g_thunk_table_base);
+ 
+diff -ruN base2/src/kernel/kernel_guest_cpu.c new2/src/kernel/kernel_guest_cpu.c
+--- base2/src/kernel/kernel_guest_cpu.c	2026-11-12 14:57:29.622624582 -0800
++++ new2/src/kernel/kernel_guest_cpu.c	2026-12-08 08:41:51.176787378 -0800
+@@ -404,6 +404,13 @@
+  * it still waits. */
+ void xbox_GuestCpuPreempt(uint32_t va)
+ {
++    /* [bro1-native1] 2026-12-08 Guest thread suspension (kernel_bridge.c): a thread asked to stop parks at its
++     * next back edge, the lock on or off; the suspender raised the flag for it. */
++    if (xbox_GuestSuspendPending() && !xbox_IrqlThisThreadBlocksDpcs()) {
++        xbox_GuestSuspendLeave();
++        xbox_GuestSuspendEnter();
++        return;
++    }
+     if (!t_held)
+         return;
+     if (!s_waiting || xbox_IrqlThisThreadBlocksDpcs()) {
+@@ -411,8 +418,24 @@
+         return;
+     }
+     InterlockedIncrement(&s_preempts);
++    xbox_GuestSuspendLeave();           /* not running while it waits for its next turn */
+     guest_cpu_handoff(XBOX_GUEST_CPU_PREEMPT, va);
+     guest_cpu_acquire(0);
++    xbox_GuestSuspendEnter();
++}
++
++/* [bro1-native1] a suspended thread's wait (kernel_bridge.c's guest thread
++ * suspension): without the CPU, which it hands over as a blocking call does,
++ * and back in the queue for it after. */
++void xbox_GuestCpuPark(void (*wait)(void *), void *arg)
++{
++    int held = t_held;
++
++    if (held)
++        guest_cpu_handoff(XBOX_GUEST_CPU_KERNEL, 231 /* NtSuspendThread */);
++    wait(arg);
++    if (held)
++        guest_cpu_acquire(0);
+ }
+ 
+ /* Guest code a bridge runs on a guest thread (an unwind handler, a
+@@ -421,14 +444,21 @@
+  * call. 1 when this took it, for the leave. */
+ int xbox_GuestCpuEnterCallback(void)
+ {
+-    if (!t_guest || t_held || !xbox_GuestCpuOn())
+-        return 0;
+-    guest_cpu_acquire(1);
+-    return 1;
++    int took = 0;
++
++    if (t_guest && !t_held && xbox_GuestCpuOn()) {
++        guest_cpu_acquire(1);
++        took = 1;
++    }
++    if (t_guest)
++        xbox_GuestSuspendEnter();       /* [bro1-native1] guest code: a suspended thread parks first */
++    return took;
+ }
+ 
+ void xbox_GuestCpuLeaveCallback(int took)
+ {
++    if (t_guest)
++        xbox_GuestSuspendLeave();
+     if (took && t_held)
+         guest_cpu_soft_release(XBOX_GUEST_CPU_CALLBACK, 0, 0);
+ }
+diff -ruN base2/src/kernel/kernel.h new2/src/kernel/kernel.h
+--- base2/src/kernel/kernel.h	2026-12-08 08:11:02.857798970 -0800
++++ new2/src/kernel/kernel.h	2026-12-08 08:41:51.279230200 -0800
+@@ -810,6 +810,13 @@
+ void     xbox_GuestCpuAcquire(void);
+ void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
+ void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
++/* [bro1-native1] 2026-12-08 Guest thread suspension (kernel_bridge.c): a guest thread's safe points.
++ * Enter: into guest code, where a suspended thread parks; Leave: out of it; Pending: this thread has been asked to
++ * stop. Park lets go of the guest CPU around wait(arg) and queues for it after. */
++void     xbox_GuestSuspendEnter(void);
++void     xbox_GuestSuspendLeave(void);
++int      xbox_GuestSuspendPending(void);
++void     xbox_GuestCpuPark(void (*wait)(void *), void *arg);
+ int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
+ void     xbox_GuestCpuLeaveCallback(int took);
+ unsigned long xbox_GuestCpuOwner(void);         /* the holder's tid, 0 when free */
+@@ -865,6 +872,58 @@
+ BOOLEAN  __stdcall xbox_KeSynchronizeExecution(PXBOX_KINTERRUPT Interrupt, PVOID SynchronizeRoutine, PVOID SynchronizeContext);
+ 
+ /* ============================================================================
++ * Native synchronization (kernel_sync.c over xplat/xnative_sync.h)
++ *
++ * [waw-decomp/bro1-native1] 2026-12-01. XBOX_NATIVE_SYNC unset or 1: events, semaphores, mutants, waits, threads,
++ * kernel timers, DPCs and critical sections go through xnative_sync (one dispatcher lock, NT's wait semantics, 100 ns
++ * deadlines on the steady clock). XBOX_NATIVE_SYNC=0: every entry point runs its previous Win32 code (kept as a
++ * static old_* function), for A/B runs. Read once. Design and wiring: proof/NATIVE-WS1-SYNC.md sections 6 and 9.
++ *
++ * A sync handle is a HANDLE that names an xnative object: a slot in kernel_sync.c's handle pool, so it travels
++ * through the bridge's token table and the KE shadow table exactly where a Win32 HANDLE did, and xbox_SyncObject
++ * tells the two apart (NULL for a Win32 HANDLE). Each sync handle holds one reference on its object.
++ * The xnative types stay out of this header (its include path is the kernel's own); the struct tag is enough.
++ * ============================================================================ */
++struct xnative_object;
++int      xbox_NativeSyncOn(void);
++enum {
++    XBOX_SYNC_EVENT = 1,
++    XBOX_SYNC_SEMAPHORE,
++    XBOX_SYNC_MUTANT,
++    XBOX_SYNC_TIMER,
++    XBOX_SYNC_THREAD
++};
++/* Takes over the caller's reference on obj; NULL (and obj released) when the pool is full. */
++HANDLE   xbox_SyncHandleNew(struct xnative_object *obj, int kind);
++struct xnative_object *xbox_SyncObject(HANDLE h);       /* NULL: not a sync handle */
++int      xbox_SyncKind(HANDLE h);                       /* XBOX_SYNC_*, 0: not a sync handle */
++HANDLE   xbox_SyncHandleDup(HANDLE h);                  /* a new handle on the same object */
++int      xbox_SyncHandleClose(HANDLE h);                /* 1: h was a sync handle, now closed */
++/* This handle (a KE shadow entry) owns the object's guest mirrors: SignalState at +4 and, for a timer, Inserted at
++ * +3. Closing the handle detaches them, so an object that outlives its guest VA never writes there again. */
++void     xbox_SyncHandleSetMirrors(HANDLE h, volatile int32_t *signal_state, volatile uint8_t *inserted);
++/* Sets a sync event: 1 and *previous (may be NULL) when h is one, 0 and nothing done otherwise. */
++int      xbox_SyncEventSet(HANDLE h, LONG *previous);
++/* The xnative wait flags for an NT wait: Alertable, WaitMode (1 = UserMode), APC first (the bridge's order). */
++unsigned xbox_SyncWaitFlags(BOOLEAN Alertable, KPROCESSOR_MODE WaitMode);
++/* The bridge's glue for the layer's hooks (kernel_bridge.c): this thread's deferred I/O APCs, and the service thread's
++ * guest stack and TIB. xbox_kernel_bridge_init installs them before the title runs. */
++void     xbox_NativeSyncInstallHooks(int (*apc_pending)(void), void (*apc_run)(void),
++                                     void (*service_thread_start)(void));
++/* RtlTryEnterCriticalSection on the same shadow lock as Enter/Leave (kernel_rtl.c). */
++BOOLEAN  __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
++/* NtWaitForMultipleObjectsEx with its WaitMode (the bridge's 6-argument form); xbox_NtWaitForMultipleObjectsEx is
++ * this with UserMode. */
++NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsExMode(ULONG Count, HANDLE Handles[], ULONG WaitType,
++                                                      KPROCESSOR_MODE WaitMode, BOOLEAN Alertable,
++                                                      PLARGE_INTEGER Timeout);
++/* [waw-decomp/bro1-native1] 2026-12-01 a file-I/O completion from native file code (BRO's bro_xapi_files.c), delivered
++ * as one from NtReadFile: deferred to the next alertable wait when deferred APCs are on, else now. (Declared here, in
++ * the native block, so this patch's kernel.h part has no context from BRO's deferred-APC patch: Finest Hour's copy
++ * applies it unchanged, 2026-12-08.) */
++void     xbox_QueueIoApc(uint32_t apc_routine, uint32_t apc_context, uint32_t iostatus);
++
++/* ============================================================================
+  * HAL & Hardware (kernel_hal.c)
+  * ============================================================================ */
+ 
+diff -ruN base2/src/kernel/kernel_hal.c new2/src/kernel/kernel_hal.c
+--- base2/src/kernel/kernel_hal.c	2026-12-08 08:11:02.964916954 -0800
++++ new2/src/kernel/kernel_hal.c	2026-12-01 03:49:46.101278973 -0800
+@@ -1114,6 +1114,27 @@
+  * January 1, 1601). Direct Win32 mapping.
+  * ============================================================================ */
+ 
++/* [waw-decomp/bro1-native1] 2026-12-01 (owner: native only): straight from the host's clocks through
++ * xplat/xnative_clock.h (clock_gettime on Linux, GetSystemTimePrecise/QueryPerformanceCounter on Windows), no Win32 API
++ * written over POSIX in between. Same contract as before (xboxrecomp's anchor: the wall clock read once, advanced by
++ * the steady clock: 100 ns resolution, never back, no jump when the PC's clock is set; the title that busy-waits on it,
++ * Shin Megami Tensei: Nine's 11.8 million calls in two seconds, is why). kernel_thread.c's absolute-deadline waits
++ * read this same function, so the waits and the game agree on the time. Shared with Finest Hour. */
++#include "xplat/xnative_clock.h"
++
++/* XBOX_NATIVE_CLOCK=0 (A/B test runs only): xboxrecomp's previous clock and stall, kept below unchanged. */
++static int native_clock_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("XBOX_NATIVE_CLOCK");
++
++        on = !(v && v[0] == '0');
++    }
++    return on;
++}
++
+ static LONGLONG s_time_anchor_100ns;
+ static LONGLONG s_time_anchor_counts;
+ static LONGLONG s_time_freq_counts;
+@@ -1133,7 +1154,7 @@
+     return TRUE;
+ }
+ 
+-VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
++static VOID old_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
+ {
+     /* Anchored once to the wall clock, advanced by the performance counter.
+      *
+@@ -1166,6 +1187,17 @@
+         + (delta % s_time_freq_counts) * 10000000LL / s_time_freq_counts;
+ }
+ 
++VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
++{
++    if (!CurrentTime)
++        return;
++    if (!native_clock_on()) {
++        old_KeQuerySystemTime(CurrentTime);
++        return;
++    }
++    CurrentTime->QuadPart = (LONGLONG)xnative_system_time();
++}
++
+ /* ============================================================================
+  * Processor Stall
+  *
+@@ -1173,7 +1205,7 @@
+  * of microseconds. Used for hardware timing (e.g., waiting for GPU).
+  * ============================================================================ */
+ 
+-VOID __stdcall xbox_KeStallExecutionProcessor(ULONG MicroSeconds)
++static VOID old_KeStallExecutionProcessor(ULONG MicroSeconds)
+ {
+     LARGE_INTEGER freq, start, now;
+ 
+@@ -1190,6 +1222,15 @@
+     } while ((now.QuadPart - start.QuadPart) < target_counts);
+ }
+ 
++VOID __stdcall xbox_KeStallExecutionProcessor(ULONG MicroSeconds)
++{
++    if (!native_clock_on()) {
++        old_KeStallExecutionProcessor(MicroSeconds);
++        return;
++    }
++    xnative_stall_us(MicroSeconds);     /* [bro1-native1] the steady host clock, no QPC emulation on Linux */
++}
++
+ /* ============================================================================
+  * Floating Point State
+  *
+diff -ruN base2/src/kernel/kernel_memory.c new2/src/kernel/kernel_memory.c
+--- base2/src/kernel/kernel_memory.c	2026-12-08 08:11:02.922915627 -0800
++++ new2/src/kernel/kernel_memory.c	2026-12-01 03:49:46.387786367 -0800
+@@ -11,6 +11,7 @@
+ 
+ #include "kernel.h"
+ #include "xbox_memory_layout.h"   /* xbox_PhysNoteRamName */
++#include <stdlib.h>                /* calloc: the guest page table */
+ #if defined(_WIN32)
+ /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
+ #include <malloc.h>
+@@ -195,7 +196,21 @@
+     XBOX_TRACE(XBOX_LOG_MEM, "MmPersistContiguousMemory(%p, %u, %d) - stub", BaseAddress, NumberOfBytes, Persist);
+ }
+ 
+-ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
++/* [waw-decomp/bro1-native1] 2026-12-01 (owner: native only). The Xbox kernel keeps a protection per page and
++ * MmQueryAddressProtect answers what MmSetAddressProtect last set; there is nothing for a PC to protect (no GPU reads
++ * through write-combined pages here), so the answers come from a table of the guest's own pages, without a system
++ * call: Big Red One asks 29,407 times while loading (NOT-NATIVE.md), each a VirtualQuery before, through the Win32 API
++ * written over POSIX on Linux. A page never set reads PAGE_READWRITE inside guest RAM (what both systems answered
++ * for it before); outside RAM (the contiguous window and the rest) the host is asked as before. The table is one
++ * 16-bit protection a 4 KB guest page over the 4 GB guest space (2 MB), made on the first set. Before this, Linux
++ * answered PAGE_READWRITE whatever was set and Windows the host's own value; now both answer the Xbox's. Shared with
++ * Finest Hour. */
++#define GUEST_PAGE_SHIFT 12u
++#define GUEST_PAGES      (1u << (32u - GUEST_PAGE_SHIFT))
++extern ptrdiff_t g_xbox_mem_offset;
++static uint16_t *volatile s_guest_protect;
++
++static ULONG old_MmQueryAddressProtect(PVOID VirtualAddress)
+ {
+     MEMORY_BASIC_INFORMATION mbi;
+     if (VirtualQuery(VirtualAddress, &mbi, sizeof(mbi))) {
+@@ -205,13 +220,80 @@
+     return PAGE_NOACCESS;
+ }
+ 
+-VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
++static VOID old_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
+ {
+     DWORD old_protect;
+     VirtualProtect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
+     XBOX_TRACE(XBOX_LOG_MEM, "MmSetAddressProtect(%p, %u, 0x%X)", BaseAddress, NumberOfBytes, NewProtect);
+ }
+ 
++/* XBOX_NATIVE_MEMPROT=0 (A/B test runs only): the previous host-backed query and protect above. */
++static int native_memprot_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("XBOX_NATIVE_MEMPROT");
++
++        on = !(v && v[0] == '0');
++    }
++    return on;
++}
++
++static uint32_t guest_va_of(const void *native)
++{
++    return (uint32_t)((uintptr_t)native - (uintptr_t)g_xbox_mem_offset);
++}
++
++ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
++{
++    const uint32_t va = guest_va_of(VirtualAddress);
++    uint16_t *table = s_guest_protect;
++    MEMORY_BASIC_INFORMATION mbi;
++
++    if (!native_memprot_on())
++        return old_MmQueryAddressProtect(VirtualAddress);
++    if (table && table[va >> GUEST_PAGE_SHIFT])
++        return table[va >> GUEST_PAGE_SHIFT];
++    if (xbox_IsXboxAddress(va))
++        return PAGE_READWRITE;
++    if (VirtualQuery(VirtualAddress, &mbi, sizeof(mbi)))
++        return mbi.Protect;
++    return PAGE_NOACCESS;
++}
++
++VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
++{
++    const uint32_t first = guest_va_of(BaseAddress) >> GUEST_PAGE_SHIFT;
++    uint64_t last;
++    uint16_t *table = s_guest_protect;
++
++    if (!native_memprot_on()) {
++        old_MmSetAddressProtect(BaseAddress, NumberOfBytes, NewProtect);
++        return;
++    }
++    if (!NumberOfBytes)
++        return;
++    last = ((uint64_t)guest_va_of(BaseAddress) + NumberOfBytes - 1u) >> GUEST_PAGE_SHIFT;
++    if (!table) {
++        uint16_t *fresh = (uint16_t *)calloc(GUEST_PAGES, sizeof(uint16_t));
++        uint16_t *expected = NULL;
++
++        if (!fresh)
++            return;
++        if (__atomic_compare_exchange_n((uint16_t **)&s_guest_protect, &expected, fresh, 0, __ATOMIC_ACQ_REL,
++                                        __ATOMIC_ACQUIRE))
++            table = fresh;
++        else {
++            free(fresh);
++            table = expected;
++        }
++    }
++    for (uint64_t page = first; page <= last && page < GUEST_PAGES; page++)
++        table[page] = (uint16_t)NewProtect;
++    XBOX_TRACE(XBOX_LOG_MEM, "MmSetAddressProtect(%p, %u, 0x%X)", BaseAddress, NumberOfBytes, NewProtect);
++}
++
+ ULONG __stdcall xbox_MmQueryAllocationSize(PVOID BaseAddress)
+ {
+     MEMORY_BASIC_INFORMATION mbi;
+diff -ruN base2/src/kernel/kernel_rtl.c new2/src/kernel/kernel_rtl.c
+--- base2/src/kernel/kernel_rtl.c	2026-12-08 08:11:02.881914332 -0800
++++ new2/src/kernel/kernel_rtl.c	2026-12-01 04:28:03.106184476 -0800
+@@ -16,6 +16,9 @@
+ #include <stdarg.h>
+ #include <string.h>
+ #include <ctype.h>
++/* [waw-decomp/bro1-native1] 2026-12-01: critical sections on xnative_cs (xplat/xnative_sync.h) with XBOX_NATIVE_SYNC
++ * unset or 1; =0 runs the old_* functions, the previous code unchanged. */
++#include "xplat/xnative_sync.h"
+ 
+ /* ============================================================================
+  * String Initialization
+@@ -203,6 +206,9 @@
+     volatile uint32_t      owner_site;
+     volatile unsigned long owner_tid;
+     volatile long          depth;
++    /* The native path's lock for this guest critical section ([bro1-native1] 2026-12-01): the same slot, so Enter,
++     * Leave and TryEnter all take one lock (the old TryEnter had a table of its own, kernel_bridge.c). */
++    xnative_cs            *ncs;
+ } XBOX_CS_SLOT;
+ 
+ static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
+@@ -470,7 +476,7 @@
+     }
+ }
+ 
+-VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++static VOID __stdcall old_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+ {
+     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+     if (!cs)
+@@ -524,7 +530,7 @@
+     }
+ }
+ 
+-VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++static VOID __stdcall old_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+ {
+     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+     if (cs) {
+@@ -535,7 +541,7 @@
+     }
+ }
+ 
+-VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++static VOID __stdcall old_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+ {
+     /* Creating the shadow here is not required -- Enter does it -- but doing
+      * it now keeps the first Enter off the exclusive path. */
+@@ -543,6 +549,202 @@
+ }
+ 
+ /* ============================================================================
++ * Native critical sections ([waw-decomp/bro1-native1] 2026-12-01,
++ * NATIVE-WS1-SYNC.md sections 6 and 9)
++ *
++ * The same shadow table, keyed by the guest address, holding an xnative_cs:
++ * a recursive lock with an owner whose uncontended enter is one trylock. The
++ * contention report, the CRT lock trace and the holder's call site are kept.
++ * The guest's own bytes are still left alone: writing LockCount,
++ * RecursionCount and OwningThread waits until the guest RTL_CRITICAL_SECTION
++ * layout is confirmed in each game's own disassembly (section 6's note).
++ * ============================================================================ */
++
++static xnative_cs *g_ncs_single;        /* RECOMP_CS_MODE=single */
++
++/* The native lock of a guest critical section, created on first use; *slot_out gets its table slot (NULL in
++ * single mode). NULL when the guest pointer is NULL or the table is full, as xbox_cs_shadow. */
++static xnative_cs *xbox_ncs_shadow(PRTL_CRITICAL_SECTION guest, XBOX_CS_SLOT **slot_out)
++{
++    uintptr_t key = (uintptr_t)guest;
++    XBOX_CS_SLOT *found = NULL;
++    size_t home, i;
++
++    *slot_out = NULL;
++    if (!key)
++        return NULL;
++    if (g_cs_single_mode < 0)
++        (void)xbox_cs_shadow(NULL);     /* reads RECOMP_CS_MODE (and says so) the one time */
++    if (g_cs_single_mode) {
++        xnative_cs *cs = g_ncs_single;
++
++        if (!cs) {
++            xnative_cs *fresh = xnative_cs_create();
++            cs = (xnative_cs *)InterlockedCompareExchangePointer((PVOID volatile *)&g_ncs_single, fresh, NULL);
++            if (cs)
++                xnative_cs_destroy(fresh);      /* another thread made it first */
++            else
++                cs = fresh;
++        }
++        return cs;
++    }
++    home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
++
++    /* Shared pass first, as xbox_cs_shadow: after start-up nearly every call finds its entry. */
++    AcquireSRWLockShared(&g_cs_table_lock);
++    for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
++        XBOX_CS_SLOT *slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
++        if (slot->key == key) { found = slot; break; }
++        if (slot->key == 0) break;
++    }
++    ReleaseSRWLockShared(&g_cs_table_lock);
++    if (!found) {
++        AcquireSRWLockExclusive(&g_cs_table_lock);
++        for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
++            XBOX_CS_SLOT *slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
++            if (slot->key == key) { found = slot; break; }
++            if (slot->key == 0) {
++                slot->ncs = xnative_cs_create();
++                if (!slot->ncs)
++                    break;
++                slot->key = key;        /* published last, under the lock */
++                found = slot;
++                break;
++            }
++        }
++        ReleaseSRWLockExclusive(&g_cs_table_lock);
++    }
++    if (!found) {
++        if (!g_cs_table_full) {
++            g_cs_table_full = 1;
++            xbox_log(XBOX_LOG_ERROR, XBOX_LOG_RTL,
++                     "critical-section table full at %d entries; further locks "
++                     "are unprotected", XBOX_CS_TABLE_SIZE);
++        }
++        return NULL;
++    }
++    *slot_out = found;
++    return found->ncs;
++}
++
++static void xbox_ncs_note_owner(XBOX_CS_SLOT *slot)
++{
++    if (!slot)
++        return;
++    slot->owner_site = g_xbox_kernel_caller;
++    slot->owner_tid  = GetCurrentThreadId();
++    slot->depth++;
++}
++
++VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++{
++    XBOX_CS_SLOT *slot;
++    xnative_cs *cs;
++
++    if (!xbox_NativeSyncOn()) {
++        old_RtlEnterCriticalSection(CriticalSection);
++        return;
++    }
++    cs = xbox_ncs_shadow(CriticalSection, &slot);
++    if (!cs)
++        return;
++    InterlockedIncrement(&g_cs_enters);
++    crt_lock_trace("take", CriticalSection);
++    if (xnative_cs_try_enter(cs)) {     /* the common, uncontended path */
++        xbox_ncs_note_owner(slot);
++        return;
++    }
++    if (InterlockedIncrement(&g_cs_contention_reports) <= 16) {
++        fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
++                        " (held by thread %lu)\n",
++                (unsigned long)GetCurrentThreadId(),
++                (uint32_t)((uintptr_t)CriticalSection
++                           - (uintptr_t)g_xbox_mem_offset),
++                slot ? (unsigned long)slot->owner_tid : 0ul);
++        {
++            int idx = xbox_crt_lock_index(
++                (uint32_t)((uintptr_t)CriticalSection
++                           - (uintptr_t)g_xbox_mem_offset));
++            if (idx >= 0)
++                fprintf(stderr, "  [CS]   that is CRT lock %d\n", idx);
++        }
++        if (slot && slot->owner_tid)
++            fprintf(stderr, "  [CS]   holder thread %lu took it at guest"
++                            " 0x%08X (depth %ld)\n",
++                    slot->owner_tid, slot->owner_site, slot->depth);
++        fprintf(stderr, "  [CS] enters=%ld leaves=%ld (outstanding %ld)\n",
++                (long)g_cs_enters, (long)g_cs_leaves, (long)(g_cs_enters - g_cs_leaves));
++        xbox_guest_backtrace(10);
++        fflush(stderr);
++    }
++    /* Contended: the layer's before_block hook (xbox_GuestCpuBlocked) frees the guest CPU for the holder first. */
++    xnative_cs_enter(cs);
++    xbox_ncs_note_owner(slot);
++    if (g_cs_contention_reports <= 16) {
++        fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",
++                (unsigned long)GetCurrentThreadId(),
++                (uint32_t)((uintptr_t)CriticalSection
++                           - (uintptr_t)g_xbox_mem_offset));
++        fflush(stderr);
++    }
++}
++
++VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++{
++    XBOX_CS_SLOT *slot;
++    xnative_cs *cs;
++
++    if (!xbox_NativeSyncOn()) {
++        old_RtlLeaveCriticalSection(CriticalSection);
++        return;
++    }
++    cs = xbox_ncs_shadow(CriticalSection, &slot);
++    if (!cs || !xnative_cs_owned_by_caller(cs))
++        return;                         /* a leave by a thread that doesn't hold it changes nothing */
++    InterlockedIncrement(&g_cs_leaves);
++    crt_lock_trace("drop", CriticalSection);
++    if (slot && --slot->depth <= 0) {   /* before the leave: after it the next owner writes them */
++        slot->depth = 0;
++        slot->owner_tid = 0;
++    }
++    xnative_cs_leave(cs);
++}
++
++VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++{
++    XBOX_CS_SLOT *slot;
++
++    if (!xbox_NativeSyncOn()) {
++        old_RtlInitializeCriticalSection(CriticalSection);
++        return;
++    }
++    (void)xbox_ncs_shadow(CriticalSection, &slot);      /* keeps the first Enter off the exclusive path */
++}
++
++/* RtlTryEnterCriticalSection: the same lock Enter and Leave take. With XBOX_NATIVE_SYNC=0 the bridge keeps its own
++ * old table and never calls this; called anyway, it tries the old shadow lock. */
++BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
++{
++    XBOX_CS_SLOT *slot;
++    xnative_cs *cs;
++
++    if (!xbox_NativeSyncOn()) {
++        CRITICAL_SECTION *old = xbox_cs_shadow(CriticalSection);
++        if (!old || !TryEnterCriticalSection(old))
++            return FALSE;
++        xbox_cs_note_owner(old);
++        return TRUE;
++    }
++    cs = xbox_ncs_shadow(CriticalSection, &slot);
++    if (!cs || !xnative_cs_try_enter(cs))
++        return FALSE;
++    InterlockedIncrement(&g_cs_enters);
++    crt_lock_trace("take", CriticalSection);
++    xbox_ncs_note_owner(slot);
++    return TRUE;
++}
++
++/* ============================================================================
+  * NTSTATUS → Win32 Error Code Mapping
+  * ============================================================================ */
+ 
+diff -ruN base2/src/kernel/kernel_sync.c new2/src/kernel/kernel_sync.c
+--- base2/src/kernel/kernel_sync.c	2026-12-08 08:11:02.841913068 -0800
++++ new2/src/kernel/kernel_sync.c	2026-12-01 04:26:38.411654861 -0800
+@@ -15,6 +15,15 @@
+  */
+ 
+ #include "kernel.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* [waw-decomp/bro1-native1] 2026-12-01: the native layer. With XBOX_NATIVE_SYNC unset or 1 the public xbox_*
++ * entry points below the old ones answer from xnative_sync (end of this file); XBOX_NATIVE_SYNC=0 runs the old_*
++ * functions, which are the previous code unchanged. */
++#include "xplat/xnative_clock.h"
++#include "xplat/xnative_sync.h"
+ 
+ /* ============================================================================
+  * Helper: Convert NT 100ns interval to Win32 milliseconds
+@@ -60,7 +69,7 @@
+  *   XboxSynchronizationEvent (1) = auto-reset (Win32: FALSE)
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtCreateEvent(
++static NTSTATUS __stdcall old_NtCreateEvent(
+     PHANDLE EventHandle,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
+     ULONG EventType,
+@@ -93,7 +102,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS __stdcall xbox_NtSetEvent(HANDLE EventHandle, PLONG PreviousState)
++static NTSTATUS __stdcall old_NtSetEvent(HANDLE EventHandle, PLONG PreviousState)
+ {
+     if (PreviousState)
+         *PreviousState = 0; /* We don't track previous state */
+@@ -114,7 +123,7 @@
+  * The Object parameter is treated as a Win32 event HANDLE.
+  * Returns the previous signal state.
+  */
+-LONG __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait)
++static LONG __stdcall old_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait)
+ {
+     HANDLE hEvent = (HANDLE)Event;
+ 
+@@ -130,7 +139,7 @@
+  * Semaphores
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtCreateSemaphore(
++static NTSTATUS __stdcall old_NtCreateSemaphore(
+     PHANDLE SemaphoreHandle,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
+     LONG InitialCount,
+@@ -159,7 +168,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS __stdcall xbox_NtReleaseSemaphore(
++static NTSTATUS __stdcall old_NtReleaseSemaphore(
+     HANDLE SemaphoreHandle,
+     LONG ReleaseCount,
+     PLONG PreviousCount)
+@@ -195,7 +204,7 @@
+     }
+ }
+ 
+-NTSTATUS __stdcall xbox_NtWaitForSingleObject(
++static NTSTATUS __stdcall old_NtWaitForSingleObject(
+     HANDLE Handle,
+     BOOLEAN Alertable,
+     PLARGE_INTEGER Timeout)
+@@ -205,7 +214,7 @@
+     return xbox_wait_result_to_ntstatus(result, 1);
+ }
+ 
+-NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
++static NTSTATUS __stdcall old_NtWaitForSingleObjectEx(
+     HANDLE Handle,
+     KPROCESSOR_MODE WaitMode,
+     BOOLEAN Alertable,
+@@ -225,7 +234,7 @@
+     return xbox_wait_result_to_ntstatus(result, 1);
+ }
+ 
+-NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
++static NTSTATUS __stdcall old_NtWaitForMultipleObjectsEx(
+     ULONG Count,
+     HANDLE Handles[],
+     ULONG WaitType,
+@@ -248,7 +257,7 @@
+  * On Xbox, Objects can be events, timers, threads, etc.
+  * We treat the object pointer as a Win32 HANDLE.
+  */
+-NTSTATUS __stdcall xbox_KeWaitForSingleObject(
++static NTSTATUS __stdcall old_KeWaitForSingleObject(
+     PVOID Object,
+     ULONG WaitReason,
+     KPROCESSOR_MODE WaitMode,
+@@ -264,7 +273,7 @@
+     return xbox_wait_result_to_ntstatus(result, 1);
+ }
+ 
+-NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
++static NTSTATUS __stdcall old_KeWaitForMultipleObjects(
+     ULONG Count,
+     PVOID Objects[],
+     ULONG WaitType,
+@@ -571,7 +580,7 @@
+  * Events (continued)
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtClearEvent(HANDLE EventHandle)
++static NTSTATUS __stdcall old_NtClearEvent(HANDLE EventHandle)
+ {
+     if (!ResetEvent(EventHandle)) {
+         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_SYNC,
+@@ -585,7 +594,7 @@
+  * Mutants (mutexes)
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtCreateMutant(
++static NTSTATUS __stdcall old_NtCreateMutant(
+     PHANDLE MutantHandle,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
+     BOOLEAN InitialOwner)
+@@ -612,7 +621,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS __stdcall xbox_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount)
++static NTSTATUS __stdcall old_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount)
+ {
+     /*
+      * ReleaseMutex reports the previous count only through its own bookkeeping,
+@@ -634,3 +643,575 @@
+ 
+     return STATUS_SUCCESS;
+ }
++
++
++/* ============================================================================
++ * Native synchronization: the switch, the sync-handle pool and the native
++ * entry points ([waw-decomp/bro1-native1] 2026-12-01; proof/NATIVE-WS1-SYNC.md
++ * sections 6 and 9).
++ *
++ * Every public entry point that used to be the Win32 code reads the switch
++ * first and runs that code, renamed old_*, when XBOX_NATIVE_SYNC=0. Native, an
++ * object the game creates is an xnative object behind a "sync handle": a slot
++ * of the pool below, whose address is the HANDLE. It goes through the bridge's
++ * token table and the KE shadow table where a Win32 HANDLE went, and
++ * xbox_SyncObject tells the two apart by address alone, so a HANDLE that is
++ * not one of ours (a file, a waitable timer from NtCreateTimer, a pseudo
++ * handle) still takes the old Win32 path even with the switch on.
++ * ============================================================================ */
++
++/* ---- the switch: read once ------------------------------------------------ */
++
++static volatile LONG s_native_sync = -1;
++static INIT_ONCE s_native_sync_once = INIT_ONCE_STATIC_INIT;
++static xnative_sync_hooks s_sync_hooks;
++
++static void sync_gate_leave(void) { xbox_DispatchGateLeave(); }
++static int sync_gate_try_enter(void) { return xbox_DispatchGateTryEnter(); }
++
++static BOOL CALLBACK native_sync_init(PINIT_ONCE once, PVOID param, PVOID *context)
++{
++    const char *v = getenv("XBOX_NATIVE_SYNC");
++    LONG on = !(v && v[0] == '0');
++
++    (void)once; (void)param; (void)context;
++    if (on) {
++        /* The hooks that need nothing of the bridge; xbox_kernel_bridge_init adds the APC queue and the service
++         * thread's guest stack (xbox_NativeSyncInstallHooks) before the title runs. */
++        memset(&s_sync_hooks, 0, sizeof(s_sync_hooks));
++        s_sync_hooks.before_block = xbox_GuestCpuBlocked;      /* RECOMP_GUEST_LOCK: free the guest CPU first */
++        if (xbox_DispatchGateOn()) {                            /* the one-CPU gate around each DPC */
++            s_sync_hooks.dpc_gate_try_enter = sync_gate_try_enter;
++            s_sync_hooks.dpc_gate_leave = sync_gate_leave;
++        }
++        xnative_sync_set_hooks(&s_sync_hooks);
++    }
++    fprintf(stderr, "  [sync] %s (XBOX_NATIVE_SYNC=%s)\n",
++            on ? "native threads and synchronization (xnative_sync)" : "previous Win32 synchronization path",
++            v ? v : "unset");
++    fflush(stderr);
++    InterlockedExchange(&s_native_sync, on);
++    return TRUE;
++}
++
++int xbox_NativeSyncOn(void)
++{
++    LONG on = s_native_sync;
++
++    if (on >= 0)
++        return (int)on;
++    InitOnceExecuteOnce(&s_native_sync_once, native_sync_init, NULL, NULL);
++    return (int)s_native_sync;
++}
++
++void xbox_NativeSyncInstallHooks(int (*apc_pending)(void), void (*apc_run)(void),
++                                 void (*service_thread_start)(void))
++{
++    if (!xbox_NativeSyncOn())
++        return;
++    s_sync_hooks.apc_pending = apc_pending;
++    s_sync_hooks.apc_run = apc_run;
++    s_sync_hooks.service_thread_start = service_thread_start;
++    xnative_sync_set_hooks(&s_sync_hooks);
++}
++
++/* Each title-visible change the native path makes against the old one is said once, at its first occurrence, so a
++ * run shows whether a game ever reaches it (NATIVE-WS1-SYNC.md section 8). */
++enum {
++    SYNC_NOTE_PULSE, SYNC_NOTE_LIMIT, SYNC_NOTE_ABANDONED, SYNC_NOTE_ABSOLUTE, SYNC_NOTE_WAIT_ALL,
++    SYNC_NOTE_MIXED, SYNC_NOTE_TYPE, SYNC_NOTE_POOL, SYNC_NOTE_COUNT
++};
++static volatile LONG s_sync_noted[SYNC_NOTE_COUNT];
++
++static void sync_note_once(int which, const char *what)
++{
++    if (InterlockedCompareExchange(&s_sync_noted[which], 1, 0) == 0) {
++        fprintf(stderr, "  [sync] first %s\n", what);
++        fflush(stderr);
++    }
++}
++
++/* ---- sync handles --------------------------------------------------------- */
++
++/* Big enough for every token the bridge can hand out (16384) plus every KE shadow entry (4096), with room for
++ * handles a title never closes. */
++#define XBOX_SYNC_HANDLES 32768
++
++typedef struct {
++    xnative_object *obj;                /* NULL: free */
++    int kind;                           /* XBOX_SYNC_* */
++    volatile int32_t *mirror;           /* guest SignalState this handle owns (KE shadow entries) */
++    volatile uint8_t *inserted;         /* guest KTIMER Inserted this handle owns */
++    int next_free;
++} XBOX_SYNC_SLOT;
++
++static XBOX_SYNC_SLOT g_sync_slots[XBOX_SYNC_HANDLES];
++static SRWLOCK g_sync_slots_lock = SRWLOCK_INIT;
++static int g_sync_free = -1;            /* head of the free list */
++static int g_sync_carved;               /* slots handed out at least once */
++
++static XBOX_SYNC_SLOT *sync_slot(HANDLE h)
++{
++    uintptr_t p = (uintptr_t)h, base = (uintptr_t)&g_sync_slots[0];
++
++    if (p < base || p >= (uintptr_t)&g_sync_slots[XBOX_SYNC_HANDLES])
++        return NULL;
++    if ((p - base) % sizeof(XBOX_SYNC_SLOT))
++        return NULL;
++    return (XBOX_SYNC_SLOT *)h;
++}
++
++HANDLE xbox_SyncHandleNew(xnative_object *obj, int kind)
++{
++    XBOX_SYNC_SLOT *s = NULL;
++
++    if (!obj)
++        return NULL;
++    AcquireSRWLockExclusive(&g_sync_slots_lock);
++    if (g_sync_free >= 0) {
++        s = &g_sync_slots[g_sync_free];
++        g_sync_free = s->next_free;
++    } else if (g_sync_carved < XBOX_SYNC_HANDLES) {
++        s = &g_sync_slots[g_sync_carved++];
++    }
++    if (s) {
++        s->kind = kind;
++        s->mirror = NULL;
++        s->inserted = NULL;
++        s->next_free = -1;
++        s->obj = obj;
++    }
++    ReleaseSRWLockExclusive(&g_sync_slots_lock);
++    if (!s) {
++        sync_note_once(SYNC_NOTE_POOL, "sync-handle pool full: an object was refused");
++        xnative_object_release(obj);
++        return NULL;
++    }
++    return (HANDLE)s;
++}
++
++xnative_object *xbox_SyncObject(HANDLE h)
++{
++    XBOX_SYNC_SLOT *s = sync_slot(h);
++
++    return s ? s->obj : NULL;
++}
++
++int xbox_SyncKind(HANDLE h)
++{
++    XBOX_SYNC_SLOT *s = sync_slot(h);
++
++    return s && s->obj ? s->kind : 0;
++}
++
++HANDLE xbox_SyncHandleDup(HANDLE h)
++{
++    XBOX_SYNC_SLOT *s = sync_slot(h);
++
++    if (!s || !s->obj)
++        return NULL;
++    xnative_object_ref(s->obj);
++    return xbox_SyncHandleNew(s->obj, s->kind);
++}
++
++void xbox_SyncHandleSetMirrors(HANDLE h, volatile int32_t *signal_state, volatile uint8_t *inserted)
++{
++    XBOX_SYNC_SLOT *s = sync_slot(h);
++
++    if (!s || !s->obj)
++        return;
++    s->mirror = signal_state;
++    s->inserted = inserted;
++    xnative_object_set_mirror(s->obj, signal_state);
++    if (s->kind == XBOX_SYNC_TIMER)
++        xnative_timer_set_inserted_mirror(s->obj, inserted);
++}
++
++int xbox_SyncHandleClose(HANDLE h)
++{
++    XBOX_SYNC_SLOT *s = sync_slot(h);
++    xnative_object *obj;
++
++    if (!s)
++        return 0;
++    AcquireSRWLockExclusive(&g_sync_slots_lock);
++    obj = s->obj;
++    if (obj) {
++        s->obj = NULL;
++        s->next_free = g_sync_free;
++        g_sync_free = (int)(s - g_sync_slots);
++    }
++    ReleaseSRWLockExclusive(&g_sync_slots_lock);
++    if (!obj)
++        return 1;                       /* closed twice: nothing left to do */
++    /* The guest object this handle stood for is gone (KeInitialize* at its VA again, or its thread object freed):
++     * an object that lives on in a wait or a token stops writing into that memory. */
++    if (s->mirror)
++        xnative_object_set_mirror(obj, NULL);
++    if (s->inserted && s->kind == XBOX_SYNC_TIMER)
++        xnative_timer_set_inserted_mirror(obj, NULL);
++    xnative_object_release(obj);
++    return 1;
++}
++
++/* ---- waits ---------------------------------------------------------------- */
++
++unsigned xbox_SyncWaitFlags(BOOLEAN Alertable, KPROCESSOR_MODE WaitMode)
++{
++    unsigned flags = XNATIVE_WAIT_APC_FIRST;    /* the bridge's order: queued APCs before the objects */
++
++    if (Alertable) {
++        flags |= XNATIVE_WAIT_ALERTABLE;
++        if (WaitMode == 1)                      /* UserMode: APCs run and end the wait */
++            flags |= XNATIVE_WAIT_USER_APC;
++    }
++    return flags;
++}
++
++/* An NT timeout as an absolute deadline on the steady clock: no whole-millisecond rounding, an absolute time taken
++ * against KeQuerySystemTime's own clock. */
++static uint64_t sync_deadline(PLARGE_INTEGER Timeout)
++{
++    LONGLONG t;
++    uint64_t system_now = 0;
++
++    if (!Timeout)
++        return XNATIVE_INFINITE;
++    memcpy(&t, &Timeout->QuadPart, sizeof(t));   /* a guest pointer: 4-byte aligned at best */
++    if (t > 0) {
++        LARGE_INTEGER now;
++
++        sync_note_once(SYNC_NOTE_ABSOLUTE, "absolute timeout (honored on KeQuerySystemTime's clock)");
++        xbox_KeQuerySystemTime(&now);
++        system_now = (uint64_t)now.QuadPart;
++    }
++    return xnative_deadline_from_nt(1, (int64_t)t, system_now);
++}
++
++static NTSTATUS sync_note_result(uint32_t st, ULONG count)
++{
++    if (st >= XNATIVE_STATUS_ABANDONED_WAIT_0 && st < XNATIVE_STATUS_ABANDONED_WAIT_0 + count)
++        sync_note_once(SYNC_NOTE_ABANDONED, "wait on an abandoned mutant (ABANDONED_WAIT_0 + i)");
++    return (NTSTATUS)st;
++}
++
++/* Some of the handles are sync handles and some aren't (a file or an NtCreateTimer timer beside an event): no one
++ * lock covers both, so poll every millisecond, as win32_compat's own multi-object wait does. A wait-all takes each
++ * member as it finds it signaled (the old behavior). Alerts and APCs aren't looked at. */
++static NTSTATUS sync_wait_mixed(ULONG count, HANDLE *handles, xnative_object **objs, int wait_all,
++                                uint64_t deadline)
++{
++    int got[XNATIVE_MAXIMUM_WAIT_OBJECTS] = {0};
++
++    sync_note_once(SYNC_NOTE_MIXED, "wait mixing native objects and Win32 handles (1 ms poll)");
++    for (;;) {
++        ULONG i, have = 0;
++        uint64_t now, next;
++
++        for (i = 0; i < count; i++) {
++            int signaled;
++
++            if (got[i]) {
++                have++;
++                continue;
++            }
++            if (objs[i]) {
++                uint32_t st = xnative_wait_one(objs[i], XNATIVE_POLL, 0);
++
++                signaled = st == XNATIVE_STATUS_WAIT_0 || st == XNATIVE_STATUS_ABANDONED_WAIT_0;
++            } else {
++                signaled = WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0;
++            }
++            if (signaled) {
++                if (!wait_all)
++                    return (NTSTATUS)(STATUS_SUCCESS + i);
++                got[i] = 1;
++                have++;
++            }
++        }
++        if (wait_all && have == count)
++            return STATUS_SUCCESS;
++        now = xnative_monotonic_100ns();
++        if (deadline != XNATIVE_INFINITE && now >= deadline)
++            return STATUS_TIMEOUT;
++        next = now + 10000u;
++        if (deadline < next)
++            next = deadline;
++        xnative_sleep_until(next, 0);
++    }
++}
++
++/* A wait on handles[0..count). *native 0: none is a sync handle, the caller runs its old path. adopt: Ke forms, where
++ * the game may have written SignalState itself (XDK code resets an event by storing 0 at +4). */
++static NTSTATUS sync_wait_handles(ULONG count, HANDLE *handles, int wait_all, unsigned flags,
++                                  PLARGE_INTEGER Timeout, int adopt, int *native)
++{
++    xnative_object *objs[XNATIVE_MAXIMUM_WAIT_OBJECTS];
++    ULONG i, n = 0;
++
++    *native = 0;
++    if (count > XNATIVE_MAXIMUM_WAIT_OBJECTS)
++        return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < count; i++)
++        if ((objs[i] = xbox_SyncObject(handles[i])) != NULL)
++            n++;
++    if (n == 0)
++        return STATUS_SUCCESS;
++    *native = 1;
++    if (n < count)
++        return sync_wait_mixed(count, handles, objs, wait_all, sync_deadline(Timeout));
++    if (adopt)
++        for (i = 0; i < count; i++)
++            xnative_object_adopt_mirror(objs[i]);
++    if (wait_all && count > 1)
++        sync_note_once(SYNC_NOTE_WAIT_ALL, "wait-all on several objects (atomic: nothing taken until all are)");
++    return sync_note_result(xnative_wait(objs, count, wait_all, sync_deadline(Timeout), flags), count);
++}
++
++/* ---- events --------------------------------------------------------------- */
++
++NTSTATUS __stdcall xbox_NtCreateEvent(
++    PHANDLE EventHandle,
++    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
++    ULONG EventType,
++    BOOLEAN InitialState)
++{
++    xnative_event *ev;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtCreateEvent(EventHandle, ObjectAttributes, EventType, InitialState);
++    if (!EventHandle)
++        return STATUS_INVALID_PARAMETER;
++    ev = xnative_event_create(EventType == XboxNotificationEvent, InitialState != 0);
++    if (!ev || !(*EventHandle = xbox_SyncHandleNew(ev, XBOX_SYNC_EVENT)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    return STATUS_SUCCESS;
++}
++
++int xbox_SyncEventSet(HANDLE h, LONG *previous)
++{
++    int32_t prev;
++
++    if (xbox_SyncKind(h) != XBOX_SYNC_EVENT)
++        return 0;
++    prev = xnative_event_set(xbox_SyncObject(h));
++    if (previous)
++        *previous = prev;
++    return 1;
++}
++
++NTSTATUS __stdcall xbox_NtSetEvent(HANDLE EventHandle, PLONG PreviousState)
++{
++    LONG prev;
++
++    if (!xbox_NativeSyncOn() || !xbox_SyncObject(EventHandle))
++        return old_NtSetEvent(EventHandle, PreviousState);
++    if (!xbox_SyncEventSet(EventHandle, &prev))
++        return (NTSTATUS)0xC0000024L;           /* STATUS_OBJECT_TYPE_MISMATCH */
++    if (PreviousState)
++        *PreviousState = prev;                  /* the real previous state (it was always 0) */
++    return STATUS_SUCCESS;
++}
++
++LONG __stdcall xbox_KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait)
++{
++    HANDLE h = (HANDLE)Event;
++    LONG prev = 0;
++
++    if (!xbox_NativeSyncOn() || xbox_SyncKind(h) != XBOX_SYNC_EVENT)
++        return old_KeSetEvent(Event, Increment, Wait);
++    xnative_object_adopt_mirror(xbox_SyncObject(h));
++    xbox_SyncEventSet(h, &prev);
++    return prev;                                /* the previous state, as KeSetEvent returns */
++}
++
++NTSTATUS __stdcall xbox_NtClearEvent(HANDLE EventHandle)
++{
++    if (!xbox_NativeSyncOn() || !xbox_SyncObject(EventHandle))
++        return old_NtClearEvent(EventHandle);
++    if (xbox_SyncKind(EventHandle) != XBOX_SYNC_EVENT)
++        return (NTSTATUS)0xC0000024L;           /* STATUS_OBJECT_TYPE_MISMATCH */
++    xnative_event_reset(xbox_SyncObject(EventHandle));
++    return STATUS_SUCCESS;
++}
++
++/* ---- semaphores ----------------------------------------------------------- */
++
++NTSTATUS __stdcall xbox_NtCreateSemaphore(
++    PHANDLE SemaphoreHandle,
++    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
++    LONG InitialCount,
++    LONG MaximumCount)
++{
++    xnative_semaphore *sem;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtCreateSemaphore(SemaphoreHandle, ObjectAttributes, InitialCount, MaximumCount);
++    if (!SemaphoreHandle || MaximumCount <= 0 || InitialCount < 0 || InitialCount > MaximumCount)
++        return STATUS_INVALID_PARAMETER;
++    sem = xnative_semaphore_create(InitialCount, MaximumCount);
++    if (!sem || !(*SemaphoreHandle = xbox_SyncHandleNew(sem, XBOX_SYNC_SEMAPHORE)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS __stdcall xbox_NtReleaseSemaphore(
++    HANDLE SemaphoreHandle,
++    LONG ReleaseCount,
++    PLONG PreviousCount)
++{
++    int32_t prev = 0;
++    uint32_t st;
++
++    if (!xbox_NativeSyncOn() || !xbox_SyncObject(SemaphoreHandle))
++        return old_NtReleaseSemaphore(SemaphoreHandle, ReleaseCount, PreviousCount);
++    if (xbox_SyncKind(SemaphoreHandle) != XBOX_SYNC_SEMAPHORE)
++        return (NTSTATUS)0xC0000024L;           /* STATUS_OBJECT_TYPE_MISMATCH */
++    st = xnative_semaphore_release(xbox_SyncObject(SemaphoreHandle), ReleaseCount, &prev);
++    if (st == XNATIVE_STATUS_SEMAPHORE_LIMIT_EXCEEDED)
++        sync_note_once(SYNC_NOTE_LIMIT, "semaphore release past its limit: SEMAPHORE_LIMIT_EXCEEDED, count unchanged");
++    if (st == XNATIVE_STATUS_SUCCESS && PreviousCount)
++        *PreviousCount = prev;
++    return (NTSTATUS)st;
++}
++
++/* ---- mutants -------------------------------------------------------------- */
++
++NTSTATUS __stdcall xbox_NtCreateMutant(
++    PHANDLE MutantHandle,
++    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
++    BOOLEAN InitialOwner)
++{
++    xnative_mutant *m;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtCreateMutant(MutantHandle, ObjectAttributes, InitialOwner);
++    if (!MutantHandle)
++        return STATUS_INVALID_PARAMETER;
++    m = xnative_mutant_create(InitialOwner != 0);
++    if (!m || !(*MutantHandle = xbox_SyncHandleNew(m, XBOX_SYNC_MUTANT)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS __stdcall xbox_NtReleaseMutant(HANDLE MutantHandle, PLONG PreviousCount)
++{
++    int32_t prev = 0;
++    uint32_t st;
++
++    if (!xbox_NativeSyncOn() || !xbox_SyncObject(MutantHandle))
++        return old_NtReleaseMutant(MutantHandle, PreviousCount);
++    if (xbox_SyncKind(MutantHandle) != XBOX_SYNC_MUTANT)
++        return (NTSTATUS)0xC0000024L;           /* STATUS_OBJECT_TYPE_MISMATCH */
++    st = xnative_mutant_release(xbox_SyncObject(MutantHandle), 0, &prev);
++    if (st == XNATIVE_STATUS_SUCCESS && PreviousCount)
++        *PreviousCount = prev;                  /* the real previous state (it was always 0) */
++    return (NTSTATUS)st;
++}
++
++/* ---- waits ---------------------------------------------------------------- */
++
++NTSTATUS __stdcall xbox_NtWaitForSingleObject(
++    HANDLE Handle,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout)
++{
++    int native;
++    NTSTATUS st;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtWaitForSingleObject(Handle, Alertable, Timeout);
++    /* No WaitMode in this form: the bridge has always treated it as UserMode (its APCs run). */
++    st = sync_wait_handles(1, &Handle, 0, xbox_SyncWaitFlags(Alertable, 1), Timeout, 0, &native);
++    return native ? st : old_NtWaitForSingleObject(Handle, Alertable, Timeout);
++}
++
++NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
++    HANDLE Handle,
++    KPROCESSOR_MODE WaitMode,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout)
++{
++    int native;
++    NTSTATUS st;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtWaitForSingleObjectEx(Handle, WaitMode, Alertable, Timeout);
++    st = sync_wait_handles(1, &Handle, 0, xbox_SyncWaitFlags(Alertable, WaitMode), Timeout, 0, &native);
++    return native ? st : old_NtWaitForSingleObjectEx(Handle, WaitMode, Alertable, Timeout);
++}
++
++NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsExMode(
++    ULONG Count,
++    HANDLE Handles[],
++    ULONG WaitType,
++    KPROCESSOR_MODE WaitMode,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout)
++{
++    int native;
++    NTSTATUS st;
++
++    if (!xbox_NativeSyncOn())
++        return old_NtWaitForMultipleObjectsEx(Count, Handles, WaitType, Alertable, Timeout);
++    if (Count == 0 || Count > XNATIVE_MAXIMUM_WAIT_OBJECTS || !Handles)
++        return STATUS_INVALID_PARAMETER;
++    /* WaitType: 0 = WaitAll, 1 = WaitAny (NT's WAIT_TYPE) */
++    st = sync_wait_handles(Count, Handles, WaitType == 0, xbox_SyncWaitFlags(Alertable, WaitMode), Timeout, 0,
++                           &native);
++    return native ? st : old_NtWaitForMultipleObjectsEx(Count, Handles, WaitType, Alertable, Timeout);
++}
++
++NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
++    ULONG Count,
++    HANDLE Handles[],
++    ULONG WaitType,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout)
++{
++    if (!xbox_NativeSyncOn())
++        return old_NtWaitForMultipleObjectsEx(Count, Handles, WaitType, Alertable, Timeout);
++    return xbox_NtWaitForMultipleObjectsExMode(Count, Handles, WaitType, 1, Alertable, Timeout);
++}
++
++NTSTATUS __stdcall xbox_KeWaitForSingleObject(
++    PVOID Object,
++    ULONG WaitReason,
++    KPROCESSOR_MODE WaitMode,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout)
++{
++    HANDLE h = (HANDLE)Object;
++    int native;
++    NTSTATUS st;
++
++    if (!xbox_NativeSyncOn())
++        return old_KeWaitForSingleObject(Object, WaitReason, WaitMode, Alertable, Timeout);
++    st = sync_wait_handles(1, &h, 0, xbox_SyncWaitFlags(Alertable, WaitMode), Timeout, 1, &native);
++    return native ? st : old_KeWaitForSingleObject(Object, WaitReason, WaitMode, Alertable, Timeout);
++}
++
++NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
++    ULONG Count,
++    PVOID Objects[],
++    ULONG WaitType,
++    ULONG WaitReason,
++    KPROCESSOR_MODE WaitMode,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Timeout,
++    PVOID WaitBlockArray)
++{
++    int native;
++    NTSTATUS st;
++
++    if (!xbox_NativeSyncOn())
++        return old_KeWaitForMultipleObjects(Count, Objects, WaitType, WaitReason, WaitMode, Alertable, Timeout,
++                                            WaitBlockArray);
++    if (Count == 0 || Count > XNATIVE_MAXIMUM_WAIT_OBJECTS || !Objects)
++        return STATUS_INVALID_PARAMETER;
++    st = sync_wait_handles(Count, (HANDLE *)Objects, WaitType == 0, xbox_SyncWaitFlags(Alertable, WaitMode), Timeout,
++                           1, &native);
++    return native ? st
++                  : old_KeWaitForMultipleObjects(Count, Objects, WaitType, WaitReason, WaitMode, Alertable, Timeout,
++                                                 WaitBlockArray);
++}
+diff -ruN base2/src/kernel/kernel_thread.c new2/src/kernel/kernel_thread.c
+--- base2/src/kernel/kernel_thread.c	2026-12-08 08:11:02.943207981 -0800
++++ new2/src/kernel/kernel_thread.c	2026-12-01 04:27:07.081287612 -0800
+@@ -17,6 +17,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++/* [waw-decomp/bro1-native1] 2026-12-01: the native threads, sleeps, yields and alerts (xplat/xnative_sync.h). With
++ * XBOX_NATIVE_SYNC=0 the old_* functions below run, which are the previous code unchanged (kernel.h). */
++#include "xplat/xnative_sync.h"
+ 
+ /* ============================================================================
+  * Thread Start Wrapper
+@@ -70,7 +73,7 @@
+  * Maps to: CreateThread with a wrapper for calling convention adaptation.
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_PsCreateSystemThreadEx(
++static NTSTATUS __stdcall old_PsCreateSystemThreadEx(
+     PHANDLE ThreadHandle,
+     ULONG ThreadExtraSize,
+     ULONG KernelStackSize,
+@@ -139,7 +142,7 @@
+  * system threads to exit. Maps directly to ExitThread.
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_PsTerminateSystemThread(NTSTATUS ExitStatus)
++static NTSTATUS __stdcall old_PsTerminateSystemThread(NTSTATUS ExitStatus)
+ {
+     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THREAD,
+         "PsTerminateSystemThread: thread %u exiting with status 0x%08X",
+@@ -162,7 +165,7 @@
+  * Maps to: SleepEx (for alertable waits) or Sleep
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_KeDelayExecutionThread(
++static NTSTATUS __stdcall old_KeDelayExecutionThread(
+     KPROCESSOR_MODE WaitMode,
+     BOOLEAN Alertable,
+     PLARGE_INTEGER Interval)
+@@ -289,7 +292,7 @@
+     /* No-op - the purpose is just to wake the thread from alertable wait */
+ }
+ 
+-NTSTATUS __stdcall xbox_KeAlertThread(PVOID Thread, KPROCESSOR_MODE AlertMode)
++static NTSTATUS __stdcall old_KeAlertThread(PVOID Thread, KPROCESSOR_MODE AlertMode)
+ {
+     HANDLE hThread = (HANDLE)Thread;
+ 
+@@ -311,7 +314,7 @@
+  * Maps directly to SwitchToThread.
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtYieldExecution(void)
++static NTSTATUS __stdcall old_NtYieldExecution(void)
+ {
+     SwitchToThread();
+     return STATUS_SUCCESS;
+@@ -324,7 +327,7 @@
+  * there's only one process. Maps to DuplicateHandle within the same process.
+  * ============================================================================ */
+ 
+-NTSTATUS __stdcall xbox_NtDuplicateObject(
++static NTSTATUS __stdcall old_NtDuplicateObject(
+     HANDLE SourceHandle,
+     PHANDLE TargetHandle,
+     ULONG Options)
+@@ -408,6 +411,138 @@
+ }
+ 
+ 
++/* ============================================================================
++ * Native entry points ([waw-decomp/bro1-native1] 2026-12-01, NATIVE-WS1-SYNC.md
++ * sections 6 and 9): XBOX_NATIVE_SYNC unset or 1. Each reads the switch first
++ * and runs its old_* function when it is 0.
++ * ============================================================================ */
++
++/* The thunk-table path's thread (titles that call xbox_* directly; the bridge titles start theirs in
++ * kernel_bridge.c): the start routine runs on an xnative thread, whose object is the handle. */
++static uint32_t xbox_native_thread_start(void *p)
++{
++    XBOX_THREAD_START_INFO info = *(XBOX_THREAD_START_INFO *)p;
++
++    free(p);
++    info.StartRoutine(info.StartContext);
++    return 0;
++}
++
++NTSTATUS __stdcall xbox_PsCreateSystemThreadEx(
++    PHANDLE ThreadHandle,
++    ULONG ThreadExtraSize,
++    ULONG KernelStackSize,
++    ULONG TlsDataSize,
++    PULONG ThreadId,
++    PVOID StartContext1,
++    PVOID StartContext2,
++    BOOLEAN CreateSuspended,
++    BOOLEAN DebugStack,
++    PXBOX_SYSTEM_ROUTINE StartRoutine)
++{
++    XBOX_THREAD_START_INFO *info;
++    xnative_thread *t;
++    HANDLE h;
++
++    /* The layer starts a thread running; a suspended start stays on the Win32 thread, which ResumeThread knows. */
++    if (!xbox_NativeSyncOn() || CreateSuspended)
++        return old_PsCreateSystemThreadEx(ThreadHandle, ThreadExtraSize, KernelStackSize, TlsDataSize, ThreadId,
++                                          StartContext1, StartContext2, CreateSuspended, DebugStack, StartRoutine);
++    if (!ThreadHandle || !StartRoutine)
++        return STATUS_INVALID_PARAMETER;
++    info = (XBOX_THREAD_START_INFO *)malloc(sizeof(*info));
++    if (!info)
++        return STATUS_NO_MEMORY;
++    info->StartRoutine = StartRoutine;
++    info->StartContext = StartContext1;
++    t = xnative_thread_create(xbox_native_thread_start, info, KernelStackSize ? KernelStackSize : 65536);
++    if (!t) {
++        free(info);
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    if (ThreadId)
++        *ThreadId = xnative_thread_id(t);
++    h = xbox_SyncHandleNew(t, XBOX_SYNC_THREAD);    /* the running thread holds its own reference */
++    if (!h)
++        return STATUS_INSUFFICIENT_RESOURCES;
++    *ThreadHandle = h;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS __stdcall xbox_PsTerminateSystemThread(NTSTATUS ExitStatus)
++{
++    if (!xbox_NativeSyncOn())
++        return old_PsTerminateSystemThread(ExitStatus);
++    /* Owned mutants are abandoned and the thread object signaled before the host thread ends. */
++    xnative_thread_exit((uint32_t)ExitStatus);
++}
++
++/* KeDelayExecutionThread to an absolute deadline on the steady clock: never early (the old path rounded to whole
++ * milliseconds), and the alertable form ends on an alert or an APC queued meanwhile, through the layer's hooks. */
++NTSTATUS __stdcall xbox_KeDelayExecutionThread(
++    KPROCESSOR_MODE WaitMode,
++    BOOLEAN Alertable,
++    PLARGE_INTEGER Interval)
++{
++    LONGLONG t;
++    uint64_t system_now = 0;
++
++    if (!xbox_NativeSyncOn())
++        return old_KeDelayExecutionThread(WaitMode, Alertable, Interval);
++    if (!Interval)
++        return STATUS_INVALID_PARAMETER;
++    memcpy(&t, &Interval->QuadPart, sizeof(t));     /* a guest pointer: 4-byte aligned at best */
++    if (t == 0) {
++        xnative_yield();                            /* zero yields the time slice */
++        return STATUS_SUCCESS;
++    }
++    if (t > 0) {
++        LARGE_INTEGER now;
++
++        xbox_KeQuerySystemTime(&now);               /* the absolute deadline's own clock */
++        system_now = (uint64_t)now.QuadPart;
++    }
++    return (NTSTATUS)xnative_sleep_until(xnative_deadline_from_nt(1, (int64_t)t, system_now),
++                                         xbox_SyncWaitFlags(Alertable, WaitMode));
++}
++
++/* KeAlertThread on a thread the layer runs: sets its alert flag (an alertable wait in progress ends with ALERTED)
++ * and returns the flag's previous value, as NT's KeAlertThread returns its previous alert state. */
++NTSTATUS __stdcall xbox_KeAlertThread(PVOID Thread, KPROCESSOR_MODE AlertMode)
++{
++    HANDLE h = (HANDLE)Thread;
++
++    if (!xbox_NativeSyncOn() || xbox_SyncKind(h) != XBOX_SYNC_THREAD)
++        return old_KeAlertThread(Thread, AlertMode);
++    return (NTSTATUS)(xnative_thread_alert(xbox_SyncObject(h)) ? 1 : 0);
++}
++
++NTSTATUS __stdcall xbox_NtYieldExecution(void)
++{
++    if (!xbox_NativeSyncOn())
++        return old_NtYieldExecution();
++    xnative_yield();
++    return STATUS_SUCCESS;
++}
++
++/* A sync handle duplicates to a new handle on the same object; anything else is a Win32 HANDLE, as before. */
++NTSTATUS __stdcall xbox_NtDuplicateObject(
++    HANDLE SourceHandle,
++    PHANDLE TargetHandle,
++    ULONG Options)
++{
++    if (!xbox_NativeSyncOn() || !xbox_SyncObject(SourceHandle))
++        return old_NtDuplicateObject(SourceHandle, TargetHandle, Options);
++    if (!TargetHandle)
++        return STATUS_INVALID_PARAMETER;
++    *TargetHandle = xbox_SyncHandleDup(SourceHandle);
++    if (!*TargetHandle)
++        return STATUS_INSUFFICIENT_RESOURCES;
++    if (Options & 0x1)                              /* DUPLICATE_CLOSE_SOURCE */
++        xbox_SyncHandleClose(SourceHandle);
++    return STATUS_SUCCESS;
++}
++
+ /* ================================================================
+  * Worker stack slices + game-thread tracking (host-tick-driven titles)
+  * ================================================================
+diff -ruN base2/src/platform/win32_compat.c new2/src/platform/win32_compat.c
+--- base2/src/platform/win32_compat.c	2026-12-08 08:11:03.001918123 -0800
++++ new2/src/platform/win32_compat.c	2026-12-07 15:35:32.248623320 -0800
+@@ -178,10 +178,19 @@
+ /* Win32 semantics: the callback runs at most once for a given INIT_ONCE, and
+  * a callback returning FALSE leaves it un-run so a later call retries. Ptr
+  * doubles as the "done" flag. One global mutex covers every INIT_ONCE --
+- * initialisation is rare, and the fast path never touches it. */
++ * initialisation is rare, and the fast path never touches it.
++ * [waw-decomp/bro1-native1] 2026-12-07: the mutex is recursive. On Windows a callback may run another INIT_ONCE's
++ * callback (each object has its own lock); with one plain mutex that nesting deadlocked: kernel_sync.c's
++ * native_sync_init asks xbox_DispatchGateOn, whose irq_config_once is an INIT_ONCE too, so every Linux run with
++ * XBOX_NATIVE_SYNC on stopped right after xbox_MemoryLayoutInit (n3g-k_gela_*, 2026-12-07). The same INIT_ONCE
++ * nested in its own callback would recurse forever on Windows too, so nothing legal changes. */
+ BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *context)
+ {
+-    static pthread_mutex_t once_lock = PTHREAD_MUTEX_INITIALIZER;
++#ifdef PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
++    static pthread_mutex_t once_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
++#else
++#error "InitOnceExecuteOnce needs a recursive mutex initializer (glibc's PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP)"
++#endif
+ 
+     if (__atomic_load_n(&once->Ptr, __ATOMIC_ACQUIRE))
+         return TRUE;

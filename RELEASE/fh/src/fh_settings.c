@@ -53,12 +53,22 @@ static const struct {
     /* what the game is drawn at (fh_resolution.c) */
     {"display.render_resolution", "FH_RENDER_RESOLUTION"}, {"display.render_percent", "FH_RENDER_PERCENT"},
     {"display.live_resolution", "FH_LIVE_RESOLUTION"}, {"display.aspect_ratio", "FH_ASPECT_RATIO"},
+    {"display.fov_percent", "FH_FOV_PERCENT"},                                             /* [acct2-fh] 11-29 */
     /* the frame rate (fh_frame_pace.c) */
     {"display.max_fps", "FH_MAX_FPS"}, {"display.fps_log", "FH_FPS_LOG"},                /* [acct2-fh] 11-14 */
+    {"display.show_fps", "FH_SHOW_FPS"},                                                   /* [acct2-fh] 11-29 */
+    /* the sound: the films' (fh_movie.c) and the game's own (fh_sound.c) */
+    {"sound.volume", "FH_VOLUME"}, {"sound.mute", "FH_MUTE"},                             /* [acct2-fh] 11-29 */
+    {"sound.speakers", "FH_SPEAKERS"},                                     /* [f2-function] 12-08 fh-surround */
+    {"sound.upmix", "FH_UPMIX"},                                           /* [fh-native] 12-08 center/LFE fill */
+    {"sound.game", "FH_GAME_SOUND"}, {"sound.trace", "FH_SOUND_TRACE"},                   /* [fh-native] 12-01 */
+    {"sound.ramps_by_step", "FH_SOUND_RAMPS_BY_STEP"},                                    /* [fh-native] 12-07 */
     /* the game (main.c, fh_frame_clock.c) */
     {"game.language", "FH_LANGUAGE"}, {"game.fine_frame_clock", "FH_FINE_FRAME_CLOCK"},  /* [acct2-fh] 11-14 */
+    {"game.skip_all_films", "FH_SKIP_FILMS"},                                              /* [acct2-fh] 11-29 */
     {"game.frame_clocks_by_time", "FH_FRAME_CLOCKS_BY_TIME"},
     {"game.fixed_step_above_60", "FH_FIXED_STEP"},                                         /* [acct2-fh] 11-22 */
+    {"game.whole_60ths_below_60", "FH_WHOLE_60THS"},                                      /* [fh-native] 12-07 */
     {"game.fade_by_60ths", "FH_FADE_BY_60THS"},                                            /* [waw-decomp/fh13] 11-24 */
     {"game.pad_keep_presses", "FH_PAD_KEEP_PRESSES"},                                      /* [waw-decomp/fh15] 11-24 */
     {"game.draw_between", "FH_DRAW_BETWEEN"},                                              /* [waw-decomp/fh16] 11-24 */
@@ -66,8 +76,13 @@ static const struct {
     {"game.hd_textures_log", "FH_HD_TEXTURES_LOG"},
     /* the drawing (fh_d3d_state.c) */
     {"video.depth_clear", "FH_DEPTH_CLEAR"},                                               /* [acct2-fh] 11-22 */
+    {"video.pixel_offset", "FH_PIXEL_OFFSET"},                                             /* [acct2-fh] 11-28 */
     /* the keyboard's keys and the sticks' dead zone (fh_pad.c) */
     {"input.binds_kbm", "FH_BINDS_KBM"}, {"input.dead_zone", "FH_DEAD_ZONE"},             /* [input-port] 11-24 */
+    /* [fh-native] 2026-12-08 mouse rows: mouse look's (fh_pad.c, fh_mouse_look.c). Without them fh_settings_set
+     * refused F2's Mouse rows (the 12-08 mr1/mrw1 runs: every "set" refused) */
+    {"input.mouse_look", "FH_MOUSE_LOOK"}, {"input.mouse_sensitivity", "FH_MOUSE_SENSITIVITY"},
+    {"input.invert_mouse", "FH_INVERT_MOUSE"},
     /* the F2 window's own, and the console's (fh_console.c) */
     {"interface.theme", NULL}, {"interface.text_size", NULL}, {"interface.opacity", NULL},
     {"interface.pad_shortcut", NULL}, {"interface.console_log", "FH_CONSOLE_LOG"},     /* [acct2-fh] 11-14 */

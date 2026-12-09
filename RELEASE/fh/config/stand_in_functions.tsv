@@ -3,22 +3,22 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 001119B0	GAME_FramesAsSeconds	game	0		float (x87)	fh_frame_clock_frames_as_seconds()	void	30	[acct2-fh] read from its code 2026-11-14 (fh/src/fh_frame_clock.c): the frame count (0x003B4798) x 1/60 (0x002DFB3C) pushed on the x87 stack, the time function of the object at 0x003E3870 (0x001119D0) whose only reader is the noise wobble 0x00111BB0; the stand-in pushes the frames' real time, so the wobble keeps its speed above 60 frames a second
 001C6A20	RW__RwCameraSetViewWindow	renderware	0		RwCamera *	fh_aspect_set_view_window(MEM32(g_esp + 4), MEM32(g_esp + 8))	RwCamera * camera, const RwV2d * viewWindow	71	[acct2-fh] read from its code 2026-11-13: copies the window to +0x68/+0x6C, 1/x and 1/y to +0x70/+0x74, then 0x001BF690(the camera's frame at +0x04); cdecl. The stand-in widens a 4:3 window to the picture's shape (fh/src/fh_aspect.c, Hor+; dev/agents/acct2-fh/RESOLUTION.md stage 3)
 001CFDE0	RW__RwErrorSet	renderware	0		RwError *	fh_rw_error_set(MEM32(g_esp + 4))	const RwError * error	83	
-0021EF80	D3D8LTCG__D3DDevice_GetCreationParameters	direct3d	4			zero		64	
+0021EF80	D3D8LTCG__D3DDevice_GetCreationParameters	direct3d	4		HRESULT	fh_d3d_get_creation_parameters(MEM32(g_esp + 4))		64	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 0021EFC0	D3D__D3DDevice_SetGammaRamp	direct3d	8		void	fh_present_gamma_ramp(MEM32(g_esp + 4), MEM32(g_esp + 8))	DWORD Flags, CONST D3DGAMMARAMP * pRamp	144	[acct2-fh] read from its code 2026-11-13 (the same code as Big Red One's D3D8LTCG::D3DDevice_SetGammaRamp, 0x003E5770 there): unless the device already holds the same 768 bytes (red, green, blue, 256 each), copies pRamp to the device's +0x1C28 + 0x1DC + (+0x2478 & 1) x 0x300 for the next vertical blank, or at once with Flags 2 (0x00224165); ret 8; Finest Hour calls it once, at start-up (0x0012C810 from 0x000A2C37), with ramp[i] = clamp(i x 1.0811 - 20.68 x the float at 0x003EAF70, 0, 255); native answer (fh_present.c keeps it)
 0021F050	D3D__D3DDevice_SetTransform	direct3d	8		HRESULT	fh_d3d_set_transform(MEM32(g_esp + 4), MEM32(g_esp + 8))	D3DTRANSFORMSTATETYPE State, CONST D3DMATRIX * pMatrix	288	named from its code 2026-11-08: copies 16 dwords to the device at 0xC60 + State * 64; State 1 (projection) also sets the depth scale; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
-0021F170	D3D8LTCG__D3DDevice_GetViewport	direct3d	4			zero		64	
+0021F170	D3D8LTCG__D3DDevice_GetViewport	direct3d	4		HRESULT	fh_d3d_get_viewport(MEM32(g_esp + 4))		64	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 0021F1B0	D3D__D3DDevice_SetMaterial	direct3d	4		HRESULT	fh_d3d_set_material(MEM32(g_esp + 4))	const D3DMATERIAL8 * pMaterial	48	[fh7] 2026-11-24: named from the other Finest Hour recompilation's address table for this build (reference only) and the arguments seen in our logs; native answer, kept in the device's state (fh_d3d_state.c) and counted by the draws, not drawn yet
 0021F1E0	D3D_0021F1E0	direct3d	0			zero		64	
 0021F220	D3D_0021F220	direct3d	0			zero		16	ret 0 from tail-jumped 0x00225320 (read by hand 2026-11-08)
 0021F230	D3D_0021F230	direct3d	0			zero		48	
-0021F260	D3D8LTCG__D3DDevice_GetScissors	direct3d	12			zero		96	
+0021F260	D3D8LTCG__D3DDevice_GetScissors	direct3d	12		void	fh_d3d_get_scissors(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		96	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 0021F2C0	D3D_0021F2C0	direct3d	4			zero		80	
 0021F310	D3D__D3DDevice_SetSoftDisplayFilter	direct3d	4		void	zero	BOOL Enable	96	[acct2-fh] read from its code 2026-11-13: AvSendTVEncoderOption (kernel 2, through 0x002DB418) with option 14 and Enable != 0, unless it is already so; ret 4; the TV encoder's soft (luma) filter, called with 1 right after SetGammaRamp (0x0012C894): a TV signal's blur with nothing to stand for it on a PC, so it stays a stand-in that does nothing
-0021F370	D3D_0021F370	direct3d	8			zero		48	
+0021F370	D3D_0021F370	direct3d	8			fh_d3d_get_screen_space_offset(MEM32(g_esp + 4), MEM32(g_esp + 8))		48	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): GetScreenSpaceOffset(float *x, float *y): what was set (the stand-in left them unwritten)
 0021F3A0	D3D_0021F3A0	direct3d	4			zero		112	
 0021F410	D3D_0021F410	direct3d	4			zero		128	
-0021F490	D3D_0021F490	direct3d	4			zero		208	
-0021F560	D3D_0021F560	direct3d	8			zero		640	
+0021F490	D3D_0021F490	direct3d	4		void	fh_d3d_get_display_mode(MEM32(g_esp + 4))		208	[fh-native] 2026-12-01 native: GetDisplayMode from the port's back buffer as the XDK code here reads the device's (fh/src/fh_d3d_native.c)
+0021F560	D3D_0021F560	direct3d	8		HRESULT	fh_d3d_set_render_target(MEM32(g_esp + 4), MEM32(g_esp + 8))	D3DSurface * pRenderTarget, D3DSurface * pNewZStencil	640	[acct2-fh] 2026-11-28 SetRenderTarget (acct2-bro fh audit #5; called by RenderWare's camera begin 0x001C9C1E and the state block 0x001836F3): logged when not the back buffer, nothing else (fh_d3d_state.h)
 0021F7E0	D3D__D3DDevice_GetBackBuffer2	direct3d	4		D3DSurface *	fh_d3d_back_buffer(MEM32(g_esp + 4))	INT BackBuffer	80	
 0021F830	D3D_0021F830	direct3d	20			zero		816	
 0021FB60	D3D__D3DDevice_GetRenderTarget2	direct3d	0		D3DSurface *	fh_d3d_render_target()	void	32	
@@ -26,16 +26,16 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0021FBA0	D3D__D3DDevice_SetViewport	direct3d	4		HRESULT	fh_d3d_set_viewport(MEM32(g_esp + 4))	CONST D3DVIEWPORT8 * pViewport	560	named from its code 2026-11-08: reads X, Y, Width, Height against the render target; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 0021FDD0	D3D__D3DDevice_SetLight	direct3d	8		HRESULT	fh_d3d_set_light(MEM32(g_esp + 4), MEM32(g_esp + 8))	DWORD Index, const D3DLIGHT8 * pLight	704	[fh7] 2026-11-24: named from the other Finest Hour recompilation's address table for this build (reference only) and the arguments seen in our logs; native answer, kept in the device's state (fh_d3d_state.c) and counted by the draws, not drawn yet
 00220090	D3D__D3DDevice_LightEnable	direct3d	8		HRESULT	fh_d3d_light_enable(MEM32(g_esp + 4), MEM32(g_esp + 8))	DWORD Index, BOOL Enable	352	[fh7] 2026-11-24: named from the other Finest Hour recompilation's address table for this build (reference only) and the arguments seen in our logs; native answer, kept in the device's state (fh_d3d_state.c) and counted by the draws, not drawn yet
-002201F0	D3D_002201F0	direct3d	4			zero		48	
+002201F0	D3D_002201F0	direct3d	4		D3DBaseTexture *	fh_d3d_get_texture(MEM32(g_esp + 4))		48	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 00220220	D3D__D3DDevice_SetTexture	direct3d	8		HRESULT	fh_d3d_set_texture(MEM32(g_esp + 4), MEM32(g_esp + 8))	DWORD Stage, D3DBaseTexture * pTexture	432	named from its code 2026-11-08: keeps the stage's texture at device 0xF88 + Stage * 4; NULL pushes NV2A texture CONTROL0 (0x1B0C) = 0, stage off; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 002203D0	D3D__D3DDevice_SetPalette	direct3d	8		HRESULT	fh_d3d_set_palette(MEM32(g_esp + 4), MEM32(g_esp + 8))	DWORD Stage, D3DPalette * pPalette	144	named from its code 2026-11-08: keeps the stage's palette at device 0xF98 + Stage * 4 and pushes NV2A texture PALETTE (0x1B20) with its address; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 00220460	D3D_00220460	direct3d	0			zero		48	
-00220490	D3D8LTCG__D3DDevice_GetDisplayFieldStatus	direct3d	4			zero		64	
+00220490	D3D8LTCG__D3DDevice_GetDisplayFieldStatus	direct3d	4		void	fh_d3d_get_display_field_status(MEM32(g_esp + 4))		64	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 002204D0	D3D_002204D0	direct3d	8			zero		224	
 002205B0	D3D_002205B0	direct3d	12			zero		768	
 002208B0	D3D_002208B0	direct3d	12			zero		128	
 00220930	D3D_00220930	direct3d	0			zero		304	
-00220A60	D3D_00220A60	direct3d	8			zero		80	
+00220A60	D3D_00220A60	direct3d	8			fh_d3d_set_screen_space_offset(MEM32(g_esp + 4), MEM32(g_esp + 8))		80	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): SetScreenSpaceOffset(x, y): kept for the getter
 00220AB0	D3D_00220AB0	direct3d	0			zero		592	
 00220D00	D3D8LTCG__D3D_SetPushBufferSize	direct3d	8			zero		32	
 00220D20	D3D__Direct3D_CreateDevice	direct3d	24		HRESULT	fh_d3d_create_device(MEM32(g_esp + 20), MEM32(g_esp + 24))	UINT Adapter, D3DDEVTYPE DeviceType, void * hFocusWindow, DWORD BehaviorFlags, D3DPRESENT_PARAMETERS * pPresentationParameters, IDirect3DDevice8 ** ppReturnedDeviceInterface	176	
@@ -46,13 +46,13 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00221050	D3D_00221050	direct3d	12	ecx		zero		416	
 002211F0	D3D_002211F0	direct3d	8			zero		256	
 002212F0	D3D__D3DDevice_CreateVertexShader	direct3d	16	ecx	HRESULT	fh_d3d_create_vertex_shader(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16))	CONST DWORD * pDeclaration, CONST DWORD * pFunction, DWORD * pHandle, DWORD Usage	320	[acct2-fh] named from its code 2026-11-13: reads pFunction's kind and instruction count (its first two 16-bit words), allocates an object (0x00134A34), fills it from the declaration (0x00221050, 0x002211F0) and the program (0x00220FC0) and writes object | 1 to *pHandle; called by 0x0012DC90 for d:\clones.xvu; register_args ecx is only its "push ecx" for a local; native answer (fh_vsh.c)
-00221430	D3D8LTCG__D3DDevice_GetVertexShader	direct3d	4			zero		32	
+00221430	D3D8LTCG__D3DDevice_GetVertexShader	direct3d	4		void	fh_d3d_get_vertex_shader(MEM32(g_esp + 4))		32	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 00221450	D3D_SetVertexShaderConstantInline1	direct3d	0	ecx,edx		fh_d3d_set_vertex_shader_constants(g_ecx, g_edx, 1)	ecx: the register (the NV2A's number, Direct3D's c0 = 96), edx: four floats	96	[acct2-fh] named from its code 2026-11-13: pushes NV2A 0x1EA4 = ecx and 0x0B80 with the 4 words at edx, and copies them to 0x0022F900 + 16 x ecx; called by the clones (0x000DA09F-0x000DA1FC: c4, c5, c6); native answer (fh_vsh.c)
 002214B0	D3D8LTCG__D3DDevice_SetVertexShaderConstant1Fast	direct3d	0	ecx,edx		fh_d3d_load_vertex_shader_constant_words(g_ecx, g_edx, 4)	ecx: the register (the NV2A's number), edx: four floats	80	[acct2-fh] read from its code 2026-11-13: pushes NV2A 0x1EA4 = ecx and 0x0B80 with the 4 words at edx, and keeps no copy; called by the particles (0x0012E001-0x0012E171); native answer (fh_vsh.c)
 00221500	D3D_SetVertexShaderConstantInline4	direct3d	0	ecx,edx		fh_d3d_set_vertex_shader_constants(g_ecx, g_edx, 4)	ecx: the first register (the NV2A's number), edx: sixteen floats	176	[acct2-fh] named from its code 2026-11-13: the same for four registers (0x0B80 with 16 words, through MMX); called per clone (0x000DA1CF: its matrix into c0-c3); native answer (fh_vsh.c)
 002215B0	D3D8LTCG__D3DDevice_SetVertexShaderConstantNotInlineFast	direct3d	4	ecx,edx		fh_d3d_load_vertex_shader_constant_words(g_ecx, g_edx, MEM32(g_esp + 4))	ecx: the first register, edx: the data, stack: a count of 32-bit words	224	[acct2-fh] read from its code 2026-11-13: pushes 0x1EA4 = ecx, then 0x0B80 with the words in pieces of at most 16, and keeps no copy; ret 4; called by the particles (0x0012EA7D, 0xCC words); native answer (fh_vsh.c)
 00221690	D3D8LTCG__D3DDevice_SetVertexShaderConstantNotInline	direct3d	4	ecx,edx		fh_d3d_set_vertex_shader_constant_words(g_ecx, g_edx, MEM32(g_esp + 4))	ecx: the first register, edx: the data, stack: a count of 32-bit words	64	[acct2-fh] read from its code 2026-11-13: copies the words to 0x0022F900 + 16 x ecx unless byte 0x002309C8 has 0x10, then calls 0x002215B0; native answer (fh_vsh.c)
-002216D0	D3D8LTCG__D3DDevice_GetVertexShaderConstant	direct3d	12			zero		48	
+002216D0	D3D8LTCG__D3DDevice_GetVertexShaderConstant	direct3d	12		HRESULT	fh_d3d_get_vertex_shader_constant(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		48	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
 00221700	D3D__D3DDevice_SetStreamSource	direct3d	12		HRESULT	fh_d3d_set_stream_source(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	UINT StreamNumber, D3DVertexBuffer * pStreamData, UINT Stride	144	named from its code 2026-11-08: keeps buffer and stride per stream (12 bytes each at 0x0022F608); [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 00221790	D3D_00221790	direct3d	8			zero		96	
 002217F0	D3D__D3DDevice_LoadVertexShaderProgram	direct3d	8		HRESULT	fh_d3d_load_vertex_shader_program(MEM32(g_esp + 4), MEM32(g_esp + 8))	CONST DWORD * pFunction, DWORD Address	112	[acct2-fh] read from its code 2026-11-13: the count is pFunction's second 16-bit word (x 4 words); unless the device's flags (+8) have 0x10 it copies the instructions to the device's +0x10A8 + Address x 16; pushes NV2A 0x1E9C = Address, then the words (0x00220FC0); ret 8; called by RenderWare's skinned pipeline (0x001EC33D, Address 12) before each skinned draw; native answer (fh_vsh.c: the program memory)
@@ -72,58 +72,58 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00222260	D3D_00222260	direct3d	12			zero		64	
 002222A0	D3D_002222A0	direct3d	4			zero		64	
 002222E0	D3D_002222E0	direct3d	0			zero		80	
-00222330	D3D8LTCG__D3DDevice_SetRenderState_PSTextureModes	direct3d	4			zero		48	
-00222360	D3D8LTCG__D3DDevice_SetRenderState_Simple	direct3d	0			zero		48	
+00222330	D3D8LTCG__D3DDevice_SetRenderState_PSTextureModes	direct3d	4		void	fh_d3d_set_render_state(136, MEM32(g_esp + 4))	DWORD Value	48	[acct2-fh] 2026-11-28: SetRenderState's handler for state 136 (slot 0 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 136). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222360	D3D8LTCG__D3DDevice_SetRenderState_Simple	direct3d	0	ecx,edx		fh_d3d_set_render_state_simple(g_ecx, g_edx)		48	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): the game's inline SetRenderState for the simple states (RenderWare 0x00183269, its stencil set-up 0x001CF333-0x001CF433): the method looked up in the game's table 0x002DB628
 00222390	D3D__D3DDevice_SetRenderState	direct3d	8		HRESULT	fh_d3d_set_render_state(MEM32(g_esp + 4), MEM32(g_esp + 8))	D3DRENDERSTATETYPE State, DWORD Value	96	named from its code 2026-11-08: states below 0x5C are pushed at once, below 0x88 deferred, the rest through a table of handlers; values kept at 0x00230720; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 002223F0	D3D__D3DDevice_GetViewportOffsetAndScale	direct3d	8		void	fh_d3d_get_viewport_offset_and_scale(MEM32(g_esp + 4), MEM32(g_esp + 8))	D3DVECTOR4 * pOffset, D3DVECTOR4 * pScale	304	[acct2-fh] read from its code 2026-11-13: the viewport transform from the viewport, the super-sample scale and the screen-space offset (fh_d3d_state.h); ret 8; native answer in the port clip space: offset 0, scale (1, 1, 1, 0)
 00222520	D3D_00222520	direct3d	0			zero		320	
-00222660	D3D_00222660	direct3d	4			zero		64	
-002226A0	D3D_002226A0	direct3d	4			zero		64	
+00222660	D3D_00222660	direct3d	4		void	fh_d3d_set_render_state(151, MEM32(g_esp + 4))	DWORD Value	64	[acct2-fh] 2026-11-28: SetRenderState's handler for state 151 (slot 15 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 151). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002226A0	D3D_002226A0	direct3d	4		void	fh_d3d_set_render_state(156, MEM32(g_esp + 4))	DWORD Value	64	[acct2-fh] 2026-11-28: SetRenderState's handler for state 156 (slot 20 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 156). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
 002226E0	D3D8LTCG__D3DDevice_SetRenderState_FogColor	direct3d	4		void	fh_d3d_set_render_state(138, MEM32(g_esp + 4))	DWORD Value	80	[acct2-fh] read from its code 2026-11-14: SetRenderState's handler for state 138 (its slot in the table at 0x0022E5D0, which 0x00222390 indexes from state 0x88): pushes NV2A 0x02A8 with the color's red and blue swapped and keeps the value at 0x00230948 (0x00230720 + 4 x 138); the D3DX text object calls it directly (0x001832D1); native answer: kept in the device's state like SetRenderState's
-00222730	D3D_00222730	direct3d	4			zero		112	
-002227A0	D3D_002227A0	direct3d	?			zero		64	no ret found (tail jump or size too small); size 64 too small, read to next function 0x002227E0
+00222730	D3D_00222730	direct3d	4		void	fh_d3d_set_render_state(147, MEM32(g_esp + 4))	DWORD Value	112	[acct2-fh] 2026-11-28: SetRenderState's handler for state 147 (slot 11 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 147). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002227A0	D3D_002227A0	direct3d	4			(fh_d3d_set_render_state(146, MEM32(g_esp + 4)), fh_d3d_set_render_state(147, MEM32(0x0023096Cu)))		64	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): read from its code: ret 4 by its tail jump to 0x00222730 (CULLMODE 147, given the kept cull mode again); it pushes method 0x3A0 and keeps its value at 0x00230968 = 0x00230720 + 4 * 146
 002227E0	D3D8LTCG__D3DDevice_SetRenderState_NormalizeNormals	direct3d	4		void	fh_d3d_set_render_state(142, MEM32(g_esp + 4))	DWORD Value	64	[fh9] 2026-11-24: read from its code: the entry for state 142 in SetRenderState's handler table at 0x0022E5D0 (which starts at state 136); it pushes NV2A 0x03A4 with the value and keeps the value at 0x00230958 (0x00230720 + 4 x 142); the game calls it directly (about 200,000 times in a 10-minute run, with 0 and 1), so the state was never kept; named from the other recompilation's address table (reference only); native answer: kept in the device's state like SetRenderState's, for the lighting (fixed.vert)
 00222820	D3D8LTCG__D3DDevice_SetRenderState_TextureFactor	direct3d	4		void	fh_d3d_set_render_state(148, MEM32(g_esp + 4))	DWORD Value	96	[acct2-fh] read from its code 2026-11-14: the handler for state 148: unless a pixel shader is set (device +0x784), pushes NV2A 0x0A60 with the value 16 times (both combiner factors of all 8 stages) and keeps it at 0x00230970; RenderWare calls it directly (0x001CF454, 0x001FAC0C, 0x001FB1A5); native answer: kept in the device's state like SetRenderState's
-00222880	D3D_00222880	direct3d	4	ecx		zero		112	
-002228F0	D3D_002228F0	direct3d	4			zero		128	
-00222970	D3D_00222970	direct3d	4	ecx		zero		128	
-002229F0	D3D_002229F0	direct3d	4			zero		96	
-00222A50	D3D_00222A50	direct3d	4			zero		80	
-00222AA0	D3D_00222AA0	direct3d	4			zero		96	
-00222B00	D3D_00222B00	direct3d	4			zero		128	
-00222B80	D3D_00222B80	direct3d	4			zero		80	
-00222BD0	D3D_00222BD0	direct3d	8			zero		272	
-00222CE0	D3D_00222CE0	direct3d	12			zero		112	
-00222D50	D3D_00222D50	direct3d	8			zero		64	
-00222D90	D3D_00222D90	direct3d	8			zero		64	
+00222880	D3D_00222880	direct3d	4	ecx	void	fh_d3d_set_render_state(157, MEM32(g_esp + 4))	DWORD Value	112	[acct2-fh] 2026-11-28: SetRenderState's handler for state 157 (slot 21 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 157). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002228F0	D3D_002228F0	direct3d	4		void	fh_d3d_set_render_state(159, MEM32(g_esp + 4))	DWORD Value	128	[acct2-fh] 2026-11-28: SetRenderState's handler for state 159 (slot 23 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 159). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222970	D3D_00222970	direct3d	4	ecx	void	fh_d3d_set_render_state(149, MEM32(g_esp + 4))	DWORD Value	128	[acct2-fh] 2026-11-28: SetRenderState's handler for state 149 (slot 13 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 149). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002229F0	D3D_002229F0	direct3d	4		void	fh_d3d_set_render_state(150, MEM32(g_esp + 4))	DWORD Value	96	[acct2-fh] 2026-11-28: SetRenderState's handler for state 150 (slot 14 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 150). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222A50	D3D_00222A50	direct3d	4		void	fh_d3d_set_render_state(139, MEM32(g_esp + 4))	DWORD Value	80	[acct2-fh] 2026-11-28: SetRenderState's handler for state 139 (slot 3 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 139). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222AA0	D3D_00222AA0	direct3d	4		void	fh_d3d_set_render_state(140, MEM32(g_esp + 4))	DWORD Value	96	[acct2-fh] 2026-11-28: SetRenderState's handler for state 140 (slot 4 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 140). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222B00	D3D_00222B00	direct3d	4		void	fh_d3d_set_render_state(141, MEM32(g_esp + 4))	DWORD Value	128	[acct2-fh] 2026-11-28: SetRenderState's handler for state 141 (slot 5 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 141). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222B80	D3D_00222B80	direct3d	4		void	fh_d3d_set_render_state(137, MEM32(g_esp + 4))	DWORD Value	80	[acct2-fh] 2026-11-28: SetRenderState's handler for state 137 (slot 1 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 137). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00222BD0	D3D_00222BD0	direct3d	8			fh_d3d_set_texture_stage_state(MEM32(g_esp + 4), 28, MEM32(g_esp + 8))		272	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): SetTextureStageState's handler for type 28 (0x00222E65), called straight by RenderWare's inline copy at 0x001834F1
+00222CE0	D3D_00222CE0	direct3d	12			fh_d3d_set_texture_stage_state(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		112	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): SetTextureStageState's handler for types up to 27 (0x00222EB7), called straight at 0x00183523 (stage, type, value)
+00222D50	D3D_00222D50	direct3d	8			fh_d3d_set_texture_stage_state(MEM32(g_esp + 4), 29, MEM32(g_esp + 8))		64	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): SetTextureStageState's handler for type 29 (0x00222E7C; method 0x1B24 + 64 * stage), called straight at 0x00183506
+00222D90	D3D_00222D90	direct3d	8			fh_d3d_set_texture_stage_state(MEM32(g_esp + 4), 30, MEM32(g_esp + 8))		64	[fh-native] 2026-12-01: native answer (src/fh_d3d_native.c; docs/D3D-CENSUS.md): SetTextureStageState's handler for type 30 (0x00222E93; method 0xAE0 + 4 * stage), called straight at 0x00183514
 00222DD0	D3D__D3DDevice_SetTextureStageState	direct3d	12		HRESULT	fh_d3d_set_texture_stage_state(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD Value	240	named from its code 2026-11-08: values kept at 0x00230520 + (Stage * 32 + Type) * 4; [waw-decomp] 11-09: native answer, kept in the device's state (fh_d3d_state.c)
 00222EC0	D3D_00222EC0	direct3d	0	ecx,edx		zero		112	
 00222F30	D3D_00222F30	direct3d	0	ecx,edx		zero		496	
 00223120	D3D_00223120	direct3d	0			zero		96	
 00223180	D3D_00223180	direct3d	0			zero		208	
 00223250	D3D_00223250	direct3d	0	ecx,edx		zero		864	
-002235B0	D3D_002235B0	direct3d	4			zero		144	
-00223640	D3D_00223640	direct3d	4			zero		160	
-002236E0	D3D_002236E0	direct3d	4			zero		112	
-00223750	D3D_00223750	direct3d	4			zero		48	
-00223780	D3D_00223780	direct3d	4			zero		112	
-002237F0	D3D_002237F0	direct3d	4			zero		112	
-00223860	D3D8LTCG__D3DDevice_SetRenderState_RopZCmpAlwaysRead	direct3d	4			zero		32	
-00223880	D3D8LTCG__D3DDevice_SetRenderState_RopZRead	direct3d	4			zero		32	
-002238A0	D3D8LTCG__D3DDevice_SetRenderState_DoNotCullUncompressed	direct3d	4			zero		32	
-002238C0	D3D_002238C0	direct3d	4			zero		48	
-002238F0	D3D_002238F0	direct3d	4			zero		48	
-00223920	D3D_00223920	direct3d	4			zero		128	
-002239A0	D3D_002239A0	direct3d	4			zero		80	
-002239F0	D3D_002239F0	direct3d	4			zero		80	
+002235B0	D3D_002235B0	direct3d	4		void	fh_d3d_set_render_state(143, MEM32(g_esp + 4))	DWORD Value	144	[acct2-fh] 2026-11-28: SetRenderState's handler for state 143 (slot 7 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 143). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223640	D3D_00223640	direct3d	4		void	fh_d3d_set_render_state(144, MEM32(g_esp + 4))	DWORD Value	160	[acct2-fh] 2026-11-28: SetRenderState's handler for state 144 (slot 8 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 144). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002236E0	D3D_002236E0	direct3d	4		void	fh_d3d_set_render_state(145, MEM32(g_esp + 4))	DWORD Value	112	[acct2-fh] 2026-11-28: SetRenderState's handler for state 145 (slot 9 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 145). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223750	D3D_00223750	direct3d	4		void	fh_d3d_set_render_state(160, MEM32(g_esp + 4))	DWORD Value	48	[acct2-fh] 2026-11-28: SetRenderState's handler for state 160 (slot 24 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 160). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223780	D3D_00223780	direct3d	4		void	fh_d3d_set_render_state(161, MEM32(g_esp + 4))	DWORD Value	112	[acct2-fh] 2026-11-28: SetRenderState's handler for state 161 (slot 25 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 161). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002237F0	D3D_002237F0	direct3d	4		void	fh_d3d_set_render_state(162, MEM32(g_esp + 4))	DWORD Value	112	[acct2-fh] 2026-11-28: SetRenderState's handler for state 162 (slot 26 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 162). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223860	D3D8LTCG__D3DDevice_SetRenderState_RopZCmpAlwaysRead	direct3d	4		void	fh_d3d_set_render_state(163, MEM32(g_esp + 4))	DWORD Value	32	[acct2-fh] 2026-11-28: SetRenderState's handler for state 163 (slot 27 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 163). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223880	D3D8LTCG__D3DDevice_SetRenderState_RopZRead	direct3d	4		void	fh_d3d_set_render_state(164, MEM32(g_esp + 4))	DWORD Value	32	[acct2-fh] 2026-11-28: SetRenderState's handler for state 164 (slot 28 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 164). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002238A0	D3D8LTCG__D3DDevice_SetRenderState_DoNotCullUncompressed	direct3d	4		void	fh_d3d_set_render_state(165, MEM32(g_esp + 4))	DWORD Value	32	[acct2-fh] 2026-11-28: SetRenderState's handler for state 165 (slot 29 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 165). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002238C0	D3D_002238C0	direct3d	4		void	fh_d3d_set_render_state(154, MEM32(g_esp + 4))	DWORD Value	48	[acct2-fh] 2026-11-28: SetRenderState's handler for state 154 (slot 18 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 154). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002238F0	D3D_002238F0	direct3d	4		void	fh_d3d_set_render_state(155, MEM32(g_esp + 4))	DWORD Value	48	[acct2-fh] 2026-11-28: SetRenderState's handler for state 155 (slot 19 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 155). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+00223920	D3D_00223920	direct3d	4		void	fh_d3d_set_render_state(152, MEM32(g_esp + 4))	DWORD Value	128	[acct2-fh] 2026-11-28: SetRenderState's handler for state 152 (slot 16 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 152). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002239A0	D3D_002239A0	direct3d	4		void	fh_d3d_set_render_state(153, MEM32(g_esp + 4))	DWORD Value	80	[acct2-fh] 2026-11-28: SetRenderState's handler for state 153 (slot 17 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 153). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
+002239F0	D3D_002239F0	direct3d	4		void	fh_d3d_set_render_state(158, MEM32(g_esp + 4))	DWORD Value	80	[acct2-fh] 2026-11-28: SetRenderState's handler for state 158 (slot 22 of the handler table at 0x0022E5D0, which 0x00222390 indexes from state 0x88; read from the table and the handler's code: it stores its value at 0x00230720 + 4 * 158). Was a stand-in doing nothing, so the game's own direct calls (the state block's apply at 0x001836C1, RenderWare's camera-clear quads at 0x001CF30A / 0x001CF324; acct2-bro's fh audit #3) left the state as it was; now stored as SetRenderState does
 00223A40	D3D_00223A40	direct3d	4			zero		80	
 00223A90	D3D_00223A90	direct3d	4			zero		160	
 00223B30	D3D_00223B30	direct3d	4			zero		64	
 00223B70	D3D_00223B70	direct3d	4			zero		64	
 00223BB0	D3D8LTCG__D3DResource_AddRef	direct3d	4			zero		64	
 00223BF0	D3D__D3DResource_Release	direct3d	4		ULONG	zero	D3DResource * pThis	80	
-00223C40	D3D8LTCG__D3DResource_GetType	direct3d	4			zero		144	
-00223CD0	D3D8LTCG__D3DResource_Register	direct3d	8			zero		48	
+00223C40	D3D8LTCG__D3DResource_GetType	direct3d	4		D3DRESOURCETYPE	fh_d3d_resource_get_type(MEM32(g_esp + 4))		144	[fh-native] 2026-12-01 native: answered from the port's state as the XDK code at this address does (fh/src/fh_d3d_native.c; RenderWare's state block reads it)
+00223CD0	D3D8LTCG__D3DResource_Register	direct3d	8		void	fh_d3d_resource_register(MEM32(g_esp + 4), MEM32(g_esp + 8))		48	[fh-native] 2026-12-01 native: D3DResource_Register: Data += base, kept to 28 bits unless a push buffer; caller the resource loader 0x00182A62 (src/fh_d3d_native.c)
 00223D00	D3D_00223D00	direct3d	4			zero		16	ret 4 from tail-jumped 0x00225340 (read by hand 2026-11-08)
 00223D10	D3D_00223D10	direct3d	4			zero		112	
 00223D80	D3D_00223D80	direct3d	16			zero		96	
@@ -133,9 +133,9 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00223EC0	D3D__D3DSurface_LockRect	direct3d	16		HRESULT	fh_d3d_surface_lock_rect(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	D3DSurface * pThis, D3DLOCKED_RECT * pLockedRect, CONST RECT * pRect, DWORD Flags	32	
 00223EE0	D3D_00223EE0	direct3d	28			zero		176	
 00223F90	D3D_00223F90	direct3d	12			zero		16	ret 12 from tail-jumped 0x002268F0 (read by hand 2026-11-08)
-00223FA0	D3D_00223FA0	direct3d	8			zero		80	
+00223FA0	D3D_00223FA0	direct3d	8		D3DSurface *	fh_d3d_get_surface_level(MEM32(g_esp + 4), MEM32(g_esp + 8))		80	[fh-native] 2026-12-01 native: Texture_GetSurfaceLevel, the level's surface as the XDK code here makes it (fh/src/fh_d3d_native.c level_surface)
 00223FF0	D3D_00223FF0	direct3d	20			zero		48	
-00224020	D3D_00224020	direct3d	12			zero		80	
+00224020	D3D_00224020	direct3d	12		D3DSurface *	fh_d3d_get_cube_map_surface(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		80	[fh-native] 2026-12-01 native: CubeTexture_GetCubeMapSurface, the level's surface as the XDK code here makes it (fh/src/fh_d3d_native.c level_surface)
 00224070	D3D_00224070	direct3d	24			zero		16	ret 24 from tail-jumped 0x00226BE0 (read by hand 2026-11-08)
 00224080	D3D_00224080	direct3d	4			zero		99	
 002240E3	D3D_002240E3	direct3d	4	ecx		zero		130	
@@ -157,15 +157,15 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00224D30	D3D_00224D30	direct3d	8			zero		128	
 00224DB0	D3D_00224DB0	direct3d	0			zero		48	
 00224DE0	D3D_00224DE0	direct3d	4			zero		32	
-00224E00	D3D_00224E00	direct3d	4			zero		32	ret 4 from tail-jumped 0x002252D0 (read by hand 2026-11-08)
-00224E20	D3D8LTCG__D3DDevice_EndPush	direct3d	4			zero		16	
+00224E00	D3D_00224E00	direct3d	4		DWORD *	fh_d3d_begin_push(MEM32(g_esp + 4), MEM32(g_esp))		32	[fh-native] 2026-12-01 native: BeginPush: 0x0022A300(0) then a tail jump to 0x002252D0(count + 1); the port's push area (src/fh_d3d_native.c). Was 0: RenderWare's Im2D (0x001D7C48) and screen quads (0x001CF4EC, 0x001D5CEF) wrote to guest address 0; was: ret 4 from tail-jumped 0x002252D0 (read by hand 2026-11-08)
+00224E20	D3D8LTCG__D3DDevice_EndPush	direct3d	4		void	fh_d3d_end_push(MEM32(g_esp + 4))		16	[fh-native] 2026-12-01 native: EndPush: the device's next word (0x002309C0) = its argument; draws what Im2D RenderPrimitive pushed as its own large path does (src/fh_d3d_native.c; FH_PUSH_DRAW)
 00224E30	D3D_00224E30	direct3d	0	ecx		zero		176	
 00224EE0	D3D_00224EE0	direct3d	0	ecx		zero		112	
 00224F50	D3D_00224F50	direct3d	4			zero		192	
 00225010	D3D_00225010	direct3d	8			zero		368	
 00225180	D3D_00225180	direct3d	8	ecx		zero		320	
 002252C0	D3D8LTCG__D3DDevice_MakeSpace	direct3d	0		DWORD *	fh_push_make_space()		16	[acct2-fh] read from its code 2026-11-13: calls 0x00225180 with the push size at 0x00232E64 and half of it, and returns where the next word goes; called when a writer finds the device's next word (0x002309C0) at or past its end of room (0x002309C4): RenderWare's skinned pipeline (0x001ECF82, 0x001ED02B) and Direct3D's own writers; native answer (fh_push.c: the port's push area, its constant loads read before each draw)
-002252D0	D3D_002252D0	direct3d	4			zero		80	
+002252D0	D3D_002252D0	direct3d	4		DWORD *	fh_d3d_push_space(MEM32(g_esp + 4))		80	[fh-native] 2026-12-01 native: room for that many words in the push buffer (0x002309C0 next word, +4 end of room, 0x200 over allowed), else MakeSpace; read from its code (src/fh_d3d_native.c)
 00225320	D3D_00225320	direct3d	0			zero		32	
 00225340	D3D_00225340	direct3d	4			zero		128	
 002253C0	D3D_002253C0	direct3d	4			zero		64	
@@ -269,11 +269,11 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0022C3E0	D3D8LTCG__D3D_AllocContiguousMemory	direct3d	8			zero		32	ret from tail-called 0x00134A34
 0022C400	D3D_0022C400	direct3d	8	eax		zero		32	ret 8 from tail-jumped 0x00134A34 (read by hand 2026-11-08)
 0022C420	D3D__D3D_FreeContiguousMemory	direct3d	4			zero		32	
-0022C440	D3D_0022C440	direct3d	8			zero		80	
+0022C440	D3D_0022C440	direct3d	8		HRESULT	fh_d3d_create_pixel_shader(MEM32(g_esp + 4), MEM32(g_esp + 8))	CONST D3DPIXELSHADERDEF * pPSDef, DWORD * pHandle	80	[acct2-fh] 2026-11-28 CreatePixelShader, read from its code: allocates 0xFC bytes (0x00134A34), refcount 1, copies the 0xF0-byte definition to +0xC, *pHandle = the block, ret 8. Here *pHandle = the definition's own address, logged (fh_d3d_state.h)
 0022C490	D3D_0022C490	direct3d	4			zero		32	
-0022C4B0	D3D8LTCG__D3DDevice_GetPixelShader	direct3d	4			zero		32	
+0022C4B0	D3D8LTCG__D3DDevice_GetPixelShader	direct3d	4		HRESULT	fh_d3d_get_pixel_shader(MEM32(g_esp + 4))	DWORD * pHandle	32	[acct2-fh] 2026-11-28 GetPixelShader: *pHandle = the handle SetPixelShader kept (fh_d3d_state.h)
 0022C4D0	D3D_0022C4D0	direct3d	8			zero		32	
-0022C4F0	D3D_0022C4F0	direct3d	4	ecx		zero		512	
+0022C4F0	D3D_0022C4F0	direct3d	4	ecx	HRESULT	fh_d3d_set_pixel_shader(MEM32(g_esp + 4))	DWORD Handle	512	[acct2-fh] 2026-11-28 SetPixelShader, read from its code: the handle at [esp+4] (ecx is only saved), device +0x784; with one it copies the definition's 57 words to render states 0-56 (0x00230720) and +0xD8 to 0x00230940; ret 4. Here the handle is kept and logged (fh_d3d_state.h)
 0022C6F0	D3D_0022C6F0	direct3d	12			zero		720	
 0022C9C0	D3D_0022C9C0	direct3d	0	edx		zero		224	
 0022CAA0	D3D_0022CAA0	direct3d	0			zero		288	
@@ -318,7 +318,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0023352B	DSOUND__CMcpxStream_GetLowWatermark	directsound	0	ecx		zero		63	
 0023356A	DSOUND__IDirectSound_Release	directsound	4			zero		22	
 00233580	DSOUND_00233580	directsound	20			zero		5	
-00233585	DSOUND__IDirectSoundBuffer_Release	directsound	4		HRESULT	fh_sound_release(MEM32(g_esp + 4))		22	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
+00233585	DSOUND__IDirectSoundBuffer_Release	directsound	4		HRESULT	fh_sound_release(MEM32(g_esp + 4))		22	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 0023359B	DSOUND__DirectSoundUseFullHRTF	directsound	0			zero		31	
 002335BA	DSOUND__XAudioCalculatePitch	directsound	4			zero		74	
 00233604	DSOUND__CDirectSoundSettings_SetEffectImageLocations	directsound	4			zero		34	
@@ -380,16 +380,16 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00234905	DSOUND_00234905	directsound	8			zero		28	
 00234921	DSOUND__IDirectSound_SetMixBinHeadroom	directsound	12			zero		32	
 00234941	DSOUND_00234941	directsound	12			zero		32	
-00234961	DSOUND_00234961	directsound	8			zero		28	
-0023497D	DSOUND_0023497D	directsound	8			zero		28	
-00234999	DSOUND_00234999	directsound	8			zero		28	
-002349B5	DSOUND__IDirectSoundBuffer_Play	directsound	16		HRESULT	fh_sound_play(MEM32(g_esp + 4), MEM32(g_esp + 16))		36	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-002349D9	DSOUND__IDirectSoundBuffer_Stop	directsound	4		HRESULT	fh_sound_stop(MEM32(g_esp + 4))		24	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-002349F1	DSOUND_002349F1	directsound	16		HRESULT	fh_sound_stop(MEM32(g_esp + 4))		36	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-00234A15	DSOUND_00234A15	directsound	12			zero		32	
-00234A35	DSOUND__IDirectSoundBuffer_GetStatus	directsound	8		HRESULT	fh_sound_get_status(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-00234A51	DSOUND_00234A51	directsound	12		HRESULT	fh_sound_get_position(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-00234A71	DSOUND_00234A71	directsound	8		HRESULT	fh_sound_set_position(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
+00234961	DSOUND_00234961	directsound	8		HRESULT	fh_sound_set_volume(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+0023497D	DSOUND_0023497D	directsound	8		HRESULT	fh_sound_set_headroom(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00234999	DSOUND_00234999	directsound	8		HRESULT	fh_sound_set_mix_bin_volumes(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002349B5	DSOUND__IDirectSoundBuffer_Play	directsound	16		HRESULT	fh_sound_play(MEM32(g_esp + 4), MEM32(g_esp + 16))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002349D9	DSOUND__IDirectSoundBuffer_Stop	directsound	4		HRESULT	fh_sound_stop(MEM32(g_esp + 4))		24	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002349F1	DSOUND_002349F1	directsound	16		HRESULT	fh_sound_stop_ex(MEM32(g_esp + 4), MEM32(g_esp + 16))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00234A15	DSOUND_00234A15	directsound	12		HRESULT	fh_sound_set_loop_region(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00234A35	DSOUND__IDirectSoundBuffer_GetStatus	directsound	8		HRESULT	fh_sound_get_status(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00234A51	DSOUND_00234A51	directsound	12		HRESULT	fh_sound_get_position(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00234A71	DSOUND_00234A71	directsound	8		HRESULT	fh_sound_set_position(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 00234A8D	DSOUND_00234A8D	directsound	32			zero		48	
 00234ABD	DSOUND__IDirectSoundStream_SetHeadroom	directsound	8			zero		5	ret from tail-called 0x002347B5
 00234AC2	DSOUND__IDirectSoundStream_SetMixBinVolumes_8	directsound	8			zero		5	ret from tail-called 0x00234807
@@ -419,13 +419,13 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 002352A5	DSOUND__CDirectSoundBuffer_SetRolloffCurve	directsound	16			zero		86	
 002352FB	DSOUND_002352FB	directsound	12			zero		82	
 0023534D	DSOUND__CDirectSoundStream_SetMixBins	directsound	8			zero		82	
-0023539F	DSOUND_0023539F	directsound	8			zero		28	
-002353BB	DSOUND_002353BB	directsound	8			zero		28	
-002353D7	DSOUND_002353D7	directsound	8			zero		28	
-002353F3	DSOUND_002353F3	directsound	12			zero		32	
-00235413	DSOUND_00235413	directsound	16			zero		36	
-00235437	DSOUND_00235437	directsound	12			zero		32	
-00235457	DSOUND_00235457	directsound	12		HRESULT	fh_sound_set_play_region(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
+0023539F	DSOUND_0023539F	directsound	8		HRESULT	fh_sound_set_frequency(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002353BB	DSOUND_002353BB	directsound	8		HRESULT	fh_sound_set_output_buffer(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002353D7	DSOUND_002353D7	directsound	8		HRESULT	fh_sound_set_mix_bins(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002353F3	DSOUND_002353F3	directsound	12		HRESULT	fh_sound_set_all_parameters(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00235413	DSOUND_00235413	directsound	16		HRESULT	fh_sound_set_rolloff_curve(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00235437	DSOUND_00235437	directsound	12		HRESULT	fh_sound_set_i3dl2_source(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00235457	DSOUND_00235457	directsound	12		HRESULT	fh_sound_set_play_region(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 00235477	DSOUND__IDirectSoundStream_SetMixBins	directsound	8			zero		5	ret from tail-called 0x0023534D
 0023547C	DSOUND__CDirectSound_Release	directsound	4	ecx		zero		201	
 00235545	DSOUND__CDirectSoundVoiceSettings_dtor	directsound	0	ecx		zero		77	
@@ -436,8 +436,8 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00235796	DSOUND__CDirectSoundStream_Constructor	directsound	4	ecx		zero		37	
 002357BB	DSOUND__CDirectSound3DCalculator_Calculate3D	directsound	8			zero		576	
 002359FB	DSOUND_002359FB	directsound	8			zero		78	
-00235A49	DSOUND_00235A49	directsound	8		HRESULT	fh_sound_set_format(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-00235A65	DSOUND__IDirectSoundBuffer_SetBufferData	directsound	12		HRESULT	fh_sound_set_buffer_data(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
+00235A49	DSOUND_00235A49	directsound	8		HRESULT	fh_sound_set_format(MEM32(g_esp + 4), MEM32(g_esp + 8))		28	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00235A65	DSOUND__IDirectSoundBuffer_SetBufferData	directsound	12		HRESULT	fh_sound_set_buffer_data(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 00235A85	DSOUND__CDirectSoundSettings_ctor	directsound	0	ecx		zero		143	
 00235B14	DSOUND_00235B14	directsound	4	ecx		zero		28	
 00235B30	DSOUND__CDirectSound_CommitDeferredSettings	directsound	4	ecx		zero		154	
@@ -449,7 +449,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00235E58	DSOUND__CDirectSoundStreamSettings_scalar_deleting_dtor	directsound	4	ecx		zero		33	
 00235E79	DSOUND__CDirectSoundStreamSettings_Initialize	directsound	4	ecx		zero		57	
 00235EB2	DSOUND__CDirectSoundStream_Initialize	directsound	8			zero		170	
-00235F5C	DSOUND_00235F5C	directsound	4			zero		24	
+00235F5C	DSOUND_00235F5C	directsound	4		HRESULT	fh_sound_commit()		24	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 00235F74	DSOUND__CDirectSound_CreateSoundBuffer	directsound	16			zero		156	
 00236010	DSOUND__CDirectSound_CreateSoundStream	directsound	16			zero		145	
 002360A1	DSOUND__CDirectSound_SetDistanceFactor	directsound	12			zero		95	
@@ -460,17 +460,17 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 002362BE	DSOUND__CDirectSound_SetVelocity	directsound	20			zero		115	
 00236331	DSOUND_00236331	directsound	12			zero		264	
 00236439	DSOUND_00236439	directsound	4	ecx		zero		27	
-00236454	DSOUND__IDirectSound_CreateSoundBuffer	directsound	16		HRESULT	fh_sound_create_buffer(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		36	[waw-decomp-fh2 r17] 2026-11-24: native answer, the buffer keeps its play time (src/fh_sound_timing.c)
-00236478	DSOUND_00236478	directsound	12	ecx		zero		36	
-0023649C	DSOUND_0023649C	directsound	12	ecx		zero		36	
-002364C0	DSOUND__IDirectSound_SetOrientation	directsound	32			zero		74	
-0023650A	DSOUND_0023650A	directsound	20			zero		53	
-0023653F	DSOUND_0023653F	directsound	12	ecx		zero		36	
-00236563	DSOUND_00236563	directsound	20			zero		53	
-00236598	DSOUND_00236598	directsound	12			zero		32	
+00236454	DSOUND__IDirectSound_CreateSoundBuffer	directsound	16		HRESULT	fh_sound_create_buffer(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00236478	DSOUND_00236478	directsound	12	ecx	HRESULT	fh_sound_listener_factor(0, MEM32(g_esp + 8), MEM32(g_esp + 12))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+0023649C	DSOUND_0023649C	directsound	12	ecx	HRESULT	fh_sound_listener_factor(2, MEM32(g_esp + 8), MEM32(g_esp + 12))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+002364C0	DSOUND__IDirectSound_SetOrientation	directsound	32		HRESULT	fh_sound_listener_orientation(g_esp + 8)		74	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+0023650A	DSOUND_0023650A	directsound	20		HRESULT	fh_sound_listener_vector(0, MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20))		53	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+0023653F	DSOUND_0023653F	directsound	12	ecx	HRESULT	fh_sound_listener_factor(1, MEM32(g_esp + 8), MEM32(g_esp + 12))		36	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00236563	DSOUND_00236563	directsound	20		HRESULT	fh_sound_listener_vector(1, MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20))		53	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
+00236598	DSOUND_00236598	directsound	12		HRESULT	fh_sound_set_i3dl2_listener(MEM32(g_esp + 8), MEM32(g_esp + 12))		32	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 002365B8	DSOUND__CDirectSound_Initialize	directsound	4			zero		313	
 002366F1	DSOUND__DirectSoundCreateInternal	directsound	4			zero		109	
-0023675E	DSOUND__DirectSoundCreate	directsound	12	ecx		zero		71	
+0023675E	DSOUND__DirectSoundCreate	directsound	12	ecx	HRESULT	fh_sound_open()		71	[fh-native] 2026-12-01: native answer, the game's sound mixed on the PC (src/fh_sound.c)
 002367A5	DSOUND__DirectSoundCreateStream	directsound	8	ecx		zero		87	
 002367FC	DSOUND__DSound_CMemoryManager_PoolAlloc	directsound	12			zero		71	
 00236843	DSOUND_00236843	directsound	?			zero		24	no ret found (tail jump or size too small); size 24 too small, read to next function 0x0023685B

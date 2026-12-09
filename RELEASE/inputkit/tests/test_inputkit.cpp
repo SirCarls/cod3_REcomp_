@@ -173,10 +173,20 @@ static void TestMouse() {
   q.Clear();
   q.Take(t + 90'000'000, &dx, &dy);
   CHECK(dx == 0 && dy == 0);
-  // Many batches never taken: the newest 256 stay.
+  // Many batches never taken: [waw-decomp/bro1] 2026-12-01 a full ring folds its oldest into the next Take, so all
+  // 1000 counts arrive (the newest 256 had stayed and 744 were lost). [mouse8k] No switch drops them: legacy too.
   for (int i = 0; i < 1000; ++i) q.Add(1, 0, t + 100'000'000 + int64_t(i) * 1'000'000, true);
   q.Take(t + 10'000'000'000LL, &dx, &dy);
-  CHECK(dx == 256.0f);
+  CHECK(dx == 1000.0f);
+  CHECK(q.Folded() == 744);
+  {
+    SetLegacyForTests(true);
+    MotionQueue old;
+    for (int i = 0; i < 1000; ++i) old.Add(1, 0, t + 100'000'000 + int64_t(i) * 1'000'000, true);
+    old.Take(t + 10'000'000'000LL, &dx, &dy);
+    SetLegacyForTests(false);
+    CHECK(dx == 1000.0f && old.Folded() == 744 && old.GetStats().dropped_x == 0);
+  }
   // The turn: World at War's 0.022 degrees a count at sensitivity 1.
   Turn turn;
   float yaw = 0, pitch = 0;

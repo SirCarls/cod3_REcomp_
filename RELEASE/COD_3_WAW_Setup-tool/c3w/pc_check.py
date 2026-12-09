@@ -144,7 +144,9 @@ def tool_notes(tc, recomp: bool = True, rust: bool = True) -> List[Note]:
     # leaves the native renderer out (recomp/CMakeLists.txt: "cod3: no ngl_vk (Vulkan headers or glslc missing)").
     # [rexglue-native-settings] 2026-11-11 (coordinator 08:54, P5): the same note names the Vulkan headers (found
     # where CMake's FindVulkan looks, deps.vulkan_headers), which ngl_vk needs as well.
-    missing = [what for what, have in (("glslc", getattr(tc, "glslc", None)),  # [rexglue-native-settings]
+    # [setup-layout] 2026-12-01 glslang counts as glslc: the build takes it in glslc's place (xplat_find_glslc)
+    glslc = getattr(tc, "glslc", None) or getattr(tc, "glslang", None)
+    missing = [what for what, have in (("glslc", glslc),  # [rexglue-native-settings]
                                        ("the Vulkan headers", getattr(tc, "vulkan_headers", None))) if not have]  # [rexglue-native-settings]
     if common.IS_LINUX and missing:  # [rexglue-native-settings]
         fixes = {"glslc": "glslc: the package glslc (Debian, Ubuntu, Mint, Fedora) or shaderc (Arch, openSUSE, "

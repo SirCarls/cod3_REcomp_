@@ -228,14 +228,16 @@ SETTINGS: List[Setting] = [
                        ("16:9", "16:9 (the game's own)"), ("21:9", "21:9 (ultrawide)"),
                        ("32:9", "32:9 (super ultrawide)")), default="auto",
             also=_is_aspect),
-    Setting("swap_post_effect", "Anti-aliasing",
+    # [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the five labels
+    # below are F2's own now, so a setting has one name in both (F2 > VIDEO; F2 also has an MSAA row).
+    Setting("swap_post_effect", "Post-process AA",
             "Smooths jagged edges after the picture is drawn. Costs very little; Extreme smooths more.",
             "choice", (("none", "Off"), ("fxaa", "FXAA"), ("fxaa_extreme", "FXAA (extreme)")), default="none"),
     Setting("anisotropic_override", "Anisotropic filtering",
             "Keeps floors and walls sharp when you look along them at a distance.",
             "choice", ((-1, "Game default"), (0, "Off"), (1, "1x"), (2, "2x"), (3, "4x"), (4, "8x"), (5, "16x")),
             default=3),
-    Setting("cod3_shadow_quality", "Shadows",
+    Setting("cod3_shadow_quality", "Shadow quality",   # [acct2-main] 2026-11-28 F2's
             "Shadows of soldiers, vehicles and other moving things. Off removes them and keeps the "
             "sunlight.",
             "choice", (("original", "Original"), ("off", "Off")), default="original"),
@@ -248,19 +250,20 @@ SETTINGS: List[Setting] = [
             "The screen trails the game shows at some moments. Off never draws them.", "bool", default=True),
     Setting("cod3_hd_textures", "HD textures (waifu2x)",
             "Use the HD texture pack this tool made, when it is there.", "bool", default=True),
-    Setting("cod3_user_textures", "Your own textures",
-            "Use your own texture pack (for example the insignia), when it is there.", "bool", default=True),
+    Setting("cod3_user_textures", "Your own textures (insignia censor)",   # [acct2-main] 2026-11-28 F2's
+            "Use the texture pack built from the insignia censor (Textures page) and your own pictures, when it is "
+            "there.", "bool", default=True),
     Setting("cod3_graphics_api", "Graphics API",
             "Which graphics API draws the game. Automatic uses Vulkan; Direct3D 12 is there if Vulkan "
             "doesn't work on your PC.",
             "choice", (("auto", "Automatic (Vulkan)"), ("d3d12", "Direct3D 12"), ("vulkan", "Vulkan")),
             default="auto", platforms=("windows",)),
-    Setting("cod3_skip_movies", "Skip cutscenes",
+    Setting("cod3_skip_movies", "Skip cutscenes automatically",   # [acct2-main] 2026-11-28 F2's
             "Skips the logos, the briefing films and the level intros as soon as the game allows it.",
             "bool", default=False),
     # [claude-9b-think] 2026-10-27 UNTESTED (owner 13:19-13:21) the campaign's scripted scenes' black bars, the skip
     # prompt's place and the hold to skip (recomp/src/game/ultrawide.cpp, cutscene_skip.cpp; F2 > Game).
-    Setting("cod3_letterbox", "Cinematic letterbox bars",
+    Setting("cod3_letterbox", "Black bars in in-game cutscenes",   # [acct2-main] 2026-11-28 F2's
             "The black bars at the top and bottom of the screen during the campaign's scripted in-game scenes. "
             "Off: the scene fills the screen.", "bool", default=True),
     Setting("cod3_skip_prompt_position", "Skip prompt position",
@@ -787,7 +790,10 @@ def save(out_dir: Path, values: dict, settings: Optional[Iterable[Setting]] = No
 # ---------------------------------------------------------------------------
 # Is the game running?
 # ---------------------------------------------------------------------------
-DEFAULT_EXES = ("cod3", "cod3.exe", "CoD3-x86_64.AppImage")
+# [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): the multiplayer program too. It
+# reads the same texture packs and folder, but wasn't seen, so with it open the texture pack could be built under it,
+# and on Windows the build stopped at a file it holds instead of saying to close it.
+DEFAULT_EXES = ("cod3", "cod3.exe", "cod3mp", "cod3mp.exe", "CoD3-x86_64.AppImage")
 
 
 def exe_names(out_dir: Optional[Path] = None) -> Set[str]:

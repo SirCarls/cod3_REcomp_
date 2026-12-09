@@ -35,6 +35,10 @@ if(INPUTKIT_BUILD_TESTS)
     add_executable(inputkit_test_frame_rate tests/test_frame_rate.cpp)
     target_link_libraries(inputkit_test_frame_rate PRIVATE inputkit::inputkit)
     add_test(NAME inputkit_test_frame_rate COMMAND inputkit_test_frame_rate)
+    # [rexglue-native thread2 mousehz M1] 2026-12-01: 125 Hz to 16 kHz (and two 16 kHz mice) x 5 to 1000 fps x hitches
+    add_executable(inputkit_test_mouse_hz tests/test_mouse_hz.cpp)
+    target_link_libraries(inputkit_test_mouse_hz PRIVATE inputkit::inputkit)
+    add_test(NAME inputkit_test_mouse_hz COMMAND inputkit_test_mouse_hz)
     # [input-port] 2026-11-24: other games' sensitivity scales against the calculators' published numbers
     add_executable(inputkit_test_sens_scale tests/test_sens_scale.cpp)
     target_link_libraries(inputkit_test_sens_scale PRIVATE inputkit::inputkit)

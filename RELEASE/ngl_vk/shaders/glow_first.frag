@@ -15,13 +15,20 @@ layout(push_constant) uniform Push {
     vec4 screen;        // the game's screen within the target: its corner and its size, in the target's 0..1
 } push;
 
+// [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders): the
+// depth runs 1 near to 0 far (the far end, nothing drawn, is 0); 0 (the default): 0 near to 1 far, as before
+layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+
 // 1 where nothing is drawn (the game's depth 0: ngl_vk's 1, the far end), 0 where something is
 float sky(vec2 uv)
 {
     ivec2 size = textureSize(scene_depth, 0);
     ivec2 at = clamp(ivec2((push.screen.xy + uv * push.screen.zw) * vec2(size)), ivec2(0), size - ivec2(1));
 
-    return 1.0 - texelFetch(scene_depth, at, 0).r > 0.0 ? 0.0 : 1.0;
+    float depth = texelFetch(scene_depth, at, 0).r;
+
+    // [rexglue-native thread2] 2026-11-24 rz: reversed, the far end is 0 and something drawn is above it
+    return (REVERSED_DEPTH != 0 ? depth > 0.0 : 1.0 - depth > 0.0) ? 0.0 : 1.0;
 }
 
 void main()

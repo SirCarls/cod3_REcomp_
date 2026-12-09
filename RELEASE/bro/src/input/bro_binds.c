@@ -83,7 +83,14 @@
 #define CL_VIEW_PITCH       0x00961798u     /* cl.viewangles (for BRO_BINDS_TEST's log) */
 #define CL_VIEW_YAW         0x0096179Cu
 #define COM_FRAME_TIME      0x00947710u     /* com_frameTime: the frame's time in ms, the base of a key's <time> */
-#define PLAY_IDLE_MS        250
+#define PLAY_IDLE_MS        250             /* BRO_BINDS_BY_TIME=1: the old test (ms since the last flip) */
+/* [waw-decomp/bro1] 2026-12-01 item J (BRO-FPS-AUDIT addendum 1). Root cause: "in play" asked whether cl.mouseIndex had
+ * flipped and the world had been drawn within the last 250 ms of wall time, but both happen once a game frame, so at
+ * 4 fps or below play never counted (keys did nothing) and one 250 ms hitch at 5 fps let go of fire, aim, sprint and
+ * a cooked grenade. Now: within the last PLAY_IDLE_FRAMES game frames (Com_Frame's count, FRAME_COUNT), whatever
+ * they last. A paused game (no flip while frames go on) leaves play after those frames, as before. */
+#define FRAME_COUNT         0x008DDA98u     /* +1 a Com_Frame (bro_server_step.c) */
+#define PLAY_IDLE_FRAMES    3
 
 /* bro_pad.c's codes for the controller layer's keys: SDL scancodes, and 1000 + an SDL mouse button. */
 #define PAD_MOUSE_BASE      1000
@@ -349,6 +356,9 @@ void bro_binds_reload(void)
 int bro_binds_in_play(void)
 {
     static uint32_t last_slot = 2, last_world;
+    static uint32_t last_slot_f = 2, last_world_f, flip_frame, world_frame;   /* [waw-decomp/bro1] 2026-12-01 J */
+    static int by_frames = -1, primed;
+    const uint32_t frame = MEM32(FRAME_COUNT);
     static long long last_flip_ms, last_world_ms = -1000000;
     static int last_catchers = -1, last_in_play = -1;
     uint32_t slot = MEM32(CL_MOUSE_INDEX) & 1u, world = ngl_mesh_world_lists();
@@ -369,7 +379,28 @@ int bro_binds_in_play(void)
         fprintf(stderr, "[binds] key catchers 0x%02X (1: the console, 2: a menu)\n", catchers);
         last_catchers = catchers;
     }
-    in_play = b.on && now - last_flip_ms <= PLAY_IDLE_MS && now - last_world_ms <= PLAY_IDLE_MS &&
+    if (by_frames < 0) {
+        const char *v = getenv("BRO_BINDS_BY_TIME");
+
+        by_frames = !(v && v[0] == '1');
+    }
+    if (!primed) {      /* the first look is not a flip or a drawn world: counted as long ago (J run 12-01: in play
+                         * for 9 s at start-up while the front end loaded, before any command or world) */
+        primed = 1;
+        last_slot_f = slot;
+        last_world_f = world;
+        flip_frame = world_frame = frame - 1000u;
+    }
+    if (slot != last_slot_f) {
+        last_slot_f = slot;
+        flip_frame = frame;
+    }
+    if (world != last_world_f) {
+        last_world_f = world;
+        world_frame = frame;
+    }
+    in_play = b.on && (by_frames ? frame - flip_frame <= PLAY_IDLE_FRAMES && frame - world_frame <= PLAY_IDLE_FRAMES
+                                 : now - last_flip_ms <= PLAY_IDLE_MS && now - last_world_ms <= PLAY_IDLE_MS) &&
               (!b.check_catchers || !(catchers & 3));
     if (in_play != last_in_play) {
         fprintf(stderr, "[binds] %s\n", in_play ? "in play: the keys do their actions"

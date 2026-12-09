@@ -20,6 +20,7 @@
  *
  * The idea comes from FinestHourRemastered's notes (information only: nothing of its code is used; each address
  * above read again in our own decompile). */
+#include "platform/host_time.h"     /* [fh] 2026-11-30 timing1 E1 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +54,7 @@ static int rest_on(void)
 static void sleep_1ms(void)
 {
 #if defined(_WIN32)
-    Sleep(1);
+    xbox_HostSleepNs(1000000u);     /* [fh] 2026-11-30 timing1 E1: 1 ms, not the 15.6 ms tick */
 #else
     struct timespec pause = { 0, 1000000l };
     while (nanosleep(&pause, &pause) != 0 && errno == EINTR)

@@ -23,6 +23,10 @@ void fh_d3d_presentation(uint32_t *refresh_hz, uint32_t *interval);
 /* D3DDevice_GetRenderTarget2() and D3DDevice_GetDepthStencilSurface2(): the device's two surfaces (always the same
  * objects), made on first use at the back buffer's size with their own pixel memory. */
 uint32_t fh_d3d_render_target(void);
+
+/* [fh] 2026-12-01 The back buffers the game asked for (D3DPRESENT_PARAMETERS.BackBufferCount, 1 for 0): Swap shows
+ * one and the game draws into the next, so a frame starts on what was drawn that many plus one frames before. */
+uint32_t fh_d3d_back_buffer_count(void);
 uint32_t fh_d3d_depth_stencil_surface(void);
 
 /* D3DDevice_GetBackBuffer2(BackBuffer): the render target, whichever buffer is asked for. */
@@ -49,6 +53,11 @@ int fh_d3d_render_target_picture(const uint8_t **pixels, uint32_t *width, uint32
 
 /* How many times the game has locked the render target to write it by the CPU (its movie frames, XFONT text). */
 uint32_t fh_d3d_render_target_locks(void);
+
+/* [fh-native] 2026-12-07 A film frame was copied to dest (BinkCopyToBuffer): drawn into the frame now when dest is the render
+ * target. fh_d3d_render_target_placed: the lock count when that last happened, for Swap to leave the picture out. */
+void fh_d3d_cpu_picture_written(uint32_t dest);
+uint32_t fh_d3d_render_target_placed(void);
 
 /* Whether format (a D3DFORMAT number) is a 32-bit RGB one: 4 bytes a pixel, blue, green, red, then alpha or unused.
  * The device's surfaces are always linear here (fh_d3d.c makes them), whatever the number says. */

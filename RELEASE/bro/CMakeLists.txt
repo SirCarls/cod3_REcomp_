@@ -48,8 +48,12 @@ set(BRO_KERNEL_SOURCES
     kernel_thunks.c kernel_bridge.c xbox_memory_layout.c guest_vmem.c icall_feedback.c recomp_trace.c
     nv2a_flip_hold.c)
 list(TRANSFORM BRO_KERNEL_SOURCES PREPEND "${XR}/kernel/")
-add_library(xbox_kernel STATIC ${BRO_KERNEL_SOURCES} src/runtime/no_gpu_emulation.c)
+add_library(xbox_kernel STATIC ${BRO_KERNEL_SOURCES} src/runtime/no_gpu_emulation.c
+            "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/src/xnative_sync.c")   # [bro1-native1] WS1 sync layer
 target_include_directories(xbox_kernel PUBLIC "${XR}/kernel" "${XR}" "${XBOXRECOMP_DIR}/templates/runtime")
+# [waw-decomp/bro1-native1] 2026-12-01 the kernel layer answers from the host directly through xplat's headers
+# (xplat/xnative_clock.h); Finest Hour's CMake adds the same line
+target_include_directories(xbox_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/include")
 if(WIN32)
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
 else()
@@ -84,6 +88,12 @@ add_executable(bro
     src/runtime/bro_server_step.c       # [waw-decomp/bro1] the game's update in fixed steps (0x002F2E40)
     src/runtime/bro_relaunch.c          # [acct2-bro] 2026-11-28 the game's reboot: the program starts again
     src/runtime/bro_chop_wrappers.c     # [waw-decomp/bro1] chop rounding where the game needs it; Sys_Milliseconds
+    src/runtime/bro_xapi_files.c        # [bro1-native1] WS1: XAPI files and saves, natively
+    src/runtime/bro_no_online.c         # [bro1-native1] WS4: no USB stack, no network, natively
+    src/runtime/bro_file_io_immediate.c # [bro1-native1] item M: read completions run when issued
+    src/runtime/bro_turret_view.c       # [bro1-native1] a mounted gun drawn per frame (BRO_TURRET_VIEW)
+    src/runtime/bro_fx_mesh.c           # [bro1-native1] B1: the effects' models (FxOp31) drawn natively
+    src/settings/bro_video_mode.c       # [bro1-native1] WS4: video settings from the port's display settings
     src/settings/bro_language.c         # [waw-decomp/bro1] game.language: the language on a disc with several
     src/settings/bro_tweaks.c           # [waw-decomp/bro1] aim assist off, skip intro, sprint seconds
     src/ngl/bro_screenshot.c            # [waw-decomp/bro1] screenshots (F2's row, nglSaveScreenshot)
@@ -104,13 +114,17 @@ add_executable(bro
     src/ngl/ngl_quad_batch.c
     src/input/bro_pad.c
     src/input/bro_binds.c
+    src/input/bro_menu_mouse.c          # [waw-decomp/bro1] the mouse in the game's menus (input.menu_mouse)
     src/audio/bro_media.c
     src/audio/bro_sound.c
     src/script/bro_script_threads.c
     src/debug/bro_debug.c
     "${BRO_STAND_INS_C}"
     ${BRO_GEN_SOURCES})
-target_include_directories(bro PRIVATE src/ngl src/input src/audio src/script src/debug src/settings "${CMAKE_BINARY_DIR}" "${BRO_GEN_DIR}" "${XBOXRECOMP_DIR}/include")
+target_include_directories(bro PRIVATE src/ngl src/input src/audio src/script src/debug src/settings src/runtime "${CMAKE_BINARY_DIR}" "${BRO_GEN_DIR}" "${XBOXRECOMP_DIR}/include")
+# [waw-decomp/bro1-native1] 2026-12-01 xplat (next to bro/), the project's shared platform layer: header-only pieces
+# Big Red One and Finest Hour share, first xplat/rz_float.h (exact chop float math, no rounding-mode switch)
+target_include_directories(bro PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/include")
 if(UNIX AND NOT APPLE)
     # the kernel and the USB/input libraries call each other; GNU ld needs them in one group
     target_link_libraries(bro PRIVATE -Wl,--start-group xbox_kernel xbox_usb xbox_input platform -Wl,--end-group)
@@ -173,6 +187,12 @@ inputkit_link_c(bro)
 find_package(Threads REQUIRED)
 # dladdr and a timer thread, for src/debug/bro_debug.c's crash and where-is-it reports
 target_link_libraries(bro PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+# [waw-decomp/bro1-native1] 2026-12-07 the native file layer (bro_xapi_files.c) calls xplat's functions (paths, stat,
+# directories): link the project's shared xplat library, built from ../xplat beside bro/ (both systems)
+if(NOT TARGET xplat)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../xplat" "${CMAKE_BINARY_DIR}/xplat")
+endif()
+target_link_libraries(bro PRIVATE xplat::xplat)
 if(WIN32)
     # [waw-decomp/bro1] 2026-11-24 main.c asks for 1 ms timer resolution (timeBeginPeriod), which is in winmm
     target_link_libraries(bro PRIVATE winmm)
@@ -213,13 +233,17 @@ include(CheckLanguage)
 check_language(CXX)
 if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILER
    AND EXISTS "${BRO_IMGUI_DIR}/imgui.h" AND EXISTS "${BRO_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp"
-   AND EXISTS "${BRO_F2_SHARED_DIR}/f2/f2_rows.cpp")
+   AND EXISTS "${BRO_F2_SHARED_DIR}/f2/f2_rows.cpp" AND EXISTS "${BRO_F2_SHARED_DIR}/menukit/menukit_nav.cpp")
     enable_language(CXX)
     add_library(bro_f2 STATIC
         src/f2/bro_f2.cpp src/f2/bro_f2_store.cpp src/f2/bro_dvars.cpp
         "${BRO_F2_SHARED_DIR}/f2/f2_rows.cpp" "${BRO_F2_SHARED_DIR}/f2/f2_theme.cpp"
         "${BRO_F2_SHARED_DIR}/f2/f2_pad.cpp" "${BRO_F2_SHARED_DIR}/f2/f2_console.cpp"
         "${BRO_F2_SHARED_DIR}/f2/f2_accel.cpp"   # [f2-menus] 2026-11-11 in-game mouse acceleration, randomizer, scales
+        # [menus-native] 2026-11-30 the native in-game Options (src/menus/bro_menus.h), Finest Hour's, on
+        # menukit (the core every port shares: BRO_F2_SHARED_DIR/menukit)
+        src/menus/bro_menus.cpp src/menus/bro_menus_draw.cpp
+        "${BRO_F2_SHARED_DIR}/menukit/menukit_data.cpp" "${BRO_F2_SHARED_DIR}/menukit/menukit_nav.cpp"
         "${BRO_IMGUI_DIR}/imgui.cpp" "${BRO_IMGUI_DIR}/imgui_draw.cpp" "${BRO_IMGUI_DIR}/imgui_tables.cpp"
         "${BRO_IMGUI_DIR}/imgui_widgets.cpp" "${BRO_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
         "${BRO_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
@@ -234,6 +258,21 @@ if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPIL
         target_link_libraries(bro_f2 PRIVATE SDL3::SDL3 ngl_vk)
     endif()
     target_compile_definitions(bro_f2 PRIVATE BRO_HAVE_SDL3=1)
+    # [menus-native] 2026-11-30 the native Options' files (bro/menus/, made by
+    # dev/agents/acct2-fh/menus/genmenus2.py), as Finest Hour's: built in (bro_menus_data.inc, for when the copies
+    # beside the program are missing) and copied beside the program (menus/), which is read first, so a menu can be
+    # changed without a build. src/ last: "menus/bro_menus.h" and "input/bro_menu_mouse.h" (bro_ui_paused).
+    target_include_directories(bro_f2 PRIVATE src)
+    set(_bro_menu_files "${CMAKE_CURRENT_SOURCE_DIR}/menus/bro/pause_options.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/menus/bro/settings.toml" "${CMAKE_CURRENT_SOURCE_DIR}/menus/common/text_en.toml")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_bro_menu_files})
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/bro/pause_options.toml" BRO_MENU_PAUSE_OPTIONS)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/bro/settings.toml" BRO_MENU_SETTINGS)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/common/text_en.toml" BRO_MENU_TEXT)
+    configure_file(src/menus/bro_menus_data.inc.in "${CMAKE_CURRENT_BINARY_DIR}/menus/bro_menus_data.inc" @ONLY)
+    target_include_directories(bro_f2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/menus")
+    add_custom_command(TARGET bro POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/menus" "$<TARGET_FILE_DIR:bro>/menus")
     # [waw-decomp/bro1] 2026-11-25 the shared console without its Problems page (it needs the SDK's logging)
     target_compile_definitions(bro_f2 PRIVATE F2_NO_PROBLEM_LOG=1)
     target_link_libraries(bro PRIVATE bro_f2)
@@ -263,7 +302,8 @@ endif()
 # [acct2-bro] 2026-11-13: the game's fast sine and cosine rounds each step as the game's code does, so no fused
 # multiply-adds there (MSVC makes none unless asked)
 if(NOT MSVC)
-    set_source_files_properties(src/runtime/bro_fast_sincos.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(src/runtime/bro_fast_sincos.c src/runtime/bro_chop_wrappers.c
+                                PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")   # [bro1-native1] chop math too
 endif()
 
 # [waw-decomp] 2026-11-16 Everything the program links but the recompiled C, as one target: the setup tool

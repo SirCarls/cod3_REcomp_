@@ -29,8 +29,12 @@ The Finest Hour tab (games.py) builds it in Big Red One's steps (c3w/bro.py, who
    2026-11-24): `rip fh-hd-textures` reads COD.PAK, waifu2x upscales the pictures into <output>/fh/hd. The Play
    page's "HD textures" starts the game with FH_HD_TEXTURES at that folder.
 
-Linux for now (owner 11:18's choice: Linux first, then Windows). Plain logic, no Tk, so the tests run without
-Tkinter. The disc and default.xbe are only read; what runs is the port's own C.
+Linux and Windows ([acct2-fh] 2026-11-28, owner 11-28 11:23: "Every game needs to work on both windows and linux.
+Make this an absolute rule."; it replaces 11-21's "Linux first, then Windows"): on Windows step 5 builds bin/fh.exe
+with llvm-mingw and the launcher is play.bat (c3w/fh_windows.py, on Big Red One's c3w/bro_windows.py); on Linux
+BuildOptions.windows (the command line's --windows) makes fh.exe and play.bat too, beside the Linux game, the way Big
+Red One's build does. Plain logic, no Tk, so the tests run without Tkinter. The disc and default.xbe are only read;
+what runs is the port's own C.
 """
 from __future__ import annotations
 
@@ -45,8 +49,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import bro, bro_windows, common, controller_db, disc_hd, upscale
-from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Log, Runner, SetupError, human
+from . import bro, bro_windows, common, controller_db, disc_hd, fh_windows, upscale
+from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Log, Runner, SetupError, human
 from .xiso import XisoImage
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 jobs, linker, compiler cache and link pool for this PC
 
@@ -61,6 +65,10 @@ EXE = "fh"
 PY_PATCHES = ("xboxrecomp_guest_priority.py", "xboxrecomp_create_suspended.py", "xboxrecomp_console_language.py")
 # Big Red One's patches the Finest Hour lift is made with (fh/README.md: "with its lazy-decode patch").
 BRO_PATCHES = ("xboxrecomp-lazy-decode.patch",)
+# [fh-native] 2026-12-08 native kernel: Big Red One's native sync layer (threads, waits, timers, guest suspend),
+# applied after PY_PATCHES (it builds on CreateSuspended's argument). Tested in Finest Hour's gameplay at
+# 20/30/60/144/uncapped on Linux and Wine (results/fh-native/ks2/HANDOFF-native-sync.md).
+BRO_LAST_PATCHES = ("xboxrecomp-x-native-kernel.patch",)
 
 # The recompiler's steps: (key, what the log says, share of the build's time), Big Red One's.
 STEPS: Tuple[Tuple[str, str, float], ...] = (
@@ -80,10 +88,10 @@ WORK_ROOM = 1_500_000_000
 
 
 def supported() -> Tuple[bool, str]:
-    """(True, "") where the build works, else (False, why). Linux for now."""
-    if IS_LINUX:
+    """(True, "") where the build works, else (False, why): Linux and Windows ([acct2-fh] 2026-11-28)."""
+    if IS_LINUX or IS_WINDOWS:
         return True, ""
-    return False, "Finest Hour builds on Linux for now; its Windows build comes next."
+    return False, "Finest Hour builds on Linux and on Windows."
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +212,15 @@ class Layout(bro.Layout):
         return self.out / "bin" / common.exe_name(EXE)
 
     @property
+    def exe_windows(self) -> Path:
+        """[acct2-fh] 2026-11-28 the Windows program, whichever system built it (bro.Layout's has bro.exe)."""
+        return self.out / "bin" / fh_windows.EXE
+
+    @property
+    def launcher_windows(self) -> Path:
+        return self.out / fh_windows.LAUNCHER_BAT
+
+    @property
     def settings(self) -> Path:
         """fh.toml: the port reads it from the folder bin/ is in (fh/src/fh_settings.c)."""
         return self.out / "fh.toml"
@@ -226,12 +243,23 @@ class Layout(bro.Layout):
         return [self.repo / "bro" / "patches" / n for n in BRO_PATCHES] + own
 
     @property
+    def last_patches(self) -> List[Path]:
+        return [self.repo / "bro" / "patches" / n for n in BRO_LAST_PATCHES]
+
+    @property
     def py_patches(self) -> List[Path]:
         return [self.fh_src / "patches" / n for n in PY_PATCHES]
 
     @property
     def stand_ins(self) -> Path:
         return self.fh_src / "config" / "stand_in_functions.tsv"
+
+    @property
+    def seeds(self) -> Path:
+        """[acct2-fh] 2026-11-29 the disassembly's extra function starts (fh/config/seed_functions.json, Big Red One's
+        format): code only reached through a pointer, which the disassembly can't find by itself. Without its own,
+        bro.Layout's would name Big Red One's file."""
+        return self.fh_src / "config" / "seed_functions.json"
 
     @property
     def discs(self) -> Path:
@@ -254,9 +282,12 @@ def layout(output: Path, work: Path, repo: Optional[Path] = None) -> Layout:
 
 def check_project(lay: Layout) -> None:
     """The port's sources are next to the setup tool (a copy with only the tool has none)."""
-    need = [lay.fh_src / "CMakeLists.txt", lay.stand_ins, lay.discs, lay.default_settings,
+    need = [lay.fh_src / "CMakeLists.txt", lay.stand_ins, lay.seeds, lay.discs, lay.default_settings,
             lay.repo / "ngl_vk" / "CMakeLists.txt", lay.repo / "tools" / "fh_decomp" / "fh_stubs.py",
-            *lay.patches, *lay.py_patches]
+            # [acct2-fh] 2026-11-28 fh/CMakeLists.txt stops without the controls' rules next to fh/ (INPUTKIT_DIR),
+            # as Big Red One's does (acct2-bro's check of 11-28 in bro.check_project)
+            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake",
+            *lay.patches, *lay.py_patches, *lay.last_patches]
     missing = [str(p.relative_to(lay.repo)) for p in need if not p.is_file()]
     if missing:
         raise SetupError("The Finest Hour port's sources aren't in this copy of the project (missing: "
@@ -295,7 +326,8 @@ def ensure_tools(runner: Runner, log: Log, allow_install: bool, found: Optional[
 # ---------------------------------------------------------------------------
 def source_key(lay: Layout) -> dict:
     """What the work copy of xboxrecomp is made from: the commit, the patches and the kernel changes."""
-    return {**bro.source_key(lay), "py_patches": {p.name: bro._file_md5(p) for p in lay.py_patches}}
+    return {**bro.source_key(lay), "py_patches": {p.name: bro._file_md5(p) for p in lay.py_patches},
+            "last_patches": {p.name: bro._file_md5(p) for p in lay.last_patches}}
 
 
 def prepare_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> None:
@@ -305,6 +337,9 @@ def prepare_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> None
     for script in lay.py_patches:
         runner.run([bro_windows.console_python(), "-I", "-B", str(script), str(lay.xboxrecomp)])
         log.info(f"Applied {script.name}")
+    for patch in lay.last_patches:
+        runner.run([git, *bro.NO_CRLF, "-C", lay.xboxrecomp, "apply", "--whitespace=nowarn", patch])
+        log.info(f"Applied {patch.name}")
     common.write_json(lay.source_stamp, source_key(lay))
 
 
@@ -316,8 +351,8 @@ def step_command(key: str, lay: Layout, py: Path) -> List[str]:
     xbe = str(lay.xbe)
     if key == "xbe_parser":
         return [str(py), "-m", "tools.xbe_parser", xbe, "--json", str(lay.analysis_json)]
-    if key == "disasm":
-        return [str(py), "-m", "tools.disasm", xbe, "-v"]
+    if key == "disasm":   # [acct2-fh] 2026-11-29 with the seeds, as Big Red One's (bro.py's step_command)
+        return [str(py), "-m", "tools.disasm", xbe, "-v", "--seed-functions", str(lay.work / "seed_functions.json")]
     if key in ("func_id", "abi_analysis"):
         return [str(py), "-m", f"tools.{key}", xbe, "-v"]
     if key == "recomp":
@@ -328,7 +363,8 @@ def step_command(key: str, lay: Layout, py: Path) -> List[str]:
 
 
 def step_keys(lay: Layout, py: Path, xbe_md5: str, runner: Runner) -> Dict[str, str]:
-    """Each step's key: what it reads (bro.LiftInputs' list, without seeds) and the key of the step before it."""
+    """Each step's key: what it reads (bro.LiftInputs' list) and the key of the step before it. [acct2-fh] 2026-11-29
+    the seeds' SHA-256 is in the disassembly's, so a changed fh/config/seed_functions.json lifts again from there."""
     rc, out = runner.capture([py, "-c", "import sys, capstone; print(sys.version.split()[0]); "
                                         "print(capstone.__version__)"])
     words = out.split()
@@ -343,6 +379,8 @@ def step_keys(lay: Layout, py: Path, xbe_md5: str, runner: Runner) -> Dict[str, 
         options = [a.replace(str(lay.work), "<work>") for a in step_command(step, lay, Path("python"))[1:]]
         parts = {"step": step, "after": before, "xbe_md5": xbe_md5, "tools": tools, "python": words[0],
                  "capstone": words[1], "options": options}
+        if step == "disasm":
+            parts["seeds"] = bro._sha256(lay.seeds)
         if step == "recomp":
             parts["stand_ins"] = stand_ins
             parts["runtime_header"] = header
@@ -355,6 +393,7 @@ def recompile(lay: Layout, py: Path, keys: Dict[str, str], back_edge: str, runne
     """default.xbe to C (lay.gen) with xboxrecomp's steps; each finished step is noted in the stamp (bro.py's), so
     a build that stopped goes on from the step it stopped in. Returns the steps it ran."""
     done = bro.read_stamp(lay)
+    shutil.copy2(lay.seeds, lay.work / "seed_functions.json")   # [acct2-fh] 2026-11-29 the disassembly's seeds
     (lay.work / "manual_functions.json").write_text(json.dumps(bro.manual_functions(lay.stand_ins)),
                                                     encoding="utf-8")
     env = dict(os.environ, PYTHONUNBUFFERED="1")
@@ -512,10 +551,17 @@ exec "$here/bin/fh" "$here/game" "$here/saves" "$@"
 """
 
 
-def install(lay: Layout, exe: Path, disc: Disc, tool_version: str, log: Optional[Log] = None) -> None:
-    """The program into <output>/fh/bin, fh.toml beside bin/ (the port's defaults the first time; a player's own
-    is kept), the launcher (play.sh), saves/, logs/ and fh.json; [input-port] the controller database beside it."""
-    bro._place(exe, lay.exe, True)
+def install(lay: Layout, exe: Optional[Path], disc: Disc, tool_version: str, log: Optional[Log] = None,
+            exe_windows: Optional[Path] = None) -> None:
+    """The programs into <output>/fh/bin (Linux: fh, Windows: fh.exe; [acct2-fh] 2026-11-28 both when both were
+    built), fh.toml beside bin/ (the port's defaults the first time; a player's own is kept), the launchers (play.sh,
+    play.bat), saves/, logs/ and fh.json; [input-port] the controller database beside them."""
+    if exe is not None and not IS_WINDOWS:
+        bro._place(exe, lay.exe, True)
+    if exe_windows is not None:
+        bro._place(exe_windows, lay.exe_windows, False)
+    if exe is None and exe_windows is None:
+        raise SetupError("Nothing to install: the build made no program.")
     # [input-port] 2026-11-24: fh_pad.c reads gamecontrollerdb.txt next to the program (SDL_GameControllerDB)
     controller_db.copy_next_to(lay.exe.parent, log.warn if log is not None else None)
     lay.saves.mkdir(parents=True, exist_ok=True)
@@ -524,13 +570,17 @@ def install(lay: Layout, exe: Path, disc: Disc, tool_version: str, log: Optional
         tmp = lay.settings.with_name(lay.settings.name + ".new")
         shutil.copyfile(lay.default_settings, tmp)
         tmp.replace(lay.settings)
-    lay.launcher.write_text(LAUNCHER_SH, encoding="utf-8")
-    lay.launcher.chmod(0o755)
-    common.write_json(lay.manifest, {
-        "game": GAME_NAME, "tool_version": tool_version, "built": time.strftime("%Y-%m-%d %H:%M"),
-        "xbe_md5": disc.xbe_md5, "disc": disc.row.name if disc.row else "", "xboxrecomp": bro.XBOXRECOMP_COMMIT,
-        "exe_linux": lay.exe.relative_to(lay.out).as_posix(), "game_dir": "game", "saves_dir": "saves",
-        "settings": lay.settings.name})
+    m = {"game": GAME_NAME, "tool_version": tool_version, "built": time.strftime("%Y-%m-%d %H:%M"),
+         "xbe_md5": disc.xbe_md5, "disc": disc.row.name if disc.row else "", "xboxrecomp": bro.XBOXRECOMP_COMMIT}
+    if exe is not None and not IS_WINDOWS:
+        lay.launcher.write_text(LAUNCHER_SH, encoding="utf-8")
+        lay.launcher.chmod(0o755)
+        m["exe_linux"] = lay.exe.relative_to(lay.out).as_posix()
+    if exe_windows is not None:
+        # the bytes as they are (CRLF), as Big Red One's play.bat
+        lay.launcher_windows.write_bytes(fh_windows.LAUNCHER_BAT_TEXT.encode("utf-8"))
+        m["exe_windows"] = lay.exe_windows.relative_to(lay.out).as_posix()
+    common.write_json(lay.manifest, {**m, "game_dir": "game", "saves_dir": "saves", "settings": lay.settings.name})
 
 
 @dataclass
@@ -640,6 +690,9 @@ class BuildOptions:
     # games use them).
     hd_build: bool = False
     upscale_settings: upscale.Settings = field(default_factory=upscale.Settings)
+    # [acct2-fh] 2026-11-28 Linux: the Windows version too (fh.exe and play.bat, cross-compiled with llvm-mingw); on
+    # Windows it is the only one built, whatever this says (Big Red One's BuildOptions.windows).
+    windows: bool = False
 
 
 TITLES = ("Checking the disc", "Checking this PC", "Copying the game's files (beside the next steps)",
@@ -677,7 +730,7 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
     # The work and project folders through plain-named links when their paths have characters build tools can't
     # take (bro.run_build's reason).
     lay = layout(lay.out.parent, common.build_path(work), common.project_link())
-    check_room(disc, lay)
+    check_room(disc, lay, windows=IS_WINDOWS or o.windows)
     try:
         lay.logs.mkdir(parents=True, exist_ok=True)
         if (lay.logs / "build.log").exists():
@@ -691,11 +744,13 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         log.file = earlier
 
 
-def check_room(disc: Disc, lay: Layout) -> None:
-    """Enough free space for the game's files (output) and the build (work)."""
+def check_room(disc: Disc, lay: Layout, windows: bool = False) -> None:
+    """Enough free space for the game's files (output) and the build (work); `windows`: and the Windows version's
+    (its compiler, SDL3 and build folder: bro.WINDOWS_ROOM, as Big Red One's)."""
     have = sum(f.stat().st_size for f in bro._folder_files(lay.game)) if lay.game.is_dir() else 0
     # [waw-decomp/speed1] 2026-11-23 and the lift cache's entry (bro.LiftCache)
-    for folder, need in ((lay.out, max(0, disc.size - have)), (lay.work, WORK_ROOM + bro.LIFT_CACHE_ROOM)):
+    work_need = WORK_ROOM + bro.LIFT_CACHE_ROOM + (bro.WINDOWS_ROOM if windows else 0)
+    for folder, need in ((lay.out, max(0, disc.size - have)), (lay.work, work_need)):
         probe = folder
         while not probe.exists() and probe != probe.parent:
             probe = probe.parent
@@ -713,14 +768,27 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
              f"({bro.XBOXRECOMP_COMMIT[:12]}), {len(lay.patches)} patches and {len(lay.py_patches)} kernel changes, "
              f"output {lay.out}, work {lay.work}")
     step(1)
-    found = bro.find_tools(runner, lay.sdk_sdl3)
     hd_downloads = disc_hd.downloads(lay.tools) if o.hd_build else []
-    APPROVAL.require(bro.downloads(lay, found, runner, o.install_deps) + hd_downloads, log)   # one list, first
-    tools = ensure_tools(runner, log, o.install_deps, found, lay.sdk_sdl3)
+    if IS_WINDOWS:
+        # [acct2-fh] 2026-11-28 as Big Red One's build on Windows: Git, CMake and Ninja on PATH or pinned in tools/;
+        # the compiler, SDL3, the Vulkan headers and loader's list, ImGui: bro_windows (fh_windows.build)
+        host = bro_windows.find_host_tools(lay.tools, runner)
+        found = bro.Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
+        APPROVAL.require(bro_windows.host_downloads(host, lay.tools) + bro.downloads(lay, found, runner, False) +
+                         hd_downloads, log)   # one list, first
+        host = bro_windows.ensure_host_tools(host, lay.tools, o.install_deps, runner, log, cancel)
+        tools = bro.Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
+    else:
+        found = bro.find_tools(runner, lay.sdk_sdl3)
+        APPROVAL.require(bro.downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads,
+                         log)   # one list, first (with the Windows version's compiler and sources when asked)
+        tools = ensure_tools(runner, log, o.install_deps, found, lay.sdk_sdl3)
     parts = sdk_parts(lay)
-    log.info("SDL3: " + (f"Call of Duty 3's SDK's ({parts.sdl3})" if parts.sdl3 else "the system's") +
+    log.info("SDL3: " + ("built for Windows (tools/bro-windows)" if IS_WINDOWS else
+                         f"Call of Duty 3's SDK's ({parts.sdl3})" if parts.sdl3 else "the system's") +
              "; the films (FFmpeg): " + ("the SDK's" if parts.ffmpeg else "left out (no Call of Duty 3 SDK)") +
-             "; the F2 window (Dear ImGui): " + ("the SDK's" if parts.imgui else "left out (no Call of Duty 3 SDK)"))
+             "; the F2 window (Dear ImGui): " + ("the SDK's" if parts.imgui or IS_WINDOWS else
+                                                 "left out (no Call of Duty 3 SDK)"))
     step(2)
     bro.place_xbe(disc, lay)
     copier = bro.GameCopy(disc, lay, log, cancel).start()
@@ -743,13 +811,18 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         bro.keep_lift(cache, lay, disc.xbe_md5, keys, ran, {**source_key(lay), "xbe_md5": disc.xbe_md5},
                       cancel, log)
         step(5)
-        exe = build(lay, tools, parts, o.jobs, runner, log, keep=not o.cleanup)
+        exe: Optional[Path] = None
+        exe_windows: Optional[Path] = None
+        if not IS_WINDOWS:
+            exe = build(lay, tools, parts, o.jobs, runner, log, keep=not o.cleanup)
+        if IS_WINDOWS or o.windows:
+            exe_windows = _build_windows(o, lay, tools, parts, runner, log, cancel)
         copier.finish()
     except BaseException:
         copier.stop()
         raise
     step(6)
-    install(lay, exe, disc, o.tool_version, log)
+    install(lay, exe, disc, o.tool_version, log, exe_windows=exe_windows)
     if o.hd_build:
         # Before the cleanup: the ripper may be built in the work folder. A failure here is only a warning.
         log.step("Making HD textures")
@@ -762,6 +835,28 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
     else:
         log.info(f"Kept the recompiler's output and the build in {lay.work} for the next build (cleanup is off).")
     log.progress(1.0, "Done")
-    return (f"{GAME_NAME} is in {lay.out}: Play starts it (or {lay.launcher.name} there).\n"
+    text = (f"{GAME_NAME} is in {lay.out}: Play starts it (or {lay.launcher.name} there).\n"
             f"Saves: {lay.saves}. Its settings: {lay.settings} (the F2 window in the game changes them too).")
+    if o.windows and not IS_WINDOWS:
+        text += ("\nThe Windows version: bin/fh.exe and play.bat there (copy the whole fh folder to a Windows PC)."
+                 if exe_windows else "\nThe Windows version wasn't made: see the log.")
+    return text
+
+
+def _build_windows(o: BuildOptions, lay: Layout, tools: "bro.Tools", parts: SdkParts, runner: Runner, log: Log,
+                   cancel: threading.Event) -> Optional[Path]:
+    """[acct2-fh] 2026-11-28 fh.exe (fh_windows.build). On Linux it comes beside the Linux game: if it fails, the
+    reason is logged and the Linux game is installed all the same (Big Red One's _build_windows); on Windows a
+    failure stops the build."""
+    try:
+        return fh_windows.build(lay, tools.git, tools.cmake, tools.ninja, tools.glslc, parts.ffmpeg,
+                                build_speed.jobs(o.jobs, log), runner, log, cancel,
+                                line_filter=compile_lines(log), keep=not o.cleanup)
+    except Cancelled:
+        raise
+    except Exception as e:  # noqa: BLE001 - downloads, unpacking, the compiler: all reported the same way
+        if IS_WINDOWS:
+            raise
+        log.warn(f"The Windows version wasn't made: {e}")
+        return None
 

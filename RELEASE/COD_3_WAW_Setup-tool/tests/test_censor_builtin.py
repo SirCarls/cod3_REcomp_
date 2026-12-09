@@ -3,6 +3,8 @@ Made-up pictures and regions only; no game data (the shipped list is only parsed
 
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
+import json
+import os
 import random
 import shutil
 import struct
@@ -12,12 +14,13 @@ import threading
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from c3w import censor_builtin as cb  # noqa: E402
 from c3w import user_textures  # noqa: E402
-from c3w.common import Log, SetupError  # noqa: E402
+from c3w.common import Cancelled, Log, SetupError  # noqa: E402
 
 TOOL = Path(__file__).resolve().parent.parent
 
@@ -239,20 +242,20 @@ class Multiplayer(unittest.TestCase):
             tex = d / "data" / "cod3" / "textures"
             tex.mkdir(parents=True)
             keys = "# key\twidth\theight\txenos_format\tname\tfile\tkind\nabc\n"
-            (tex / "hd_keys.tsv").write_text(keys)
+            (tex / "hd_keys.tsv").write_bytes((keys).encode("utf-8"))
             reg = cb.Region("0123456789abcdef", "flag", 8, 4, cb.FLAG, [(1, 1, 7, 3)], "mp/x.cod")
             pic = (8, 4, 19, bytearray([10, 20, 30, 255] * 32))
             cb.sync_mp_originals(d / "data" / "cod3", {"flag__0123456789abcdef": (reg, pic)})
             self.assertEqual(cb.key_files(tex), {"0123456789abcdef": "flag__0123456789abcdef"})
             self.assertTrue((tex / "flag__0123456789abcdef.png").is_file())
             self.assertIn("0123456789abcdef\t8\t4\t19\tflag\tflag__0123456789abcdef\tdiffuse",
-                          (tex / "hd_keys.tsv").read_text())
+                          (tex / "hd_keys.tsv").read_text(encoding="utf-8"))
             # Again, without the picture (already there): nothing doubles.
             cb.sync_mp_originals(d / "data" / "cod3", {"flag__0123456789abcdef": (reg, None)})
-            self.assertEqual((tex / "hd_keys.tsv").read_text().count("flag__"), 1)
+            self.assertEqual((tex / "hd_keys.tsv").read_text(encoding="utf-8").count("flag__"), 1)
             # Not wanted any more: the line, the picture and the list go.
             cb.sync_mp_originals(d / "data" / "cod3", {})
-            self.assertEqual((tex / "hd_keys.tsv").read_text(), keys)
+            self.assertEqual((tex / "hd_keys.tsv").read_text(encoding="utf-8"), keys)
             self.assertFalse((tex / "flag__0123456789abcdef.png").exists())
             self.assertFalse((tex / cb.MP_MANIFEST_NAME).exists())
         finally:
@@ -264,20 +267,20 @@ class Apply(unittest.TestCase):
         self.d = Path(tempfile.mkdtemp())
         self.tool = self.d / "tool"
         (self.tool / "lists").mkdir(parents=True)
-        (self.tool / "lists" / "censor_regions.tsv").write_text(
+        (self.tool / "lists" / "censor_regions.tsv").write_bytes((
             "# test\n"
             "aaaaaaaaaaaaaaaa\tbanner\t8\t8\tflag\t2,2,6,6\tcampaign\n"
             "bbbbbbbbbbbbbbbb\thelmet\t8\t8\tinsignia\t1,1,7,7\tcampaign\n"
             "cccccccccccccccc\thelmet_n\t8\t8\tdata\t1,1,7,7\tcampaign\n"
-            "dddddddddddddddd\tmp_only\t8\t8\tinsignia\t1,1,7,7\tmp/x.cod\n")
+            "dddddddddddddddd\tmp_only\t8\t8\tinsignia\t1,1,7,7\tmp/x.cod\n").encode("utf-8"))
         self.data = self.d / "out" / "data" / "cod3"
         tex = self.data / "textures"
         tex.mkdir(parents=True)
-        (tex / "hd_keys.tsv").write_text(
+        (tex / "hd_keys.tsv").write_bytes((
             "# key\twidth\theight\txenos_format\tname\tfile\tkind\n"
             "aaaaaaaaaaaaaaaa\t8\t8\t18\tbanner\tbanner\tdiffuse\n"
             "bbbbbbbbbbbbbbbb\t8\t8\t18\thelmet\thelmet\tdiffuse\n"
-            "cccccccccccccccc\t8\t8\t20\thelmet_n\thelmet_n\tnormal\n")
+            "cccccccccccccccc\t8\t8\t20\thelmet_n\thelmet_n\tnormal\n").encode("utf-8"))
         for n in ("banner", "helmet", "helmet_n"):
             cb.write_png(tex / f"{n}.png", 8, 8, bytearray([90, 90, 90, 255] * 64))
         self.log = Log(sinks=[])
@@ -371,8 +374,10 @@ class JoinedWithTheUserPack(unittest.TestCase):
             pictures, pack = Path(str(cmd[3])), Path(str(cmd[4]))
             pack.mkdir(parents=True, exist_ok=True)
             self.packed = sorted(p.stem for p in pictures.glob("*.png"))
-            (pack / "index.tsv").write_text("".join(f"{i:016x}\t8\t8\t18\t{n}.dds\n"
-                                                    for i, n in enumerate(self.packed, 1)))
+            for n in self.packed:   # [setup-layout] 2026-12-01 the DDS files the index names, as the ripper writes
+                (pack / f"{n}.dds").write_bytes(b"DDS " + bytes(124))
+            (pack / "index.tsv").write_bytes(("".join(f"{i:016x}\t8\t8\t18\t{n}.dds\n"
+                                                    for i, n in enumerate(self.packed, 1))).encode("utf-8"))
             return 0
 
     setUp = Apply.setUp
@@ -405,6 +410,205 @@ class JoinedWithTheUserPack(unittest.TestCase):
         self.build()
         (self.folder() / "mine.png").write_bytes(b"own")
         self.assertEqual(user_textures.replaced_names(self.data), {"mine"})
+
+    # [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): a choice made on the
+    # Textures page while a pack build runs.
+    def test_a_choice_saved_while_the_pictures_are_painted_stays(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow", insignia="blend"))
+        newer = cb.Settings(flags="white", insignia="white")
+        real = cb.write_png
+
+        def write_and_choose(*a, **kw):
+            real(*a, **kw)
+            if cb.load_settings(self.data) != newer:
+                cb.save_settings(self.data, newer)   # picked while the first picture was painted
+        cb.write_png = write_and_choose
+        try:
+            self.build()
+        finally:
+            cb.write_png = real
+        self.assertEqual(cb.load_settings(self.data), newer)        # not written back as the build read it
+        self.assertTrue(user_textures.pack_out_of_date(self.data))  # and the next Play builds it again
+        self.build()
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+
+    def test_a_choice_saved_while_the_ripper_runs_builds_again(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow", insignia="blend"))
+        runner = self.FakeRunner()
+        packed = runner.run
+
+        def run_and_choose(cmd, **kw):
+            rc = packed(cmd, **kw)
+            cb.save_settings(self.data, cb.Settings(insignia="white"))
+            return rc
+        runner.run = run_and_choose
+        user_textures.build(self.d / "rip", self.data, self.tool, 1, runner, self.log)
+        self.assertTrue(user_textures.pack_out_of_date(self.data))   # the stamp didn't hide the change
+        self.build()
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+
+    def test_one_build_at_a_time(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow", insignia="blend"))
+        self.assertFalse(user_textures.build_running(self.data))
+        with user_textures.build_lock(self.data):
+            self.assertTrue(user_textures.build_running(self.data))
+            with self.assertRaises(SetupError):     # a second one waits, here not at all
+                with user_textures.build_lock(self.data, wait=0):
+                    pass
+        self.assertFalse(user_textures.build_running(self.data))
+        self.assertEqual(self.build()[0], 3)
+
+
+class SevereEdgeCases(JoinedWithTheUserPack):
+    """[setup-layout] 2026-12-01 (owner 2026-12-01: "make sure our censoring logic works right and actually loads the
+    textures. Test for severe edge cases"): interrupted runs, damaged or partial packs and choices, on and off between
+    starts, a coarse file system clock, an older tool's stamp, a read-only folder."""
+
+    def pack(self):
+        return user_textures.pack_dir(self.data)
+
+    def test_an_interrupted_censor_run_still_takes_its_pictures_back(self):
+        real, calls = cb.write_png, []
+
+        def write_then_stop(*a, **kw):
+            real(*a, **kw)
+            calls.append(a[0])
+            if len(calls) == 2:
+                raise Cancelled()   # the build cancelled (or the program stopped) after the second picture
+        with mock.patch.object(cb, "write_png", write_then_stop):
+            with self.assertRaises(Cancelled):
+                cb.apply(self.data, self.tool, cb.Settings(flags="rainbow", insignia="blend"), self.log)
+        # stopped after the second picture was painted: every .png there is one the list names, with its MD5
+        listed = cb.read_manifest(self.folder())
+        pngs = sorted(p.stem for p in self.folder().glob("*.png"))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(pngs)
+        for stem in pngs:
+            self.assertEqual(listed[stem][0], cb._md5(self.folder() / f"{stem}.png"), stem)
+        r = cb.apply(self.data, self.tool, cb.Settings(flags="white", insignia="white"), self.log)
+        self.assertEqual(r.kept, [])                       # none taken for the player's own
+        r = cb.apply(self.data, self.tool, cb.Settings(), self.log)
+        self.assertEqual(sorted(r.removed), ["banner", "helmet", "helmet_n"])
+        self.assertEqual(sorted(p.name for p in self.folder().glob("*.png")), [])
+
+    def test_a_damaged_choice_file_takes_nothing_away(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow", insignia="blend"))
+        self.assertEqual(self.build()[0], 3)
+        for text in ("{\"flags\": \"rainb", "[1, 2]", '{"flags": "nazi"}', "\x00\x00"):
+            cb.settings_path(self.data).write_text(text, encoding="utf-8")
+            self.assertTrue(cb.settings_problem(self.data))
+            self.assertIsNone(cb.refresh(self.data, self.tool, self.log))
+            keys, packed = self.build()
+            self.assertEqual((keys, packed), (3, ["banner", "helmet", "helmet_n"]))   # still censored
+        # an older tool's file with only some of the choices is a good one
+        cb.settings_path(self.data).write_text(json.dumps({"flags": "rainbow"}), encoding="utf-8")
+        self.assertIsNone(cb.settings_problem(self.data))
+        self.assertEqual(cb.load_settings(self.data), cb.Settings(flags="rainbow"))
+
+    def test_a_deleted_or_cut_short_pack_is_built_again(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow", insignia="blend"))
+        self.build()
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+        (self.pack() / "helmet.dds").unlink()
+        self.assertIn("incomplete", user_textures.pack_out_of_date(self.data))
+        (self.pack() / "helmet.dds").write_bytes(b"")
+        self.assertIn("incomplete", user_textures.pack_out_of_date(self.data))
+        self.build()
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+        shutil.rmtree(self.pack())
+        self.assertIn("missing", user_textures.pack_out_of_date(self.data))
+        self.build()
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+        with open(self.pack() / "index.tsv", "a", encoding="utf-8", newline="\n") as f:
+            f.write("000000000000ffff\t8\t8\t18\tnot_built.dds\n")
+        self.assertTrue(user_textures.pack_out_of_date(self.data))
+
+    def test_a_ripper_that_leaves_the_pack_cut_short_isnt_marked_built(self):
+        cb.save_settings(self.data, cb.Settings(insignia="black"))
+        runner = self.FakeRunner()
+        packed = runner.run
+
+        def run_and_lose_one(cmd, **kw):
+            rc = packed(cmd, **kw)
+            (Path(str(cmd[4])) / "helmet.dds").unlink()
+            return rc
+        runner.run = run_and_lose_one
+        user_textures.build(self.d / "rip", self.data, self.tool, 1, runner, self.log)
+        self.assertIn("incomplete", user_textures.pack_problem(self.data))
+        self.assertFalse((self.data / user_textures.BUILT_STAMP).exists())         # not stamped as built
+        self.assertTrue(user_textures.pack_out_of_date(self.data))                 # so the next Play builds it
+        runner.run = packed
+        user_textures.build(self.d / "rip", self.data, self.tool, 1, runner, self.log)
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+
+    def test_on_and_off_between_starts(self):
+        steps = (cb.Settings(flags="rainbow"), cb.Settings(),
+                 cb.Settings(insignia="custom", insignia_color="#123456"),
+                 cb.Settings(insignia="custom", insignia_color="#654321"), cb.Settings())
+        for s in steps:
+            cb.save_settings(self.data, s)
+            self.assertTrue(user_textures.pack_out_of_date(self.data), s)
+            keys, packed = self.build()
+            self.assertIsNone(user_textures.pack_out_of_date(self.data), s)
+            want = sorted(cb.read_manifest(self.folder()))
+            self.assertEqual(packed, want)
+            self.assertEqual(bool(want), s.on)
+
+    def test_a_choice_saved_within_the_clocks_step_is_seen(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow"))
+        self.build()
+        cb.save_settings(self.data, cb.Settings(flags="trans"))
+        stamp = self.data / user_textures.BUILT_STAMP
+        t = stamp.stat().st_mtime
+        os.utime(cb.settings_path(self.data), (t, t))   # FAT/exFAT: the same 2 s step as the build's stamp
+        self.assertIn("choice", user_textures.pack_out_of_date(self.data))
+
+    def test_an_older_tools_stamp(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow"))
+        self.build()
+        stamp = self.data / user_textures.BUILT_STAMP
+        stamp.write_text("2026-11-20 10:00:00\n", encoding="utf-8")
+        os.utime(stamp, (cb.settings_path(self.data).stat().st_mtime + 10,) * 2)
+        self.assertIsNone(user_textures.pack_out_of_date(self.data))
+        shutil.rmtree(self.pack())
+        self.assertIn("missing", user_textures.pack_out_of_date(self.data))
+        self.build()
+        self.assertEqual(user_textures._read_stamp(self.data)["keys"], "1")
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: -1)() == 0,
+                     "needs a folder this user can't write")
+    def test_a_read_only_game_folder_is_said_plainly_and_keeps_the_pack(self):
+        cb.save_settings(self.data, cb.Settings(flags="rainbow"))
+        self.build()
+        before = sorted(p.name for p in self.pack().iterdir())
+        cb.save_settings(self.data, cb.Settings(flags="white"))
+        paths = [self.data, *self.data.rglob("*")]
+        modes = {p: p.stat().st_mode for p in paths}
+        try:
+            for p in paths:
+                p.chmod(0o555 if p.is_dir() else 0o444)
+            with self.assertRaises(SetupError) as e:
+                self.build()
+            self.assertIn("can't be written", str(e.exception))
+            self.assertEqual(sorted(p.name for p in self.pack().iterdir()), before)
+        finally:
+            for p, m in modes.items():
+                p.chmod(m)
+
+
+class SevereEdgeCasesInAnOddFolder(SevereEdgeCases):
+    """The same, with spaces, punctuation and letters from other scripts in every path (the game's folder named by the
+    player)."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        odd = self.base / "Call of Duty 3 (copy) & Co – ü é 漢字 Ж"
+        odd.mkdir()
+        with mock.patch.object(tempfile, "mkdtemp", return_value=str(odd)):
+            Apply.setUp(self)
+
+    def tearDown(self):
+        shutil.rmtree(self.base)
 
 
 if __name__ == "__main__":

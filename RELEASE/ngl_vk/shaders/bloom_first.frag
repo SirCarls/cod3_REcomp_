@@ -18,13 +18,20 @@ layout(push_constant) uniform Push {
                         // z (g4): 1 for the sky bleed's pass (the sky's color times its share), else 0
 } push;
 
+// [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders): the
+// depth runs 1 near to 0 far (the far end, nothing drawn, is 0); 0 (the default): 0 near to 1 far, as before
+layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+
 // 1 where nothing is drawn (ngl_vk's depth 1, the far end), 0 where something is
 float sky(vec2 uv)
 {
     ivec2 size = textureSize(scene_depth, 0);
     ivec2 at = clamp(ivec2((push.screen.xy + uv * push.screen.zw) * vec2(size)), ivec2(0), size - ivec2(1));
 
-    return 1.0 - texelFetch(scene_depth, at, 0).r > 0.0 ? 0.0 : 1.0;
+    float depth = texelFetch(scene_depth, at, 0).r;
+
+    // [rexglue-native thread2] 2026-11-24 rz: reversed, the far end is 0 and something drawn is above it
+    return (REVERSED_DEPTH != 0 ? depth > 0.0 : 1.0 - depth > 0.0) ? 0.0 : 1.0;
 }
 
 vec3 kept(vec2 uv)

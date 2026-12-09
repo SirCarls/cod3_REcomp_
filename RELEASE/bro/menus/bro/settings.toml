@@ -1,0 +1,210 @@
+# Call of Duty 2: Big Red One: what each row of pause_options.toml is. [acct2-fh] 2026-11-29 (genmenus2.py).
+# label and help are text keys (../common/text_en.toml). kind: Check, Choice, SliderInt, SliderDouble, TextRow.
+# override: a "use my own" switch merged into this row (the row's first step, Default, turns it off).
+# unlocks: rows shown only while this switch is on. scope: split screen (REQUIREMENTS 2).
+
+[[setting]]
+name = "display.fov"
+concept = "field_of_view"
+label = "OPT_FIELD_OF_VIEW"
+help = "OPT_FIELD_OF_VIEW_HELP"
+kind = "SliderDouble"
+range = ["1.0", "160.0"]   # %.0f
+page = "gameplay"
+section = "View"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:204"
+
+[[setting]]
+name = "display.skip_movies"
+concept = "skip_films"
+label = "OPT_SKIP_FILMS"
+help = "OPT_SKIP_FILMS_HELP"
+kind = "Check"
+page = "gameplay"
+section = "Films"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:298"
+
+[[setting]]
+name = "display.movie_pacing"
+concept = "film_pacing"
+label = "OPT_FILM_PACING"
+help = "OPT_FILM_PACING_HELP"
+kind = "Check"
+page = "gameplay"
+section = "Films"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:296"
+
+[[setting]]
+name = "input.dead_zone"
+concept = "dead_zone"
+label = "OPT_DEAD_ZONE"
+help = "OPT_DEAD_ZONE_HELP"
+kind = "SliderDouble"
+range = ["0.0", "0.9"]   # %.2f
+page = "controller"
+section = "Sticks"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:260"
+
+[[setting]]
+name = "input.raw_mouse"
+concept = "raw_input"
+label = "OPT_RAW_INPUT"
+help = "OPT_RAW_INPUT_HELP"
+kind = "Check"
+page = "mouse"
+section = "Mode"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:228"
+
+[[setting]]
+name = "input.mouse_sensitivity"
+concept = "mouse_sensitivity"
+label = "OPT_MOUSE_SENSITIVITY"
+help = "OPT_MOUSE_SENSITIVITY_HELP"
+kind = "SliderDouble"
+range = ["0.1", "30.0"]   # %.2f
+page = "mouse"
+section = "Sensitivity"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:229"
+
+[[setting]]
+name = "input.mouse_scale_x"
+concept = "mouse_horizontal"
+label = "OPT_MOUSE_HORIZONTAL"
+help = "OPT_MOUSE_HORIZONTAL_HELP"
+kind = "SliderDouble"
+range = ["0.1", "4.0"]   # %.2f
+page = "mouse"
+section = "Sensitivity"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:232"
+
+[[setting]]
+name = "input.mouse_scale_y"
+concept = "mouse_vertical"
+label = "OPT_MOUSE_VERTICAL"
+help = "OPT_MOUSE_VERTICAL_HELP"
+kind = "SliderDouble"
+range = ["0.1", "4.0"]   # %.2f
+page = "mouse"
+section = "Sensitivity"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:234"
+
+[[setting]]
+name = "input.invert_y"
+concept = "invert_mouse"
+label = "OPT_INVERT_MOUSE"
+help = "OPT_INVERT_MOUSE_HELP"
+kind = "Check"
+page = "mouse"
+section = "Sensitivity"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:236"
+
+[[setting]]
+name = "input.zoom_sensitivity"
+concept = "ads_sensitivity"
+label = "OPT_ADS_SENSITIVITY"
+help = "OPT_ADS_SENSITIVITY_HELP"
+kind = "SliderDouble"
+range = ["0.05", "4.0"]   # %.2f
+page = "mouse"
+section = "Aiming Down Sights"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:237"
+
+[[setting]]
+name = "input.binds"
+concept = "cod3_key_layout"
+label = "OPT_COD3_KEY_LAYOUT"
+help = "OPT_COD3_KEY_LAYOUT_HELP"
+kind = "Check"
+page = "mouse"
+section = "Keys"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:266"
+
+[[setting]]
+name = "display.fullscreen"
+concept = "display_mode"
+label = "OPT_DISPLAY_MODE"
+help = "OPT_DISPLAY_MODE_HELP"
+kind = "Choice"
+values = ["false", "true"]
+names = ["Windowed", "Full screen"]
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:165"
+
+[[setting]]
+name = "display.vsync"
+concept = "vsync"
+label = "OPT_VSYNC"
+help = "OPT_VSYNC_HELP"
+kind = "Check"
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+applies = "after a restart"
+source = "bro/src/f2/bro_f2.cpp:169"
+
+[[setting]]
+name = "display.size"
+concept = "resolution"
+label = "OPT_RESOLUTION"
+help = "OPT_RESOLUTION_HELP"
+kind = "Choice"
+values = ["", "1280x960", "1920x1440", "2560x1920"]
+names = ["1280 x 960", "1280 x 960", "1920 x 1440", "2560 x 1920"]
+long_names = ["Twice the game's 640 x 480", "1280 x 960", "1920 x 1440", "2560 x 1920"]   # F2's wording, for the help line
+page = "video"
+section = "Resolution"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+applies = "after a restart"
+source = "bro/src/f2/bro_f2.cpp:177"
+
+[[setting]]
+name = "display.max_fps"
+concept = "frame_rate_limit"
+label = "OPT_FRAME_RATE_LIMIT"
+help = "OPT_FRAME_RATE_LIMIT_HELP"
+kind = "SliderInt"
+range = ["0", "1000"]   # %d fps
+page = "video"
+section = "Frame Rate"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:182"
+
+[[setting]]
+name = "display.show_fps"
+concept = "show_frame_rate"
+label = "OPT_SHOW_FRAME_RATE"
+help = "OPT_SHOW_FRAME_RATE_HELP"
+kind = "Check"
+page = "video"
+section = "Frame Rate"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:185"

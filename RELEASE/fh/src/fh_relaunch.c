@@ -39,7 +39,16 @@
  *   - FH_RELAUNCH=0: the old way (the process ends at the reboot). FH_RELAUNCHES counts the restarts (in the log).
  *
  * The window closes and opens again at a level change, and the new start takes as long as a start does, less the
- * front end. Tested on Linux; the Windows way is written, not yet run. */
+ * front end. Tested on Linux; the Windows way is written, not yet run.
+ *
+ * [acct2-fh] 2026-11-29 The sub-process host (xplat/subhost; the design is the claude.ai project's
+ * claude/acct2-bro/SUBPROCESS-2026-11-29.md, hook H2): started by it, the restart is the host's. The port hands the host
+ * its next command line (this program by its own path, the same arguments) with every FH_ line of its environment
+ * (the launch data page, the count and the restart's test scripts among them, as above), FH_START_IN_BACKGROUND=1
+ * (the next window shows behind until it is inside the host's), and the one-off names this file removed; then it ends,
+ * and the host starts the next program inside the same window. Without the host (or without
+ * ngl_vk/include/subhost_child.h, on the include path with ngl_vk) nothing changes. This file holds the header's code
+ * (SUBHOST_CHILD_IMPLEMENTATION); fh_present.c calls it every frame (H1) and for full screen (H4). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +68,14 @@
 #endif
 #include "fh_console.h"            /* fh_console_end_log_copy */
 #include "fh_relaunch.h"
+
+#if defined(__has_include)
+#if __has_include(<subhost_child.h>)
+#define SUBHOST_CHILD_IMPLEMENTATION
+#include <subhost_child.h>          /* [acct2-fh] 2026-11-29 the sub-process host's game side (ngl_vk/include) */
+#define FH_SUBHOST 1
+#endif
+#endif
 
 #define HAL_IMPORT_SLOT      0x002DB2F4u    /* the game's import of HalReturnToFirmware */
 #define HAL_IMPORT_ORDINAL   0x80000031u    /* what the XBE has there before xboxrecomp fills it: ordinal 49 */
@@ -85,7 +102,8 @@
 uint32_t fh_relaunch_hal_va;                /* 0 until fh_relaunch_start() finds the import filled */
 
 static char **g_argv;
-static int g_import_checked;                /* 1: the slot held ordinal 49 before xboxrecomp filled it */
+static int g_argc;
+static int g_import_checked;               /* 1: the slot held ordinal 49 before xboxrecomp filled it */
 
 extern int xbox_VideoIsPlaying(void);       /* xboxrecomp's films (src/kernel); 1 while one plays */
 
@@ -120,7 +138,7 @@ static void sleep_ms(int ms)
 
 void fh_relaunch_init(int argc, char **argv)
 {
-    (void)argc;
+    g_argc = argc;
     g_argv = argv;
     g_import_checked = MEM32(HAL_IMPORT_SLOT) == HAL_IMPORT_ORDINAL;
     if (!g_import_checked)
@@ -345,6 +363,98 @@ static void start_again(void)
 #endif
 }
 
+#if defined(FH_SUBHOST)
+#if !defined(_WIN32)
+extern char **environ;
+#endif
+
+#define HOST_ARGS_MOST  256
+#define HOST_ENV_MOST   512
+#define BACKGROUND_LINE "FH_START_IN_BACKGROUND="
+
+/* [acct2-fh] 2026-11-29 Inside the sub-process host: hands it the next program and ends this process, as
+ * start_again's exec ends this start. The next program is this one, by its own path, with the same arguments; its
+ * environment is the host's with every FH_ line of this one (the launch data page, the count and the restart's test
+ * scripts among them), FH_START_IN_BACKGROUND=1, and the one-off names this file removed left out. Returns only when
+ * the host didn't take it (the game then ends, as when start_again fails). */
+static void host_starts_next(void)
+{
+    static const char *const one_off[] = { "FH_PAD_SCRIPT", "FH_PAD_SCRIPT_NEXT", "FH_F2_TEST", "FH_F2_TEST_NEXT" };
+    const char *argv[HOST_ARGS_MOST];
+    const char *env[HOST_ENV_MOST];
+    int argc = 0, n_env = 0, i;
+    size_t j;
+#if defined(_WIN32)
+    static wchar_t wexe[32768];
+    static char exe[32768 * 3];
+    wchar_t *block, *w;
+    DWORD n;
+#else
+    static char exe[4096];
+    ssize_t got;
+    char **e;
+#endif
+
+    fh_console_end_log_copy();      /* the log's copy ends with this process, as at start_again */
+#if defined(_WIN32)
+    n = GetModuleFileNameW(NULL, wexe, (DWORD)(sizeof wexe / sizeof wexe[0]));
+    if (!n || n >= sizeof wexe / sizeof wexe[0] ||
+        !WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe, (int)sizeof exe, NULL, NULL)) {
+        fprintf(stderr, "[fh] relaunch: this program's path isn't known (error %lu); the window's host can't start "
+                "the next one\n", (unsigned long)GetLastError());
+        return;
+    }
+    /* the environment as UTF-8, its FH_ lines (kept until this process ends) */
+    block = GetEnvironmentStringsW();
+    for (w = block; w && *w && n_env < HOST_ENV_MOST - 8; w += wcslen(w) + 1) {
+        int len;
+        char *line;
+
+        if (wcsncmp(w, L"FH_", 3) || (len = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL)) <= 0 ||
+            !(line = (char *)malloc((size_t)len)))
+            continue;
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, line, len, NULL, NULL);
+        if (strncmp(line, BACKGROUND_LINE, sizeof BACKGROUND_LINE - 1) == 0) {
+            free(line);
+            continue;
+        }
+        env[n_env++] = line;
+    }
+    if (block)
+        FreeEnvironmentStringsW(block);
+#else
+    got = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (got <= 0) {
+        fprintf(stderr, "[fh] relaunch: this program's path isn't known (%s); the window's host can't start the "
+                "next one\n", strerror(errno));
+        return;
+    }
+    exe[got] = '\0';
+    for (e = environ; e && *e && n_env < HOST_ENV_MOST - 8; e++)
+        if (strncmp(*e, "FH_", 3) == 0 && strncmp(*e, BACKGROUND_LINE, sizeof BACKGROUND_LINE - 1) != 0)
+            env[n_env++] = *e;
+#endif
+    env[n_env++] = BACKGROUND_LINE "1";     /* the next window shows behind until it's inside the host's */
+    for (j = 0; j < sizeof one_off / sizeof one_off[0]; j++)
+        if (!getenv(one_off[j]))
+            env[n_env++] = one_off[j];      /* a bare name: the host leaves it out of the next program's */
+    argv[argc++] = exe;
+    for (i = 1; g_argv && i < g_argc && g_argv[i] && argc < HOST_ARGS_MOST; i++)
+        argv[argc++] = g_argv[i];
+    if (subhost_child_spawn(argc, argv, n_env, env) != 0) {
+        fprintf(stderr, "[fh] relaunch: the window's host didn't take the next program; the game ends here\n");
+        return;
+    }
+    printf("[fh] relaunch: the next program goes to the window's host (the window stays)\n");
+    fflush(NULL);
+#if defined(_WIN32)
+    ExitProcess(0);
+#else
+    exit(0);
+#endif
+}
+#endif
+
 void fh_relaunch_hal(void)
 {
     uint32_t routine = MEM32(g_esp + 4);
@@ -377,7 +487,14 @@ void fh_relaunch_hal(void)
             set_env(ENV_COUNT, number);
             script_for_restart("FH_PAD_SCRIPT", "FH_PAD_SCRIPT_NEXT");
             script_for_restart("FH_F2_TEST", "FH_F2_TEST_NEXT");
+#if defined(FH_SUBHOST)
+            if (subhost_child_hosted())
+                host_starts_next();     /* [acct2-fh] 11-29: ends this process once the host has the next one */
+            else
+                start_again();
+#else
             start_again();
+#endif
             unset_env(ENV_PAGE);
         }
     }

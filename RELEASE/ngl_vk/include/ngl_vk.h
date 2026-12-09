@@ -6,6 +6,12 @@
 #pragma once
 #include <stdint.h>
 
+/* [rexglue-native thread2] 2026-12-01 winfit: C linkage for C++ callers (FH's C++ F2 failed to link
+ * ngl_vk_set_window_overlay without it), as ngl_vk_backend.h; an outer extern "C" around the include is harmless. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Starts Vulkan on the best GPU it finds, with a target of width x height. Returns 0 when it is ready. */
 int ngl_vk_init(uint32_t width, uint32_t height);
 
@@ -38,7 +44,9 @@ void ngl_vk_set_readback(int on);
  * once the stages after_stages (VkPipelineStageFlags; 0 when it has never been used) are done with it, and left in
  * final_layout (a VkImageLayout) for the stages ready_stages and the accesses ready_access. table is 256 words, red in
  * the low byte, then green and blue: a channel's value v becomes that channel of table[v] (NULL: kept as it is).
- * Returns 0 when it was submitted. */
+ * Returns 0 when it was submitted. [rexglue-native thread2] 2026-12-01 winfit: "over the whole" holds when the image is
+ * the target's size; another size is placed by the window fit (ngl_vk_set_window_fit, ngl_vk_window_rect), the rest of
+ * the image cleared to black. Before, another size was always stretched over the whole image. */
 int ngl_vk_output(uint64_t image, uint64_t view, uint32_t format, uint32_t width, uint32_t height,
                   uint32_t after_stages, uint32_t final_layout, uint32_t ready_stages, uint32_t ready_access,
                   const uint32_t *table);
@@ -85,14 +93,39 @@ void ngl_vk_set_shown_scale(uint32_t scale);
  *  - A lower layer on ngl_vk_backend must take the backend again: the target's image and views have changed.
  *  - Presenting. With a window, the placement is worked out in whole pixels; whenever the fitted size equals the
  *    target's (for any port, called or not) the copy is the same-size path, each pixel as it is, at a whole-pixel
- *    offset. Once this has been called, a target that fits in the window is copied one to one in the same way,
- *    centered on black, rather than scaled up; only a target larger than the window is scaled down to fit, said once
- *    on stderr. The placement and path are said on stderr once, and again after each resize or new swapchain. With ngl_vk_init_on_device, give ngl_vk_output an image of the same size (the caller resizes it, for
- *    example with RefreshGuestOutput): then each pixel is copied as it is (another size is stretched to fill it).
+ *    offset. Once this has been called, and until ngl_vk_set_window_fit says otherwise, the fit is CENTER: a target
+ *    that fits in the window is copied one to one in the same way, centered on black, rather than scaled up; a
+ *    target larger than the window is scaled down to fit (ASPECT), said once on stderr ([rexglue-native thread2]
+ *    2026-12-01 winfit: the transitional crop is gone; a larger target always takes the fit). The placement and
+ *    path are said on stderr once, and again after each resize or new swapchain. With ngl_vk_init_on_device, give
+ *    ngl_vk_output an image of the same size (the caller resizes it, for example with RefreshGuestOutput): then each
+ *    pixel is copied as it is (another size is placed by the window fit, ngl_vk_set_window_fit).
  *  - ngl_vk_set_shown_scale still applies (width x height is the drawn size).
  * A port that never calls this draws and presents exactly as before. */
 #define NGL_VK_SET_TARGET_SIZE 1
 int ngl_vk_set_target_size(uint32_t width, uint32_t height);
+
+/* [win-builds] 2026-11-30 res-fix (owner 11-30: "Make the resolutions function properly without any shortcuts"): the
+ * largest target ngl_vk_set_target_size can be asked for on this device: the smaller of maxImageDimension2D and
+ * maxFramebufferWidth/Height, the same test it makes. A size within it can still fail for memory (said on stderr;
+ * the old target stays). 0, or -1 before ngl_vk_init / ngl_vk_init_on_device. Any thread after init. */
+#define NGL_VK_MAX_TARGET_SIZE 1
+int ngl_vk_max_target_size(uint32_t *width, uint32_t *height);
+/* [win-builds] 2026-11-30 res-fix rev 3.2: the target's size now, after ngl_vk_init or ngl_vk_init_on_device (which
+ * make a first target over the device's limit smaller, its shape kept) or ngl_vk_set_target_size; -1 before init */
+#define NGL_VK_TARGET_SIZE 1
+int ngl_vk_target_size(uint32_t *width, uint32_t *height);
+/* [rexglue-native thread2] 2026-12-01 first frame (a port that plans its first picture before ngl_vk starts): the
+ * largest target ngl_vk_init will be able to make, asked before it has started: the GPU ngl_vk_init picks (a discrete
+ * one first, then an integrated one, then anything, with a queue that can draw), through a temporary instance of its
+ * own that is destroyed before this returns (no device is made, nothing of ngl_vk's state is touched), and the same
+ * min(maxImageDimension2D, maxFramebufferWidth/Height) as ngl_vk_max_target_size. With ngl_vk_set_window, ngl_vk_init
+ * also wants a GPU that can show on the window, which can't be asked without its surface: the answer is then the
+ * best GPU's, which is ngl_vk's unless that one can't show there. With ngl_vk_init_on_device the GPU is the caller's:
+ * ask that device instead. 0, or -1 with no Vulkan loader, no instance or no GPU that can draw. Before ngl_vk_init,
+ * from one thread (it opens the loader as ngl_vk_init does). */
+#define NGL_VK_QUERY_TARGET_LIMIT 1
+int ngl_vk_query_target_limit(uint32_t *width, uint32_t *height);
 
 /* [acct2-bro] 2026-11-22 rn113c: MSAA for the 3D scene. ngl_vk_set_msaa(N), before ngl_vk_init or
  * ngl_vk_init_on_device: the main pass's first half (the opaque meshes and every cut-out, whose edges then take
@@ -104,6 +137,46 @@ int ngl_vk_set_target_size(uint32_t width, uint32_t height);
 #define NGL_VK_MSAA 1
 void ngl_vk_set_msaa(uint32_t samples);
 uint32_t ngl_vk_msaa(void);
+
+/* [rexglue-native thread2] 2026-11-24 rz: reversed depth for the 3D scene, as Call of Duty 3's own (Xenos D24FS8,
+ * GREATER_EQUAL, 1 at the near plane). On a 32-bit float depth reversed Z is far finer away from the eye than
+ * standard Z (about 0.005 units a step at 8,000 units against 0.64), and finer than the game's 24-bit float.
+ *
+ * ngl_vk_set_reversed_depth(1): the caller's clip-space z / w is 1 at the near plane and 0 at the far plane (the
+ * viewport stays minDepth 0, maxDepth 1). ngl_vk converts no value: every depth it is given or gives back is in the
+ * caller's convention, the same one: the matrices' z rows (view_projection and the like), keep_depth (the depth of
+ * field, the tint and its other post effects), near_depth, far_depth and front_depth, the soft draws' own depth (the
+ * lightmap v with a negative scale), the decal depth bias (ngl_vk_set_decal_depth_bias: toward the eye is now a
+ * positive constant and slope), and ngl_vk_probe_results' depths (1 near, 0 far; -1 still means off the target).
+ * What ngl_vk flips are its own fixed choices: the scene's depth and the effect layer's are cleared to 0 (not 1); the
+ * meshes', grass's and camo's test is GREATER_OR_EQUAL (not LESS_OR_EQUAL); the multiplied decals' and camo's
+ * built-in bias is +1 (not -1); the shaders that read the scene's depth take nearer as larger (the depth of field's
+ * ramp and bands, the tint's keep, the effect layer's edge test, which now reads the depth as the game's without
+ * 1 - d, the glow's and bloom's sky test, the soft draws' fade, an orthographic draw's eye); the tint pass's own "keep
+ * nothing" (post effect 7, motion blur, afterimage) sits above every depth; and the depth of field is on while
+ * near_depth is 0 or more (standard: 1 or less), so "no depth of field, the blanket alone" is near_depth below 0.
+ * The sun's shadow maps are the light's own space and stay standard Z whatever this says (light_view_projection z 0
+ * nearest the sun to 1, cleared to 1, compared LESS_OR_EQUAL, biased +1 with slope 1.5); the MSAA depth resolve
+ * (each pixel's first sample) is the same either way; ngl_vk_low (the state-driven path) takes its compare op and
+ * clear value from its caller and is not touched.
+ *
+ * 0 (the default): standard Z, every pipeline, command and pixel exactly as before the setting existed. May be called
+ * before ngl_vk_init or ngl_vk_init_on_device, or at any time between frames on the thread that draws; a change
+ * takes effect at the next draw (ngl_vk_draw_quads and the like), which first waits for the GPU and makes the
+ * depth-dependent pipelines again (the meshes', their MSAA twins, the grass, the camo and five full-screen passes).
+ * Give that draw's matrices and depths in the new convention. A setting: it stays across ngl_vk_shutdown.
+ * ngl_vk_reversed_depth: the convention the next draw uses, 1 reversed; when a change couldn't be made (its pipelines
+ * failed; said on stderr) it goes back to the old one, and that draw is drawn in it. */
+#define NGL_VK_REVERSED_DEPTH 1
+void ngl_vk_set_reversed_depth(int on);
+int ngl_vk_reversed_depth(void);
+
+/* [acct2-bro] 2026-11-28 tents1128 eb: with reversed depth, the share of the depth range a game draws its world into
+ * ([0, share]; a scene drawn in front of the world above it, as CoD3's gun in [kWorldShare, 1]). The effect layer's
+ * blend back then takes a depth below it back to the game's own (divided by it), so its depth-edge test compares the
+ * game's depths. 1 (the default, and for anything outside (0, 1]): every depth as drawn. Any time between frames. */
+#define NGL_VK_EFFECT_DEPTH_SHARE 1
+void ngl_vk_set_effect_depth_share(float share);
 
 /* [acct2-bro] 2026-11-22 rn114: the effect layer's samples, for a game that thins its effects by the screen they
  * cover (Call of Duty 3's effects governor). ngl_vk_set_effect_count(1, precise), before ngl_vk_init or
@@ -164,7 +237,8 @@ void ngl_vk_window_resized(uint32_t width, uint32_t height);
  * ngl_vk_set_window_scaling: how the finished target is scaled into the window, centered on black.
  * NGL_VK_SCALE_SMOOTH (the default, as always: fitted and filtered), NGL_VK_SCALE_SHARP (fitted, each pixel kept
  * sharp: nearest), NGL_VK_SCALE_INTEGER (the largest whole-number scale that fits, sharp; a target bigger than the
- * window is shrunk to fit as with SHARP). */
+ * window is shrunk to fit as with SHARP). [rexglue-native thread2] 2026-12-01 winfit: where the picture goes (fitted,
+ * stretched or 1:1) is ngl_vk_set_window_fit's, below; "fitted" here means the fit's place. */
 #define NGL_VK_HAS_PRESENT_MODE 1
 void ngl_vk_set_present_mode(int present_mode);
 #define NGL_VK_HAS_WINDOW_SCALING 1
@@ -185,6 +259,101 @@ void ngl_vk_set_window_scaling(int scaling);
 #define NGL_VK_SCALE_CAS 3
 #define NGL_VK_SCALE_FSR 4
 void ngl_vk_set_window_sharpness(float cas_sharpness, float fsr_sharpness_reduction, int fsr_passes);
+
+/* [rexglue-native thread2] 2026-12-01 winfit: where the finished target goes in the window. Player-chosen scaling:
+ * stretch (default), fit or center (owner rule 2026-12-01); a player's display scaling is the one allowed exception to
+ * "native never scales"). Applies to both window copies: ngl_vk's own
+ * swapchain copy (ngl_vk_set_window) and ngl_vk_output into an image of another size. Outside the picture's place
+ * is cleared to black on every present, so bars never show an older frame (with no bars there is nothing to clear).
+ *  - NGL_VK_FIT_ASPECT: scaled uniformly, up or down, to the largest size that fits, centered on black bars.
+ *  - NGL_VK_FIT_STRETCH: scaled to fill the whole window, each axis scaled on its own, as when a 4:3 picture is
+ *    stretched over a wide screen (one non-uniform scale). No bars.
+ *  - NGL_VK_FIT_CENTER: one target pixel to one window pixel, centered on black bars; a target larger than the
+ *    window falls back to ASPECT (said once on stderr).
+ * A target the same size as the window (or the output image) is copied as it is under every fit.
+ * The filter (ngl_vk_set_window_scaling) is separate and applies on top, in ngl_vk's own window copy:
+ *  - SMOOTH (linear) and SHARP (nearest) with every fit; they matter only when the picture is scaled.
+ *  - CAS and FSR with ASPECT and STRETCH (CAS also sharpens a picture copied at its own size there, as before).
+ *    Never with CENTER (owner's decision 12-01: CENTER means exactly the drawn pixels): CENTER shows the target
+ *    nearest at 1:1, or linear in its ASPECT fallback, said once on stderr.
+ *  - INTEGER with ASPECT: the largest whole multiple that fits, nearest (a target larger than the window is fitted,
+ *    nearest). With CENTER: 1:1 is already a whole multiple (the fallback is nearest). With STRETCH: taken as SHARP,
+ *    said once on stderr.
+ * ngl_vk_output has no filter of its own to choose: it is always its pipeline's (linear, or the box mean when the
+ * target is a whole multiple, NGL_VK_OUTPUT_BOX), at the place ngl_vk_window_rect gives.
+ *
+ * ngl_vk_set_window_fit: a setting, kept across ngl_vk_shutdown; called between frames, on the drawing thread, as
+ * ngl_vk_set_target_size is (the next present uses it). An unknown value is taken as ASPECT. Once it has been
+ * called its value always wins. Until then the fit is what each port had before this existed: CENTER for a port
+ * that has called ngl_vk_set_target_size, ASPECT for one that hasn't.
+ * ngl_vk_window_fit: the fit in effect now (that rule applied), one of the three.
+ * ngl_vk_fit_rect: the place (x, y, w x h, in out's pixels) a src_w x src_h picture takes in an out_w x out_h image
+ * under fit, nothing else. Pure arithmetic: any thread, no ngl_vk needed. CENTER falls back to ASPECT when src is
+ * larger than out on either axis. A size of 0 gives 0,0 0 x 0.
+ * ngl_vk_window_rect: the place ngl_vk really uses, the one source of truth for both window copies and for mapping
+ * the mouse: ngl_vk_fit_rect with the fit in effect (ngl_vk_window_fit), and with the INTEGER filter under ASPECT
+ * the largest whole multiple that fits (k = min(out_w / src_w, out_h / src_h) when src fits, k x src centered). It
+ * reads the two settings, so it needs no ngl_vk running and may be called from any thread; called on another thread
+ * while a setting changes it may give the previous frame's place. Pass the target's size (the size given to
+ * ngl_vk_set_target_size, else the init's) and the window's drawable size (or ngl_vk_output's image size).
+ * Mapping a window pixel (wx, wy) to a target pixel with that place:
+ *   tx = (wx - x) * src_w / w, ty = (wy - y) * src_h / h; outside x <= wx < x + w, y <= wy < y + h it is on a bar
+ *   (a click there is ignored). */
+#define NGL_VK_WINDOW_FIT 1
+enum { NGL_VK_FIT_ASPECT = 0, NGL_VK_FIT_STRETCH = 1, NGL_VK_FIT_CENTER = 2 };
+void ngl_vk_set_window_fit(int fit);
+int ngl_vk_window_fit(void);
+void ngl_vk_fit_rect(int fit, uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h, int32_t *x,
+                     int32_t *y, uint32_t *w, uint32_t *h);
+void ngl_vk_window_rect(uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h, int32_t *x, int32_t *y,
+                        uint32_t *w, uint32_t *h);
+
+/* [rexglue-native thread2] 2026-12-01 winfit: something drawn over the window at the window's own resolution, after
+ * the target has been placed in it (fitted, stretched or centered), so it is never scaled with the picture: the F2
+ * settings window and any Dear ImGui overlay belong here. Ports should move their F2 / ImGui from ngl_vk_set_overlay
+ * (ngl_vk_backend.h, which draws into the target: scaled with the picture, and in the host's read-back) to this one;
+ * ngl_vk_set_overlay stays as it is for anything that should be part of the picture.
+ *  - Only with ngl_vk's own window (ngl_vk_set_window). With ngl_vk_init_on_device there is no swapchain of ngl_vk's
+ *    and fn is never called: the window's owner (Call of Duty 3's SDK presenter) draws its own UI.
+ *  - fn(frame, user) is called once each shown frame, on the drawing thread, inside a render pass of ngl_vk's that
+ *    has one color attachment, the swapchain image (frame->format), loaded with the placed picture and bars and
+ *    stored; it ends in the layout the image is shown from. Record draws only: set your own viewport and scissor,
+ *    bind your own pipeline (made for frame->render_pass, or any pass of the same format: they are compatible).
+ *    Submitting from inside fn is allowed only on ngl_vk's own device, as ngl_vk_set_overlay allows it.
+ *  - frame->render_pass is the same as long as the swapchain's format is; a new one means its pipelines must be made
+ *    again (Dear ImGui: its Vulkan backend initialized again with that pass). image_count is the swapchain's images.
+ *  - picture_* is the target's place in the window (ngl_vk_window_rect), for an overlay that wants to sit on it.
+ *  - NULL: nothing (the default). A setting, kept across ngl_vk_shutdown. */
+#define NGL_VK_WINDOW_OVERLAY 1
+struct ngl_vk_window_overlay_frame {
+    void *commands;             /* the frame's VkCommandBuffer, inside the render pass */
+    uint64_t render_pass;       /* the VkRenderPass it is in (as a 64-bit value, like ngl_vk_output's handles) */
+    uint32_t format;            /* the swapchain's VkFormat */
+    uint32_t width, height;     /* the window's (swapchain's) size in pixels */
+    uint32_t image_index;       /* the swapchain image drawn into, 0 .. image_count - 1 */
+    uint32_t image_count;
+    int32_t picture_x, picture_y;   /* the target's place in the window */
+    uint32_t picture_width, picture_height;
+};
+typedef void (*ngl_vk_window_overlay_fn)(const struct ngl_vk_window_overlay_frame *frame, void *user);
+void ngl_vk_set_window_overlay(ngl_vk_window_overlay_fn fn, void *user);
+
+/* [rexglue-native thread2] 2026-12-01 winfit round 3: a debug read-back of the presented window picture, for proof
+ * of what the player sees (the bars, the stretch, the centering, the window overlay). Off by default, and then it
+ * costs nothing: no copy is recorded and the swapchain has no TRANSFER_SRC usage.
+ *  - ngl_vk_set_window_readback(1): from the next frame, each shown swapchain image is copied out after the window
+ *    overlay and before it is presented. Turning it on or off makes the swapchain again at the next frame (to add or
+ *    drop TRANSFER_SRC usage); off also frees the copy. A setting, kept across ngl_vk_shutdown; call it between
+ *    frames on the drawing thread. If the surface can't be copied from, it says so once on stderr and gives nothing.
+ *  - ngl_vk_window_pixels: the last copied frame (it waits for that frame's GPU work, as ngl_vk_target_pixels does),
+ *    rows packed (width x bytes per pixel, no padding), in the swapchain's format (*format, a VkFormat: usually
+ *    VK_FORMAT_B8G8R8A8_UNORM, 44, so blue, green, red, alpha in memory). Valid until the next frame is drawn.
+ *    NULL while off, before a frame was copied, when the surface can't be copied from, or with no window of
+ *    ngl_vk's: on a borrowed device (ngl_vk_init_on_device: Call of Duty 3, where the SDK presenter owns the window)
+ *    it is never active, said once. Drawing thread only. */
+#define NGL_VK_WINDOW_READBACK 1
+void ngl_vk_set_window_readback(int on);
+const void *ngl_vk_window_pixels(uint32_t *width, uint32_t *height, uint32_t *format);
 
 /* [acct2-ocr] 2026-11-13: a color table for what the window shows (Big Red One's gamma ramp: the game's brightness,
  * as the Xbox's display showed it). table is 256 words as ngl_vk_output's (red in the low byte, then green and blue:
@@ -256,6 +425,47 @@ void ngl_vk_forget_meshes(void);
 
 /* How many textures and mesh corners are in use, and how many there's room for. Any pointer may be NULL. */
 void ngl_vk_room(uint32_t *textures, uint32_t *texture_room, uint32_t *corners, uint32_t *corner_room);
+
+/* [acct2-bro] 2026-11-28 pools1128: textures given back one at a time, and (for a caller that asks) the number of the
+ * texture named longest ago given to a new texture when the table is full. NGL_VK_TEXTURE_FREE tells a caller this
+ * header has them. A game that calls none of them behaves as before: every number stays until ngl_vk_forget, and a
+ * texture past the table's room is refused (0). All on the thread that draws, between frames.
+ *
+ * ngl_vk_texture_free: gives a texture back (from ngl_vk_texture, _levels, _blocks or _cube). Its number must not be
+ * drawn with after the call. Its image lives on until the frame being built now and the one after it are both done on
+ * the GPU (a frame's list may be submitted twice), then the number goes to a new texture; meanwhile its set names a
+ * 1 x 1 grey picture, so a stray draw shows grey. Never waits. Number 1 is never given back (its set stands in for
+ * untextured draws); 0, numbers not made and numbers already given back are ignored (counted in free_ignored).
+ *
+ * ngl_vk_texture_used: the caller names a texture in the frame being built (every frame it draws it in, before that
+ * frame's ngl_vk_draw_quads). Only textures named this way are ever reused. Cheap (one store).
+ *
+ * ngl_vk_set_texture_reuse: with reused set, a new texture that finds the table full takes the number of the texture
+ * named longest ago (ngl_vk_texture_used) and not named in the frame being built; reused(that number, user) is called
+ * first, inside the ngl_vk_texture* call, so the caller forgets the number (it must not call ngl_vk from there). A
+ * texture named in one of the two frames before is taken only after the last frame is waited for (reuse_waits).
+ * NULL: off (the default). It also makes the grey picture once (a wait for the last frame).
+ *
+ * ngl_vk_texture_pool: where the table stands, and counts since ngl_vk started (ngl_vk_forget keeps the counts). */
+#define NGL_VK_TEXTURE_FREE 1
+typedef void (*ngl_vk_texture_reused_fn)(uint32_t texture, void *user);
+struct ngl_vk_texture_counts {
+    uint32_t made;          /* numbers holding a texture now (given-back ones still waiting for the GPU included) */
+    uint32_t room;          /* how many the table holds */
+    uint32_t highest;       /* the highest number given out since ngl_vk started or was last forgotten */
+    uint32_t waiting;       /* given back, waiting for the GPU to finish with them */
+    uint64_t bytes;         /* the textures' memory now, as the device asked for it */
+    uint64_t refused;       /* ngl_vk_texture* calls that returned 0, for any reason */
+    uint64_t refused_full;  /* of those, for want of a number (the table full and nothing to reuse) */
+    uint64_t freed;         /* textures given back (ngl_vk_texture_free) */
+    uint64_t free_ignored;  /* ngl_vk_texture_free calls that gave nothing back */
+    uint64_t reused;        /* numbers taken from the texture named longest ago (ngl_vk_set_texture_reuse) */
+    uint64_t reuse_waits;   /* of those, the times the last frame was waited for first */
+};
+void ngl_vk_texture_free(uint32_t texture);
+void ngl_vk_texture_used(uint32_t texture);
+void ngl_vk_set_texture_reuse(ngl_vk_texture_reused_fn reused, void *user);
+void ngl_vk_texture_pool(struct ngl_vk_texture_counts *out);
 
 /* Draws count vertices (count / 3 triangles, alpha-blended in order) on black, the game's screen_width x
  * screen_height screen scaled to fit the target. Textured ones sample the picture given (as ngl_vk_draw_picture
@@ -400,7 +610,10 @@ struct ngl_vk_mesh_draw {
     uint32_t sun_shadowed;
     /* 1 (a blended draw; Call of Duty 3's particles): faded where it nears the opaque meshes behind it, its alpha times
      * saturate((their depth - its depth) x scale), each corner's scale in its lightmap u's place (1 / the depth a
-     * soft distance farther on, less its own: the game's soft particles). 0: as before. */
+     * soft distance farther on, less its own: the game's soft particles). 0: as before. [rexglue-native thread2]
+     * 2026-11-24 rz: with ngl_vk_set_reversed_depth(1), saturate((its depth - theirs) x scale), the scale still
+     * positive (1 / its own depth less the depth a soft distance farther on; a negative scale keeps its meaning, the
+     * draw's own depth in the lightmap v, given 1 near to 0 far). */
     uint32_t soft_depth;
     /* Call of Duty 3's per-pixel lit models (the gun and arms: pixel shader CDBAC6026B525050), NGL_VK_SHADE_LIGHT
      * with lit 1 only, not shiny: normal_map bends the normal the ambient and the lights see (a DXT5 normal map: x
@@ -910,9 +1123,98 @@ struct ngl_vk_mesh_draw {
 #define NGL_VK_CAMO 1
     uint32_t camo_texture;
     float camo_params[8];
+    /* [acct2-bro] 2026-11-28 proven1128: two marks a port may set on its world's draws, read only while the frame's
+     * matching choice below is on (ngl_vk_set_far_fade, ngl_vk_set_world_depth_floor); 0 (memset draws, and every
+     * draw of a port that never makes those choices): as before. far_fade 1: dissolved before the far plane.
+     * world_band 1: drawn through a viewport whose depth starts at the world's floor. NGL_VK_PROVEN1128 tells a
+     * caller that this header has the fields and the calls below. */
+#define NGL_VK_PROVEN1128 1
+    uint32_t far_fade;
+    uint32_t world_band;
+    /* [acct2-bro] 2026-11-28 bro1128 F5: the draw's own texture filter for its base texture and the 2D textures in
+     * sets 1 and 2 (the lightmap, the second and the third texture): NGL_VK_FILTER_POINT (the nearest texel of the
+     * nearest level: Direct3D's POINT / POINT / POINT) or NGL_VK_FILTER_BILINEAR (linear inside the nearest level:
+     * LINEAR / LINEAR / POINT, Big Red One's nglSetTextureAddressMode flag 2, which every mesh class and the particles
+     * set). Any other value (0, memset draws): as before (linear between levels, or the anisotropic sampler). Not
+     * while ngl_vk_set_anisotropy's sampler is in use (the player's choice stays), not for cubes. The tags keep a draw
+     * that never set the field (left uninitialized) from being read as filtered. NGL_VK_DRAW_FILTER: the field. */
+#define NGL_VK_DRAW_FILTER 1
+#define NGL_VK_FILTER_POINT 0x464C0001u
+#define NGL_VK_FILTER_BILINEAR 0x464C0002u
+    uint32_t filter;
+    /* [acct2-bro] 2026-11-28 bro1128 F4: with decal_slope_set NGL_VK_DECAL_SLOPE_SET, an NGL_VK_BLEND_DECAL,
+     * _DECAL_ALPHA or _DECAL_DEPTH draw's slope factor is decal_slope instead of ngl_vk_set_decal_depth_bias's (the
+     * constant stays that one's). Any other decal_slope_set (0, memset draws): as before. */
+#define NGL_VK_DRAW_DECAL_SLOPE 1
+#define NGL_VK_DECAL_SLOPE_SET 0x44530001u
+    uint32_t decal_slope_set;
+    float decal_slope;
+    /* [acct2-bro] 2026-11-28 rz-on-popv: decal_slope is in the caller's depth convention, as
+     * ngl_vk_set_decal_depth_bias's (rz): toward the eye negative in standard Z, positive with
+     * ngl_vk_set_reversed_depth(1). ngl_vk hands both to vkCmdSetDepthBias as given (no flip inside), so the constant
+     * and a draw's own slope always meet in one convention. */
+    /* [acct2-bro] 2026-11-28 bro1128 F3: an alpha test on a blended draw's final alpha (the texture's times the
+     * corners', as the NV2A tests its combiners' output; ALPHA_TEST draws test the texture's alone, alpha_cut): with
+     * fewer than four lights, final_cut NGL_VK_FINAL_CUT | k (k 1 to 255) keeps the pixels whose final alpha is k / 255
+     * or more (Direct3D's ALPHAFUNC GREATER with ALPHAREF k - 1). It rides where alpha_cut rides (as minus the cut), so
+     * alpha_cut isn't read then. Any other value (0, memset draws): no such test. */
+#define NGL_VK_FINAL_ALPHA_CUT 1
+#define NGL_VK_FINAL_CUT 0x46430000u
+    uint32_t final_cut;
+    /* [acct2-bro] 2026-11-29 audit C11: how the draw's 2D textures are read past their edges, as the game's own
+     * sampler states say (Direct3D's AddressU/V). address: NGL_VK_ADDRESS_TAG in its top 16 bits, then two bits for
+     * each texture field at its NGL_VK_ADDRESS_AT_* shift, one of NGL_VK_ADDRESS_*:
+     *   AS_BEFORE (0): the sampler clamps at the edge and mesh.frag repeats the coordinates past it, as before;
+     *   WRAP (1): repeated, the edge texels blended with the other side's as Direct3D's WRAP blends them (a repeating
+     *     sampler; mesh.frag's repeat then changes nothing);
+     *   CLAMP (2): the edge texels past the edge (CLAMP); the base texture only, any other field as before;
+     *   BORDER (3): transparent black past the edge (BORDER, border color 0, so an alpha test cuts it away); the base
+     *     texture only, any other field as before.
+     * A field's code counts for the set it fills (sets 0 to 2: the base texture, then the second texture, the
+     * environment map, the normal map or the lightmap, then the third, the mask or the specular map). Any other
+     * address (0, memset draws, left uninitialized): every field as before. Cubes are never changed. A draw with its
+     * own filter (NGL_VK_FILTER_*) keeps the filter's sets. */
+#define NGL_VK_DRAW_ADDRESS 1
+#define NGL_VK_ADDRESS_TAG 0xADD50000u
+#define NGL_VK_ADDRESS_AS_BEFORE 0u
+#define NGL_VK_ADDRESS_WRAP 1u
+#define NGL_VK_ADDRESS_CLAMP 2u
+#define NGL_VK_ADDRESS_BORDER 3u
+#define NGL_VK_ADDRESS_AT_TEXTURE 0
+#define NGL_VK_ADDRESS_AT_BLEND_TEXTURE 2
+#define NGL_VK_ADDRESS_AT_LIGHTMAP 4
+#define NGL_VK_ADDRESS_AT_ENV_TEXTURE 6
+#define NGL_VK_ADDRESS_AT_NORMAL_MAP 8
+#define NGL_VK_ADDRESS_AT_BLEND_LIGHT 10
+#define NGL_VK_ADDRESS_AT_ENV_MASK 12
+#define NGL_VK_ADDRESS_AT_SPECULAR_MAP 14
+    uint32_t address;
 };
 /* [acct2-bro] 2026-11-22 Camo lane: how many camo passes have been drawn since ngl_vk started (for logs and tests) */
 uint32_t ngl_vk_camo_count(void);
+/* [acct2-bro] 2026-11-28 proven1128: four choices for the frames to come, each 0 until a port makes it, and 0 is
+ * exactly the picture before them (so the other games, which never call these, draw as before).
+ *  - ngl_vk_set_sun_shadow_fade(share): the sun's shadow fades out over the outer `share` of each map's half width
+ *    (by the map's own coordinates: q = the larger of |x| and |y| in the map's clip space, the shadow taken by
+ *    saturate((1 - q) / share)); 0 to 0.5, 0: it ends at the map's edge, as before. Read when the maps are set.
+ *  - ngl_vk_set_far_fade(far_depth, band): the draws marked far_fade are dissolved by a fixed 4 x 4 pattern of the
+ *    target's pixels (no frame or time in it) over the last `band` units of view depth (clip w) before far_depth: a
+ *    pixel is kept where saturate((far_depth - depth) / band) is above its pattern step, so at far_depth nothing is
+ *    left, as the far plane's cut leaves nothing past it. far_depth 0 (or band 0): none.
+ *  - ngl_vk_set_msaa_layers(on): with MSAA, the blended draws with corner_alpha 1 and NGL_VK_BLEND_ALPHA (a world's
+ *    second layer mixed in by its corners) are drawn inside the multisampled first half, in the list's order, so each
+ *    of their samples meets its first layer's sample at the same place (as one pass of the game's mixes); without
+ *    MSAA, or without their pipeline, in the blended half as before. ngl_vk_msaa_layer_count: such draws drawn so in
+ *    the last frame.
+ *  - ngl_vk_set_world_depth_floor(depth_floor): the draws marked world_band are drawn through the meshes' viewport
+ *    with its depth from depth_floor to 1 instead of 0 to 1 (depth = depth_floor + (1 - depth_floor) x z / w, the clip
+ *    planes unchanged), so such a world leaves [0, depth_floor) to the scenes squeezed in front of it; 0 to 0.25,
+ *    0: none. */
+void ngl_vk_set_sun_shadow_fade(float share);
+void ngl_vk_set_far_fade(float far_depth, float band);
+void ngl_vk_set_msaa_layers(int on);
+uint32_t ngl_vk_msaa_layer_count(void);
+void ngl_vk_set_world_depth_floor(float depth_floor);
 /* [acct2-bro] 2026-11-13 rn69a: ngl_vk_mesh_draw's cull */
 enum {
     NGL_VK_CULL_NONE = 0,
@@ -927,7 +1229,8 @@ enum {
     NGL_VK_BLEND_SUBTRACT,      /* taken away: behind - color x alpha */
     NGL_VK_BLEND_MULTIPLY,      /* [waw-decomp] 2026-11-10: multiplied: behind x color + behind x (1 - alpha), so
                                  * behind x lerp(1, color, alpha) when the color is already times its alpha (decals);
-                                 * pulled a little toward the eye (depth bias -1, no slope part) to stay on its surface */
+                                 * pulled a little toward the eye (depth bias -1, no slope part) to stay on its surface;
+                                 * [rexglue-native thread2] 2026-11-24 rz: +1 with ngl_vk_set_reversed_depth(1) */
 };
 
 /* The meshes the next ngl_vk_draw_quads draws first, depth-tested, under the quads (the list is copied; at most 16384
@@ -959,7 +1262,9 @@ void ngl_vk_set_sun_shadows(uint32_t count, const float light_view_projection[][
  * 1 far): not at all nearer than near_depth, fully from far_depth on, in between by how far along it is, and at least
  * by blanket (0 to 1) everywhere; never where the depth is under keep_depth (a scene drawn in front of the world,
  * squeezed into its nearest depths, stays sharp). With a blanket the blur is wider (two rounds). Only in a frame with
- * meshes. near_depth and far_depth above 1: no depth of field, the blanket alone. */
+ * meshes. near_depth and far_depth above 1: no depth of field, the blanket alone. [rexglue-native thread2]
+ * 2026-11-24 rz: with ngl_vk_set_reversed_depth(1) every depth here is 1 near to 0 far, "under" means nearer (larger)
+ * and "no depth of field" is near_depth below 0. */
 void ngl_vk_set_depth_of_field(float near_depth, float far_depth, float keep_depth, float blanket);
 /* [rexglue-native thread2] 2026-11-24: the menus' blur in split screen. Call of Duty 3's post effect 10 blurs only the
  * view being drawn, one call per view (cod3mp FUN_821627b0: the view's rectangle at [0x82A8C134] + 0x380). Up to
@@ -1135,7 +1440,8 @@ void ngl_vk_set_bloom(const float setup[4], const float *taps, uint32_t blurs, f
 #define NGL_VK_BLEND_PREMULTIPLIED 20u
 /* [rexglue-native stlo 2026-11-17] The depth bias of the NGL_VK_BLEND_DECAL, _DECAL_ALPHA and _DECAL_DEPTH draws, as Vulkan's (the constant in
  * steps of the depth format, the slope as Direct3D 9's SlopeScaleDepthBias), set as their pipelines are bound. 0 and 0
- * until set. */
+ * until set. [rexglue-native thread2] 2026-11-24 rz: in the caller's depth convention: toward the eye is negative in
+ * standard Z, positive with ngl_vk_set_reversed_depth(1). */
 #define NGL_VK_DECAL_DEPTH_BIAS 1
 void ngl_vk_set_decal_depth_bias(float constant_factor, float slope_factor);
 #define NGL_VK_WARP_MOST_CORNERS 4096u                      /* [rexglue-native-fx] 2026-11-11 fx1 */
@@ -1246,8 +1552,9 @@ float ngl_vk_anisotropy(void);
  * draw takes the points (a draw without meshes takes none, and they are dropped). Returns the frame number its
  * results will carry (0: no points taken).
  * ngl_vk_probe_results: the depths of the newest frame whose GPU work is done (the fence finish_frame waits for has
- * signalled), in the order given: 0 near to 1 far as the meshes' depth (D32_SFLOAT, not reversed; the cleared 1
- * where nothing was drawn), -1 for a point off the target. Up to max of them; returns how many (0: none yet) and
+ * signalled), in the order given: 0 near to 1 far as the meshes' depth (D32_SFLOAT; the cleared 1 where nothing
+ * was drawn; [rexglue-native thread2] 2026-11-24 rz: with ngl_vk_set_reversed_depth(1), 1 near to 0 far and the
+ * cleared 0), -1 for a point off the target. Up to max of them; returns how many (0: none yet) and
  * that frame's number in *frame (unless NULL). Never waits for the GPU. Both on the thread that draws. Nothing is
  * made or recorded until points are given. NGL_VK_DEPTH_PROBE tells a caller that this header has them. */
 #define NGL_VK_DEPTH_PROBE 1
@@ -1257,3 +1564,7 @@ uint32_t ngl_vk_probe_results(float *depths, uint32_t max, uint64_t *frame);
 
 /* Frees everything ngl_vk_init (or ngl_vk_init_on_device) made. */
 void ngl_vk_shutdown(void);
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif

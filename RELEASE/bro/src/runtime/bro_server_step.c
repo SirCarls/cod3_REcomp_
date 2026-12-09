@@ -302,9 +302,11 @@ struct bones {
     uint32_t entity, sequence, skeleton, count, capacity;  /* count: floats */
     float *prev, *cur, *drawn;
     int have_prev, have_cur, applied;
+    uint32_t drawn_serial;  /* [waw-decomp/bro1] 2026-11-30 the draw pass it was last drawn between updates in */
 };
 static struct bones bones[ENT_TABLE_SIZE];
 static unsigned long bones_drawn;
+static uint32_t draw_serial;            /* [waw-decomp/bro1] 2026-11-30 one a draw pass (apply_one's) */
 
 static uint32_t skeleton_of(uint32_t entity, uint32_t *count)
 {
@@ -377,6 +379,7 @@ static void apply_bones(uint32_t index, uint32_t entity, float alpha)
     }
     memcpy(live, b->drawn, count * sizeof *live);
     b->applied = 1;
+    b->drawn_serial = draw_serial;
     bones_drawn++;
 }
 
@@ -469,6 +472,21 @@ static void log_model(uint32_t index, uint32_t entity, uint32_t sequence)
             index, MEM8(entity + 4u), MEM32(entity + 0x10u), MEM32(entity + ENT_POS_TYPE), MEMF(entity + ENT_ORIGIN),
             MEMF(entity + ENT_ORIGIN + 4u), MEMF(entity + ENT_ORIGIN + 8u), MEMF(entity + 0x60u),
             MEMF(entity + 0x64u), MEMF(entity + 0x68u));
+}
+
+/* [waw-decomp/bro1] 2026-11-30 For ngl_mesh.c's skinned draws: 1 when bones (a skinned draw's bone pointer, the
+ * param block's +8) lie in a skeleton drawn between updates in this draw pass, 2 when that skeleton is already back
+ * at its update (restored before the picture read it), 0 otherwise. */
+int bro_server_step_skeleton_state(uint32_t bone_ptr)
+{
+    for (uint32_t i = 0; i < ENT_TABLE_SIZE; i++) {
+        const struct bones *b = &bones[i];
+
+        if (b->drawn_serial == draw_serial && draw_serial && bone_ptr >= b->skeleton + SKELETON_HEAD &&
+            bone_ptr < b->skeleton + SKELETON_HEAD + b->count * 4u)
+            return b->applied ? 1 : 2;
+    }
+    return 0;
 }
 
 void bro_server_step_restore(void)
@@ -731,6 +749,7 @@ void bro_sv_run_game_frame(void)
             double alpha = 4 * msec >= 3 * last_update_ms ? 1.0 : ((double)due_ms + frac) / (double)last_update_ms;
 
             draw_alpha = (float)(alpha < 0.0 ? 0.0 : alpha > 1.0 ? 1.0 : alpha);
+            draw_serial++;
             each_entity(apply_one);
             /* (G3) the things that move by a trajectory (scripted movers, doors, rockets) are placed by the client
              * game at its own time, SV_Frame's copy of the level time from before this frame's update: above the rate

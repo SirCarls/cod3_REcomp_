@@ -282,6 +282,7 @@ static struct {
     ik_binds *binds;
     uint16_t keys[KEY_ACTIONS][IK_SLOTS];
     float dead_zone;
+    int mouse_look;                 /* [fh] 2026-12-01 input.mouse_look */
 } kb;
 
 /* Reads input.binds_kbm and input.dead_zone, at the first poll and again after a setting changes in play. */
@@ -310,6 +311,7 @@ static void read_keys(void)
         for (s = 0; s < IK_SLOTS; s++)
             kb.keys[a][s] = ik_binds_key(kb.binds, a, s);
     kb.dead_zone = (float)fh_setting_number("input.dead_zone", "FH_DEAD_ZONE", 0.0);
+    kb.mouse_look = fh_setting_bool("input.mouse_look", "FH_MOUSE_LOOK", 1);
     if (kb.dead_zone < 0.0f || kb.dead_zone > 0.9f) {
         fprintf(stderr, "[pad] input.dead_zone %.2f is outside 0 to 0.9; none\n", kb.dead_zone);
         kb.dead_zone = 0.0f;
@@ -697,6 +699,102 @@ static void keep_the_presses(uint16_t *digital, uint8_t analog_values[8], int co
     }
 }
 
+#if defined(FH_HAVE_SDL3)
+/* [fh] 2026-12-01: mouse look (fh_mouse_look.c). The counts since the game's control update last took them. */
+static float mouse_add_x, mouse_add_y;
+static int mouse_on;                    /* mouse look on, and the game has the input, this frame */
+
+/* [fh] 2026-12-01 test only: FH_MOUSE_LOOK_SCRIPT="sec,dx,dy,frames;..." adds dx,dy counts spread over that many
+ * frames from that second of the run (SDL's clock), as a mouse would, with or without the window's focus. */
+static void mouse_script(float *dx, float *dy)
+{
+    static struct { double at; float dx, dy; int frames, done; } steps[16];
+    static int count = -1;
+    double now = SDL_GetTicks() / 1000.0;
+    int k;
+
+    if (count < 0) {
+        const char *text = getenv("FH_MOUSE_LOOK_SCRIPT");
+
+        count = 0;
+        while (text && *text && count < 16) {
+            if (sscanf(text, "%lf,%f,%f,%d", &steps[count].at, &steps[count].dx, &steps[count].dy,
+                       &steps[count].frames) == 4 && steps[count].frames > 0)
+                count++;
+            text = strchr(text, ';');
+            text = text ? text + 1 : NULL;
+        }
+    }
+    for (k = 0; k < count; k++) {
+        if (now < steps[k].at || steps[k].done >= steps[k].frames)
+            continue;
+        *dx += steps[k].dx / steps[k].frames;
+        *dy += steps[k].dy / steps[k].frames;
+        steps[k].done++;
+    }
+}
+
+/* [fh] 2026-12-01: once a frame. Takes SDL's counts every frame so motion from menus or F2 isn't kept, and keeps
+ * them while in play until fh_pad_take_mouse. Why the window is relative only while in play: menus keep a cursor.
+ * [fh-native] 2026-12-08 FH_TEST_NO_GRAB=1 (test runs, the owner's 12-07 "the wine runs are grabbing my mouse"):
+ * the pointer is never captured and the real mouse's motion is ignored; only FH_MOUSE_LOOK_SCRIPT turns the view. */
+static void mouse_collect(int in_play)
+{
+    static int relative = -1, no_grab = -1;
+    SDL_Window *window = SDL_GetKeyboardFocus();
+    float dx = 0.0f, dy = 0.0f;
+
+    if (no_grab < 0) {
+        const char *v = getenv("FH_TEST_NO_GRAB");
+
+        no_grab = v && *v && strcmp(v, "0") != 0;
+        if (no_grab)
+            fprintf(stderr, "[fh] mouse look: FH_TEST_NO_GRAB: the pointer never captured, the mouse ignored\n");
+    }
+    mouse_on = in_play && kb.mouse_look;
+    /* [bo1-mouse] 2026-12-08 (owner: "the cursor doesn't lock to the camera when using mnk"): compared with what the
+     * window really has, not with what was last asked, so a refused SDL_SetWindowRelativeMouseMode (Wine, a window not
+     * mapped yet) is asked again next frame instead of leaving the pointer free for the rest of the run. */
+    if (window && !no_grab && mouse_on != (int)SDL_GetWindowRelativeMouseMode(window)) {
+        const bool held = SDL_SetWindowRelativeMouseMode(window, mouse_on ? true : false);
+
+        if (!held && relative != -2)
+            fprintf(stderr, "[fh] mouse look: couldn't %s the pointer yet (%s): trying again each frame\n",
+                    mouse_on ? "hold" : "let go of", SDL_GetError());
+        if (held)
+            fprintf(stderr, "[fh] mouse look: %s\n", mouse_on ? "the pointer held (relative mode)" : "the pointer let go");
+        relative = held ? mouse_on : -2;
+    }
+    SDL_GetRelativeMouseState(&dx, &dy);
+    if (!window || no_grab) {
+        dx = dy = 0.0f;
+    }
+    mouse_script(&dx, &dy);
+    if (!mouse_on) {
+        mouse_add_x = mouse_add_y = 0.0f;
+        return;
+    }
+    mouse_add_x += dx;
+    mouse_add_y += dy;
+}
+
+/* [fh] 2026-12-01: for fh_mouse_look.c: the counts since the last take. Why a take and not a per-frame value: the
+ * game may run no step in a frame or several, and each count must turn the view exactly once. */
+int fh_pad_take_mouse(float *dx, float *dy)
+{
+    *dx = mouse_add_x;
+    *dy = mouse_add_y;
+    mouse_add_x = mouse_add_y = 0.0f;
+    return mouse_on;
+}
+#else
+int fh_pad_take_mouse(float *dx, float *dy)
+{
+    *dx = *dy = 0.0f;
+    return 0;
+}
+#endif
+
 uint32_t fh_pad_get_state(uint32_t handle, uint32_t state)
 {
     uint16_t digital = 0;
@@ -708,6 +806,7 @@ uint32_t fh_pad_get_state(uint32_t handle, uint32_t state)
         return ERROR_NOT_CONNECTED;
     script_now(&digital, analog_values, thumbs);
 #if defined(FH_HAVE_SDL3)
+    mouse_collect(fh_f2_game_gets_input());     /* [fh] 2026-12-01 mouse look (fh_mouse_look.c) */
     if (fh_f2_game_gets_input()) {
         real_pad(&digital, analog_values, thumbs);
     } else {    /* [acct2-fh] the F2 window is open: a pad at rest (the controller still looked for) */

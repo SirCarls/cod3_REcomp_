@@ -27,6 +27,7 @@
 #include "recomp_types.h"           /* MEM32: guest memory */
 #include "xbox_memory_layout.h"     /* XBOX_PTR */
 #include "fh_draw.h"                /* the draws on Vulkan */
+#include "fh_d3d.h"                 /* [acct2-fh] 11-28: fh_d3d_render_target, the back buffer */
 #include "fh_vsh.h"                 /* vertex shaders made by CreateVertexShader */
 #include "fh_settings.h"            /* [acct2-fh] 11-22: video.depth_clear */
 
@@ -714,6 +715,49 @@ int fh_d3d_depth_clear_on(void)
     return depth_clear;
 }
 
+/* [acct2-fh] 2026-11-28 pixel shaders and render targets, counted (fh_d3d_state.h). */
+#define SHADER_LINES 16
+static unsigned long pixel_shaders_made, pixel_shader_sets, target_sets, other_targets;
+
+uint32_t fh_d3d_create_pixel_shader(uint32_t definition, uint32_t handle_out)
+{
+    /* the handle is the definition's own address (the game's data, 0x00333320 + 0xF0 * k for its eight): never 0,
+     * different per shader, and what a drawing of the combiners will read (the real one copies it to +0xC of a block
+     * of its own); nothing of the game reads inside a handle but Direct3D's own functions, all stand-ins here */
+    if (handle_out)
+        MEM32(handle_out) = definition;
+    if (pixel_shaders_made++ < SHADER_LINES)
+        fprintf(stderr, "[ps] CreatePixelShader #%lu: definition at 0x%08X, its handle\n", pixel_shaders_made,
+                definition);
+    return D3D_OK;
+}
+
+uint32_t fh_d3d_get_pixel_shader(uint32_t handle_out)
+{
+    if (handle_out)
+        MEM32(handle_out) = state.pixel_shader;
+    return D3D_OK;
+}
+
+uint32_t fh_d3d_set_pixel_shader(uint32_t handle)
+{
+    if (handle && handle != state.pixel_shader && pixel_shader_sets++ < SHADER_LINES)
+        fprintf(stderr, "[ps] SetPixelShader(0x%08X) at frame %lu (not drawn: stage 0's fixed function instead)\n",
+                handle, frames_ended + 1);
+    state.pixel_shader = handle;
+    return D3D_OK;
+}
+
+uint32_t fh_d3d_set_render_target(uint32_t target, uint32_t z_stencil)
+{
+    target_sets++;
+    if (target && target != fh_d3d_render_target() && other_targets++ < SHADER_LINES)
+        fprintf(stderr, "[targets] SetRenderTarget(0x%08X, depth 0x%08X) at frame %lu: not the back buffer 0x%08X "
+                "(%lu of %lu calls so far; the draws still go to the picture)\n", target, z_stencil,
+                frames_ended + 1, fh_d3d_render_target(), other_targets, target_sets);
+    return D3D_OK;
+}
+
 uint32_t fh_d3d_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, uint32_t z_bits,
                       uint32_t stencil)
 {
@@ -739,8 +783,11 @@ uint32_t fh_d3d_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t c
                 count, flags, color, (double)z, stencil, mid ? "after draws in the frame" : "before the frame's draws",
                 fh_d3d_frame());
     }
-    if (flags & XBOX_CLEAR_TARGET)
+    if (flags & XBOX_CLEAR_TARGET) {
         clear_stats.color++;
+        if (!count)
+            fh_draw_clear_color(color);   /* [fh] 2026-12-01 the back buffers are kept now: their clears count */
+    }
     if (!(flags & (XBOX_CLEAR_ZBUFFER | XBOX_CLEAR_STENCIL)))
         return 0;
     clear_stats.depth++;

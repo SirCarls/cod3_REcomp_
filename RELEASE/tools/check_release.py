@@ -84,6 +84,7 @@ MADE_OR_FETCHED: list[tuple[str, str]] = [
     ("icall_feedback.c", "xboxrecomp (XBOXRECOMP_DIR)"),
     ("nv2a_flip_hold.c", "xboxrecomp (XBOXRECOMP_DIR)"),
     ("recomp_trace.c", "xboxrecomp (XBOXRECOMP_DIR)"),
+    ("platform/host_time.h", "xboxrecomp's own src/platform/ (XBOXRECOMP_DIR); fh_jobs.c uses it"),  # [relsync] 2026-12-08
     ("*_stand_ins_ids.h", "made by the port's recompiler step from the player's game"),
     ("libavcodec/*", "FFmpeg's source, fetched for Finest Hour's movies"),
     ("libavutil/*", "FFmpeg's source, fetched for Finest Hour's movies"),

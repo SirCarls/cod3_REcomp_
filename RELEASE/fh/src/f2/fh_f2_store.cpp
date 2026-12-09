@@ -45,17 +45,35 @@ const Setting kSettings[] = {
     {"display.cas_sharpness", "FH_CAS_SHARPNESS", "0", When::kAtOnce},  // ngl_vk_set_window_sharpness
     {"display.fsr_sharpness_reduction", "FH_FSR_SHARPNESS_REDUCTION", "0.2", When::kAtOnce},
     {"display.fsr_passes", "FH_FSR_PASSES", "4", When::kAtOnce},
-    {"display.fit", "FH_FIT", "bars", When::kAtOnceWhenLive},
+    {"display.fit", "FH_FIT", "stretch", When::kAtOnceWhenLive},  // [fh] 2026-12-01 stretch, fit, center
     {"display.render_resolution", "FH_RENDER_RESOLUTION", "auto", When::kAtOnceWhenLive},
     {"display.render_percent", "FH_RENDER_PERCENT", "100", When::kAtOnceWhenLive},
     {"display.live_resolution", "FH_LIVE_RESOLUTION", "true", When::kAtOnce},
     {"display.aspect_ratio", "FH_ASPECT_RATIO", "auto", When::kAtOnceWhenLive},
     {"display.max_fps", "FH_MAX_FPS", "console", When::kAtOnce},     // [acct2-fh] 11-14 fh_frame_pace.c
     {"display.fps_log", "FH_FPS_LOG", "0", When::kAtOnce},
+    // [acct2-fh] 11-29: the in-game Options' rows (patches fh-options-1, -2, -4). A row whose key isn't in this table
+    // shows "(not in this build)" (f2_rows.cpp Missing), so each new row's key goes here too.
+    {"display.show_fps", "FH_SHOW_FPS", "false", When::kAtOnce},      // fh_present.c, fh_f2.cpp's corner
+    {"display.fov_percent", "FH_FOV_PERCENT", "100", When::kAtOnce},  // fh_aspect.c
+    {"sound.volume", "FH_VOLUME", "100", When::kAtOnce},              // fh_movie.c
+    {"sound.mute", "FH_MUTE", "false", When::kAtOnce},
+    {"sound.speakers", "FH_SPEAKERS", "auto", When::kAtOnce},         // [f2-function] 2026-12-08 fh-surround
+    {"sound.upmix", "FH_UPMIX", "true", When::kAtOnce},               // [fh-native] 2026-12-08 center/LFE fill
     // [acct2-fh] 11-14: the console's language, which the game reads once at its start (main.c)
     {"game.language", "FH_LANGUAGE", "english", When::kAtStart},
     {"game.fine_frame_clock", "FH_FINE_FRAME_CLOCK", "true", When::kAtOnce},  // [acct2-fh] 11-14 fh_frame_clock.c
     {"game.frame_clocks_by_time", "FH_FRAME_CLOCKS_BY_TIME", "true", When::kAtOnce},
+    {"game.skip_all_films", "FH_SKIP_FILMS", "false", When::kAtStart},  // [acct2-fh] 11-29 main.c, at the start
+    // [acct2-fh] 11-29: CONTROLS' two rows (fh_pad.c, [input-port] 11-24), which weren't here, so they showed
+    // "(not in this build)"; fh_pad.c reads them again after a change, so at once
+    {"input.binds_kbm", "FH_BINDS_KBM", "", When::kAtOnce},
+    {"input.dead_zone", "FH_DEAD_ZONE", "0", When::kAtOnce},
+    // [fh-native] 2026-12-08 mouse rows (f2-function's fh-mouserows): CONTROLS > Mouse. fh_pad.c and
+    // fh_mouse_look.c read them again on a change (fh_settings_generation), so at once
+    {"input.mouse_look", "FH_MOUSE_LOOK", "true", When::kAtOnce},
+    {"input.mouse_sensitivity", "FH_MOUSE_SENSITIVITY", "0.022", When::kAtOnce},
+    {"input.invert_mouse", "FH_INVERT_MOUSE", "false", When::kAtOnce},
     // the window's own, in [interface] (no variables): at once, f2_theme reads the storage every frame
     {"interface.theme", nullptr, "cod3", When::kAtOnce},
     {"interface.text_size", nullptr, "16", When::kAtOnce},

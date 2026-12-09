@@ -1,0 +1,6 @@
+// [acct2-fh] 2026-11-29 Written by CMake (fh/CMakeLists.txt) from fh/menus/ into the build folder: the native Options'
+// files as they were at the build, for fh_menus.cpp when the copies beside the program are missing. Edit fh/menus/,
+// never the copy in the build folder.
+constexpr char kPauseOptions[] = R"FHMENUS(@FH_MENU_PAUSE_OPTIONS@)FHMENUS";
+constexpr char kSettings[] = R"FHMENUS(@FH_MENU_SETTINGS@)FHMENUS";
+constexpr char kText[] = R"FHMENUS(@FH_MENU_TEXT@)FHMENUS";

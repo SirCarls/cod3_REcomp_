@@ -41,7 +41,7 @@ class Ports:
                  "status": tk.StringVar(value=""), "play_reason": tk.StringVar(value=""),
                  "program": tk.StringVar(), "fullscreen": tk.BooleanVar(), "mute": tk.BooleanVar(),
                  "skip_films": tk.BooleanVar(), "fov": tk.StringVar(), "max_fps": tk.StringVar(),
-                 "graphics_api": tk.StringVar(), "gs_reason": tk.StringVar(value=""),
+                 "gs_reason": tk.StringVar(value=""),
                  # [setup-layout] 2026-11-24 HD textures (c3w/port_hd.py)
                  "hd_textures": tk.BooleanVar(value=True), "capture_textures": tk.BooleanVar(value=False),
                  "hd_build": tk.BooleanVar(value=True),
@@ -62,7 +62,6 @@ class Ports:
         v["skip_films"].set(o.skip_films)
         v["fov"].set(f"{o.fov:g}" if o.fov else NO_FOV)
         v["max_fps"].set("" if o.max_fps < 0 else str(o.max_fps))
-        v["graphics_api"].set(o.graphics_api)
         v["hd_textures"].set(o.hd_textures)
         v["capture_textures"].set(o.capture_textures)
         v["hd_build"].set(o.hd_build)
@@ -97,11 +96,9 @@ class Ports:
             max_fps = -1 if not text else int(text)
         except ValueError:
             max_fps = -2
-        api = v["graphics_api"].get()
         return x360_ports.PlayOptions(program="" if program == p.programs[0].name else program,
                                       fullscreen=bool(v["fullscreen"].get()), mute=bool(v["mute"].get()),
                                       skip_films=bool(v["skip_films"].get()), fov=fov, max_fps=max_fps,
-                                      graphics_api=api if api in x360_ports.GRAPHICS_APIS else "auto",
                                       hd_textures=bool(v["hd_textures"].get()),
                                       capture_textures=bool(v["capture_textures"].get()),
                                       hd_build=bool(v["hd_build"].get()))
@@ -158,9 +155,8 @@ class Ports:
                     problems.append(f"the frame limit goes from 0 ({p.max_fps_zero}) to {p.max_fps_top}")
                 else:
                     values[p.max_fps] = limit
-        if IS_WINDOWS:
-            api = v["graphics_api"].get()
-            values[f"{p.settings_prefix}_graphics_api"] = api if api in x360_ports.GRAPHICS_APIS else "auto"
+        if IS_WINDOWS:   # [setup-layout] 2026-12-01 native only: always Vulkan (x360_ports.GRAPHICS_API)
+            values[f"{p.settings_prefix}_graphics_api"] = x360_ports.GRAPHICS_API
         return values, problems
 
     def _port_gs_changed(self, pid: str) -> dict:
@@ -208,8 +204,6 @@ class Ports:
                 v["fov"].set(str(value) if value else NO_FOV)
             elif key == p.max_fps:
                 v["max_fps"].set(str(value))
-            elif key.endswith("_graphics_api"):
-                v["graphics_api"].set(value)
         if p.max_fps and p.max_fps not in have and not v["max_fps"].get().strip():
             v["max_fps"].set(str(values[p.max_fps]))
         self.port_gs[pid] = {"file": file, "loaded": values}
@@ -293,8 +287,8 @@ class Ports:
         progs = " and ".join(f"{q.name} ({q.label.lower()})" for q in p.programs)
         hint(b, f"The same steps as Call of Duty 3: your disc is checked and its files copied; the ReXGlue SDK is "
                 f"built (or reused) with the project's patches; the game's programs, {progs}, are translated to C++ "
-                "and compiled. Graphics: Vulkan (and Direct3D 12 on Windows) through the SDK's GPU emulation for "
-                "now; the game's native renderer comes later. A build that stops goes on where it stopped.").pack(
+                "and compiled. Graphics: the game's native renderer, on Vulkan on "
+                "Windows and Linux. A build that stops goes on where it stopped.").pack(
             anchor="w")
         opts = ttk.Frame(b)
         opts.pack(anchor="w", pady=(px(8), 0))
@@ -416,10 +410,6 @@ class Ports:
             rows.append(("Frame limit", ttk.Spinbox(s, from_=0, to=p.max_fps_top, increment=30,
                                                     textvariable=v["max_fps"], width=8),   # [f2-menus] per port
                          f"Frames a second, up to {p.max_fps_top}; 0 = {p.max_fps_zero}."))
-        if IS_WINDOWS:
-            rows.append(("Graphics API", ttk.Combobox(s, textvariable=v["graphics_api"], state="readonly", width=10,
-                                                      values=list(x360_ports.GRAPHICS_APIS)),
-                         "auto: Vulkan, or Direct3D 12 when Vulkan can't start."))
         for r, (label, fld, help_text) in enumerate(rows):
             ttk.Label(s, text=label).grid(row=r, column=0, sticky="w", pady=px(3))
             fld.grid(row=r, column=1, sticky="w", pady=px(3))
@@ -500,6 +490,8 @@ class Ports:
             self.q.put(("call", lambda: (self.log.info(f"{p.name} exited after {took / 60:.1f} min (exit code "
                                                        f"{code}); its log is in {logs}."),
                                          self._port_gs_load(pid),   # [f2-menus] what F2 changed in the game
+                                         # [setup-layout] 2026-12-07 (review round 2) the textures it saved
+                                         self._port_hd_status(pid),
                                          self._update_actions())))
         try:
             with open(out_log, "wb") as f:

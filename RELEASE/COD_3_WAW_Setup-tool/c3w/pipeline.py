@@ -678,8 +678,9 @@ class Pipeline:
             problems = [p for p in problems if p not in self.tc.rust_problems()]
         # [acct2-bro] 2026-11-22: the native renderer is in every Call of Duty 3 built here (recomp/CMakeLists.txt,
         # COD3_REQUIRE_NGL_VK), so on Linux its glslc is asked for now, not when CMake stops after the SDK's build
+        # [setup-layout] 2026-12-01 glslang counts too: the build takes it in glslc's place (xplat_find_glslc)
         if IS_LINUX and (self.native or self.cross_windows) and self._builds_cod3() and \
-                not getattr(self.tc, "glslc", None):
+                not (getattr(self.tc, "glslc", None) or getattr(self.tc, "glslang", None)):
             problems.append("glslc (compiles the native renderer's shaders: the glslc package, or shaderc)")
         if IS_WINDOWS:
             # What about this PC can make a Windows build fail (OneDrive, the
@@ -975,7 +976,11 @@ class Pipeline:
         assert self.rip
         data = self.out / COD3_DATA
         folder = user_textures.prepare_folder(data, self.tool_root)
-        if not user_textures.user_pictures(data) and not user_textures.pack_keys(data):
+        # [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): also when the insignia
+        # censor is chosen and its pictures aren't made yet (pack_out_of_date): they are made by this build, so
+        # before, a censor ticked before the first pack build was left out of every full build.
+        if not user_textures.user_pictures(data) and not user_textures.pack_keys(data) and \
+                not user_textures.pack_out_of_date(data):
             self.log.info(f"No pictures of your own in {folder} (optional: to replace the insignia or other "
                           "textures, see docs/TEXTURE_REPLACEMENT.md).")
             return
@@ -1480,10 +1485,11 @@ class Pipeline:
     def _game_configure(self, build: Path, *extra: str) -> list:
         """The CMake configure command of the game in `build` (as recompile's)."""
         assert self.tc
+        # [rexglue-native thread2] 2026-12-08 CMAKE_FIND_USE_PACKAGE_REGISTRY=OFF: ~/.cmake/packages can name another lane's unpatched SDK, which find_package would take if this SDK's install were missing.
         return [self.tc.cmake, "-S", self.proj, "-B", build, "-G", "Ninja",
                 "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={self.tc.cc}",
                 f"-DCMAKE_CXX_COMPILER={self.tc.cxx}", f"-DCMAKE_MAKE_PROGRAM={self.tc.ninja}",
-                f"-DCMAKE_PREFIX_PATH={self.sdk_install}", *self._rust_renderer_args(), *self._ngl_vk_args(),
+                f"-DCMAKE_PREFIX_PATH={self.sdk_install}", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF", *self._rust_renderer_args(), *self._ngl_vk_args(),
                 *extra, *self._speed_args(build)]   # [acct2-bro] 2026-11-22 _ngl_vk_args; [waw-decomp/speed1]
 
     def _speed_args(self, build: Path, compilers: Optional[list] = None, native_link: bool = True) -> list:
@@ -1595,10 +1601,11 @@ class Pipeline:
 
         self._forget_other_compiler(self.proj_build, self.proj, generator="Ninja",   # [acct2-bro] 2026-11-22
                                     sdk_prefix=self.sdk_install)
+        # [rexglue-native thread2] 2026-12-08 CMAKE_FIND_USE_PACKAGE_REGISTRY=OFF: ~/.cmake/packages can name another lane's unpatched SDK, which find_package would take if this SDK's install were missing.
         configure = [self.tc.cmake, "-S", self.proj, "-B", self.proj_build, "-G", "Ninja",
                      "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={self.tc.cc}",
                      f"-DCMAKE_CXX_COMPILER={self.tc.cxx}", f"-DCMAKE_MAKE_PROGRAM={self.tc.ninja}",
-                     f"-DCMAKE_PREFIX_PATH={self.sdk_install}", *self._rust_renderer_args(),
+                     f"-DCMAKE_PREFIX_PATH={self.sdk_install}", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF", *self._rust_renderer_args(),
                      *self._ngl_vk_args(),   # [acct2-bro] 2026-11-22 the native renderer's glslc
                      *self._speed_args(self.proj_build)]   # [waw-decomp/speed1] 2026-11-23
         self.log.info("Configuring the CoD3 project...")
@@ -2257,7 +2264,9 @@ class Pipeline:
         # map installer even after the setup tool folder is gone.
         launcher = self.out / "launcher"
         # data/: the insignia list the launcher's "Build user texture pack" uses.
-        for item in ("cod3_waw_setup.py", "c3w", "data"):
+        # [setup-layout] 2026-12-07 (review round 2) lists/ too: the user pack's insignia list, the built-in censor's
+        # regions and the censored-campaign levels are read from there, and were empty in the standalone launcher.
+        for item in ("cod3_waw_setup.py", "c3w", "data", "lists"):
             src = self.tool_root / item
             dst = launcher / item
             if not src.exists():
@@ -2342,8 +2351,13 @@ def launcher_bat(python: Optional[Path] = None) -> str:
     if python:
         quoted = str(python).replace("%", "%%")
         lines.append(f'if exist "{quoted}" set PYW="{quoted}"')
-    lines += ["if not defined PYW where pyw >nul 2>&1 && set PYW=pyw -3",
-              "if not defined PYW where pythonw >nul 2>&1 && set PYW=pythonw",
+    # [setup-layout] 2026-12-01 Each Python is tried by running it and reading errorlevel on its own line:
+    # Wine's "where" finds everything and its "&&" runs after a missing command, which picked a pyw that
+    # isn't there and then started nothing, without a word.
+    lines += ['if not defined PYW pyw -3 -c "import tkinter" >nul 2>&1',
+              "if not defined PYW if not errorlevel 1 set PYW=pyw -3",
+              'if not defined PYW pythonw -c "import tkinter" >nul 2>&1',
+              "if not defined PYW if not errorlevel 1 set PYW=pythonw",
               "if not defined PYW goto no_python",
               'start "" %PYW% "launcher\\cod3_waw_setup.py" --launcher',
               "exit /b",

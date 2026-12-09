@@ -27,8 +27,9 @@
 
 /* How the picture meets the window (display.fit). */
 enum fh_fit {
-    FH_FIT_BARS,        /* the picture keeps its shape, with black bars where the window has another */
-    FH_FIT_STRETCH,     /* the picture fills the window */
+    FH_FIT_BARS,        /* "fit": the picture keeps its shape, scaled to the window, black bars where it has another */
+    FH_FIT_STRETCH,     /* "stretch" (the default): the picture fills the window */
+    FH_FIT_CENTER,      /* [fh] 2026-12-01 "center": at its own size on black; shrunk with its shape if bigger */
 };
 
 struct fh_render_plan {
@@ -50,6 +51,10 @@ struct fh_render_plan {
  * taken as the view), from display.render_resolution, display.render_percent, display.fit and the picture's shape. */
 void fh_resolution_plan(uint32_t view_width, uint32_t view_height, struct fh_render_plan *plan);
 
+/* [fh] 2026-11-30 audit F4/F6: the window's (or the exclusive mode's) size, in pixels, that draws
+ * display.render_resolution at the size it is shown; 0 for "auto" (the window keeps display.window_size). */
+int fh_resolution_window_size(uint32_t *width, uint32_t *height);
+
 /* 1 when two plans make the same target (the same size). */
 int fh_resolution_same_target(const struct fh_render_plan *a, const struct fh_render_plan *b);
 
@@ -58,6 +63,10 @@ void fh_resolution_describe(const struct fh_render_plan *plan, char *out, size_t
 
 /* display.live_resolution (FH_LIVE_RESOLUTION): 1 when a new plan is applied while the game runs. */
 int fh_resolution_live(void);
+
+/* [fh] 2026-12-01 1 while the game is in its own window (fh_present.c): the window is made the render size, and a
+ * window the system made smaller is drawn at the size it got. */
+void fh_resolution_set_windowed(int windowed);
 
 /* display.fit (FH_FIT). */
 enum fh_fit fh_resolution_fit(void);

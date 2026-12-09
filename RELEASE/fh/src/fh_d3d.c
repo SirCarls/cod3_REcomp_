@@ -93,6 +93,7 @@ struct display_mode {
 /* [acct2-fh] 2026-11-13: the presentation the game asked CreateDevice for (fh_d3d_presentation, fh_present.c's
  * pacing). 0 until CreateDevice: the pacing then holds frames to 60 a second. */
 static uint32_t present_refresh_hz, present_interval;
+static uint32_t back_count = 1;        /* [fh] 2026-12-01 BackBufferCount (0 is taken as 1, as Direct3D does) */
 
 #define MODES_AT(hz) \
     { 640, 480, hz, FLAG_10X11_PIXELS,                                      D3DFMT_LIN_X8R8G8B8 }, \
@@ -230,6 +231,7 @@ uint32_t fh_d3d_create_device(uint32_t present_params, uint32_t out)
             back_format = MEM32(present_params + 8);
         if (MEM32(present_params + 36))
             depth_format = MEM32(present_params + 36);
+        back_count = MEM32(present_params + 12) ? MEM32(present_params + 12) : 1;
         present_refresh_hz = MEM32(present_params + 44);
         present_interval = MEM32(present_params + 48);
         fprintf(stderr, "[fh] Direct3D_CreateDevice: back buffer %u x %u, format 0x%X, %u buffer(s); depth format "
@@ -245,6 +247,11 @@ void fh_d3d_presentation(uint32_t *refresh_hz, uint32_t *interval)
 {
     *refresh_hz = present_refresh_hz;
     *interval = present_interval;
+}
+
+uint32_t fh_d3d_back_buffer_count(void)
+{
+    return back_count;
 }
 
 uint32_t fh_d3d_render_target(void)
@@ -343,6 +350,30 @@ int fh_d3d_render_target_picture(const uint8_t **pixels, uint32_t *width, uint32
 uint32_t fh_d3d_render_target_locks(void)
 {
     return render_target.locks;
+}
+
+/* [fh-native] 2026-12-07 A film frame was copied to dest: when that is the render target's whole picture, it is drawn into
+ * the frame now, under what the game draws next (fh_draw_cpu_picture), and Swap leaves it out (placed_locks). */
+static uint32_t placed_locks;
+
+void fh_d3d_cpu_picture_written(uint32_t dest)
+{
+    static int said;
+
+    if (!render_target.object || !render_target.pixels || dest != render_target.pixels || !render_target.locks ||
+        !fh_d3d_format_is_xrgb32(render_target.format))
+        return;
+    if (!fh_draw_cpu_picture((const uint8_t *)XBOX_PTR(render_target.pixels), render_target.width,
+                             render_target.height, render_target.pitch))
+        return;
+    placed_locks = render_target.locks;
+    if (!said++)
+        fprintf(stderr, "[fh] films: a film frame goes under the frame's draws, where the game copied it\n");
+}
+
+uint32_t fh_d3d_render_target_placed(void)
+{
+    return placed_locks;
 }
 
 int fh_d3d_format_is_xrgb32(uint32_t format)

@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from c3w import port_hd, upscale, x360_ports  # noqa: E402
-from c3w.common import IS_LINUX, Log, SetupError  # noqa: E402
+from c3w.common import IS_LINUX, Cancelled, Log, SetupError  # noqa: E402
 from c3w.pipeline import BuildOptions  # noqa: E402
 
 
@@ -157,7 +157,8 @@ class BuildTests(unittest.TestCase):
             cancel = threading.Event()
             cancel.set()
             runner, calls = self.runner()
-            with self.assertRaises(SetupError):
+            # [setup-layout] 2026-12-07 (review round 2) Cancel is a stop, not an error, as in xiso and upscale
+            with self.assertRaises(Cancelled):
                 self.build(root, runner, cancel)
             self.assertEqual(len(calls), 1, "nothing is upscaled or packed after Cancel")
 

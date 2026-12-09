@@ -221,6 +221,10 @@ void main()
     vec4 p = outputs[OUTPUT_POSITION];
     float clip_w = (bl.w[2].y & 1u) != 0u ? p.w : 1.0;
     vec4 clip = vec4(p.xyz * clip_w, clip_w);
+    // [fh] 2026-12-01 the in-between frames' camera move (src/fh_draw.c, between_camera) in registers 192-195, past
+    // the program's 192: clip' = clip x K, an identity when the camera is not moved
+    clip = clip.x * vs.c[CONSTANTS] + clip.y * vs.c[CONSTANTS + 1] + clip.z * vs.c[CONSTANTS + 2] +
+           clip.w * vs.c[CONSTANTS + 3];
 
     clip.y = -clip.y;   // Direct3D's clip space has y up; Vulkan's framebuffer has y down
     gl_Position = clip;

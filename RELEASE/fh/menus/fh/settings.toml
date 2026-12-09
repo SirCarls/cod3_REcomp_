@@ -1,0 +1,266 @@
+# Call of Duty: Finest Hour: what each row of pause_options.toml is. [acct2-fh] 2026-11-29 (genmenus2.py).
+# label and help are text keys (../common/text_en.toml). kind: Check, Choice, SliderInt, SliderDouble, TextRow.
+# override: a "use my own" switch merged into this row (the row's first step, Default, turns it off).
+# unlocks: rows shown only while this switch is on. scope: split screen (REQUIREMENTS 2).
+
+[[setting]]
+name = "display.fov_percent"
+concept = "field_of_view_percent"
+label = "OPT_FIELD_OF_VIEW_PERCENT"
+help = "OPT_FIELD_OF_VIEW_PERCENT_HELP"
+kind = "SliderInt"
+range = ["50", "200"]   # %d%%
+page = "gameplay"
+section = "View"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:289"
+
+[[setting]]
+name = "game.skip_all_films"
+concept = "skip_all_films"
+label = "OPT_SKIP_ALL_FILMS"
+help = "OPT_SKIP_ALL_FILMS_HELP"
+kind = "Check"
+page = "gameplay"
+section = "Films"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+applies = "after a restart"
+source = "fh/src/f2/fh_f2.cpp:406"
+
+[[setting]]
+name = "input.dead_zone"
+concept = "dead_zone"
+label = "OPT_DEAD_ZONE"
+help = "OPT_DEAD_ZONE_HELP"
+kind = "SliderDouble"
+range = ["0.0", "0.9"]   # %.2f
+page = "controller"
+section = "Sticks"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:424"
+
+[[setting]]
+name = "input.binds_kbm"
+concept = "key_bindings"
+label = "OPT_KEY_BINDINGS"
+help = "OPT_KEY_BINDINGS_HELP"
+kind = "TextRow"
+page = "mouse"
+section = "Keys"
+scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:429"
+
+[[setting]]
+name = "display.mode"
+concept = "display_mode"
+label = "OPT_DISPLAY_MODE"
+help = "OPT_DISPLAY_MODE_HELP"
+kind = "Choice"
+values = ["window", "borderless", "exclusive"]
+names = ["Windowed", "Borderless", "Fullscreen"]
+long_names = ["Windowed", "Borderless full screen", "Exclusive full screen"]   # F2's wording, for the help line
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:220"
+
+[[setting]]
+name = "display.window_size"
+concept = "window_size"
+label = "OPT_WINDOW_SIZE"
+help = "OPT_WINDOW_SIZE_HELP"
+kind = "Choice"
+values = ["640x480", "960x720", "1280x960", "1600x1200", "1920x1440", "2560x1920", "1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160", "1280x800", "1680x1050", "1920x1200", "2560x1080", "3440x1440", "5120x1440"]
+names = ["640 x 480", "960 x 720", "1280 x 960", "1600 x 1200", "1920 x 1440", "2560 x 1920", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160", "1280 x 800", "1680 x 1050", "1920 x 1200", "2560 x 1080", "3440 x 1440", "5120 x 1440"]
+long_names = ["640 x 480 (the Xbox's)", "960 x 720", "1280 x 960", "1600 x 1200", "1920 x 1440", "2560 x 1920", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160", "1280 x 800", "1680 x 1050", "1920 x 1200", "2560 x 1080", "3440 x 1440", "5120 x 1440"]   # F2's wording, for the help line
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:238"
+
+[[setting]]
+name = "display.vsync"
+concept = "vsync"
+label = "OPT_VSYNC"
+help = "OPT_VSYNC_HELP"
+kind = "Choice"
+values = ["true", "false", "immediate"]
+names = ["On", "Off", "Off, immediate"]
+long_names = ["On (in step with the display)", "Off (the newest frame; no tearing where offered)", "Off, immediate (the least wait, may tear)"]   # F2's wording, for the help line
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:247"
+
+[[setting]]
+name = "display.aspect_ratio"
+concept = "aspect_ratio"
+label = "OPT_ASPECT_RATIO"
+help = "OPT_ASPECT_RATIO_HELP"
+kind = "Choice"
+values = ["auto", "game", "resolution", "5:4", "16:10", "16:9", "21:9", "32:9", "3:4", "9:16"]
+names = ["Auto", "4:3", "Render Size", "5:4", "16:10", "16:9", "21:9", "32:9", "3:4", "9:16"]
+long_names = ["The window's shape (automatic)", "4:3 (the game's own)", "The render resolution's", "5:4", "16:10", "16:9", "21:9", "32:9", "3:4 (taller than wide)", "9:16"]   # F2's wording, for the help line
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:283"
+
+[[setting]]
+name = "display.render_resolution"
+concept = "resolution"
+label = "OPT_RESOLUTION"
+help = "OPT_RESOLUTION_HELP"
+kind = "Choice"
+values = ["auto", "original", "480p", "720p", "1080p", "1440p", "2160p", "2880p", "4320p"]
+names = ["Auto", "640 x 480", "480p", "720p", "1080p", "1440p", "2160p", "2880p", "4320p"]
+long_names = ["The window's size (automatic)", "640 x 480 (the Xbox's)", "480p (854 x 480)", "720p", "1080p", "1440p", "2160p (4K)", "2880p (5K)", "4320p (8K)"]   # F2's wording, for the help line
+page = "video"
+section = "Resolution"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:261"
+
+[[setting]]
+name = "display.render_percent"
+concept = "render_scale"
+label = "OPT_RENDER_SCALE"
+help = "OPT_RENDER_SCALE_HELP"
+kind = "SliderInt"
+range = ["static_cast<int>(FH_MIN_PERCENT)", "static_cast<int>(FH_MAX_PERCENT)"]   # %d%%
+page = "video"
+section = "Resolution"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:267"
+
+[[setting]]
+name = "display.fit"
+concept = "fit"
+label = "OPT_FIT"
+help = "OPT_FIT_HELP"
+kind = "Choice"
+values = ["bars", "stretch"]
+names = ["Keep the shape", "Stretch"]
+long_names = ["Keep the shape (black bars)", "Stretch to the window"]   # F2's wording, for the help line
+page = "video"
+section = "Resolution"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:273"
+
+[[setting]]
+name = "display.scaling"
+concept = "upscaling"
+label = "OPT_UPSCALING"
+help = "OPT_UPSCALING_HELP"
+kind = "Choice"
+values = ["smooth", "sharp", "integer", "cas", "fsr"]
+names = ["Smooth", "Sharp", "Integer", "AMD CAS", "AMD FSR 1"]
+long_names = ["Smooth (filtered)", "Sharp (each pixel kept)", "Whole multiples (sharp, black around)", "AMD FidelityFX CAS (filtered, sharpened)", "AMD FidelityFX FSR 1 (upscaled, sharpened)"]   # F2's wording, for the help line
+page = "video"
+section = "Resolution"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:321"
+
+[[setting]]
+name = "display.max_fps"
+concept = "frame_rate_limit"
+label = "OPT_FRAME_RATE_LIMIT"
+help = "OPT_FRAME_RATE_LIMIT_HELP"
+kind = "Choice"
+values = ["console", "30", "60", "120", "144", "165", "240", "360", "500", "1000", "0"]
+names = ["Console (60)", "30", "60", "120", "144", "165", "240", "360", "500", "1000", "None"]
+long_names = ["The console's (60, held to the game's own pace)", "30", "60", "120", "144", "165", "240", "360", "500", "1000", "None"]   # F2's wording, for the help line
+page = "video"
+section = "Frame Rate"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:303"
+
+[[setting]]
+name = "display.show_fps"
+concept = "show_frame_rate"
+label = "OPT_SHOW_FRAME_RATE"
+help = "OPT_SHOW_FRAME_RATE_HELP"
+kind = "Check"
+page = "video"
+section = "Frame Rate"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:310"
+
+[[setting]]
+name = "sound.volume"
+concept = "volume"
+label = "OPT_VOLUME"
+help = "OPT_VOLUME_HELP"
+kind = "SliderInt"
+range = ["0", "100"]   # %d%%
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:365"
+
+[[setting]]
+name = "sound.mute"
+concept = "mute"
+label = "OPT_MUTE"
+help = "OPT_MUTE_HELP"
+kind = "Check"
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp:368"
+
+[[setting]]
+name = "sound.speakers"
+concept = "speakers"
+label = "OPT_SPEAKERS"
+help = "OPT_SPEAKERS_HELP"
+kind = "Choice"
+values = ["auto", "stereo", "5.1", "7.1"]
+names = ["Automatic", "Stereo speakers", "5.1 surround", "7.1 surround"]
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp (DrawSound, fh-surround)"
+
+[[setting]]
+name = "sound.upmix"
+concept = "upmix"
+label = "OPT_UPMIX"
+help = "OPT_UPMIX_HELP"
+kind = "Check"
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+source = "fh/src/f2/fh_f2.cpp (DrawSound, center and subwoofer fill)"
+
+[[setting]]
+name = "game.language"
+concept = "language"
+label = "OPT_LANGUAGE"
+help = "OPT_LANGUAGE_HELP"
+kind = "Choice"
+values = ["english", "french", "italian", "spanish"]
+names = ["English", "French", "Italian", "Spanish"]
+page = "interface"
+section = "Language"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (fh); split screen is in Game_XboxMultiplayer.xbe, not ported yet)"
+applies = "after a restart"
+source = "fh/src/f2/fh_f2.cpp:379"

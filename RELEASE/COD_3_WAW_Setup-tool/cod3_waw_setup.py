@@ -447,8 +447,7 @@ def cmd_port(a: argparse.Namespace) -> int:
     if a.action == "play":
         opts = x360_ports.PlayOptions(program=a.program or "", fullscreen=a.fullscreen, mute=a.mute,
                                       skip_films=a.skip_films, fov=a.fov or 0.0,
-                                      max_fps=-1 if a.max_fps is None else a.max_fps,
-                                      graphics_api=a.graphics_api or "auto")
+                                      max_fps=-1 if a.max_fps is None else a.max_fps)
         cmd, why = x360_ports.play_command(p, Path(a.output), opts)
         if cmd is None:
             print(why)
@@ -512,7 +511,8 @@ def cmd_fh(a: argparse.Namespace) -> int:
     opts = fh.BuildOptions(source=a.source, output_dir=a.output, work_dir=a.work or str(common.default_work_dir()),
                            clear_lift_cache=a.clear_lift_cache,   # [waw-decomp/speed1] 2026-11-23
                            jobs=a.jobs or common.recommended_jobs(), install_deps=not a.no_install_deps,
-                           cleanup=not a.no_cleanup, tool_version=TOOL_VERSION)
+                           cleanup=not a.no_cleanup, tool_version=TOOL_VERSION,
+                           windows=a.windows)   # [acct2-fh] 2026-11-28
     log = _cli_log()
     cancel = threading.Event()
     common.APPROVAL.ask = _cli_approval(a.yes)
@@ -802,6 +802,11 @@ def _main() -> int:
     fp.add_argument("--fullscreen", action="store_true", help="play: fullscreen")
     fp.add_argument("--skip-films", action="store_true", help="play: every film stops as soon as it starts")
     fp.add_argument("--language", help="play: english, french, spanish or italian (default: fh.toml's)")
+    # [acct2-fh] 2026-11-28 (owner 11:23: "Every game needs to work on both windows and linux. Make this an absolute
+    # rule."): the Windows version from Linux too, as Big Red One's --windows
+    fp.add_argument("--windows", action="store_true",
+                    help="build: the Windows version too (bin/fh.exe and play.bat; on Linux cross-compiled with "
+                         "llvm-mingw; on Windows it is always built)")
     fp.set_defaults(func=cmd_fh)
 
     # [waw-decomp] Call of Duty 2, World at War and Call of Duty 4 on Call of Duty 3's SDK (c3w/x360_ports.py)
@@ -835,8 +840,7 @@ def _main() -> int:
                                                                                     " (not in this port yet)"))
         pp.add_argument("--max-fps", type=int, help="play: frame limit, 0 = none" + ("" if p.max_fps else
                                                                                       " (not in this port yet)"))
-        pp.add_argument("--graphics-api", choices=list(x360_ports.GRAPHICS_APIS), help="play, Windows: the "
-                                                                                         "graphics API")
+        # [setup-layout] 2026-12-01 no --graphics-api any more: native only, Vulkan always (x360_ports.GRAPHICS_API)
         pp.set_defaults(func=cmd_port)
     a = ap.parse_args()
     if a.cmd:

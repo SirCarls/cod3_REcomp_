@@ -261,11 +261,24 @@ def _has_game_files(folder: Path) -> bool:
     return any(f.lower().endswith(GAME_FILE_SUFFIXES) for _, _, files in os.walk(folder) for f in files)
 
 
+# [setup-layout] 2026-12-07 (review round 2) A zip bomb check, as c3w/addons.py has: the sizes the zip declares,
+# summed, and how tightly each big entry is packed. A map pack is a few GB at most, and installers and fastfiles
+# hardly compress; a small entry (a text file of spaces) may pack tightly without harm, so only big ones count.
+MAX_ZIP_TOTAL = 16 << 30
+MAX_ZIP_RATIO = 200
+RATIO_FROM = 1 << 20
+
+
 def _extract_zip(archive: Path, dest: Path) -> None:
     with zipfile.ZipFile(archive) as z:
-        for m in z.infolist():
+        infos = z.infolist()
+        for m in infos:
             if not is_within(dest / m.filename, dest):
                 raise SetupError(f"Unsafe path in {archive.name}: {m.filename}")
+            if m.file_size >= RATIO_FROM and m.file_size > MAX_ZIP_RATIO * max(1, m.compress_size):
+                raise SetupError(f"{archive.name}: {m.filename} is packed suspiciously tightly (a zip bomb?)")
+        if sum(m.file_size for m in infos) > MAX_ZIP_TOTAL:
+            raise SetupError(f"{archive.name} would unpack to more than {human(MAX_ZIP_TOTAL)}: not a map pack")
         z.extractall(dest)
 
 

@@ -130,6 +130,15 @@ void ik_motion_clear(ik_motion* m) {
   if (m) m->queue.Clear();
 }
 
+// [waw-decomp/bro1] 2026-12-01 batches folded on a full ring (0 for none). [mouse8k] 2026-12-07 a full ring always
+// folds: ik_motion_set_fold is gone (no game called it).
+unsigned long ik_motion_folded(ik_motion* m) { return m ? m->queue.Folded() : 0; }
+
+// [waw-decomp/bro1] 2026-12-01 the join of close Adds (on by default), off for A/B tests
+void ik_motion_set_join(ik_motion* m, int join) {
+  if (m) m->queue.SetJoin(join != 0);
+}
+
 void ik_turn_defaults(ik_turn* t) {
   if (!t) return;
   const mouse::Turn d;

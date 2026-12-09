@@ -30,15 +30,22 @@
  * caller pops the angle). Nothing reads the 16 bytes of scratch the game's version uses on its stack, so they aren't
  * written; xmm0 to xmm6 end as the game's code leaves them (xmm0: the cosine, from its last movss).
  *
+ * [waw-decomp/bro1-native1] 2026-12-01 (owner: native only): the results now come from bro_native_fast_sin_cos
+ * (bro_chop_wrappers.c), the same steps in exact chop arithmetic (rz_float.h) with the host left at nearest: no
+ * rounding-mode switch. fast_sincos_steps stays for BRO_SINCOS_CHECK's "nearest" comparison only. Bit for bit the
+ * old results: xplat/tests/bro_chop_native_test.c (proof/PROOF-native-x87.md).
+ *
  * BRO_SINCOS_CHECK=1 (test runs only): on each thread, every 2^18 calls, a line with the worst distance of the results
  * handed back from the true sine and cosine, and of what rounding to nearest gives (the port before this file). */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <xmmintrin.h>
 
 #include "recomp_types.h"
+#include "bro_chop_native.h"
 
 /* The game's constants: guest addresses, read where the game's code reads them. */
 #define SINCOS_THREE_QUARTERS 0x0083EFE0u   /* K, 3 pi / 2: added to lane 0 only (one float) */
@@ -53,9 +60,6 @@
 #define SINCOS_C7             0x0082E240u
 #define SINCOS_C9             0x0082E250u
 
-#define MXCSR_ROUND_TO_ZERO 0x6000u     /* RC (bits 13-14) = 11 */
-#define MXCSR_FTZ_DAZ       0x8040u     /* flush to zero (bit 15), denormals are zero (bit 6) */
-#define MXCSR_ALL_MASKED    0x1F80u     /* every exception masked */
 
 /* Not inlined, so the compiler can't move any of its float math to the other side of the _mm_setcsr calls. */
 #if defined(_MSC_VER)
@@ -155,7 +159,6 @@ void bro_fast_sincos(void)
 {
     const float angle = MEMF(g_esp + 4);            /* the one stack argument (the caller pops it) */
     const uint32_t sine_at = g_eax, cosine_at = g_ecx;
-    const unsigned int host = _mm_getcsr();
     static int check = -1;
     float given[2], nearest[2] = { 0.0f, 0.0f };
 
@@ -169,12 +172,18 @@ void bro_fast_sincos(void)
         nearest[0] = g_xmm4.f[0];
         nearest[1] = g_xmm4.f[1];
     }
-    _mm_setcsr((host & ~(MXCSR_ROUND_TO_ZERO | MXCSR_FTZ_DAZ)) | MXCSR_ALL_MASKED | MXCSR_ROUND_TO_ZERO |
-               (g_mxcsr & MXCSR_FTZ_DAZ));
-    fast_sincos_steps(angle);
-    _mm_setcsr(host);
-    given[0] = g_xmm4.f[0];
-    given[1] = g_xmm4.f[1];
+    bro_native_fast_sin_cos(angle, given);          /* chop arithmetic without the rounding-mode switch */
+    if (bro_chop_verify_enabled()) {                /* BRO_CHOP_VERIFY=1: against the old way, every call */
+        char what[96];
+        uint32_t g0, g1, n0, n1;
+
+        bro_chop_run_with_mxcsr_chop(fast_sincos_steps, angle);
+        memcpy(&g0, &g_xmm4.f[0], 4); memcpy(&g1, &g_xmm4.f[1], 4);
+        memcpy(&n0, &given[0], 4); memcpy(&n1, &given[1], 4);
+        snprintf(what, sizeof what, "angle %.9g native %08X %08X old %08X %08X", (double)angle, n0, n1, g0, g1);
+        bro_chop_verify_note(0, (n0 != g0 && !(given[0] != given[0] && g_xmm4.f[0] != g_xmm4.f[0])) ||
+                                (n1 != g1 && !(given[1] != given[1] && g_xmm4.f[1] != g_xmm4.f[1])), what);
+    }
     MEMF(sine_at) = given[0];                       /* as the game: lane 0 to [eax], then lane 1 to [ecx] */
     MEMF(cosine_at) = given[1];
     g_xmm0 = XMM_SCALAR(given[1]);                  /* the game's last movss leaves the cosine in xmm0 */

@@ -38,6 +38,11 @@ int fh_game_debug_menu_show(int open);
  * shut, -1 while the menu isn't open. */
 int fh_game_debug_menu_back(void);
 
+/* [acct2-fh] 2026-11-29 1 while the game is paused in a level: its loop's flags (0x003B46D0) have 0x10 (the pause's
+ * draw-only path, fh_frame_clock.c) and not 0x80 (a level change under way). For the native Options (src/menus/),
+ * which open over the game's pause menu. */
+int fh_game_paused(void);
+
 /* The game's seven cheats, its Extras screen's (phase 3). Each is one bit of the word the game's play code reads
  * through its pointer at 0x003B4848, which is the profile's +0x2C once the game has a profile; the profile's +0x30
  * has the same bits for "unlocked" (the Extras screen shows only those). The cheats' order and number (1-7) are the

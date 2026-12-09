@@ -317,6 +317,10 @@ class Toolchain:
     # renderer's shaders (ngl_vk/shaders; recomp/CMakeLists.txt finds it with find_program). Optional: without it the
     # build leaves the native renderer out ("cod3: no ngl_vk" in its log), so it is a row and a note, not a problem.
     glslc: Optional[Path] = None     # [rexglue-native-settings]
+    # [setup-layout] 2026-12-01 (owner 2026-12-01 "Check for missing dependencies too ... the end user starts from
+    # almost nothing"): Linux: Khronos' glslang, which the build takes in glslc's place (xplat_find_glslc, through
+    # its Python wrapper) when there is no glslc.
+    glslang: Optional[Path] = None
     vulkan_headers: Optional[Path] = None   # [rexglue-native-settings] P5: the folder with vulkan/vulkan.h
     vs_path: Optional[Path] = None
     windows_sdk: Optional[Path] = None   # Windows: the SDK's Include/<version> folder, when complete
@@ -338,6 +342,14 @@ class Toolchain:
         """Windows: this Rust links with Microsoft's link.exe (an MSVC host),
         which only Visual Studio's C++ tools bring."""
         return IS_WINDOWS and self.rust_host.endswith("-msvc") and not self.vs_path
+
+    def shader_compiler_missing(self) -> bool:
+        """[setup-layout] 2026-12-01 Linux: neither glslc nor glslang, so Call of Duty 3's build (which stops without
+        the native renderer, COD3_REQUIRE_NGL_VK) can't compile the native renderer's shaders. Not in problems(): the
+        other games build without it. Its own trigger for the build packages (plan, ensure): on a PC that had every
+        other package (the desktop's GTK, X11 and Vulkan headers are common), nothing was installed, and the build
+        then stopped with "Still missing: glslc" although 'Install missing tools' was on."""
+        return IS_LINUX and not self.glslc and not self.glslang
 
     def git_ok(self) -> bool:
         """A git that can do the SDK download (on Windows, new enough)."""
@@ -412,9 +424,11 @@ class Toolchain:
         if IS_LINUX:
             rows.append(("Development libraries", not self.missing_libs,
                          "all there" if not self.missing_libs else "missing " + ", ".join(self.missing_libs)))
-            rows.append(("glslc (optional)", bool(self.glslc),  # [rexglue-native-settings] 2026-11-11
-                         str(self.glslc) if self.glslc else "the native renderer's shader compiler; without it "  # [rexglue-native-settings]
-                         "the build leaves the native renderer out"))  # [rexglue-native-settings]
+            # [setup-layout] 2026-12-01 not "(optional)" any more: Call of Duty 3's build stops without it (11-22);
+            # glslang counts (the build takes it in glslc's place)
+            rows.append(("glslc", bool(self.glslc or self.glslang),
+                         str(self.glslc) if self.glslc else f"glslang {self.glslang} (taken in glslc's place)"
+                         if self.glslang else "the native renderer's shader compiler; Call of Duty 3's build needs it"))
             rows.append(("Vulkan headers (optional)", bool(self.vulkan_headers),  # [rexglue-native-settings] P5
                          str(self.vulkan_headers) if self.vulkan_headers else "vulkan/vulkan.h, for the native "  # [rexglue-native-settings]
                          "renderer; without them the build leaves it out"))  # [rexglue-native-settings]
@@ -582,7 +596,10 @@ def _run_vcvars(vcvars: Path, env: Dict[str, str]) -> Tuple[Optional[Dict[str, s
         # around it). /d: no AutoRun commands (Anaconda and Clink add some,
         # which print text or fail). /u: `set` writes UTF-16, so names like
         # "José" in paths survive (the OEM code page would garble them).
-        out = subprocess.run(f'"{comspec}" /d /u /s /c ""{vcvars}" >nul 2>&1 && echo {_VCVARS_OK}&& set"',
+        # [setup-layout] 2026-12-01 "if not errorlevel 1", not "&&": Wine's cmd runs "&&" after a failure too
+        # (fresh-prefix test), and "if" takes the rest of the line, so the marker and `set` come only on success.
+        cmdline = f'"{comspec}" /d /u /s /c ""{vcvars}" >nul 2>&1 & if not errorlevel 1 echo {_VCVARS_OK}& set"'
+        out = subprocess.run(cmdline,
                              capture_output=True, env=env, timeout=180, creationflags=flags,
                              stdin=subprocess.DEVNULL).stdout.decode("utf-16-le", "replace")
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -785,6 +802,7 @@ def detect(tools_dir: Path, runner: Runner) -> Toolchain:
     # [rexglue-native-settings] 2026-11-11: on PATH, or in a Vulkan SDK's bin/ (where CMake's FindVulkan looks too).
     sdk_bin = [Path(os.environ["VULKAN_SDK"]) / "bin"] if os.environ.get("VULKAN_SDK") else []  # [rexglue-native-settings]
     tc.glslc = _which(["glslc"], sdk_bin, path) if IS_LINUX else None  # [rexglue-native-settings]
+    tc.glslang = _which(["glslang", "glslangValidator"], sdk_bin, path) if IS_LINUX else None  # [setup-layout] 12-01
     tc.vulkan_headers = vulkan_headers(tc.env) if IS_LINUX else None  # [rexglue-native-settings] P5
 
     if IS_WINDOWS:
@@ -1338,8 +1356,8 @@ def plan(tc: Toolchain, tools_dir: Path, allow_install: bool, recomp: bool = Tru
         return items
     cpp_problems = [p for p in tc.problems() if p not in tc.rust_problems()]
     packages = False
-    if allow_install and (cpp_problems or (IS_LINUX and ((rust and not tc.linker) or
-                                                        (windows_exe and not tc.mingw)))):
+    if allow_install and (cpp_problems or tc.shader_compiler_missing() or  # [setup-layout] 2026-12-01
+                          (IS_LINUX and ((rust and not tc.linker) or (windows_exe and not tc.mingw)))):
         if IS_LINUX:
             linux_pkgs(minimal=False)
             packages = bool(items)
@@ -1401,8 +1419,8 @@ def ensure(tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event,
     cpp_problems = [p for p in tc.problems() if p not in tc.rust_problems()]
     # 7-Zip has a portable fallback and innoextract is optional, so neither
     # alone is worth a root install on every run.
-    if allow_install and (cpp_problems or (IS_LINUX and ((rust and not tc.linker) or
-                                                        (windows_exe and not tc.mingw)))):
+    if allow_install and (cpp_problems or tc.shader_compiler_missing() or  # [setup-layout] 2026-12-01
+                          (IS_LINUX and ((rust and not tc.linker) or (windows_exe and not tc.mingw)))):
         if IS_LINUX:
             try:
                 install_linux(tc, runner, log, windows_exe=windows_exe)

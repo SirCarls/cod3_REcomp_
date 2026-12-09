@@ -158,18 +158,36 @@ class PlayTests(unittest.TestCase):
         self.assertTrue(x360_ports.PlayOptions(program="cod2").problems(p))
         self.assertTrue(x360_ports.PlayOptions(fov=10).problems(p))
         self.assertTrue(x360_ports.PlayOptions(max_fps=5000).problems(p))
-        self.assertTrue(x360_ports.PlayOptions(graphics_api="glide").problems(p))
 
     def test_settings_round_trip(self):
         p = x360_ports.COD4
-        o = x360_ports.PlayOptions(program="cod4mp", fullscreen=True, fov=95, max_fps=0, graphics_api="d3d12")
+        o = x360_ports.PlayOptions(program="cod4mp", fullscreen=True, fov=95, max_fps=0)
         s = json.loads(json.dumps(o.to_settings(p)))
+        self.assertNotIn("port_cod4_graphics_api", s)   # [setup-layout] 2026-12-01 native only: no API choice
         again = x360_ports.PlayOptions.from_settings(p, s)
-        self.assertEqual((again.program, again.fullscreen, again.fov, again.max_fps, again.graphics_api),
-                         ("cod4mp", True, 95.0, 0, "d3d12"))
+        self.assertEqual((again.program, again.fullscreen, again.fov, again.max_fps), ("cod4mp", True, 95.0, 0))
         junk = x360_ports.PlayOptions.from_settings(p, {"port_cod4_fov": "wide", "port_cod4_max_fps": True,
-                                                        "port_cod4_graphics_api": "glide"})
-        self.assertEqual((junk.fov, junk.max_fps, junk.graphics_api), (0.0, -1, "auto"))
+                                                        "port_cod4_graphics_api": "d3d12"})
+        self.assertEqual((junk.fov, junk.max_fps), (0.0, -1))
+
+    def test_vulkan_is_the_only_graphics_api(self):
+        # [setup-layout] 2026-12-01 native only (owner 2026-12-01): Windows starts always ask for Vulkan, so an old
+        # "d3d12" line in the game's file can't pick Direct3D 12; Linux has only Vulkan and gets no switch.
+        self.assertEqual(x360_ports.GRAPHICS_API, "vulkan")
+        for p in x360_ports.PORTS.values():
+            with mock.patch.object(x360_ports, "IS_WINDOWS", True):
+                self.assertIn(f"--{p.settings_prefix}_graphics_api=vulkan", x360_ports.PlayOptions().arguments(p))
+            with mock.patch.object(x360_ports, "IS_WINDOWS", False):
+                self.assertFalse([a for a in x360_ports.PlayOptions().arguments(p) if "graphics_api" in a])
+            api = {s.key: s for s in x360_ports.game_settings_of(p)}[f"{p.settings_prefix}_graphics_api"]
+            self.assertEqual([v for v, _ in api.choices], ["vulkan"])
+            self.assertFalse(api.valid("d3d12"))
+
+    def test_an_old_graphics_api_setting_in_a_profile_is_left_out_quietly(self):
+        from c3w import profiles
+        notes: list = []
+        clean = profiles.clean_settings({"port_waw_graphics_api": "d3d12", "port_waw_fov": 90}, notes)
+        self.assertEqual((clean, notes), ({"port_waw_fov": 90}, []))
 
     def test_play_command(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,6 +245,20 @@ class GameSettingsTests(unittest.TestCase):
         self.assertEqual(by["waw"]["waw_graphics_api"].platforms, ("windows",))
         self.assertEqual(x360_ports.settings_file_name(x360_ports.COD2), "cod2.toml")
         self.assertEqual(x360_ports.settings_file_name(x360_ports.COD2, "cod2mp"), "cod2mp.toml")
+
+    def test_a_d3d12_line_counts_as_not_loaded_so_it_is_written_back(self):
+        # [setup-layout] 2026-12-01 native only: the Play page's Vulkan differs from it, so Save or Play rewrites it
+        p = x360_ports.WAW
+        folder = _fake_install(self.out, p)
+        for line, kept in (('waw_graphics_api = "d3d12"\n', False), ('waw_graphics_api = "vulkan"\n', True)):
+            (folder / "waw.toml").write_text("fullscreen = true\n" + line, encoding="utf-8")
+            values, have = x360_ports.load_game_settings(p, self.out)
+            self.assertIn("waw_graphics_api", have)
+            self.assertEqual("waw_graphics_api" in values, kept)
+            if kept:
+                self.assertEqual(values["waw_graphics_api"], "vulkan")
+        x360_ports.save_game_settings(p, self.out, {"waw_graphics_api": "vulkan"})
+        self.assertIn('waw_graphics_api = "vulkan"', (folder / "waw.toml").read_text(encoding="utf-8"))
 
     def test_load_reads_the_file_and_says_what_it_has(self):
         p = x360_ports.COD4

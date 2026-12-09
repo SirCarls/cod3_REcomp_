@@ -502,7 +502,11 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(lay.patches)
         for p in lay.patches:
             text = p.read_text(encoding="utf-8")
-            self.assertTrue(text.startswith("diff --git a/src/") or text.startswith("diff --git a/tools/"), p.name)
+            # [relsync] 2026-12-08 a patch may open with a description (git apply skips text before the first diff
+            # line, as the 12-08 native-kernel patches do): the first diff line is what must name src/ or tools/.
+            first = next((ln for ln in text.splitlines() if ln.startswith("diff ")), "")
+            # git apply strips one leading folder (-p1), whatever it is called (a/, base2/)
+            self.assertRegex(first, r"^diff (--git|-ruN) [^/ ]+/(src|tools)/", p.name)
 
 
 if __name__ == "__main__":

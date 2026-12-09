@@ -422,11 +422,14 @@ class Pages:
         out = self._out_path()
         s = censor_builtin.load_settings(out / "data" / "cod3") if out is not None else censor_builtin.Settings()
         self.v_cb_on.set(s.on)
-        if s.on:
-            self._cb_shown = {"flags": s.flags, "insignia": s.insignia}
-            self._cb_colors = {"flags": s.flags_color, "insignia": s.insignia_color}
-            self.v_cb_flags.set(censor_builtin.LABELS[s.flags])
-            self.v_cb_insignia.set(censor_builtin.LABELS[s.insignia])
+        # [setup-layout] 2026-12-07 (review round 2) off: the defaults, not the designs of the folder shown before
+        # (ticking the box would have reused another output folder's choice)
+        shown = {"flags": s.flags, "insignia": s.insignia} if s.on else {"flags": "rainbow", "insignia": "blend"}
+        self._cb_shown = shown
+        self._cb_colors = ({"flags": s.flags_color, "insignia": s.insignia_color} if s.on
+                           else {"flags": "#808080", "insignia": "#808080"})
+        self.v_cb_flags.set(censor_builtin.LABELS[shown["flags"]])
+        self.v_cb_insignia.set(censor_builtin.LABELS[shown["insignia"]])
         if not self._cb_dirty:
             # [acct2-main] 2026-11-14 the censor on but its pack switched off in the game's settings: said here
             self.v_cb_state.set(self._user_textures_note(out, turn_on=False) if s.on else "")
@@ -474,6 +477,16 @@ class Pages:
                 disc_needs.check_choice(Path(disc), wanted, "The censored campaign" if on else
                                         "Switching the censored campaign off")
                 censored.add(Path(disc), out, runner.log, runner.cancel)
+            # [acct2-main] 2026-11-28 (owner 12:00 "Consider it switching mid-game"): asked again, as the game can be
+            # started (its own shortcut) while the disc's files are copied; on Linux nothing stops a switch under a
+            # running game, which then loads one version's levels after the other's.
+            try:
+                running = game_settings.game_running(out)
+            except Exception:  # noqa: BLE001 - best effort, as above
+                running = False
+            if running:
+                raise SetupError("Call of Duty 3 was started meanwhile: close it, then switch the censored campaign "
+                                 "again (nothing was switched; files already copied wait in assets/censored/).")
             r = censored.set_censored(out, on, runner.log, runner.cancel)
             if r["lacking"] or r["changed"]:
                 raise SetupError(censored.status(out).summary())
@@ -1247,6 +1260,11 @@ class Pages:
         data = out / "data" / "cod3"
         try:
             why = user_textures.pack_out_of_date(data)
+            # [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): a build of the
+            # pack running now (Build texture pack, or another window): the game would read a pack being written,
+            # so this build waits for it (user_textures.build_lock) and the game starts after.
+            if not why and user_textures.build_running(data):
+                why = "another build of the texture pack is running"
         except Exception as e:  # noqa: BLE001 - a check must never keep the game from starting
             self.log.warn(f"Couldn't check the texture pack: {e}")
             return False
@@ -1290,6 +1308,12 @@ class Pages:
         data = self._user_data()
         if data is None:
             return
+        try:   # [acct2-main] 2026-11-28 Play's own build of the pack, or another window's, runs as background work
+            if user_textures.build_running(data):
+                self.v_status.set("Busy: the texture pack is being built (by Play, or another window).")
+                return
+        except OSError:
+            pass
         output = data.parent.parent
         rip = user_textures.installed_rip(output, common.exe_name("rip"))
         if rip is None:

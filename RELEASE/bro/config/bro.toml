@@ -56,6 +56,12 @@ skip_movies = false
 # [waw-decomp/bro1] The game's own 16:9 mode (as an Xbox set to widescreen): more view at the sides, the HUD's
 # widescreen layout; menus, loading screens and films stay 4:3. [BRO_WIDESCREEN]
 # widescreen = false
+# [waw-decomp/bro1] With widescreen: the original's own 16:9 bugs fixed (the tank health bar's fill no longer runs past
+# its frame). [BRO_WIDESCREEN_FIXES]
+# widescreen_fixes = true
+# [waw-decomp/bro1] Full-screen quads (fades, bars) reach the picture's edges: the Xbox's TV hid the few pixels they
+# left at the edges. [BRO_FILL_EDGES]
+# fill_edges = true
 # [waw-decomp/bro1] Leave out the start-up films (legal notice, publisher and studio logos); missions' films stay.
 # [BRO_SKIP_INTRO]
 # skip_intro = false
@@ -68,6 +74,10 @@ skip_movies = false
 # The sticks' dead zone, 0 to 0.9 of their travel: inside it a stick is at rest, and the rest of its travel is
 # stretched over the whole range. 0 leaves it to the game's own. [BRO_DEAD_ZONE]
 dead_zone = 0
+# [waw-decomp/bro1] The mouse in the game's menus: the cursor shows, pointing at an item selects it, a left click
+# picks it (or steps an option's value left or right of its middle), a right click goes back, the wheel moves up and
+# down. In play the mouse looks around as before. [BRO_MENU_MOUSE]
+# menu_mouse = false
 # The mouse turns the view by how far it moves, as on the PC, never by the frame rate; false moves the right stick
 # instead, as before. Either way only while the window holds the mouse. [BRO_RAW_MOUSE]
 raw_mouse = true

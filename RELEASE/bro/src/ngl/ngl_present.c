@@ -57,6 +57,7 @@
 #include "bro_settings.h"
 #include "bro_view.h"                /* [waw-decomp/bro1] bro_view_width_factor */
 #include "ngl_present.h"
+#include "bro_menu_mouse.h"            /* [waw-decomp/bro1] 2026-11-25 the mouse in the menus */
 
 #if defined(BRO_HAVE_SDL3)
 #include <SDL3/SDL.h>
@@ -97,8 +98,13 @@ static void check_quit(void)
 #if defined(BRO_HAVE_F2)
     bro_f2_events();            /* [f2-menus] F2, and the window's keys, text and mouse, before they are dropped */
 #endif
-    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_DOWN) > 0)
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_DOWN) > 0) {
         window_clicked = 1;
+        bro_menu_mouse_event(event.button.button, 0.0f);    /* [waw-decomp/bro1] input.menu_mouse */
+    }
+    /* [waw-decomp/bro1] the wheel, for input.menu_mouse */
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_MOUSE_WHEEL) > 0)
+        bro_menu_mouse_event(0, event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y);
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_WINDOW_FIRST - 1);
     SDL_FlushEvents(SDL_EVENT_WINDOW_LAST + 1, SDL_EVENT_LAST);
 #endif
@@ -141,6 +147,8 @@ static struct {
                                              * texture) not loaded yet */
     int alpha;                              /* NGL_ALPHA_* */
     int result;
+    uint32_t material, base;                /* [waw-decomp/bro1] 2026-11-30 identity: its material and base texture
+                                             * when its textures were looked up (cache_identity) */
 } sections[SECTION_SLOTS];
 static unsigned section_count, textured_sections;
 static unsigned long skinned_draws, unskinned_draws;    /* draws of skinned sections, with and without their bones */
@@ -166,7 +174,7 @@ static unsigned long described_frame;     /* the frame being described */
 /* [acct2-bro] 2026-11-28 bro1128 F1: nglTexture -> ngl_vk's number, an open hash (it was a list searched from the
  * start at every look-up: up to 2048 compares for each section without a texture, each frame) */
 #define VK_TEXTURE_SLOTS (2u * MAX_VK_TEXTURES)    /* a power of two, twice the most entries */
-static struct { uint32_t texture, vk; } vk_textures[VK_TEXTURE_SLOTS];
+static struct { uint32_t texture, vk, ident; } vk_textures[VK_TEXTURE_SLOTS];  /* [waw-decomp/bro1] + ident */
 static unsigned vk_texture_count;
 
 /* [acct2-bro] 2026-11-28 bro1128 F1 (the 11-28 audit's F1): native memory was never given back. BRO's textures pass
@@ -190,14 +198,46 @@ static uint32_t vk_texture_slot(uint32_t texture)
     return slot;
 }
 
+/* [waw-decomp/bro1] 2026-11-30 display.cache_identity (BRO_CACHE_IDENTITY, true). The game builds what it draws
+ * fresh each frame, but frees textures and meshes and reuses their addresses; the two caches here that outlive a
+ * frame are keyed by address (vk_textures by the nglTexture, sections[] by the section and its vertex data). So each
+ * entry also keeps who it was made for, and a hit whose owner changed under the same key is made again from the
+ * game's memory: a texture by its name hash and size (nglTexture +0x54, +0x10, +0x14), a section's textures, shading
+ * and alpha by its material and base texture. Off: only counted. The counts go in the "[cache]" line. */
+static unsigned long stale_textures, stale_sections;
+
+static int cache_identity(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = bro_setting_bool("display.cache_identity", "BRO_CACHE_IDENTITY", 1);
+        fprintf(stderr, "[cache] identity checks %s (display.cache_identity)\n", on ? "on: stale entries are made again"
+                : "off: stale entries only counted");
+    }
+    return on;
+}
+
+static uint32_t texture_identity(uint32_t texture)
+{
+    return MEM32(texture + 0x54u) ^ (MEM32(texture + 0x10u) << 16) ^ MEM32(texture + 0x14u);
+}
+
 /* ngl_vk's number for a texture the game loaded, made the first time; 0 if it has no pixels. */
 static uint32_t vk_texture_for(uint32_t texture)
 {
     const struct ngl_loaded_texture *loaded;
     uint32_t slot = vk_texture_slot(texture), vk;
 
-    if (vk_textures[slot].texture == texture)
-        return vk_textures[slot].vk;
+    if (vk_textures[slot].texture == texture) {
+        if (vk_textures[slot].ident == texture_identity(texture))
+            return vk_textures[slot].vk;
+        if (!stale_textures++)
+            fprintf(stderr, "[cache] texture 0x%08X is another texture now (same address)\n", texture);
+        if (!cache_identity())
+            return vk_textures[slot].vk;
+        /* made again below in the same slot (the probe chain stays whole); the old one stays in ngl_vk */
+    }
     loaded = ngl_texture_loaded(texture);
     if (!loaded)
         return 0;
@@ -221,10 +261,12 @@ static uint32_t vk_texture_for(uint32_t texture)
         pool_refused |= pool;
         vk_textures[slot].texture = texture;
         vk_textures[slot].vk = 0;
+        vk_textures[slot].ident = texture_identity(texture);
         return 0;
     }
     vk_textures[slot].texture = texture;
     vk_textures[slot].vk = vk;
+    vk_textures[slot].ident = texture_identity(texture);       /* [waw-decomp/bro1] */
     vk_texture_count++;
     return vk;
 }
@@ -234,6 +276,9 @@ static uint32_t vk_texture_for(uint32_t texture)
 static void section_texture(uint32_t slot)
 {
     uint32_t base = ngl_mesh_section_texture(sections[slot].section), lightmap = 0;
+
+    sections[slot].material = MEM32(sections[slot].section + 0x04u);   /* [waw-decomp/bro1] identity */
+    sections[slot].base = base;
 
     if (!sections[slot].texture) {
         sections[slot].texture = base ? vk_texture_for(base) : 0;
@@ -292,6 +337,15 @@ static int vk_mesh_for(uint32_t section)
         slot = (slot + 1) & (SECTION_SLOTS - 1);
     }
     if (sections[slot].section) {
+        if (sections[slot].vk && (sections[slot].material != MEM32(section + 0x04u) ||
+                                  sections[slot].base != ngl_mesh_section_texture(section))) {
+            if (!stale_sections++)  /* [waw-decomp/bro1] 2026-11-30 another material under the same addresses */
+                fprintf(stderr, "[cache] section 0x%08X has another material now (same addresses)\n", section);
+            if (cache_identity()) {
+                sections[slot].texture = 0;
+                section_texture(slot);
+            }
+        }
         if (sections[slot].vk && (!sections[slot].texture || sections[slot].wants_lightmap))
             section_texture(slot);  /* its textures may have loaded since */
         return sections[slot].vk ? (int)slot : -1;
@@ -1194,12 +1248,61 @@ static unsigned frame_meshes(void)
 }
 
 /* Two triangles for the corners in NGL's order: 0 top left, 1 top right, 2 bottom left, 3 bottom right. */
-static unsigned add_quad(unsigned at, const float x[4], const float y[4], const float u[4], const float v[4],
+/* [waw-decomp/bro1] 2026-11-30 display.fill_edges (BRO_FILL_EDGES, true: it fixes the original's look on a PC). The
+ * Xbox's TV hid a few pixels at each edge (overscan), and the game leaned on it: the fade quad starts at (4, 4) and
+ * leaves a strip at the left and the top; some bars stop short of the bottom. A quad spanning the whole screen in one
+ * direction (within EDGE_SLACK at both ends) has each edge that lies within EDGE_SLACK of the screen's moved onto it
+ * (a stretch of a few pixels; its picture coordinates stay). Other quads are as the game made them. */
+#define EDGE_SLACK 8.0f
+
+static void fill_edges(const float in_x[4], const float in_y[4], float x[4], float y[4])
+{
+    static int on = -1;
+    float lo_x = in_x[0], hi_x = in_x[0], lo_y = in_y[0], hi_y = in_y[0], nlo_x, nhi_x, nlo_y, nhi_y;
+    int i;
+
+    memcpy(x, in_x, 4 * sizeof *x);
+    memcpy(y, in_y, 4 * sizeof *y);
+    if (on < 0)
+        on = bro_setting_bool("display.fill_edges", "BRO_FILL_EDGES", 1);
+    if (!on)
+        return;
+    for (i = 1; i < 4; i++) {
+        lo_x = fminf(lo_x, in_x[i]);
+        hi_x = fmaxf(hi_x, in_x[i]);
+        lo_y = fminf(lo_y, in_y[i]);
+        hi_y = fmaxf(hi_y, in_y[i]);
+    }
+    if (!(lo_x <= EDGE_SLACK && hi_x >= SCREEN_WIDTH - EDGE_SLACK) &&
+        !(lo_y <= EDGE_SLACK && hi_y >= SCREEN_HEIGHT - EDGE_SLACK))
+        return;                         /* not across the screen */
+    if (!(hi_x - lo_x > EDGE_SLACK && hi_y - lo_y > EDGE_SLACK))
+        return;
+    nlo_x = lo_x > 0.0f && lo_x <= EDGE_SLACK ? 0.0f : lo_x;
+    nhi_x = hi_x < SCREEN_WIDTH && hi_x >= SCREEN_WIDTH - EDGE_SLACK ? (float)SCREEN_WIDTH : hi_x;
+    nlo_y = lo_y > 0.0f && lo_y <= EDGE_SLACK ? 0.0f : lo_y;
+    nhi_y = hi_y < SCREEN_HEIGHT && hi_y >= SCREEN_HEIGHT - EDGE_SLACK ? (float)SCREEN_HEIGHT : hi_y;
+    for (i = 0; i < 4; i++) {
+        x[i] = nlo_x + (in_x[i] - lo_x) * (nhi_x - nlo_x) / (hi_x - lo_x);
+        y[i] = nlo_y + (in_y[i] - lo_y) * (nhi_y - nlo_y) / (hi_y - lo_y);
+    }
+    if (nlo_x != lo_x || nhi_x != hi_x || nlo_y != lo_y || nhi_y != hi_y) {
+        static unsigned long moved;
+
+        if (moved++ % 3000 == 0)        /* the proof's line: the first time, then every 3000th */
+            fprintf(stderr, "[edges] quad %lu: %.1f,%.1f - %.1f,%.1f to the picture's edges (%.1f,%.1f - %.1f,%.1f)\n",
+                    moved, lo_x, lo_y, hi_x, hi_y, nlo_x, nlo_y, nhi_x, nhi_y);
+    }
+}
+
+static unsigned add_quad(unsigned at, const float in_x[4], const float in_y[4], const float u[4], const float v[4],
                          const uint32_t color[4], float textured, uint32_t texture)
 {
     static const int corners[6] = { 0, 1, 2, 2, 1, 3 };
+    float x[4], y[4];                   /* [waw-decomp/bro1] fill_edges */
     int i;
 
+    fill_edges(in_x, in_y, x, y);
     for (i = 0; i < 6; i++) {
         struct ngl_vk_vertex *out = &vertices[at + i];
         int c = corners[i];
@@ -1657,6 +1760,7 @@ static int in_list(const char *list, unsigned long frame)
 
 static int resize_follows_window = -1;  /* [waw-decomp/bro1] 1: the target follows the window (no display.size) */
 static uint32_t resize_width, resize_height;    /* [waw-decomp/bro1] a window size not yet applied, 0 for none */
+static float shown_screen_width = 640.0f;       /* [waw-decomp/bro1] the last frame's screen width (640 or 853) */
 
 #if defined(BRO_HAVE_SDL3)
 static SDL_Window *window;
@@ -2116,6 +2220,50 @@ static void keep_in_background(int keep)
 #endif
 }
 
+/* [waw-decomp/bro1] 2026-11-25 input.menu_mouse (bro_menu_mouse.c): while a menu takes the pointer the window shows
+ * the cursor (mouse look, relative mode, off); back in play mouse look again, with the motion made meanwhile dropped.
+ * [bo1-mouse] 2026-12-08 (owner: "the cursor doesn't lock to the camera when using mnk", BRO release test): mouse
+ * look used to be switched on only by a FOCUS_GAINED event (pump_window) or by input.menu_mouse (off by default).
+ * A window that has the focus before its first pump, a focus event taken while the window can't hold the pointer
+ * yet, or SDL_SetWindowRelativeMouseMode failing once (Wine, X11 before the window is mapped) left the pointer free
+ * for the whole run. Now it is checked every frame against what it should be, and set again until it holds:
+ * held while the window has the focus and isn't minimized, mouse look isn't turned off (BRO_MOUSE_LOOK=0), the F2
+ * window and the port's menus don't have the input (they do their own), and input.menu_mouse isn't pointing. */
+static void mouse_look_hold(void)
+{
+    static int failed_want = -1;    /* the last state SDL refused, logged once until it changes */
+    const char *look = getenv("BRO_MOUSE_LOOK");
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    bool want;
+
+    if (look && look[0] == '0')
+        return;
+#if defined(BRO_HAVE_F2)
+    if (!bro_f2_game_gets_input())
+        return;
+#endif
+    want = (flags & SDL_WINDOW_INPUT_FOCUS) && !(flags & SDL_WINDOW_MINIMIZED) && !bro_menu_mouse_pointing();
+    if (SDL_GetWindowRelativeMouseMode(window) == want) {
+        failed_want = -1;
+        return;
+    }
+    if (!SDL_SetWindowRelativeMouseMode(window, want)) {
+        if (failed_want != (int)want)
+            fprintf(stderr, "[mouse look] couldn't %s the pointer yet (%s): trying again each frame\n",
+                    want ? "hold" : "let go of", SDL_GetError());
+        failed_want = (int)want;
+        return;
+    }
+    failed_want = -1;
+    {
+        float dx, dy;
+
+        SDL_GetRelativeMouseState(&dx, &dy);    /* the motion made while it wasn't held isn't the view's */
+    }
+    fprintf(stderr, "[mouse look] %s\n", want ? "holds the pointer (relative mode)"
+            : (flags & SDL_WINDOW_INPUT_FOCUS) ? "a menu: the pointer shown" : "the focus left: the pointer let go");
+}
+
 /* The window's events, which check_quit left in SDL's queue this frame: a new size goes to ngl_vk; the focus turns
  * mouse look on and off; a background window's first SHOWN and first click change how it takes the focus. The rest
  * are dropped. */
@@ -2157,18 +2305,16 @@ static void pump_window(void)
                 resize_height = (uint32_t)height;
             }
         } else if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-            /* the mouse looks around while the window has the focus (bro_pad.c reads its motion) */
-            const char *look = getenv("BRO_MOUSE_LOOK");
-
+            /* the mouse looks around while the window has the focus (bro_pad.c reads its motion): mouse_look_hold
+             * below sets it, the one place that does ([bro1-native1] 2026-12-08: setting it here too made the hold
+             * find it already set and log nothing, and held the pointer on a focus while F2 or a menu pointed) */
             if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && fullscreen_waits_for_focus) {
                 fullscreen_waits_for_focus = 0;     /* display.start_in_background: full screen once clicked */
                 SDL_SetWindowFullscreen(window, true);
             }
-
-            if (!(look && look[0] == '0'))
-                SDL_SetWindowRelativeMouseMode(window, event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         }
     }
+    mouse_look_hold();              /* [bo1-mouse] 2026-12-08 every frame, not only on focus events */
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
 }
 #else
@@ -2214,11 +2360,55 @@ static int window_pixels(uint32_t *width, uint32_t *height)
     *height = (uint32_t)h;
     return 1;
 }
+
+/* [waw-decomp/bro1] 2026-11-25 input.menu_mouse: the mouse in the game's 640 x 480 screen. ngl_vk shows the target
+ * scaled to fit the window and centered (its default scaling; the port sets no other), and draws the game's screen
+ * (640 x 480, or 853 x 480 for the world's frames with display.widescreen, whose x's are the game's times 4/3) scaled
+ * to fit the target and centered; so the game's 640 spans that screen's width either way. */
+int ngl_present_pointer_to_menu(float *x, float *y)
+{
+    int w = 0, h = 0;
+    float mx, my, density, scale, tw, th, tx, ty, gw, gh, gx, gy, aspect = shown_screen_width / 480.0f;
+
+    if (!window || SDL_GetMouseFocus() != window || !target_w || !target_h)
+        return 0;
+    SDL_GetMouseState(&mx, &my);
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    density = SDL_GetWindowPixelDensity(window);
+    if (w <= 0 || h <= 0 || !(density > 0.0f))
+        return 0;
+    mx *= density;
+    my *= density;
+    scale = fminf((float)w / (float)target_w, (float)h / (float)target_h);
+    tw = (float)target_w * scale;
+    th = (float)target_h * scale;
+    tx = ((float)w - tw) / 2.0f;
+    ty = ((float)h - th) / 2.0f;
+    if (tw / th > aspect) {
+        gh = th;
+        gw = th * aspect;
+    } else {
+        gw = tw;
+        gh = tw / aspect;
+    }
+    gx = tx + (tw - gw) / 2.0f;
+    gy = ty + (th - gh) / 2.0f;
+    *x = (mx - gx) / gw * 640.0f;
+    *y = (my - gy) / gh * 480.0f;
+    return *x >= 0.0f && *x < 640.0f && *y >= 0.0f && *y < 480.0f;
+}
 #else
 static int window_pixels(uint32_t *width, uint32_t *height)
 {
     (void)width;
     (void)height;
+    return 0;
+}
+
+int ngl_present_pointer_to_menu(float *x, float *y)     /* [waw-decomp/bro1] no window: no pointer */
+{
+    (void)x;
+    (void)y;
     return 0;
 }
 #endif
@@ -2448,6 +2638,9 @@ void ngl_present_frame(void)
     ngl_quad_batch_render_effects(ngl_scene_root());   /* the effects' quads, as NGL's scene rendering makes them */
 
     frames++;
+    if (frames % 600 == 0 && (stale_textures || stale_sections))   /* [waw-decomp/bro1] 2026-11-30 */
+        fprintf(stderr, "[cache] frame %lu: %lu texture and %lu section entries found stale (%s)\n", frames,
+                stale_textures, stale_sections, cache_identity() ? "made again" : "only counted");
     dump_frame = getenv("BRO_VK_DUMP");
     dump_path = getenv("BRO_VK_DUMP_PATH");
     describing_effects = dump_frame && dump_path && in_list(dump_frame, frames);
@@ -2477,6 +2670,8 @@ void ngl_present_frame(void)
             vertices[i].x *= WIDESCREEN_STRETCH;
         screen_width *= WIDESCREEN_STRETCH;
     }
+    shown_screen_width = screen_width;  /* [waw-decomp/bro1] for ngl_present_pointer_to_menu */
+    bro_menu_mouse_frame();
     count += ngl_fps_counter_vertices(vertices + count, MAX_VERTICES - count);
 #if defined(BRO_HAVE_SDL3)
     if (window && ngl_fps_counter_on()) {
@@ -2568,6 +2763,13 @@ void ngl_present_frame(void)
 void ngl_present_frame(void)
 {
     check_quit();
+}
+
+int ngl_present_pointer_to_menu(float *x, float *y)     /* [waw-decomp/bro1] no Vulkan: no pointer */
+{
+    (void)x;
+    (void)y;
+    return 0;
 }
 
 #endif

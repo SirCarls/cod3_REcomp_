@@ -475,9 +475,198 @@ static int need_var(const char *command, const char *name, const char **key, int
     return 0;
 }
 
+/* ------------------------------------------------------------------------------------------------------------------
+ * [acct2-fh] 2026-11-29 World at War's names (owner 01:37: "the console commands need to be that of WAW").
+ * World at War's console (IW3's) is the one players of these games know, so its command and dvar names work here too,
+ * beside Finest Hour's own: the commands at the end of the table (devmap, viewpos, setviewpos, dvarlist, writeconfig,
+ * seta, ufo, kill, quit, map_restart ...) and the dvars below, each the port's setting or the console command that is
+ * the same thing. The names are World at War's own (dev/waw-decomp/pc_sp: the command handlers in names.tsv, the dvar
+ * names in strings.tsv). A value is typed as World at War takes it and turned into the port's (cg_fovScale 1.25 is
+ * display.fov_percent 125; r_fullscreen 1 is display.mode exclusive). A setting this build doesn't have yet (one from
+ * a patch not built in) answers so. */
+enum waw_value {
+    WAW_AS_IS,          /* the words as typed */
+    WAW_SWITCH,         /* 0 / 1 (and off/on, false/true) */
+    WAW_SCALE_100,      /* a scale, 1 the game's: the port's percent */
+    WAW_FULLSCREEN,     /* 1 full screen (the port's exclusive), 0 a window */
+    WAW_VSYNC,          /* 1 V-Sync, 0 none */
+    WAW_SKILL,          /* 0 to 3 in World at War; Finest Hour's highest is 2 */
+    WAW_FOV_DEGREES     /* [acct2-fh] 11-29 degrees across at 4:3 (World at War's cg_fov): the port's percent */
+};
+
+/* [acct2-fh] 2026-11-29 Finest Hour's own field of view, read from its camera by fh_aspect.c (runs nm1 opt-lin and
+ * opt-win, L_1_1_B, both systems): a view window of 0.5774 x 0.4330, 60.0 degrees across and 46.8 up and down at 4:3.
+ * The port's display.fov_percent scales the up-down half angle (fh_aspect.c view_for), so a cg_fov of N degrees across
+ * at 4:3 is 100 * atan(3/4 * tan(N / 2)) / atan(3/4 * tan(30 degrees)) percent, and back. */
+#define WAW_PI 3.14159265358979323846
+#define FH_GAME_DEGREES_ACROSS 60.0
+#define FH_GAME_UP_DOWN_PER_ACROSS 0.75     /* 4:3: the up-down tangent is 3/4 of the across one */
+
+static double game_half_up_down(void)
+{
+    return atan(FH_GAME_UP_DOWN_PER_ACROSS * tan(FH_GAME_DEGREES_ACROSS * WAW_PI / 360.0));
+}
+
+struct waw_dvar {
+    const char *name;       /* World at War's */
+    const char *key;        /* the port's setting, or NULL */
+    const char *command;    /* else the console command it is, run with the value */
+    enum waw_value value;
+    const char *help;
+};
+
+static const struct waw_dvar waw_dvars[] = {
+    {"com_maxfps", "display.max_fps", NULL, WAW_AS_IS, "the frame limit; 0 is none"},
+    {"cg_drawFPS", "display.show_fps", NULL, WAW_SWITCH, "the frame rate on screen, 0 or 1"},
+    {"cg_fovScale", "display.fov_percent", NULL, WAW_SCALE_100, "the field of view as a scale of the game's (1)"},
+    {"cg_fov", "display.fov_percent", NULL, WAW_FOV_DEGREES, "the field of view in degrees across at 4:3 (the game's: 60)"},
+    {"r_fullscreen", "display.mode", NULL, WAW_FULLSCREEN, "1 full screen, 0 a window"},
+    {"r_vsync", "display.vsync", NULL, WAW_VSYNC, "V-Sync, 0 or 1"},
+    {"r_aspectRatio", "display.aspect_ratio", NULL, WAW_AS_IS, "the picture's shape: auto, 16:9, 21:9 ..."},
+    {"r_displayRefresh", "display.refresh_rate", NULL, WAW_AS_IS, "the monitor's refresh rate in full screen"},
+    {"snd_volume", "sound.volume", NULL, WAW_SCALE_100, "the volume, 0 to 1 (the game's sound and the films)"},
+    {"loc_language", "game.language", NULL, WAW_AS_IS, "the language by name: english, french, italian, spanish"},
+    {"g_gameskill", NULL, "difficulty", WAW_SKILL, "the difficulty, 0 to 2 here (World at War's 3 is 2)"},
+    {"player_sustainAmmo", NULL, "ammo", WAW_SWITCH, "the magazine never runs down, 0 or 1"},
+};
+#define WAW_DVAR_COUNT ((int)(sizeof waw_dvars / sizeof waw_dvars[0]))
+
+static const struct waw_dvar *find_waw_dvar(const char *name)
+{
+    int i;
+
+    for (i = 0; i < WAW_DVAR_COUNT; i++)
+        if (same_name(waw_dvars[i].name, name))
+            return &waw_dvars[i];
+    return NULL;
+}
+
+static int waw_off(const char *word)
+{
+    return same_name(word, "0") || same_name(word, "off") || same_name(word, "false") || same_name(word, "no");
+}
+
+/* The port's value for World at War's first word: 0, or -1 when it can't be one (a scale that isn't a number). */
+static int waw_to_port(const struct waw_dvar *dvar, const char *word, char *out, size_t size)
+{
+    char *end;
+    double number;
+
+    switch (dvar->value) {
+    case WAW_SWITCH:
+        snprintf(out, size, "%s", waw_off(word) ? "0" : "1");
+        return 0;
+    case WAW_SCALE_100:
+        number = strtod(word, &end);
+        if (end == word || *end)
+            return -1;
+        snprintf(out, size, "%.0f", number * 100.0);
+        return 0;
+    case WAW_FOV_DEGREES:
+        number = strtod(word, &end);
+        if (end == word || *end || !(number > 0.0 && number < 180.0))
+            return -1;
+        snprintf(out, size, "%.0f",
+                 100.0 * atan(FH_GAME_UP_DOWN_PER_ACROSS * tan(number * WAW_PI / 360.0)) / game_half_up_down());
+        return 0;
+    case WAW_FULLSCREEN:
+        snprintf(out, size, "%s", waw_off(word) ? "window" : "exclusive");
+        return 0;
+    case WAW_VSYNC:
+        snprintf(out, size, "%s", waw_off(word) ? "false" : "true");
+        return 0;
+    case WAW_SKILL:
+        snprintf(out, size, "%s", atoi(word) > 2 ? "2" : word);
+        return 0;
+    default:
+        snprintf(out, size, "%s", word);
+        return 0;
+    }
+}
+
+/* A World at War dvar's value as World at War would show it, from the port's. */
+static void show_waw(const struct waw_dvar *dvar)
+{
+    const struct command *command;
+    const char *key, *value;
+    char shown[64];
+    char *alone[1];
+
+    if (dvar->command) {    /* the command alone shows its state */
+        if ((command = find_command(dvar->command)) != NULL) {
+            alone[0] = (char *)dvar->command;
+            command->run(1, alone);
+        }
+        return;
+    }
+    key = find_setting(dvar->key);
+    if (!key) {
+        fh_console_printf("%s: this build has no %s yet", dvar->name, dvar->key);
+        return;
+    }
+    value = fh_setting_text(key, fh_settings_env(key));
+    switch (dvar->value) {
+    case WAW_SWITCH:
+    case WAW_VSYNC:
+        snprintf(shown, sizeof shown, "%d", fh_setting_bool(key, fh_settings_env(key), 0));
+        break;
+    case WAW_SCALE_100:
+        snprintf(shown, sizeof shown, "%g", fh_setting_number(key, fh_settings_env(key), 100.0) / 100.0);
+        break;
+    case WAW_FOV_DEGREES:
+        snprintf(shown, sizeof shown, "%.0f",
+                 360.0 / WAW_PI * atan(tan(game_half_up_down() * fh_setting_number(key, fh_settings_env(key), 100.0) /
+                                           100.0) / FH_GAME_UP_DOWN_PER_ACROSS));
+        break;
+    case WAW_FULLSCREEN:
+        snprintf(shown, sizeof shown, "%d", value && !same_name(value, "window"));
+        break;
+    default:
+        snprintf(shown, sizeof shown, "%s", value ? value : "");
+        break;
+    }
+    fh_console_printf("%s = \"%s\" (%s; the port's %s = \"%s\")", dvar->name, shown, dvar->help, key,
+                      value ? value : "");
+}
+
+static void set_waw(const struct waw_dvar *dvar, int count, char **words)
+{
+    const struct command *command;
+    const char *key;
+    char value[WORD_CHARS];
+    char *one[1] = {value}, *with_value[2];
+
+    if (count < 1) {
+        show_waw(dvar);
+        return;
+    }
+    if (waw_to_port(dvar, words[0], value, sizeof value) != 0) {
+        fh_console_printf("%s can't be \"%s\": %s", dvar->name, words[0], dvar->help);
+        return;
+    }
+    if (dvar->command) {
+        if ((command = find_command(dvar->command)) != NULL) {
+            with_value[0] = (char *)dvar->command;
+            with_value[1] = value;
+            command->run(2, with_value);
+        }
+        return;
+    }
+    key = find_setting(dvar->key);
+    if (!key) {
+        fh_console_printf("%s: this build has no %s yet", dvar->name, dvar->key);
+        return;
+    }
+    if (dvar->value == WAW_AS_IS)
+        set_setting(key, count, words);     /* every word, as typed */
+    else
+        set_setting(key, 1, one);
+}
+
 static void run_help(int count, char **words)
 {
     const struct command *command, *commands;
+    const struct waw_dvar *waw;
     const char *key, *help, *env;
     int i, command_count;
 
@@ -490,10 +679,18 @@ static void run_help(int count, char **words)
                           fh_settings_count());
         fh_console_printf("The game's own: list debug., list perf. and list graph. (%d in all; they aren't saved).",
                           fh_game_var_count());
+        fh_console_printf("World at War's names work too: its commands above and %d of its dvars (com_maxfps, "
+                          "cg_fovScale, g_gameskill ...; dvarlist shows them).", WAW_DVAR_COUNT);
         return;
     }
     if ((command = find_command(words[1])) != NULL) {
         fh_console_printf("%s: %s", command->usage, command->help);
+        return;
+    }
+    if ((waw = find_waw_dvar(words[1])) != NULL) {     /* [acct2-fh] 11-29 World at War's name */
+        show_waw(waw);
+        fh_console_printf("  World at War's name for %s %s: %s.", waw->key ? "the setting" : "the command",
+                          waw->key ? waw->key : waw->command, waw->help);
         return;
     }
     if ((key = find_setting(words[1])) != NULL) {
@@ -548,7 +745,14 @@ static void run_list(int count, char **words)
         fh_console_printf("  %-34s %-14s the game's", fh_game_var_name(i), value);
         games++;
     }
-    fh_console_printf("%d setting(s), %d of the game's value(s)", shown, games);
+    for (i = 0; i < WAW_DVAR_COUNT; i++) {      /* [acct2-fh] 11-29 World at War's names for them */
+        if (count > 1 && !has_text(waw_dvars[i].name, words[1]))
+            continue;
+        fh_console_printf("  %-34s %-14s World at War's: %s", waw_dvars[i].name,
+                          waw_dvars[i].key ? waw_dvars[i].key : waw_dvars[i].command, waw_dvars[i].help);
+        shown++;
+    }
+    fh_console_printf("%d setting(s) and World at War name(s), %d of the game's value(s)", shown, games);
 }
 
 static void run_cmdlist(int count, char **words)
@@ -567,8 +771,14 @@ static void run_get(int count, char **words)
     const char *key;
     int game;
 
+    const struct waw_dvar *waw;
+
     if (count < 2) {
         fh_console_printf("get <name>");
+        return;
+    }
+    if ((waw = find_waw_dvar(words[1])) != NULL) {     /* [acct2-fh] 11-29 World at War's name */
+        show_waw(waw);
         return;
     }
     if (!need_var("get", words[1], &key, &game))
@@ -584,8 +794,14 @@ static void run_set(int count, char **words)
     const char *key;
     int game;
 
+    const struct waw_dvar *waw;
+
     if (count < 3) {
         fh_console_printf("set <name> <value>");
+        return;
+    }
+    if ((waw = find_waw_dvar(words[1])) != NULL) {     /* [acct2-fh] 11-29 World at War's name */
+        set_waw(waw, count - 2, words + 2);
         return;
     }
     if (!need_var("set", words[1], &key, &game))
@@ -602,8 +818,21 @@ static void run_toggle(int count, char **words)
     char value[64], *flipped[1] = {value};
     int game;
 
+    const struct waw_dvar *waw;
+    char *as_key[2];
+
     if (count < 2) {
         fh_console_printf("toggle <name>");
+        return;
+    }
+    if ((waw = find_waw_dvar(words[1])) != NULL) {     /* [acct2-fh] 11-29 World at War's name: its setting */
+        if (!waw->key || waw->value != WAW_SWITCH) {
+            fh_console_printf("toggle: give %s 0 or 1", waw->name);
+            return;
+        }
+        as_key[0] = words[0];
+        as_key[1] = (char *)waw->key;
+        run_toggle(2, as_key);
         return;
     }
     if (!need_var("toggle", words[1], &key, &game))
@@ -1573,6 +1802,68 @@ static void run_exec(int count, char **words)
     fh_console_printf("exec: %d line(s) of %s", n, words[1]);
 }
 
+/* [acct2-fh] 11-29 World at War's commands that Finest Hour's didn't have under any name */
+
+/* setviewpos <x> <y> <z> [<yaw> <pitch>]: teleport's place; the angles are left as they are */
+static void run_setviewpos(int count, char **words)
+{
+    if (count < 4 || count > 6) {
+        fh_console_printf("setviewpos <x> <y> <z> [<yaw> <pitch>]: Finest Hour's axes (y is up; viewpos shows yours)");
+        return;
+    }
+    run_teleport(4, words);
+}
+
+/* map_restart, fast_restart: the level being played, from its start (the game's own move to a level, as map) */
+static void run_map_restart(int count, char **words)
+{
+    char number[16];
+    char *again[2] = {words[0], number};
+    int now = fh_game_level_now();
+
+    (void)count;
+    if (now < 0) {
+        fh_console_printf("%s: no level now", words[0]);
+        return;
+    }
+    snprintf(number, sizeof number, "%d", now);
+    run_map(2, again);
+}
+
+/* kill: a hit big enough to kill the player (god stops it, as it stops any hit here) */
+static void run_kill(int count, char **words)
+{
+    char damage[16];
+    char *hit[2] = {words[0], damage};
+
+    (void)count;
+    /* [acct2-fh] 11-29 hurt's most (run nm1 kq-lin: 1000000 was refused as over it, so kill did nothing) */
+    snprintf(damage, sizeof damage, "%.0f", (double)HURT_MOST);
+    run_hurt(2, hit);
+}
+
+/* vid_restart: the video settings already apply at once here */
+static void run_vid_restart(int count, char **words)
+{
+    (void)count;
+    (void)words;
+    fh_console_printf("vid_restart: the video settings apply at once here; nothing to restart");
+}
+
+/* quit: as World at War's, the settings are written first, then the game closes as closing its window does */
+static void run_quit(int count, char **words)
+{
+    SDL_Event event;
+
+    run_save(count, words);
+    SDL_zero(event);
+    event.type = SDL_EVENT_QUIT;
+    if (!SDL_PushEvent(&event))
+        fh_console_printf("quit: the game couldn't be told to close (%s)", SDL_GetError());
+    else
+        fh_console_printf("quit: closing");
+}
+
 static const struct command commands[] = {
     {"help", "help [name]", "the commands; with a name, a command's, a setting's or a game value's own help",
      run_help},
@@ -1621,6 +1912,23 @@ static const struct command commands[] = {
     {"echo", "echo <text>", "prints the text", run_echo},
     {"clear", "clear", "empties the console's lines (the log file keeps them)", run_clear},
     {"condump", "condump <file>", "writes the console's lines into a file", run_condump},
+    /* [acct2-fh] 11-29 World at War's names (owner 01:37); its dvar names are in waw_dvars above */
+    {"dvarlist", "dvarlist [text]", "World at War's name for list", run_list},
+    {"dvardump", "dvardump [text]", "World at War's other name for list", run_list},
+    {"viewpos", "viewpos", "World at War's name for pos", run_pos},
+    {"setviewpos", "setviewpos <x> <y> <z> [<yaw> <pitch>]", "World at War's name for teleport (the angles are left "
+     "as they are)", run_setviewpos},
+    {"devmap", "devmap [<level>]", "World at War's map with cheats: the same as map (the cheats are always there here)",
+     run_map},
+    {"map_restart", "map_restart", "the level being played, from its start", run_map_restart},
+    {"fast_restart", "fast_restart", "the same as map_restart", run_map_restart},
+    {"ufo", "ufo [on|off|<speed>]", "World at War's other free flight: the same as noclip here", run_noclip},
+    {"kill", "kill", "a hit big enough to kill the player (god stops it, as it stops any hit)", run_kill},
+    {"seta", "seta <name> <value>", "World at War's set-and-keep: the same as set (save keeps every change)", run_set},
+    {"togglep", "togglep <name>", "World at War's toggle-and-print: the same as toggle", run_toggle},
+    {"writeconfig", "writeconfig", "World at War's name for save", run_save},
+    {"vid_restart", "vid_restart", "says the video settings apply at once here", run_vid_restart},
+    {"quit", "quit", "writes the settings (as save) and closes the game", run_quit},
 };
 
 static const struct command *command_table(int *count)
@@ -1667,6 +1975,7 @@ static void run_one(const char *text)
     char words[MAX_WORDS][WORD_CHARS];  /* on the stack: exec runs commands from inside a command */
     char *pointers[MAX_WORDS];
     const struct command *command;
+    const struct waw_dvar *waw;
     const char *key;
     int count = split_words(text, words), i, game;
 
@@ -1676,6 +1985,13 @@ static void run_one(const char *text)
         pointers[i] = words[i];
     if ((command = find_command(words[0])) != NULL) {
         command->run(count, pointers);
+        return;
+    }
+    if ((waw = find_waw_dvar(words[0])) != NULL) {    /* [acct2-fh] 11-29 World at War's dvar names */
+        if (count == 1)
+            show_waw(waw);
+        else
+            set_waw(waw, count - 1, pointers + 1);
         return;
     }
     if ((key = find_setting(words[0])) != NULL) {     /* World at War's way: a variable's name, and a value */
@@ -1761,6 +2077,11 @@ int fh_console_complete(const char *prefix, void (*fn)(const char *name, void *u
     for (i = 0; i < n; i++)
         if (starts_with(fh_game_var_name(i), prefix)) {
             fn(fh_game_var_name(i), user);
+            found++;
+        }
+    for (i = 0; i < WAW_DVAR_COUNT; i++)        /* [acct2-fh] 11-29 World at War's dvar names */
+        if (starts_with(waw_dvars[i].name, prefix)) {
+            fn(waw_dvars[i].name, user);
             found++;
         }
     return found;

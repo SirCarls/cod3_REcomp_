@@ -14,7 +14,7 @@ The output is derived from the game, so it stays private: it is written to `dev/
 - **No DRM removal.** The Steam `CoDWaW.exe` keeps its code encrypted by Steam's wrapper
   (a `.bind` section; the code section has the entropy of random data), so it can't be read
   as is, and our tools never decrypt it. The decompile reads an unwrapped copy of the same
-  1.7 build that the owner already has. It is the same build: identical timestamp and
+  1.7 build. It is the same build: identical timestamp and
   identical `.rdata`, `.data` and `.rsrc`.
 - Names from other projects are **facts (name + address)** taken with their source recorded
   in [SOURCES.md](SOURCES.md); no code is copied from them.
@@ -302,8 +302,8 @@ reading only; the addresses and the per-map tables are in `dev/waw-decomp/zone/`
   `mods/`. With `fs_game` set, `FS_Startup` adds `<fs_localAppData>\mods`, `\usermaps` and
   `\<fs_game>` to the file search paths last, so they are searched first: a mod's `.iwd` files (zip
   archives of images, sounds and other loose files) come before the game's. A Rust engine needs an
-  equivalent folder setting; the owner's mods are in the game folder's `mods\`, where the mod tools
-  build them. Each of the two community maps keeps everything in its mod folder: the map's four
+  equivalent folder setting; the mod tools build mods into the game folder's
+  `mods\`. Each of the two community maps keeps everything in its mod folder: the map's four
   zones, `mod.ff`, `mod.arena` and its `.iwd` files (none in `usermaps`).
 - Two zones with the same asset (`DB_LinkXAssetEntry`): the one from the zone with the higher or
   equal load flags (`g_zoneNames[i].flags`) is used and the other is kept behind it; `mod` has the

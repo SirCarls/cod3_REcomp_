@@ -53,8 +53,13 @@ set(FH_KERNEL_SOURCES
     kernel_thunks.c kernel_bridge.c xbox_memory_layout.c guest_vmem.c icall_feedback.c recomp_trace.c
     nv2a_flip_hold.c)
 list(TRANSFORM FH_KERNEL_SOURCES PREPEND "${XR}/kernel/")
-add_library(xbox_kernel STATIC ${FH_KERNEL_SOURCES} "${FH_BRO_DIR}/src/runtime/no_gpu_emulation.c")
-target_include_directories(xbox_kernel PUBLIC "${XR}/kernel" "${XR}" "${XBOXRECOMP_DIR}/templates/runtime")
+# [waw-decomp/bro1-native1] 2026-12-08 the native sync layer: xboxrecomp's kernel_sync.c answers waits, events and
+# the clock from the host through xplat (../xplat beside fh/, shared with Big Red One's port): its headers
+# (xplat/xnative_clock.h, xplat/xnative_sync.h) and xnative_sync.c. PUBLIC, so fh and fh_f2 see the same headers.
+add_library(xbox_kernel STATIC ${FH_KERNEL_SOURCES} "${FH_BRO_DIR}/src/runtime/no_gpu_emulation.c"
+            "${FH_REPO_DIR}/xplat/src/xnative_sync.c")
+target_include_directories(xbox_kernel PUBLIC "${XR}/kernel" "${XR}" "${XBOXRECOMP_DIR}/templates/runtime"
+                           "${FH_REPO_DIR}/xplat/include")
 if(WIN32)
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
 else()
@@ -119,8 +124,11 @@ add_executable(fh
     src/fh_frame_pace.c
     src/fh_frame_clock.c    # [acct2-fh] 2026-11-14 the game's frame timer, a stand-in (FRAMERATE-AUDIT.md)
     src/fh_pad.c
+    src/fh_mouse_look.c
     src/fh_movie.c
-    src/fh_sound_timing.c   # [waw-decomp-fh2 r17] 2026-11-24 sound buffers keep their play time (subtitles, scripted scenes)
+    src/fh_sound.c          # [fh-native] 2026-12-01 the game's DirectSound, mixed natively (replaces fh_sound_timing.c)
+    src/fh_sound_mix.c      # [fh-native] 2026-12-01 the mixer's core: decoding, 3D, the I3DL2 room
+    src/fh_d3d_native.c     # [fh-native] 2026-12-01 D3D stand-ins the game calls that had no answer (D3D-CENSUS.md)
     src/fh_watch.c
     src/fh_draw.c
     src/fh_vsh.c
@@ -137,6 +145,8 @@ add_executable(fh
     src/fh_worlds.c         # [waw-decomp/fh3] 2026-11-23 freed RenderWare worlds' objects taken out (Road to Remagen)
     src/fh_jobs.c           # [waw-decomp/fh11] 2026-11-24 the job thread sleeps on its empty queue (one core no longer spun)
     src/fh_text.c           # [waw-decomp-fh2 r19] 2026-11-24 the game's XFONT text at the picture's own size
+    src/fh_sound_ramps.c    # [fh-native] 2026-12-07 the volume ramps by the frame's step (any frame rate)
+    src/fh_frame_split.c    # [fh-native] 2026-12-07 the in-play update in whole 60ths below 60 fps
     src/fh_fade.c           # [waw-decomp/fh13] 2026-11-24 the screen fade in whole 60ths (the same length at any frame rate)
     "${FH_STAND_INS_C}"
     ${FH_GEN_SOURCES})
@@ -270,11 +280,15 @@ include(CheckLanguage)
 check_language(CXX)
 if(TARGET ngl_vk AND (TARGET fh_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILER
    AND EXISTS "${_fh_imgui}/imgui.h" AND EXISTS "${_fh_imgui}/backends/imgui_impl_vulkan.cpp"
-   AND EXISTS "${FH_F2_SHARED_DIR}/f2/f2_rows.cpp")
+   AND EXISTS "${FH_F2_SHARED_DIR}/f2/f2_rows.cpp" AND EXISTS "${FH_F2_SHARED_DIR}/menukit/menukit_nav.cpp")
     enable_language(CXX)
     add_library(fh_f2 STATIC
         src/f2/fh_f2.cpp src/f2/fh_f2_store.cpp
         "${FH_F2_SHARED_DIR}/f2/f2_rows.cpp" "${FH_F2_SHARED_DIR}/f2/f2_theme.cpp" "${FH_F2_SHARED_DIR}/f2/f2_pad.cpp"
+        # [acct2-fh] 2026-11-29 the native in-game Options (src/menus/fh_menus.h), on menukit, the core every port
+        # shares (FH_F2_SHARED_DIR/menukit), as Call of Duty 3's
+        src/menus/fh_menus.cpp src/menus/fh_menus_draw.cpp
+        "${FH_F2_SHARED_DIR}/menukit/menukit_data.cpp" "${FH_F2_SHARED_DIR}/menukit/menukit_nav.cpp"
         "${_fh_imgui}/imgui.cpp" "${_fh_imgui}/imgui_draw.cpp" "${_fh_imgui}/imgui_tables.cpp"
         "${_fh_imgui}/imgui_widgets.cpp" "${_fh_imgui}/backends/imgui_impl_sdl3.cpp"
         "${_fh_imgui}/backends/imgui_impl_vulkan.cpp")
@@ -288,13 +302,26 @@ if(TARGET ngl_vk AND (TARGET fh_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILE
     else()
         target_link_libraries(fh_f2 PRIVATE SDL3::SDL3 ngl_vk Vulkan::Vulkan)
     endif()
+    # [acct2-fh] 2026-11-29 the native Options' files (fh/menus/, made by dev/agents/acct2-fh/menus/genmenus2.py):
+    # built in (fh_menus_data.inc, for when the copies beside the program are missing) and copied beside the program
+    # (menus/), which is read first, so a menu can be changed without a build. Each string stays under MSVC's 16 KB.
+    set(_fh_menu_files "${CMAKE_CURRENT_SOURCE_DIR}/menus/fh/pause_options.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/menus/fh/settings.toml" "${CMAKE_CURRENT_SOURCE_DIR}/menus/common/text_en.toml")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fh_menu_files})
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/fh/pause_options.toml" FH_MENU_PAUSE_OPTIONS)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/fh/settings.toml" FH_MENU_SETTINGS)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/menus/common/text_en.toml" FH_MENU_TEXT)
+    configure_file(src/menus/fh_menus_data.inc.in "${CMAKE_CURRENT_BINARY_DIR}/menus/fh_menus_data.inc" @ONLY)
+    target_include_directories(fh_f2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/menus")
+    add_custom_command(TARGET fh POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/menus" "$<TARGET_FILE_DIR:fh>/menus")
     target_link_libraries(fh PRIVATE fh_f2)
     target_compile_definitions(fh PRIVATE FH_HAVE_F2=1)
     target_compile_definitions(fh_f2 PRIVATE FH_HAVE_F2=1)
     message(STATUS "F2 settings window: on (Dear ImGui from ${_fh_imgui})")
 else()
     message(STATUS "F2 settings window: left out (needs ngl_vk, SDL3, a C++ compiler, Dear ImGui (FH_IMGUI_DIR) and "
-                   "the shared rows (FH_F2_SHARED_DIR))")
+                   "the shared rows and menukit (FH_F2_SHARED_DIR))")
 endif()
 # Registers the lifted code can name that user code never really uses (Big Red One's src/x86_privileged.h)
 set(FH_PRIVILEGED_H "${FH_BRO_DIR}/src/x86_privileged.h")

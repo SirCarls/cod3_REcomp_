@@ -23,7 +23,8 @@ refresh_rate = 0
 # Exclusive mode only: the monitor's size, "<width>x<height>", the nearest mode it has; "" is the desktop's.
 # [FH_FULLSCREEN_SIZE]
 fullscreen_size = ""
-# The window's size when it isn't fullscreen, "<width>x<height>". [FH_WINDOW_SIZE]
+# The window's size when it isn't fullscreen, "<width>x<height>", while render_resolution is "auto"; a
+# render_resolution of its own makes the window that size. [FH_WINDOW_SIZE]
 window_size = "1280x960"
 # Frames in step with the display (no tearing); false shows the newest frame at each refresh without waiting
 # (mailbox, no tearing either, where the driver offers it; otherwise as "immediate"); "immediate" shows each frame
@@ -43,17 +44,21 @@ fsr_sharpness_reduction = 0.2
 # "fsr": EASU passes at most, 1-8; each one doubles the size, the last one goes the rest of the way (more passes,
 # a little sharper for a picture far smaller than the window). [FH_FSR_PASSES]
 fsr_passes = 4
-# How the picture fills the window: "bars" keeps its shape with black bars at the sides or top and bottom; "stretch"
-# fills the window, out of shape. [FH_FIT]
-fit = "bars"
+# How the picture fills the screen when its aspect ratio or size differs: "stretch" fills the whole screen (a
+# picture of another aspect ratio is stretched to it); "fit" keeps the aspect ratio and scales the picture to the
+# screen, with black bars at the sides or top and bottom; "center" shows the picture at its exact size, without
+# scaling, on black (shrunk only when it is larger than the screen). [FH_FIT]
+fit = "stretch"
 
-# The size the game is drawn at, apart from the window's. The port draws every triangle itself, so any size from
-# 64x48 to the graphics card's largest picture (16384 a side on most) is drawn at that size, sharp; a size bigger than
-# the window is shrunk to fit it (supersampling), a smaller one stretched over it. The films, the game's own text and
-# the textures stay at the Xbox's sizes.
-# "auto" (the window's size, the screen's in fullscreen), "original" (the Xbox's 640x480), "480p", "720p", "1080p",
-# "1440p", "2160p" (4K), "2880p" (5K), "4320p" (8K), or "<width>x<height>". With fit = "bars" the size is made the
-# picture's shape (4:3): 1080p is drawn at 1440x1080. [FH_RENDER_RESOLUTION; FH_SIZE=<width>x<height> as given]
+# The size the game is drawn at. The port draws every triangle itself, so any size from 64x48 to the graphics
+# card's largest picture (16384 a side on most) is drawn at that size, sharp. In a window, the window is made that
+# size, so the game is drawn at the size it is shown; in full screen the size keeps its lines and is scaled to the
+# screen (exclusive full screen with fullscreen_size = "" picks the screen mode nearest it). The films, the game's
+# own text and the textures stay at the Xbox's sizes.
+# "auto" (the window's size, the screen's in fullscreen), "original" (the Xbox's 640x480, always 4:3), "480p",
+# "720p", "1080p", "1440p", "2160p" (4K), "2880p" (5K), "4320p" (8K): a named size keeps its lines and takes the
+# picture's shape (aspect_ratio), as 1080p at 21:9 is 2520x1080. "<width>x<height>" is drawn as typed.
+# [FH_RENDER_RESOLUTION; FH_SIZE=<width>x<height> as given]
 render_resolution = "auto"
 # Each side times this percent, 10-400: 50 draws a quarter of the pixels (faster), 200 four times as many (sharper).
 # Not for "original". [FH_RENDER_PERCENT]
@@ -67,6 +72,10 @@ live_resolution = true
 # the HUD, the menus and the films stay 4:3 in the middle. [FH_ASPECT_RATIO; FH_ASPECT=0 draws the game's view
 # whatever the shape, for comparison]
 aspect_ratio = "auto"
+# The field of view: the view's angle up and down as a share of the game's, 50 to 200 (100 is the game's own). The
+# picture keeps its shape and the sides follow aspect_ratio; zoomed views get the same share of their own angle.
+# Changes at once. [FH_FOV_PERCENT]
+fov_percent = 100
 
 # The frame rate: "console" holds the game to the console's 60 frames a second, at the game's own pace; 0 is no
 # limit (as fast as the game and the display give them; with vsync = true the display's refresh rate is the most);
@@ -77,6 +86,23 @@ max_fps = "console"
 # Every that many seconds a "[fps]" line in the log: the frame rate, the frame's time, and the game's step and clock
 # (the frame-rate audit's numbers); 0 is never. [FH_FPS_LOG]
 fps_log = 0
+# The frame rate on screen: in the picture's top right corner, in the window's title, and every 5 seconds in the log.
+# Changes at once. [FH_SHOW_FPS]
+show_fps = false
+
+[sound]
+# How loud the sound is, 0 (silent) to 100 (as it was made): the game's own sound and the films. Changes at once,
+# during a film too. For the whole screen. [FH_VOLUME]
+volume = 100
+# The speakers the game's sound is made for: "auto" (the output device's own channels), "stereo", "5.1" or "7.1".
+# Changes at once (the device is reopened). For the whole screen. [FH_SPEAKERS]
+speakers = "auto"
+# 5.1 and 7.1 only: a sound in front also plays from the center (left and right 3 dB lower, the same loudness), and
+# the subwoofer gets the bass below 80 Hz; the game's own mix uses neither. Changes at once. [FH_UPMIX]
+upmix = true
+# No sound at all (true); the volume above is kept for when this is turned off. Changes at once. [FH_MUTE]
+# FH_SOUND=0 still leaves the films' sound out altogether.
+mute = false
 
 [game]
 # The console's language, which the game reads once at its start: "english", "french", "italian" or "spanish" (the
@@ -84,6 +110,9 @@ fps_log = 0
 # (or their numbers 1-9) can be given too; the game shows English for them. Takes effect at the next start.
 # [FH_LANGUAGE]
 language = "english"
+# Every film stops as soon as it starts: the start-up films and the ones between missions (true), or they play
+# (false). Takes effect at the next start. [FH_SKIP_FILMS]
+skip_all_films = false
 # The time between frames, which the game moves everything by, measured to the microsecond (true), or in whole
 # milliseconds as the console did (false: above 60 frames a second the steps then differ by 20% or more from frame
 # to frame, and from 1000 some frames don't move at all). [FH_FINE_FRAME_CLOCK]
@@ -125,6 +154,10 @@ hd_textures_log = false
 # drawn, as before its first-person arms and gun): done (true) or left out as before build68 (false), when the world
 # could show through the gun. The log's [clears] line counts them. [FH_DEPTH_CLEAR]
 depth_clear = true
+# [acct2-fh] 11-28: the Xbox's half pixel: its Direct3D places every draw half a pixel right and down of the game's
+# numbers (0.53125, the NV2A's pixel centres), so 2D and full-screen pictures meet the screen's edges as on the Xbox
+# (true), or as before (false). [FH_PIXEL_OFFSET]
+pixel_offset = true
 
 [input]
 # [input-port] 11-24: the keyboard's keys, as "action=KEY,KEY;action=KEY" ("" the defaults: W A S D the left stick,

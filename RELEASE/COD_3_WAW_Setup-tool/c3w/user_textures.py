@@ -27,14 +27,16 @@ downloaded, so no approval is asked.
 """
 from __future__ import annotations
 
+import hashlib  # [setup-layout] 2026-12-01 the stamp's digests (mark_built)
+import os
 import re
 import shutil
 import time  # [rexglue-native-settings] 2026-11-11 the built stamp (mark_built)
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
-from .common import Log, Runner, SetupError
+from .common import Cancelled, Log, Runner, SetupError
 
 # Next to the ripper's "textures" folder, in <output>/data/cod3/.
 PNG_DIR_NAME = "user_textures_png"
@@ -47,6 +49,12 @@ LIST_NAME = "insignia_textures.txt"
 # and builds the pack first. build() writes this stamp in <output>/data/cod3/ each time it has run, so a build that
 # leaves index.tsv as it was (the ripper rewrites it only when it changes) still counts as up to date.
 BUILT_STAMP = ".user_textures_built"
+# [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): one build of the pack at a
+# time, in this window and across windows and the command line (build_lock). Two builds at once wrote the same DDS
+# files and index.tsv together: "Build texture pack" and Play's own build ran as background work that the busy
+# checks didn't see, and a full build's step ran beside either.
+LOCK_NAME = ".user_textures.lock"
+LOCK_WAIT = 30 * 60      # seconds a build waits for another one before it gives up
 
 
 def list_path(tool_root: Path) -> Path:
@@ -144,13 +152,77 @@ def pack_keys(data_dir: Path) -> int:
     return sum(1 for line in text.splitlines() if line and not line.startswith("#"))
 
 
-def mark_built(data_dir: Path) -> None:
-    """[rexglue-native-settings] 2026-11-11 Notes that the pack was just built (BUILT_STAMP, the time in it is only for
-    people reading the folder), so pack_out_of_date() knows the choices made before now are in it."""
+def _digest(value) -> str:
+    """[setup-layout] 2026-12-01 a short digest of what a build was made from (_inputs' parts)."""
+    return hashlib.sha1(repr(value).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def mark_built(data_dir: Path, keys: Optional[int] = None, inputs: Optional[Tuple] = None) -> None:
+    """[rexglue-native-settings] 2026-11-11 Notes that the pack was just built (BUILT_STAMP), so pack_out_of_date()
+    knows the choices made before now are in it. The game compares the stamp's time with censor_builtin.json's
+    (recomp/src/game/hd_textures.cpp CensorNewerThanPack), so it is written at the end of every build.
+
+    [setup-layout] 2026-12-01 (owner 2026-12-01 "make sure our censoring logic works right and actually loads the
+    textures. Test for severe edge cases"): the stamp also holds how many keys the pack got and digests of the choice
+    and of the pictures it was made from (`inputs`, _inputs()). The times alone missed a choice saved within the
+    file system's time step of a build (FAT and exFAT keep 2 s), and a pack deleted or left half written after its
+    build still counted as up to date, so the game started with the insignia as the game has them."""
+    lines = [time.strftime("%Y-%m-%d %H:%M:%S")]
+    if keys is not None:
+        lines.append(f"keys\t{int(keys)}")
+    if inputs is not None:
+        lines += [f"choice\t{_digest(inputs[0])}", f"pictures\t{_digest(inputs[1])}"]
     try:
-        (Path(data_dir) / BUILT_STAMP).write_text(time.strftime("%Y-%m-%d %H:%M:%S\n"), encoding="utf-8")
+        path = Path(data_dir) / BUILT_STAMP
+        tmp = path.with_name(path.name + ".part")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
     except OSError:
         pass   # then Play builds the pack again next time: slower, never wrong
+
+
+def _read_stamp(data_dir: Path) -> dict:
+    """[setup-layout] 2026-12-01 BUILT_STAMP's "name<TAB>value" lines (an older tool's stamp has none)."""
+    out = {}
+    try:
+        text = (Path(data_dir) / BUILT_STAMP).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines()[:16]:
+        name, _, value = line.partition("\t")
+        if value:
+            out[name] = value.strip()
+    return out
+
+
+def pack_problem(data_dir: Path, keys_built: Optional[int] = None) -> Optional[str]:
+    """[setup-layout] 2026-12-01 Why the pack on disk isn't the one the last build made, or None: its index names a
+    DDS that isn't there (or is empty: a copy or a disk cut short), it has another number of keys than the build
+    wrote, or it is gone while that build made one. The game skips a key whose file it can't read, so the texture
+    would show as the game has it."""
+    pack = pack_dir(Path(data_dir))
+    index = pack / PACK_INDEX
+    try:
+        text = index.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return "the texture pack is missing" if keys_built else None
+    except OSError as e:
+        return f"the texture pack can't be read ({e.strerror or e})"
+    missing = 0
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name = line.rsplit("\t", 1)[-1].strip()
+        try:
+            if not name or (pack / name).stat().st_size == 0:
+                missing += 1
+        except OSError:
+            missing += 1
+    if missing:
+        return f"the texture pack is incomplete ({missing} file(s) missing or empty)"
+    if keys_built is not None and pack_keys(Path(data_dir)) != keys_built:
+        return "the texture pack changed since it was built"
+    return None
 
 
 def pack_out_of_date(data_dir: Path) -> Optional[str]:
@@ -171,6 +243,19 @@ def pack_out_of_date(data_dir: Path) -> Optional[str]:
         if pictures:
             return f"{len(pictures)} picture(s) of your own and no texture pack built for them yet"
         return None
+    recorded = _read_stamp(data_dir)   # [setup-layout] 2026-12-01 see mark_built
+    if "choice" in recorded and "pictures" in recorded:
+        now = _inputs(data_dir)
+        changed = [what for what, part, name in (("the insignia censor's choice", now[0], "choice"),
+                                                 ("your own pictures", now[1], "pictures"))
+                   if _digest(part) != recorded[name]]
+        if changed:
+            return " and ".join(changed) + " changed since the texture pack was built"
+        try:
+            keys_built: Optional[int] = int(recorded.get("keys", ""))
+        except ValueError:
+            keys_built = None
+        return pack_problem(data_dir, keys_built)
     changed = []
     try:
         if censor_builtin.settings_path(data_dir).stat().st_mtime > stamp:
@@ -183,7 +268,13 @@ def pack_out_of_date(data_dir: Path) -> Optional[str]:
             changed.append("your own pictures")
     except OSError:
         pass
-    return (" and ".join(changed) + " changed since the texture pack was built") if changed else None
+    if changed:
+        return " and ".join(changed) + " changed since the texture pack was built"
+    # [setup-layout] 2026-12-01 an older tool's stamp (no key count): a pack cut short, or none while there is
+    # something to pack (one build then writes a stamp with the count, so a pack of no usable pictures stays settled)
+    if not (pack_dir(data_dir) / PACK_INDEX).is_file():
+        return "the texture pack is missing" if pictures or censor_builtin.load_settings(data_dir).on else None
+    return pack_problem(data_dir, None)
 
 
 def _progress(log: Log) -> Callable[[str], None]:
@@ -202,6 +293,109 @@ def _progress(log: Log) -> Callable[[str], None]:
     return handle
 
 
+class build_lock:
+    """[acct2-main] 2026-11-28 Held while the pack is built (data/cod3/.user_textures.lock, as c3w/update.py's
+    lock: fcntl on Linux, msvcrt on Windows; the system lets it go when a program ends, so it is never left behind).
+    A second build waits for the first, then builds again with what changed meanwhile."""
+
+    def __init__(self, data_dir: Path, log: Optional[Log] = None, cancel=None, wait: float = LOCK_WAIT):
+        self.path = Path(data_dir) / LOCK_NAME
+        self.log, self.cancel, self.wait = log, cancel, wait
+        self.f = None
+
+    def _try(self) -> bool:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __enter__(self) -> "build_lock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a+b")
+        deadline, said = time.monotonic() + self.wait, False
+        while not self._try():
+            if self.cancel is not None and self.cancel.is_set():
+                self.f.close()
+                raise Cancelled()
+            if time.monotonic() >= deadline:
+                self.f.close()
+                raise SetupError("Another build of the user texture pack didn't finish (Textures page, Play or the "
+                                 "command line): try again when it is done.")
+            if not said and self.log is not None:
+                self.log.info("Waiting for the other build of the user texture pack to finish...")
+                said = True
+            time.sleep(0.2)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            self.f.close()
+
+
+def build_running(data_dir: Path) -> bool:
+    """[acct2-main] 2026-11-28 Whether a build of the pack holds its lock now (this window's or another program's):
+    Play then waits for it and builds again, instead of starting the game on a pack being written."""
+    path = Path(data_dir) / LOCK_NAME
+    if not path.is_file():
+        return False
+    probe = build_lock(data_dir, wait=0)
+    try:
+        probe.f = open(path, "a+b")
+    except OSError:
+        return False
+    if probe._try():
+        probe.__exit__()
+        return False
+    probe.f.close()
+    return True
+
+
+def _inputs(data_dir: Path) -> Tuple:
+    """[acct2-main] 2026-11-28 What a build is made from, to see whether it changed while the build ran: the censor's
+    choice (its text: a small file, and a coarse file system keeps the same time for two saves) and each picture's
+    name, time and size."""
+    from . import censor_builtin
+    try:
+        choice = censor_builtin.settings_path(data_dir).read_bytes()
+    except OSError:
+        choice = None
+    pictures = []
+    for p in user_pictures(data_dir):
+        try:
+            st = p.stat()
+            pictures.append((p.name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pictures.append((p.name, None, None))
+    return choice, tuple(pictures)
+
+
+def _mark_built_unless_changed(data_dir: Path, before: Tuple, log: Log, keys: Optional[int] = None) -> None:
+    """[acct2-main] 2026-11-28 mark_built, unless the censor's choice or a picture changed while the pack was built:
+    the stamp is written at the end, so before this such a change counted as built and Play never built it."""
+    if _inputs(data_dir) != before:
+        log.warn("The insignia censor's choice or your pictures changed while the texture pack was being built: the "
+                 "pack has the earlier ones, so the next Play (or Build texture pack) builds it again.")
+        return
+    mark_built(data_dir, keys, before)   # [setup-layout] 2026-12-01 with the keys and what it was made from
+
+
 def build(rip: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner, log: Log) -> int:
     """Builds data/cod3/user_textures from the PNGs in user_textures_png
     (`rip cod3-user-pack`). Returns the number of keys in the pack (0 = no
@@ -209,12 +403,37 @@ def build(rip: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner,
     textures = data_dir / "textures"
     if not (textures / "hd_keys.tsv").is_file():
         raise SetupError(f"No ripped textures with hd_keys.tsv in {textures}: build (rip the game) first.")
+    try:
+        with build_lock(data_dir, log, getattr(runner, "cancel", None)):   # [acct2-main] 2026-11-28
+            return _build(rip, Path(data_dir), tool_root, jobs, runner, log)
+    except PermissionError as e:
+        # [setup-layout] 2026-12-01 a read-only game folder (a copy from a disc, a locked share): said plainly; the
+        # game keeps the pack it has
+        raise SetupError(f"The game's folder can't be written ({e.filename or data_dir}): the texture pack wasn't "
+                         "built, and the game keeps the one it has. Make the folder writable, then build it "
+                         "again.") from e
+
+
+def _build(rip: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner, log: Log) -> int:
+    """build(), with the lock held."""
+    textures = data_dir / "textures"
     folder = prepare_folder(data_dir, tool_root)
+    choice_before = _inputs(data_dir)[0]   # [acct2-main] 2026-11-28 the choice refresh() reads
     from . import censor_builtin  # [acct2-decomp] the built-in censor's pictures, made or taken back first
+    # [setup-layout] 2026-12-07 (review round 2) Whether the censor's pictures match the saved choice. When they
+    # don't (refresh failed, or the choice file is damaged and refresh left the pictures alone), the pack is still
+    # built from what is there, but it isn't stamped as built, so the next Play tries again instead of taking a pack
+    # without the censor pictures as current.
+    censor_current = True
     try:
         censor_builtin.refresh(data_dir, tool_root, log, getattr(runner, "cancel", None))
     except (SetupError, OSError) as e:
         log.warn(f"The built-in censor's pictures weren't updated: {e}")
+        censor_current = False
+    if censor_builtin.settings_problem(data_dir):
+        censor_current = False   # refresh said why
+    # [acct2-main] 2026-11-28 the pictures as the ripper gets them (refresh's own are in), the choice as refresh had it
+    before = (choice_before, _inputs(data_dir)[1])
     pictures = user_pictures(data_dir)
     pack = pack_dir(data_dir)
     cmd = [rip, "cod3-user-pack", textures, folder, pack, "--jobs", str(max(1, jobs))]
@@ -223,7 +442,8 @@ def build(rip: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner,
     if not pictures and not (pack / PACK_INDEX).exists():
         log.info(f"No pictures in {folder}, so there is no user texture pack. Save PNGs named like the "
                  f"ripped textures there ({LIST_NAME} lists the insignia), then build it.")
-        mark_built(data_dir)   # [rexglue-native-settings] 2026-11-11 nothing to pack is up to date too
+        if censor_current:
+            _mark_built_unless_changed(data_dir, before, log, 0)   # [rexglue-native-settings] nothing to pack: current
         return 0
     log.info(f"Building the user texture pack from {len(pictures)} picture(s) in {folder} into {pack}...")
     rc = runner.run(cmd, quiet=True, check=False, line_filter=_progress(log))
@@ -232,7 +452,16 @@ def build(rip: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner,
                          "are above). If it says the command is unknown, the ripper in tools/ is older: "
                          "build again.")
     keys = pack_keys(data_dir)
-    mark_built(data_dir)   # [rexglue-native-settings] 2026-11-11 for pack_out_of_date (Play)
+    problem = pack_problem(data_dir)   # [setup-layout] 2026-12-01 a pack the ripper left cut short isn't "built"
+    if problem:
+        log.warn(f"The user texture pack isn't complete: {problem}. The next Play (or Build texture pack) builds it "
+                 "again.")
+        return keys
+    if censor_current:
+        _mark_built_unless_changed(data_dir, before, log, keys)   # [rexglue-native-settings] for pack_out_of_date
+    else:
+        log.warn("The pack was built without up-to-date censor pictures, so the next Play (or Build texture pack) "
+                 "builds it again.")
     if keys:
         log.info(f"User texture pack ready: {keys} texture(s) in {pack}. The game uses it from its next start "
                  "(it wins over the HD textures); in a multiplayer match only the world insignia are used.")

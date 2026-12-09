@@ -20,6 +20,11 @@ layout(push_constant) uniform Draw {
     uvec4 light_colors;     // each light's color, red, green, blue 10 bits each, 0 to 4
 } draw;
 
+// [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders; never
+// for the shadow casters, whose light keeps standard Z): the matrix's depth row (z) grows toward the eye, not away;
+// 0 (the default): away from it, as before
+layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+
 layout(location = 0) out vec3 object_position;  // the mesh's own space: the fragment shader's normal comes from it
 layout(location = 1) flat out uint tint;
 layout(location = 2) out vec2 texture_uv;
@@ -66,9 +71,11 @@ void main()
         vec3 z = vec3(m[0][2], m[1][2], m[2][2]);
         mat3 rows = transpose(mat3(x, y, w));       // rows * e = (x . e, y . e, w . e)
         float scale = length(x) * length(y) * length(w);
+        // [rexglue-native thread2] 2026-11-24 rz: reversed, z grows toward the eye: the point far along it, not back
+        vec3 back = 1e6 * (dot(z, z) > 0.0 ? normalize(z) : vec3(0.0, 0.0, 1.0));
         vec3 eye = scale > 0.0 && abs(determinant(rows)) > 1e-6 * scale
                    ? inverse(rows) * -vec3(m[3][0], m[3][1], m[3][3])
-                   : position - 1e6 * (dot(z, z) > 0.0 ? normalize(z) : vec3(0.0, 0.0, 1.0));
+                   : (REVERSED_DEPTH != 0 ? position + back : position - back);
 
         eye_x = vec4(dot(x, x) > 0.0 ? normalize(x) : vec3(0.0), eye.x);
         eye_y = vec4(dot(y, y) > 0.0 ? normalize(y) : vec3(0.0), eye.y);

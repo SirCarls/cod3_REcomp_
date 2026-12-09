@@ -58,12 +58,17 @@ for _port in PORT_IDS:
     SETTING_TYPES.update({f"port_{_port}_source": str, f"port_{_port}_program": str,
                           f"port_{_port}_fullscreen": bool, f"port_{_port}_mute": bool,
                           f"port_{_port}_skip_films": bool, f"port_{_port}_fov": int,
-                          f"port_{_port}_max_fps": int, f"port_{_port}_graphics_api": str})
+                          f"port_{_port}_max_fps": int,
+                          # [setup-layout] 2026-12-07 (review round 2) the HD pack's boxes, which
+                          # PlayOptions.to_settings writes too: without them a profile dropped them
+                          f"port_{_port}_hd_textures": bool, f"port_{_port}_capture_textures": bool,
+                          f"port_{_port}_hd_build": bool})
 # Settings older versions kept that mean nothing now: left out quietly.
 # "fidelityfx" (on for everyone) meant AMD CAS / FSR 1, which every build has
 # since SDK patch 0064; [acct2-decomp] "fidelityfx_sdk", the AMD FidelityFX SDK
 # box, is gone since 2026-11-05 (owner).
-RETIRED_KEYS = ("fidelityfx", "fidelityfx_sdk")
+# [setup-layout] 2026-12-01 "port_<game>_graphics_api" (auto/vulkan/d3d12) is gone: native only, Vulkan always.
+RETIRED_KEYS = ("fidelityfx", "fidelityfx_sdk") + tuple(f"port_{_port}_graphics_api" for _port in PORT_IDS)
 # Call of Duty 2 and United Offensive (c3w/pc_games.py): the same choices each.
 PC_GAME_IDS = ("cod2", "coduo")
 for _game in PC_GAME_IDS:
@@ -87,8 +92,6 @@ ALLOWED: Dict[str, tuple] = {
     "fh_size": fh.WINDOW_SIZES,                       # [acct2-decomp] 2026-11-21
     "fh_language": tuple(key for key, _ in fh.LANGUAGES),
 }
-for _port in PORT_IDS:   # [waw-decomp]
-    ALLOWED[f"port_{_port}_graphics_api"] = ("auto", "vulkan", "d3d12")
 for _game in PC_GAME_IDS:
     ALLOWED[f"{_game}_language"] = pc_games.LANGUAGES
 JOBS_RANGE = (1, 256)

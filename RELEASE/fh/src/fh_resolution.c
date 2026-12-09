@@ -10,9 +10,10 @@
  * The plan, as CoD3's PlanForView:
  *   1. The size: "auto" is the view's (the window's drawable size, the screen's in fullscreen; the game's own 640 x 480
  *      without a window), a named size or "WxH" as given, "original" the game's 640 x 480.
- *   2. The shape: with fit = bars the target takes the picture's shape (fh_resolution_picture_shape: the largest size
- *      of that shape inside the size; within 1% of it, the size stays as it is); with fit = stretch, the view's shape,
- *      so the picture fills the window.
+ *   2. The shape: with fit = fit or center the target takes the picture's shape (fh_resolution_picture_shape: the
+ *      largest size of that shape inside the size; within 1% of it, the size stays as it is); with fit = stretch, the
+ *      view's shape, so the picture fills the window. A typed size and "original" keep their own shape with every
+ *      fit; ngl_vk's window copy then stretches, fits or centers it ([fh] 2026-12-01).
  *   3. The scale: display.render_percent of each side (not for "original", as CoD3's "Xbox 360 original").
  *
  * The settings (fh.toml's [display], each with its variable): render_resolution (FH_RENDER_RESOLUTION), render_percent
@@ -82,17 +83,21 @@ enum fh_fit fh_resolution_fit(void)
 {
     const char *fit = fh_setting_text("display.fit", "FH_FIT");
 
-    if (!fit || !fit[0] || !strcmp(fit, "bars"))
-        return FH_FIT_BARS;
-    if (!strcmp(fit, "stretch"))
+    /* [fh] 2026-12-01 owner 00:29 and 00:33: stretched is the default, fit and center keep the shape; "bars" is
+     * fit's earlier name */
+    if (!fit || !fit[0] || !strcmp(fit, "stretch"))
         return FH_FIT_STRETCH;
+    if (!strcmp(fit, "fit") || !strcmp(fit, "bars"))
+        return FH_FIT_BARS;
+    if (!strcmp(fit, "center"))
+        return FH_FIT_CENTER;
     {
         static int said;
 
         if (!said++)
-            fprintf(stderr, "[fh] display.fit = \"%s\" isn't bars or stretch: bars\n", fit);
+            fprintf(stderr, "[fh] display.fit = \"%s\" isn't stretch, fit or center: stretch\n", fit);
     }
-    return FH_FIT_BARS;
+    return FH_FIT_STRETCH;
 }
 
 int fh_resolution_parse_shape(const char *text, float *shape)
@@ -167,6 +172,12 @@ static void fit_shape(uint32_t *width, uint32_t *height, float shape)
         *height = 1;
 }
 
+/* [fh] 2026-11-30 1 when display.aspect_ratio follows the size: not set, "auto" or "resolution". */
+static int aspect_follows(const char *aspect)
+{
+    return !aspect || !aspect[0] || !strcmp(aspect, "auto") || !strcmp(aspect, "resolution");
+}
+
 static void add_note(struct fh_render_plan *plan, const char *text)
 {
     size_t n = strlen(plan->note);
@@ -193,11 +204,18 @@ static void scale_size(uint32_t *width, uint32_t *height, uint32_t percent, stru
     *height = h < FH_MIN_SIZE ? FH_MIN_SIZE : (uint32_t)(h + 0.5);
 }
 
+static int windowed;    /* [fh] 2026-12-01 fh_resolution_set_windowed's */
+
+void fh_resolution_set_windowed(int on)
+{
+    windowed = on;
+}
+
 void fh_resolution_plan(uint32_t view_width, uint32_t view_height, struct fh_render_plan *plan)
 {
     const char *choice = getenv("FH_RENDER_RESOLUTION");
     const char *old_size = getenv("FH_SIZE");
-    int original = 0, exact = 0;
+    int original = 0, exact = 0, named = 0, typed = 0;
     double percent;
     size_t i;
 
@@ -221,11 +239,12 @@ void fh_resolution_plan(uint32_t view_width, uint32_t view_height, struct fh_ren
             plan->size_width = named_sizes[i].width;
             plan->size_height = named_sizes[i].height;
             original = i == 0;
+            named = i != 0;
             break;
         }
     if (!plan->size_width && strcmp(choice, "auto") &&
-        !fh_resolution_parse_size(choice, FH_MIN_CUSTOM_WIDTH, FH_MIN_CUSTOM_HEIGHT, FH_MAX_SIZE, &plan->size_width,
-                                  &plan->size_height)) {
+        !(typed = fh_resolution_parse_size(choice, FH_MIN_CUSTOM_WIDTH, FH_MIN_CUSTOM_HEIGHT, FH_MAX_SIZE,
+                                           &plan->size_width, &plan->size_height))) {
         char text[120];
 
         snprintf(text, sizeof text, "\"%s\" isn't a size (auto, original, 720p ... 4320p, or WxH from %ux%u to %ux%u): "
@@ -251,7 +270,62 @@ void fh_resolution_plan(uint32_t view_width, uint32_t view_height, struct fh_ren
         plan->shape = (float)plan->width / (float)plan->height;
         return;
     }
-    fit_shape(&plan->width, &plan->height, plan->shape);
+    if (original) {
+        /* [fh] 2026-11-30 audit F1: the Xbox's own 640 x 480 at its own 4:3, whatever the window; fit gives the bars
+         * (or the stretch) */
+        const char *aspect = fh_setting_text("display.aspect_ratio", "FH_ASPECT_RATIO");
+
+        if (!aspect_follows(aspect) && strcmp(aspect, "game") && strcmp(aspect, "4:3"))
+            add_note(plan, "original is the Xbox's 4:3 picture: aspect_ratio isn't used");
+        plan->picture_shape = plan->shape = (float)FH_GAME_WIDTH / (float)FH_GAME_HEIGHT;
+    } else if (named) {
+        /* [fh] 2026-11-30 audit F2: a named size counts lines, as CoD3's: its height, the width from the shape */
+        plan->width = (uint32_t)lroundf((float)plan->height * plan->shape);
+        if (plan->width < 1)
+            plan->width = 1;
+    } else if (typed) {
+        /* [fh] 2026-11-30 audit F3: a typed size is drawn as typed. With aspect_ratio auto the picture takes its
+         * shape (bars) or is drawn for the window's shape and stretched (stretch); a different aspect_ratio of the
+         * player's own reshapes it with bars, and the plan says so. */
+        const float typed_shape = (float)plan->width / (float)plan->height;
+        const char *aspect = fh_setting_text("display.aspect_ratio", "FH_ASPECT_RATIO");
+
+        if (aspect_follows(aspect) || plan->fit == FH_FIT_STRETCH) {
+            /* [fh] 2026-12-01 the view takes the typed shape with every fit: stretched, a 4:3 size is a 4:3 view
+             * widened over the screen */
+            if (aspect_follows(aspect))
+                plan->picture_shape = typed_shape;
+            plan->shape = typed_shape;
+        } else if (fabsf(typed_shape - plan->shape) > plan->shape * 0.01f) {
+            char text[160];
+            const uint32_t typed_width = plan->width, typed_height = plan->height;
+
+            fit_shape(&plan->width, &plan->height, plan->shape);
+            snprintf(text, sizeof text, "%ux%u drawn as %ux%u, aspect_ratio \"%s\"'s shape (\"auto\" or "
+                     "\"resolution\" keeps %ux%u)", typed_width, typed_height, plan->width, plan->height, aspect,
+                     typed_width, typed_height);
+            add_note(plan, text);
+        }
+    } else {
+        fit_shape(&plan->width, &plan->height, plan->shape);   /* auto: the view's size in the shape */
+    }
+
+    if (windowed && (named || typed) && view_width && view_height &&
+        (plan->width > view_width || plan->height > view_height)) {
+        /* [fh] 2026-12-01 the window was made this size and the system gave less (the screen's usable area): drawn
+         * at the largest size of the plan's shape inside the window, not drawn bigger and shrunk */
+        const double k = fmin((double)view_width / (double)plan->width, (double)view_height / (double)plan->height);
+        const uint32_t asked_width = plan->width, asked_height = plan->height;
+        char text[160];
+
+        plan->width = (uint32_t)floor((double)plan->width * k + 0.5);
+        plan->height = (uint32_t)floor((double)plan->height * k + 0.5);
+        plan->width = plan->width < 1 ? 1 : plan->width > view_width ? view_width : plan->width;
+        plan->height = plan->height < 1 ? 1 : plan->height > view_height ? view_height : plan->height;
+        snprintf(text, sizeof text, "%ux%u is larger than the window the system allowed (%ux%u): drawn at %ux%u",
+                 asked_width, asked_height, view_width, view_height, plan->width, plan->height);
+        add_note(plan, text);
+    }
 
     /* 3. the scale */
     percent = fh_setting_number("display.render_percent", "FH_RENDER_PERCENT", 100.0);
@@ -273,18 +347,81 @@ int fh_resolution_same_target(const struct fh_render_plan *a, const struct fh_re
     return a->width == b->width && a->height == b->height;
 }
 
+/* [fh] 2026-11-30 resolution audit F4/F6: the size a window (or an exclusive screen mode) takes so that
+ * display.render_resolution is drawn at the size it is shown: a named size at the shape display.aspect_ratio gives
+ * (its own when that follows the size), "original" 640 x 480, a typed WxH as typed. 0 for "auto", a size that isn't
+ * one, and FH_SIZE (the target as given, the window as set). */
+int fh_resolution_window_size(uint32_t *width, uint32_t *height)
+{
+    const char *choice = getenv("FH_RENDER_RESOLUTION");
+    const char *old_size = getenv("FH_SIZE");
+    const char *aspect = fh_setting_text("display.aspect_ratio", "FH_ASPECT_RATIO");
+    uint32_t w = 0, h = 0;
+    int named = 0;
+    size_t i;
+
+    if ((!choice || !choice[0]) && old_size && old_size[0])
+        return 0;
+    choice = fh_setting_text("display.render_resolution", "FH_RENDER_RESOLUTION");
+    if (!choice || !choice[0] || !strcmp(choice, "auto"))
+        return 0;
+    for (i = 0; i < sizeof named_sizes / sizeof named_sizes[0]; i++)
+        if (!strcmp(choice, named_sizes[i].value) || !strcmp(choice, named_sizes[i].other)) {
+            w = named_sizes[i].width;
+            h = named_sizes[i].height;
+            named = i != 0;
+            break;
+        }
+    if (!w && !fh_resolution_parse_size(choice, FH_MIN_CUSTOM_WIDTH, FH_MIN_CUSTOM_HEIGHT, FH_MAX_SIZE, &w, &h))
+        return 0;
+    if (named && !aspect_follows(aspect)) {
+        float shape = (float)FH_GAME_WIDTH / (float)FH_GAME_HEIGHT;
+
+        if (strcmp(aspect, "game") && strcmp(aspect, "4:3") && fh_resolution_parse_shape(aspect, &shape)) {
+            if (shape < FH_MIN_SHAPE)
+                shape = FH_MIN_SHAPE;
+            if (shape > FH_MAX_SHAPE)
+                shape = FH_MAX_SHAPE;
+        }
+        w = (uint32_t)lroundf((float)h * shape);
+        if (w > FH_MAX_SIZE)
+            w = FH_MAX_SIZE;
+    }
+    *width = w;
+    *height = h;
+    return 1;
+}
+
 void fh_resolution_describe(const struct fh_render_plan *plan, char *out, size_t size)
 {
     char shown[96] = "offscreen";
 
     if (plan->view_width && plan->view_height) {
-        const int bigger = plan->width > plan->view_width || plan->height > plan->view_height;
-        const int same = fabsf((float)plan->width / (float)plan->height -
-                               (float)plan->view_width / (float)plan->view_height) < 0.002f;
+        /* [fh] 2026-11-30 measured against the area the picture fills: with bars the largest of the target's shape
+         * inside the view, stretched the whole view; [fh] 2026-12-01 centered, the target's own size when it fits */
+        const float target = (float)plan->width / (float)plan->height;
+        const float view = (float)plan->view_width / (float)plan->view_height;
+        const int same = fabsf(target - view) < 0.002f;
+        uint32_t area_width = plan->view_width, area_height = plan->view_height;
+        long dw, dh;
 
+        if (plan->fit == FH_FIT_CENTER && plan->width <= plan->view_width && plan->height <= plan->view_height) {
+            area_width = plan->width;
+            area_height = plan->height;
+        } else if (!same && plan->fit != FH_FIT_STRETCH) {
+            if (target > view)
+                area_height = (uint32_t)lroundf((float)plan->view_width / target);
+            else
+                area_width = (uint32_t)lroundf((float)plan->view_height * target);
+        }
+        dw = (long)plan->width - (long)area_width;
+        dh = (long)plan->height - (long)area_height;
         snprintf(shown, sizeof shown, "shown in %ux%u%s%s", plan->view_width, plan->view_height,
-                 same ? "" : plan->fit == FH_FIT_BARS ? " with bars" : " stretched",
-                 bigger ? ", shrunk to fit" : "");
+                 plan->fit == FH_FIT_CENTER && area_width == plan->width && area_height == plan->height &&
+                 (area_width < plan->view_width || area_height < plan->view_height) ? " centered"
+                 : same ? "" : plan->fit == FH_FIT_STRETCH ? " stretched" : " with bars",
+                 dw >= -1 && dw <= 1 && dh >= -1 && dh <= 1 ? ", native (drawn at the size shown)"
+                 : dw > 1 || dh > 1 ? ", shrunk to fit" : ", scaled up to fit");
     }
     snprintf(out, size, "%s -> %ux%u (%u%%, shape %.3f:1), %s%s%s", plan->choice, plan->width, plan->height,
              plan->percent, plan->shape, shown, plan->note[0] ? "; " : "", plan->note);

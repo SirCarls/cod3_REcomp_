@@ -108,6 +108,10 @@ layout(std430, set = 3, binding = 3) readonly buffer DrawLights {
 layout(set = 3, binding = 1) uniform Shadow {
     mat4 lookup;
     vec4 bias_texel;
+    // [acct2-bro] 2026-11-28 proven1128 (ngl_vk.h): x the share of the map faded at its edge
+    // (ngl_vk_set_sun_shadow_fade), y the far plane's view depth and z 1 / the far fade's band (ngl_vk_set_far_fade);
+    // all 0 until a port asks (the other games never do): then every pixel is as before
+    vec4 fades;
 } shadow;
 
 layout(location = 0) in vec3 object_position;
@@ -129,6 +133,10 @@ layout(location = 15) in vec4 shadow_position;  // mesh.vert: in the shadow map'
 
 layout(location = 0) out vec4 color;
 
+// [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders; the MSAA
+// twins get it beside MSAA_SAMPLES, msaa_twin): the depths run 1 near to 0 far, so what lies behind is smaller and
+// a soft draw's gap is its own depth less the opaque one's; 0 (the default): the opaque one's less its own, as before
+layout(constant_id = 1) const int REVERSED_DEPTH = 0;
 #ifdef NGL_VK_MSAA_COVERAGE
 // [acct2-bro] 2026-11-22 rn113b: built a second time with NGL_VK_MSAA_COVERAGE for the mesh pipelines' MSAA twins
 // (ngl_vk.c msaa_twin): the samples a pixel (a specialization constant the twins set to MSAA's count), by which a
@@ -186,6 +194,10 @@ const uint CORNER_ALPHA = 128u;             // PUSH_CORNER_ALPHA: the alpha is t
 const uint MODE_SHIFT = 8u;                 // PUSH_MODE_SHIFT
 const uint CORNER_TIMES_MAP = 0x20000000u;  // [waw-decomp] 2026-11-24 (proposal): PUSH_CORNER_TIMES_MAP
 const uint SLOT_MASK = 0x1FFFu;             // [waw-decomp] 2026-11-24 (proposal): the slot's 13 bits after >> 16
+const uint FAR_FADE = 0x40000000u;          // [acct2-bro] 2026-11-28 proven1128 (2): PUSH_FAR_FADE
+// [acct2-bro] 2026-11-28 proven1128 (2): the far fade's steps, a 4 x 4 ordered (Bayer) pattern by the pixel's place
+// in the target: 16 steps, each step's pixels spread evenly, no frame or time in it
+const uint FAR_STEPS[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
 
 // How much of the sun reaches this pixel, 0 to 1: four comparisons half a texel around it, averaged (each filtered
 // where the GPU filters depth). Outside the map, or for a draw not shadowed, all of it. The map's v runs down where
@@ -200,10 +212,16 @@ float sun_reaching()
         return 1.0;
     float depth = p.z - shadow.bias_texel.x;
     float t = 0.5 * shadow.bias_texel.y;
-    return 0.25 * (textureLod(sun_shadow, vec3(uv + vec2(-t, -t), depth), 0.0) +
-                   textureLod(sun_shadow, vec3(uv + vec2(t, -t), depth), 0.0) +
-                   textureLod(sun_shadow, vec3(uv + vec2(-t, t), depth), 0.0) +
-                   textureLod(sun_shadow, vec3(uv + vec2(t, t), depth), 0.0));
+    float reaching = 0.25 * (textureLod(sun_shadow, vec3(uv + vec2(-t, -t), depth), 0.0) +
+                             textureLod(sun_shadow, vec3(uv + vec2(t, -t), depth), 0.0) +
+                             textureLod(sun_shadow, vec3(uv + vec2(-t, t), depth), 0.0) +
+                             textureLod(sun_shadow, vec3(uv + vec2(t, t), depth), 0.0));
+    // [acct2-bro] 2026-11-28 proven1128 (1): faded out toward the map's edge (ngl_vk_set_sun_shadow_fade): q is 0 at
+    // the map's middle and 1 at its edge (the larger of |x| and |y| in its clip space), the shadow taken by
+    // saturate((1 - q) / share), so it ends at the edge with nothing left instead of at full strength
+    if (shadow.fades.x > 0.0)
+        reaching = mix(1.0, reaching, clamp((1.0 - max(abs(p.x), abs(p.y))) / shadow.fades.x, 0.0, 1.0));
+    return reaching;
 }
 
 vec3 unpacked_toward(uint p)
@@ -325,6 +343,16 @@ vec3 irradiance_cubic(uint slot, vec3 n)
 vec4 wrapped(sampler2D s, vec2 uv)
 {
     return textureGrad(s, fract(uv), dFdx(uv), dFdy(uv));
+}
+
+// [acct2-bro] 2026-11-29 audit C11: the base texture as the draw's address code says (ngl_vk.h address, in the first
+// light word's top two bits, which unpacked_toward never reads): CLAMP (2) and BORDER (3) read unwrapped, so its
+// sampler decides past the edge (clamping, or transparent black there as Direct3D's border color 0); AS_BEFORE (0)
+// and WRAP (1) wrapped (WRAP's sampler repeats, so its edge texels blend with the other side's)
+vec4 base_addressed(vec2 uv)
+{
+    return (light_toward[0] >> 30) >= 2u ? textureGrad(base_texture, uv, dFdx(uv), dFdy(uv))
+                                          : wrapped(base_texture, uv);
 }
 
 // [rexglue-native] rn41q: frame `shown` of a strip of `frames` side by side, as 1DF1E9465C1429B4 reads its flames:
@@ -452,7 +480,7 @@ void main()
     uint strip_frames = effect ? tint & 15u : 0u;
     vec4 base = (tint & TEXTURED) == 0u ? vec4(tint_color(tint & TINT), 1.0)
               : strip_frames > 1u      ? strip_frame(base_texture, texture_uv, strip_frames, (tint >> 4) & 15u)
-                                       : wrapped(base_texture, texture_uv);
+                                       : base_addressed(texture_uv);   // [acct2-bro] 2026-11-29 C11
     // everything that takes derivatives comes before the alpha test's discard
     vec4 second = wrapped(lightmap_texture, lightmap_texture_uv);     // the lightmap, or the second texture mixed
     vec3 third = wrapped(third_texture, vertex_normal.xy).rgb;
@@ -1084,7 +1112,7 @@ void main()
             scale = -scale;
             own = lightmap_texture_uv.y;
         }
-        alpha *= clamp((behind - own) * scale, 0.0, 1.0);
+        alpha *= clamp((REVERSED_DEPTH != 0 ? own - behind : behind - own) * scale, 0.0, 1.0);
     }
 #ifndef NGL_VK_FOUR_SETS
     if (detail_add) {   // [waw-decomp] 6C7F0E21C61DF68F's instructions 19, 27 and 33: the color map + the detail map
@@ -1125,4 +1153,21 @@ void main()
     color = vec4(min(base.rgb * light + shine, vec3(1.0)), alpha);
     if (shading != SHADE_UNLIT)             // the sky and the background aren't fogged
         color.rgb = mix(color.rgb, fog_rgb, clamp(fog_amount, 0.0, 1.0));
+    // [acct2-bro] 2026-11-28 proven1128 (2): dissolved before the far plane (ngl_vk_set_far_fade): a pixel is kept
+    // where saturate((far - its view depth) / band) is above its step of FAR_STEPS (by its place in the target), so
+    // a draw thins out evenly over the band and nothing of it is left at the far plane, as the plane's cut leaves
+    // nothing past it. The view depth is the pixel's clip w (1 / gl_FragCoord.w, what the far plane cuts by). Last,
+    // after everything that takes derivatives.
+    if ((flags & FAR_FADE) != 0u && shadow.fades.y > 0.0) {
+        uvec2 at = uvec2(gl_FragCoord.xy) & 3u;
+        float left = clamp((shadow.fades.y - 1.0 / gl_FragCoord.w) * shadow.fades.z, 0.0, 1.0);
+
+        if (left <= (float(FAR_STEPS[at.y * 4u + at.x]) + 0.5) / 16.0)
+            discard;
+    }
+    // [acct2-bro] 2026-11-28 bro1128 F3: a blended draw's test on its final alpha (ngl_vk.h final_cut, minus the cut
+    // where alpha_cut rides; no positive alpha_cut is negative, so nothing else takes this), after every derivative
+    if (((flags >> MORE_LIGHTS_SHIFT) & 3u) < 3u && uintBitsToFloat(light_colors[3]) < 0.0 &&
+        alpha <= -uintBitsToFloat(light_colors[3]) - 0.5 / 255.0)
+        discard;
 }

@@ -923,6 +923,10 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
             self.log.debug(f"background job: {name}" + (f" ({busy_text})" if busy_text else ""))
             try:
                 func()
+            except common.Cancelled:
+                # [setup-layout] 2026-12-07 (review round 2) Cancel isn't an error (Cancelled isn't a SetupError)
+                self.log.debug(f"background job canceled: {name}")
+                self.q.put(("set", self.v_status, "Canceled."))
             except SetupError as e:
                 self.log.exception(e, name)   # [acct2-ocr] 2026-11-22 the message on screen, the traceback in the log
                 self.q.put(("error", str(e)))

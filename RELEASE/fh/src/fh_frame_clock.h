@@ -19,7 +19,9 @@ struct fh_frame_clock_stats {
     double step_sum, step_sum2;
     unsigned held_frames;       /* [acct2-fh] 11-22: frames held at a step of 0 by game.fixed_step_above_60 */
     unsigned gathered_updates;  /* frames that got a step of 1 from gathered short frames */
-    unsigned held_drawn;        /* [acct2-fh] 11-22: held frames the timer drew itself (the in-play loop's) */
+    unsigned held_drawn;
+    unsigned split_frames;      /* [fh-native] 12-07 A2: frames run as more than one update of a 60th */
+    unsigned split_updates;     /* the further updates they ran */        /* [acct2-fh] 11-22: held frames the timer drew itself (the in-play loop's) */
 };
 void fh_frame_clock_take_stats(struct fh_frame_clock_stats *out);
 
@@ -41,3 +43,15 @@ int fh_frame_clock_drawing_held(void);
 /* The game's time (60ths of a second) and frame count, read from the game's own globals. */
 double fh_frame_clock_game_time(void);
 uint32_t fh_frame_clock_frame_count(void);
+
+/* [fh-native] 12-07 A2: game.whole_60ths_below_60, for fh_frame_split.c (the in-play loop's body and its
+ * drawing). split_on: 1 when on (with game.fixed_step_above_60 and game.fine_frame_clock). split_more: the
+ * updates still due this frame. split_next: the timer's next call is one of them (a step of 1, no time
+ * taken). split_drop: the rest dropped. split_draw_skipped: the in-play drawing was skipped (1) or ran (0).
+ * split_draw_steps: the steps since that drawing last ran, and the step's limit. */
+int fh_frame_clock_split_on(void);
+int fh_frame_clock_split_more(void);
+void fh_frame_clock_split_next(void);
+void fh_frame_clock_split_drop(void);
+void fh_frame_clock_split_draw_skipped(int skipped);
+void fh_frame_clock_split_draw_steps(double *owed, double *owed_unlimited, double *limit);

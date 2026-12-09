@@ -1,0 +1,175 @@
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index 4a6389d..afe4275 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -991,6 +991,9 @@ BOOLEAN __stdcall xbox_KeConnectInterrupt(PXBOX_KINTERRUPT Interrupt);
+ 
+ /* KeTickCount - exported as a data pointer, not a function */
+ extern volatile ULONG xbox_KeTickCount;
++/* [fh] 2026-11-30 the kernel's tick (ms) and interrupt time (100 ns), on the performance counter (kernel_hal.c) */
++ULONGLONG xbox_KernelTickMs(void);
++ULONGLONG xbox_KernelInterruptTime(void);
+ 
+ /* ============================================================================
+  * Xbox Identity & Stubs (kernel_xbox.c)
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 10d00f4..146d4d1 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -223,7 +223,7 @@ static void kernel_data_init(void)
+ 
+     /* KeTickCount (ordinal 156) - initialized to current tick count.
+      * A background thread in main.c updates this every ~1ms. */
+-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
++    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = (uint32_t)xbox_KernelTickMs();   /* [fh] 2026-11-30 */
+ 
+     /* LaunchDataPage (ordinal 164).
+      *
+@@ -7720,7 +7720,7 @@ static void bridge_MmGlobalData(void)
+ static void bridge_KeInterruptTime(void)
+ {
+     /* Refresh the 100ns-since-boot counter before handing out the pointer. */
+-    ULONGLONG t = (ULONGLONG)GetTickCount64() * 10000ull;
++    ULONGLONG t = xbox_KernelInterruptTime();     /* [fh] 2026-11-30 the counter's clock */
+     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 0) = (uint32_t)t;
+     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 4) = (uint32_t)(t >> 32);
+     g_eax = XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+index 45d548c..4547245 100644
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -1048,10 +1048,42 @@ KIRQL __stdcall xbox_KeRaiseIrqlToDpcLevel(void)
+ 
+ volatile ULONG xbox_KeTickCount = 0;
+ 
++/* [fh] 2026-11-30 host clock: the kernel's tick and interrupt time on the performance counter. GetTickCount and
++ * GetTickCount64 follow the system tick on Windows, steps of 15.6 ms that timeBeginPeriod does not change, so a title
++ * reading KeTickCount at 144 fps saw no time pass on 2 frames in 3 (FH audit part 2 E2, BRO audit N). Both start at
++ * the host's tick at the first call, as before, then move by the counter, as KeQuerySystemTime already does. */
++#include "platform/host_time.h"
++
++static uint64_t s_tick_origin_ns;
++static ULONGLONG s_tick_origin_ms;
++static INIT_ONCE s_tick_once = INIT_ONCE_STATIC_INIT;
++
++static BOOL CALLBACK anchor_tick(PINIT_ONCE once, PVOID param, PVOID *ctx)
++{
++    (void)once; (void)param; (void)ctx;
++    s_tick_origin_ms = GetTickCount64();
++    s_tick_origin_ns = xbox_HostNowNs();
++    return TRUE;
++}
++
++/* Milliseconds since boot, as GetTickCount64 counts them, at the counter's resolution. */
++ULONGLONG xbox_KernelTickMs(void)
++{
++    InitOnceExecuteOnce(&s_tick_once, anchor_tick, NULL, NULL);
++    return s_tick_origin_ms + (ULONGLONG)((xbox_HostNowNs() - s_tick_origin_ns) / 1000000u);
++}
++
++/* The same clock in 100 ns units: KeInterruptTime and KeQueryInterruptTime. */
++ULONGLONG xbox_KernelInterruptTime(void)
++{
++    InitOnceExecuteOnce(&s_tick_once, anchor_tick, NULL, NULL);
++    return s_tick_origin_ms * 10000u + (ULONGLONG)((xbox_HostNowNs() - s_tick_origin_ns) / 100u);
++}
++
+ /* Call this periodically or on-demand to update KeTickCount */
+ static void xbox_update_tick_count(void)
+ {
+-    xbox_KeTickCount = GetTickCount();
++    xbox_KeTickCount = (ULONG)xbox_KernelTickMs();
+ }
+ 
+ /* ============================================================================
+@@ -1752,7 +1784,7 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
+      * scale by 10,000. Resolution is coarser than the real kernel's, but it is
+      * monotonic, which is the property callers actually depend on.
+      */
+-    return (ULONGLONG)GetTickCount64() * 10000ULL;
++    return xbox_KernelInterruptTime();     /* [fh] 2026-11-30 the counter's clock, not the system tick's */
+ }
+ 
+ /* ============================================================================
+diff --git a/src/kernel/kernel_sync.c b/src/kernel/kernel_sync.c
+index 21f75d1..40ced8e 100644
+--- a/src/kernel/kernel_sync.c
++++ b/src/kernel/kernel_sync.c
+@@ -42,9 +42,10 @@ static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
+         return ms;
+     }
+ 
+-    /* Absolute: compute delta from now */
++    /* Absolute: compute delta from now, on KeQuerySystemTime's own clock ([fh] 2026-11-30 BRO audit P: the live
++     * wall clock drifts from the anchored one the title made its deadline with, and steps when the time is set) */
+     LARGE_INTEGER now;
+-    GetSystemTimeAsFileTime((LPFILETIME)&now);
++    xbox_KeQuerySystemTime(&now);
+     LONGLONG diff = Timeout->QuadPart - now.QuadPart;
+     if (diff <= 0)
+         return 0;
+diff --git a/src/kernel/kernel_thread.c b/src/kernel/kernel_thread.c
+index 9afbbe3..029b7e3 100644
+--- a/src/kernel/kernel_thread.c
++++ b/src/kernel/kernel_thread.c
+@@ -13,6 +13,7 @@
+ 
+ #include "kernel.h"
+ #include "xbox_memory_layout.h"   /* XBOX_WORKER_STACK_* + worker-stack decls */
++#include "platform/host_time.h"   /* [fh] 2026-11-30 xbox_HostSleepNs */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -167,6 +168,7 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
+     PLARGE_INTEGER Interval)
+ {
+     DWORD ms;
++    LONGLONG wait_100ns;    /* [fh] 2026-11-30 the exact delay, for the sleep that isn't alertable */
+ 
+     (void)WaitMode;
+ 
+@@ -182,6 +184,7 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
+     if (Interval->QuadPart < 0) {
+         /* Negative = relative time in 100ns units. Convert to milliseconds. */
+         LONGLONG relative_100ns = -Interval->QuadPart;
++        wait_100ns = relative_100ns;
+         ms = (DWORD)(relative_100ns / 10000);
+         /* Ensure at least 1ms for very short intervals */
+         if (ms == 0 && relative_100ns > 0)
+@@ -189,10 +192,11 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
+     } else {
+         /* Positive = absolute time. Calculate relative delay from now. */
+         LARGE_INTEGER now;
+-        GetSystemTimeAsFileTime((LPFILETIME)&now);
++        xbox_KeQuerySystemTime(&now);    /* [fh] 2026-11-30 BRO audit P: the deadline's own clock */
+         LONGLONG diff = Interval->QuadPart - now.QuadPart;
+         if (diff <= 0)
+             return STATUS_SUCCESS; /* Already past */
++        wait_100ns = diff;
+         ms = (DWORD)(diff / 10000);
+     }
+ 
+@@ -201,7 +205,9 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
+         if (result == WAIT_IO_COMPLETION)
+             return STATUS_ALERTED;
+     } else {
+-        Sleep(ms);
++        /* [fh] 2026-11-30 FH audit part 2 E1: the exact delay on the high-resolution timer; Sleep rounds to whole
++         * ms, and to the 15.6 ms system tick on Windows when the process hasn't asked for 1 ms */
++        xbox_HostSleepNs((uint64_t)wait_100ns * 100u);
+     }
+ 
+     return STATUS_SUCCESS;
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index b723a92..211afa6 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1635,7 +1635,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+          * hardware whether or not anyone is asleep. GetTickCount() shares the
+          * millisecond unit, so the rate matches. */
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+-                               + g_memory_offset) = GetTickCount();
++                               + g_memory_offset) = (uint32_t)xbox_KernelTickMs();   /* [fh] 2026-11-30 */
+ 
+         Sleep(0);  /* yield; the waiter is spinning on another core */
+     }

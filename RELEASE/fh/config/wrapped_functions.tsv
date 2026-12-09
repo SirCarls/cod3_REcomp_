@@ -7,5 +7,9 @@ address	name	wrapper	why
 001F4600	RpWorldRemoveLight	fh/src/fh_worlds.c	[waw-decomp/fh3] 2026-11-23: a light in a dead world is taken out without touching the world
 001DDA70	RpCollisionWorldForAllIntersections	fh/src/fh_worlds.c	[waw-decomp/fh3] 2026-11-23: asked of a level section with no world yet: nothing to meet (the sewers' checkpoint restart)
 001CE8E0	RwFrameSyncDirty	fh/src/fh_worlds.c	[waw-decomp/fh3] 2026-11-23: the dirty frames' list cut at a link no frame owns (end of Airfield Ambush)
+0006B320	sound update	fh/src/fh_sound_ramps.c	[fh-native] 2026-12-07: the four volume ramps moved by the frame's step, so music and ambience fades last the same time at any frame rate (fh-fps-audit FINDINGS-11 V1)
+000A2FE0	in-play loop body	fh/src/fh_frame_split.c	[fh-native] 2026-12-07: run once per whole 60th of the frame below 60 fps, each with a step of 1, drawn after the last (fh-fps-audit A2)
+000DCB90	the frame's drawing	fh/src/fh_frame_split.c	[fh-native] 2026-12-07: the in-play call skipped before a further update, and given all the steps since the last drawing (fh-fps-audit A2)
 000DC320	screen fade step	fh/src/fh_fade.c	[waw-decomp/fh13] 2026-11-24: the fade run once per whole 60th of game time, so it lasts 4.25 s at every frame rate (FRAMERATE-AUDIT.md F10)
 00138F9A	XFONT_TextOut	fh/src/fh_text.c	[waw-decomp-fh2 r19] 2026-11-24: the game's text (subtitles, messages) drawn with its own XFONT code at the picture's size, into a layer over the frame, not into the 640 x 480 back buffer
+000CE790	player control update	fh/src/fh_mouse_look.c	[fh-native] 2026-12-08: mouse look, 1:1 on pitch and yaw rate (from the port thread's 12-01 mv2)

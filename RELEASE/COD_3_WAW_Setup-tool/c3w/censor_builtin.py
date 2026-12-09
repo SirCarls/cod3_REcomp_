@@ -194,6 +194,27 @@ def load_settings(data_dir: Path) -> Settings:
         return Settings()
 
 
+def settings_problem(data_dir: Path) -> Optional[str]:
+    """[setup-layout] 2026-12-01 Why censor_builtin.json is there but can't be read as a choice, or None (a good
+    file, or none). load_settings() takes such a file as "off"; the pack build must not, or a damaged file (a disk
+    cut short, an edit by hand) would quietly take every censor picture away."""
+    path = settings_path(data_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        return f"{path.name} can't be read ({e})"
+    try:
+        if not isinstance(raw, dict):
+            raise SetupError("it isn't a set of choices")
+        Settings(**{k: str(raw[k]) for k in ("flags", "insignia", "flags_color", "insignia_color")
+                    if k in raw}).check()
+    except (SetupError, TypeError) as e:
+        return f"{path.name} doesn't hold a valid choice ({e})"
+    return None
+
+
 def save_settings(data_dir: Path, s: Settings) -> None:
     s.check()
     p = settings_path(data_dir)
@@ -991,9 +1012,14 @@ class Result:
 
 
 def apply(data_dir: Path, tool_root: Path, s: Settings, log: Log,
-          cancel: Optional[threading.Event] = None) -> Result:
+          cancel: Optional[threading.Event] = None, save: bool = True) -> Result:
     """Makes (or removes) the pictures for settings `s` in the player's picture folder and saves
-    the settings. The pack build calls it through refresh() before it packs."""
+    the settings. The pack build calls it through refresh() before it packs.
+
+    [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): `save` False leaves
+    censor_builtin.json alone. refresh() reads the choice and passes it here; saving it again at the end wrote the
+    choice back as it was when the build started, so a design picked on the Textures page while the pictures were
+    being painted (minutes with the HD copies) was undone without a word."""
     cancel = cancel or threading.Event()
     s.check()
     data_dir = Path(data_dir)
@@ -1045,6 +1071,14 @@ def apply(data_dir: Path, tool_root: Path, s: Settings, log: Log,
     if (textures / "hd_keys.tsv").is_file():
         sync_mp_originals(data_dir, mp_want)
     total = len(todo) or 1
+    # [setup-layout] 2026-12-01 (owner 2026-12-01 "Test for severe edge cases": an interrupted install) the list of
+    # what this made is written with each picture, not only at the end: a build cancelled or stopped halfway left
+    # its new pictures out of the list, so every later run took them for the player's own (kept, never changed,
+    # never removed), and turning the censor off left them in the game. Each picture is painted to <name>.png.new
+    # (not a .png, so nothing reads it), the old one of ours is taken away, the list gets the new MD5, then the new
+    # picture is put in place: stopped at any step, the .png is either missing (made again next run) or the one
+    # the list names.
+    on_disk = dict(manifest)
     for n, (reg, file, design, custom) in enumerate(todo):
         if cancel.is_set():
             raise Cancelled()
@@ -1073,8 +1107,14 @@ def apply(data_dir: Path, tool_root: Path, s: Settings, log: Log,
                 raise ValueError(f"{src.name} is {w}x{h}, not the {reg.width}x{reg.height} texture listed "
                                  "(rip the game again?)")
             paint(reg, px, w, h, design, custom)
-            write_png(out, w, h, px)
-            wanted[file] = (_md5(out), tag)
+            new = folder / f"{file}.png.new"      # [setup-layout] 2026-12-01 see on_disk
+            write_png(new, w, h, px)
+            wanted[file] = (_md5(new), tag)
+            if out.exists():
+                out.unlink()                      # ours (checked above): the player's own never gets here
+            on_disk[file] = wanted[file]
+            write_manifest(folder, on_disk)
+            os.replace(new, out)
             res.made.append(file)
         except (OSError, ValueError, zlib.error) as e:
             res.failed.append(f"{file}: {e}")
@@ -1090,7 +1130,8 @@ def apply(data_dir: Path, tool_root: Path, s: Settings, log: Log,
         except OSError as e:
             res.failed.append(f"{file}: {e}")
     write_manifest(folder, wanted)
-    save_settings(data_dir, s)
+    if save:   # [acct2-main] 2026-11-28 not from refresh(): the file is what it read
+        save_settings(data_dir, s)
     log.progress(1.0, "built-in censor: pictures ready")
     log.info(f"Built-in censor: {res.summary()} in {folder}.")
     for file in res.kept:
@@ -1157,11 +1198,16 @@ def refresh(data_dir: Path, tool_root: Path, log: Log, cancel: Optional[threadin
     originals put back into a new rip). Nothing to do (None) when the mode is off and nothing of
     it is left."""
     data_dir = Path(data_dir)
+    problem = settings_problem(data_dir)   # [setup-layout] 2026-12-01 a damaged choice changes nothing
+    if problem:
+        log.warn(f"Built-in censor: {problem}; its pictures are left as they are. Pick the designs again on the "
+                 "Textures page to save a good choice.")
+        return None
     s = load_settings(data_dir)
     if not s.on and not read_manifest(user_textures.png_dir(data_dir)) \
             and not _read_mp_manifest(data_dir / "textures"):
         return None
-    return apply(data_dir, tool_root, s, log, cancel)
+    return apply(data_dir, tool_root, s, log, cancel, save=False)   # [acct2-main] 2026-11-28 see apply
 
 
 def build_pack(output: Path, data_dir: Path, tool_root: Path, jobs: int, runner: Runner, log: Log) -> int:

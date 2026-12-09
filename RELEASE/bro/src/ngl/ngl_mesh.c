@@ -59,6 +59,7 @@
 #include "ngl_mesh.h"
 #include "ngl_scene.h"         /* ngl_call_game */
 #include "ngl_texture_load.h"  /* ngl_texture_lookup */
+int bro_server_step_skeleton_state(uint32_t bone_ptr);     /* [waw-decomp/bro1] 2026-11-30 bro_server_step.c */
 
 #define NGL_CUR_SCENE       0x0090259Cu
 #define SCENE_VIEW          0x150u
@@ -1832,6 +1833,16 @@ uint32_t ngl_mesh_skinned_corners(const struct ngl_mesh_draw *d, uint32_t sectio
         uint32_t number = (word(list + (i & ~1u) * 2) >> ((i & 1u) * 16)) & 0xFFFFu;
 
         read_matrix(d->bones + number * 64u, 0, bone);
+        if (i == 0) {           /* [waw-decomp/bro1] 2026-11-30 the proof's count: bones read between updates */
+            static unsigned long between, restored, reads;
+            int state = bro_server_step_skeleton_state(d->bones);
+
+            between += state == 1;
+            restored += state == 2;
+            if (++reads % 20000 == 0)
+                fprintf(stderr, "[skin] %lu skinned draws: %lu read a skeleton drawn between updates, %lu one already "
+                        "put back (restored before the picture)\n", reads, between, restored);
+        }
         if (flags & (0x04u | 0x08u)) {
             read_matrix(bind + number * 64u, 1, bind_matrix);
             multiply(bind_matrix, bone, step);

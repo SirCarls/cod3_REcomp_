@@ -233,6 +233,21 @@ class Swap(_Game):
         self.assertEqual((game / "sp/lvl/chars.cod").read_bytes(), UNCUT["sp/lvl/chars.cod"])
         self.assertEqual((game / "sp/lvl/lvl.cod").read_bytes(), GERMAN["sp/lvl/lvl.cod"])
 
+    def test_own_disc_gives_back_lost_files(self):
+        # [acct2-main] 2026-11-28 on, then assets/censored/uncut/ deleted: the game's own disc gives them back (it was
+        # refused as "the game already uses the files of" that disc, so the campaign couldn't be switched off again)
+        out = self.tmp / "out"
+        censored.add(self.german_disc, out, self.log)
+        censored.set_censored(out, True, self.log)
+        shutil.rmtree(self.game / "censored/uncut")
+        self.assertFalse(censored.status(out).ready(censored.UNCUT))
+        self.assertEqual(censored.add(self.usa_disc, out, self.log)["copied"], 2)
+        r = censored.set_censored(out, False, self.log)
+        self.assertEqual((r["moved"], r["lacking"], r["changed"]), (2, [], []))
+        self.assertEqual(self.live("sp/lvl/chars.cod"), UNCUT["sp/lvl/chars.cod"])
+        with self.assertRaises(SetupError):             # nothing more to give back
+            censored.add(self.usa_disc, out, self.log)
+
     def test_japan_refused(self):
         self.make("jp_out/assets", "japan")
         with self.assertRaises(SetupError):
@@ -343,6 +358,21 @@ class Levels(_Game):
         self.assertFalse(disc_files.check(out).problems)
         censored.set_censored(out, True, self.log)
         self.assertEqual((game / LEVEL).read_bytes(), G_LEVEL)
+
+    def test_own_disc_gives_back_the_level_file(self):
+        # [acct2-main] 2026-11-28 the copy in use and the game's own level file gone from the store: the game's own
+        # disc puts that file back (only the very file of levels.tsv), so the campaign switches off again
+        out = self.tmp / "out"
+        censored.add(self.german_disc, out, self.log)
+        censored.set_censored(out, True, self.log)
+        shutil.rmtree(self.game / "censored/uncut")
+        r = censored.add(self.usa_disc, out, self.log)
+        self.assertEqual((r["copied"], r["levels"], r["levels_skipped"]), (2, 1, []))
+        self.assertEqual((self.game / "censored/uncut" / LEVEL).read_bytes(), U_LEVEL)
+        r = censored.set_censored(out, False, self.log)
+        self.assertEqual((r["moved"], r["lacking"], r["changed"]), (3, [], []))
+        self.assertEqual(self.live(LEVEL), U_LEVEL)
+        self.assertFalse(disc_files.check(out).problems)
 
     def test_changed_by_hand_is_left(self):
         (self.game / LEVEL).write_bytes(b"my own level")

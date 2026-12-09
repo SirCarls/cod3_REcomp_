@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import rippers, upscale
-from .common import Log, Runner, SetupError
+from .common import Cancelled, Log, Runner, SetupError
 
 HD_DIR = "hd"                   # <output>/<game>/hd
 CAPTURE_DIR = "capture"         # what the game saves (texture_capture_path)
@@ -156,7 +156,7 @@ def build(rip: Path, root: Path, waifu2x: Path, staging: Path, settings: "upscal
         if rc == 1:
             log.warn("Some saved textures were skipped (the ripper's messages are above); the others are used.")
     if cancel.is_set():
-        raise SetupError("canceled")
+        raise Cancelled()   # [setup-layout] 2026-12-07 (review round 2) as xiso and upscale do: a stop, not an error
     upscaled = upscale.output_dir(hd_dir(root), log)
     done, missing = upscale.upscale_folder(waifu2x, textures, upscaled, staging, settings, runner, log, cancel)
     if missing:

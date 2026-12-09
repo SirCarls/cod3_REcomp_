@@ -41,6 +41,7 @@
 #include "f2/f2_page.h"    // [acct2-main] 2026-11-28 PageContext, SubTab, DrawSubTabs
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
+#include "menus/bro_menus.h"  // [menus-native] 2026-11-30 the native in-game Options (Finest Hour's, on menukit)
 #include "ngl_vk_backend.h"
 #include <rex/cvar.h>  // shim/rex/cvar.h
 
@@ -201,7 +202,7 @@ void DrawGame(f2::PageContext& c) {
   f2::DrawSubTabs("##game_views", c, {
       Tab(L::kGame, L::game::kView, [](f2::PageContext& c) {
         Section("Field of view");  // [acct2-main] 2026-11-28 was VIDEO > View (Call of Duty 3: GAME > View)
-        c.dirty |= f2::SliderDouble("Field of view", "display.fov", 1.0, 160.0, "%.0f", Applies::kAtOnce, &c.restart);
+        c.dirty |= f2::SliderDouble("Field of view", "display.fov", 65.0, 165.0, "%.0f", Applies::kAtOnce, &c.restart);
         Help("The angle across the picture, in degrees, kept whatever the game sets. Empty in bro.toml: the game's "
              "own.");
       }),
@@ -352,29 +353,17 @@ bool NameMatches(const char* name, const char* filter) {
   return false;
 }
 
-std::string FlagWords(uint32_t flags) {
-  std::string out;
-  auto add = [&](uint32_t bit, const char* word) {
-    if (!(flags & bit)) return;
-    if (!out.empty()) out += ", ";
-    out += word;
-  };
-  add(BRO_CVAR_ROM, "the game's own");
-  add(BRO_CVAR_INIT, "set at start");
-  add(BRO_CVAR_CHEAT, "cheat");
-  add(BRO_CVAR_LATCH, "next level");
-  add(BRO_CVAR_ARCHIVE, "profile");
-  add(BRO_CVAR_TEMP, "temporary");
-  add(BRO_CVAR_USER_CREATED, "made by a command");
-  return out;
+// [menus-native] 2026-12-07 f2cheat: Call of Duty 3's CONSOLE > Saved settings (owner: "Saved settings, like CoD3").
+// Only the game's ARCHIVE (profile) cvars that aren't cheats or read-only; a cheat is changed only by the game's own
+// console with sv_cheats 1, never from F2.
+bool SavedSetting(const bro_cvar& cv) {
+  return (cv.flags & BRO_CVAR_ARCHIVE) && !(cv.flags & BRO_CVAR_CHEAT) && !bro_game_cvar_read_only(cv.flags);
 }
 
 void DrawDvars(f2::PageContext& c) {
   const int count = bro_game_cvars_count();
-  Section("Every setting the game has");
-  Help("All of the game's own cvars, as it has them now, in groups. A change goes into the game at once (a \"next "
-       "level\" one when the level starts again) and is kept in bro.toml's [cvars], so it comes back at every start "
-       "and when the game puts it back to its default. \"The game's own\" ones can't be changed.");
+  Help("The game's own settings that it keeps in your profile. A change goes in at once (a \"next level\" one when "
+       "the level starts again) and is kept in bro.toml. Cheat settings aren't listed and F2 never changes them.");
   if (count == 0) {
     Help("The game hasn't made its settings yet.");
     return;
@@ -383,62 +372,44 @@ void DrawDvars(f2::PageContext& c) {
   ImGui::InputTextWithHint("##dvar_filter", "Find (part of a name)", g_dvars.filter, sizeof(g_dvars.filter));
   ImGui::SameLine();
   ImGui::Checkbox("Changed only", &g_dvars.changed_only);
-  ImGui::SameLine();
-  ImGui::TextDisabled("%d settings", count);
 
-  size_t group_count = 0;
-  const char* const* groups = bro_f2::DvarGroups(&group_count);
-  std::vector<std::vector<std::pair<std::string, int>>> by_group(group_count);
+  std::vector<std::pair<std::string, int>> list;
   for (int i = 0; i < count; ++i) {
     bro_cvar cv;
-    if (!bro_game_cvar_at(i, &cv) || !NameMatches(cv.name, g_dvars.filter)) continue;
+    if (!bro_game_cvar_at(i, &cv) || !SavedSetting(cv) || !NameMatches(cv.name, g_dvars.filter)) continue;
     if (g_dvars.changed_only && std::strcmp(cv.value, cv.reset) == 0 && !cv.latched) continue;
-    by_group[bro_f2::GroupOf(cv.name)].emplace_back(cv.name, i);
+    list.emplace_back(cv.name, i);
   }
-  for (size_t g = 0; g < group_count; ++g) {
-    auto& list = by_group[g];
-    if (list.empty()) continue;
-    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
-      return std::lexicographical_compare(a.first.begin(), a.first.end(), b.first.begin(), b.first.end(),
-                                          [](char x, char y) {
-                                            return std::tolower(static_cast<unsigned char>(x)) <
-                                                   std::tolower(static_cast<unsigned char>(y));
-                                          });
-    });
-    char header[96];
-    std::snprintf(header, sizeof(header), "%s (%zu)###dvar_group_%zu", groups[g], list.size(), g);
-    const ImGuiTreeNodeFlags open = (g_dvars.filter[0] || g_dvars.changed_only) ? ImGuiTreeNodeFlags_DefaultOpen : 0;
-    if (!ImGui::CollapsingHeader(header, open)) continue;
-    if (!ImGui::BeginTable(header, 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) continue;
-    ImGui::TableSetupColumn("Setting", ImGuiTableColumnFlags_WidthStretch, 0.36f);
-    ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.40f);
-    ImGui::TableSetupColumn("##flags", ImGuiTableColumnFlags_WidthStretch, 0.24f);
+  std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+    return std::lexicographical_compare(a.first.begin(), a.first.end(), b.first.begin(), b.first.end(),
+                                        [](char x, char y) {
+                                          return std::tolower(static_cast<unsigned char>(x)) <
+                                                 std::tolower(static_cast<unsigned char>(y));
+                                        });
+  });
+  if (ImGui::BeginTable("##saved_settings", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn("Setting", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+    ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+    ImGui::TableSetupColumn("##default", ImGuiTableColumnFlags_WidthStretch, 0.16f);
     for (const auto& [name, index] : list) {
       bro_cvar cv;
       if (!bro_game_cvar_at(index, &cv)) continue;
-      const bool locked = bro_game_cvar_read_only(cv.flags);
       const DvarRow* row = bro_f2::FindDvarRow(name.c_str());
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      ImGui::TextUnformatted(name.c_str());
+      ImGui::TextUnformatted(name.c_str());  // the console name is the point of this list (F2-LAYOUT.md)
       if (ImGui::IsItemHovered()) {
         std::string tip;
         if (row) tip = std::string(row->label) + " (" + row->page + ")\n";
         tip += "Default: \"" + std::string(cv.reset) + "\"";
-        const std::string words = FlagWords(cv.flags);
-        if (!words.empty()) tip += "\n" + words;
         if (cv.latched) tip += "\nAt the next level: \"" + std::string(cv.latched) + "\"";
         ImGui::SetTooltip("%s", tip.c_str());
       }
       ImGui::TableSetColumnIndex(1);
-      if (locked) {
-        ImGui::TextDisabled("%s", cv.value);
-      } else {
-        ImGui::SetNextItemWidth(-1.0f);
-        c.dirty |= f2::TextRow("##value", name.c_str(), &c.restart);
-      }
+      ImGui::SetNextItemWidth(-1.0f);
+      c.dirty |= f2::TextRow("##value", name.c_str(), &c.restart);
       ImGui::TableSetColumnIndex(2);
-      if (!locked && std::strcmp(cv.value, cv.reset) != 0) {
+      if (std::strcmp(cv.value, cv.reset) != 0) {
         ImGui::PushID(name.c_str());
         if (ImGui::SmallButton("Default")) {
           bro_game_cvar_set(name.c_str(), cv.reset);
@@ -446,12 +417,19 @@ void DrawDvars(f2::PageContext& c) {
           if (cv.flags & BRO_CVAR_LATCH) c.restart = true;
         }
         ImGui::PopID();
-        ImGui::SameLine();
       }
-      const std::string words = FlagWords(cv.flags & (BRO_CVAR_ROM | BRO_CVAR_INIT | BRO_CVAR_CHEAT | BRO_CVAR_LATCH));
-      if (!words.empty()) ImGui::TextDisabled("%s", words.c_str());
     }
     ImGui::EndTable();
+  }
+  ImGui::Spacing();
+  if (ImGui::Button("Reset saved settings to defaults")) {
+    for (int i = 0; i < count; ++i) {
+      bro_cvar cv;
+      if (!bro_game_cvar_at(i, &cv) || !SavedSetting(cv) || std::strcmp(cv.value, cv.reset) == 0) continue;
+      bro_game_cvar_set(cv.name, cv.reset);
+      c.dirty = true;
+      if (cv.flags & BRO_CVAR_LATCH) c.restart = true;
+    }
   }
 }
 
@@ -882,6 +860,8 @@ void RunTest() {
       SnapWatched();
     } else if (a.rfind("diff", 0) == 0) {
       DiffWatched(a.size() > 5 ? a.c_str() + 5 : "");
+    } else if (a.rfind("options", 0) == 0) {  // [menus-native] 2026-11-30 native Options
+      std::fprintf(stderr, "[f2] test: %s %s\n", a.c_str(), bro::menus::TestStep(a) ? "ok" : "refused");
     } else if (a == "count") {
       std::fprintf(stderr, "[f2] test: the game has %d cvars\n", bro_game_cvars_count());
     }
@@ -981,6 +961,8 @@ extern "C" void bro_f2_events(void) {
     ImGui_ImplSDL3_ProcessEvent(&e);
   }
   if (g_pad.Poll(f2::GetBool("interface.pad_shortcut"))) SetOpen(!g_open);
+  // [menus-native] 2026-11-30 the native Options' keys (closed while F2 is open)
+  bro::menus::Events(events, n, g_open);
   if (bro_game_cvars_take_adopted()) g_page.dirty = true;
   TakeMouseMotion();  // [f2-menus] 2026-11-11 before the port drops the queue
 
@@ -989,8 +971,10 @@ extern "C" void bro_f2_events(void) {
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2(static_cast<float>(g_vk.width), static_cast<float>(g_vk.height));
   io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-  float x, y;
-  if (g_open && PointerInTarget(&x, &y)) io.AddMousePosEvent(x, y);
+  // [menus-native] 2026-11-30 also the native Options' pointer (the target's pixels: ImGui's display)
+  float x = -1.0f, y = -1.0f;
+  const bool pointer = (g_open || bro::menus::Up()) && PointerInTarget(&x, &y);
+  if (g_open && pointer) io.AddMousePosEvent(x, y);
   if (!g_first_ms) g_first_ms = SDL_GetTicks();
   RunTest();
   ImGui::NewFrame();
@@ -998,10 +982,13 @@ extern "C" void bro_f2_events(void) {
   g_pad.FeedNavigation(io, g_open);
   f2::ApplyThemeIfChanged();
   if (g_open && !DrawWindow()) SetOpen(false);  // its close box
+  // [menus-native] 2026-11-30 the native Options: controller, pointer, layout and picture (under F2's window)
+  bro::menus::Frame(io, x, y, pointer && x >= 0.0f && y >= 0.0f && x < io.DisplaySize.x && y < io.DisplaySize.y);
   ImGui::Render();  // drawn by DrawOverlay when ngl_vk reaches the end of this frame
 }
 
-extern "C" int bro_f2_game_gets_input(void) { return !g_open; }
+// [menus-native] 2026-11-30 also 0 while the native Options are up, or their last keys are still down
+extern "C" int bro_f2_game_gets_input(void) { return !g_open && !bro_menus_hold_input(); }
 
 // [f2-menus] 2026-11-11 bro_pad.c, with the motion it just read (raw mouse only): what the curve and the randomizer
 // added to it (TakeMouseMotion), and the test mouse's motion.

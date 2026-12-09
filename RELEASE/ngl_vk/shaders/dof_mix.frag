@@ -24,16 +24,26 @@ layout(push_constant) uniform Focus {
     float dim;              // [rexglue-native thread2] 2026-11-24: the blurred picture times this (0: 1; ngl_vk_set_blanket_rects)
 } focus;
 
+// [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders): the
+// depth and every depth pushed run 1 near to 0 far, so each test is its mirror (nearer is larger) and each distance
+// is taken the other way round; 0 (the default, as before): the expressions as they were, exactly.
+layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+
 void main()
 {
     float depth = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
-    float by_depth = clamp((depth - focus.near_depth) / max(focus.far_depth - focus.near_depth, 1e-6), 0.0, 1.0);
+    float by_depth = REVERSED_DEPTH != 0
+        ? clamp((focus.near_depth - depth) / max(focus.near_depth - focus.far_depth, 1e-6), 0.0, 1.0)
+        : clamp((depth - focus.near_depth) / max(focus.far_depth - focus.near_depth, 1e-6), 0.0, 1.0);
     if (focus.scale > 0.0) {    // rn64a
-        by_depth = clamp(max(focus.near_depth - depth, depth - focus.far_depth) * focus.scale, 0.0, 1.0);
-        if (depth < focus.front_depth)
+        by_depth = REVERSED_DEPTH != 0
+            ? clamp(max(depth - focus.near_depth, focus.far_depth - depth) * focus.scale, 0.0, 1.0)
+            : clamp(max(focus.near_depth - depth, depth - focus.far_depth) * focus.scale, 0.0, 1.0);
+        if (REVERSED_DEPTH != 0 ? depth > focus.front_depth : depth < focus.front_depth)
             by_depth = focus.front_amount;
     }
-    float amount = depth < focus.keep_depth ? 0.0 : max(focus.blanket, by_depth);
+    bool kept = REVERSED_DEPTH != 0 ? depth > focus.keep_depth : depth < focus.keep_depth;
+    float amount = kept ? 0.0 : max(focus.blanket, by_depth);
 
     color = vec4(texture(blurred, picture_uv).rgb * (focus.dim > 0.0 ? focus.dim : 1.0), amount);
 }

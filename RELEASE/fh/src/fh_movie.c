@@ -40,9 +40,24 @@
  *
  * Settings: FH_SOUND=0 plays the films without sound (the test runs set it: they are muted). Built without FFmpeg
  * (FH_HAVE_FFMPEG unset: the SDK's FFmpeg source wasn't found), every open fails with a message and the game goes on
- * without its films, as it does when a film is missing. */
+ * without its films, as it does when a film is missing.
+ *
+ * [fh] 2026-12-01 (the owner: the sound is "blown out"). The films played 6 dB louder than on the Xbox. Bink's Xbox
+ * sound goes out through one DirectSound buffer (0x00256102: IDirectSound_CreateSoundBuffer, DSBUFFERDESC flags 0xA0,
+ * then SetBufferData, Play, Stop; the BINK section calls no SetHeadroom, SetVolume or mix-bin function). The XDK's
+ * CDirectSoundVoiceSettings_Initialize (0x00235BE5) gives every voice without the 3D, mix-in or effect-in flags
+ * (0x182000, 0x200010) a headroom of 600 mB (0x00235C05: mov [ebx+0x20], 0x258), and the APU takes the headroom off
+ * the voice's level: 6 dB, a gain of 10^(-600/2000) = 0.501. The port played the decoded sound at full level. The films
+ * are mastered to full scale and Bink's lossy sound overshoots it (FFmpeg's decode of the six English films,
+ * results/waw-decomp-fh2/audio/films.log: Intro peaks 1.33, 1_1_Mon 1.29, 1_2_Mon 1.15, Act_1 1.14, EndGame 1.11,
+ * spark 0.99; 1,400 to 3,100 samples a film at or over 1.0), so every loud moment was cut flat on its way out. At the
+ * Xbox's level the highest peak is 0.67: nothing reaches full scale. sound.film_headroom / FH_FILM_HEADROOM=0 plays
+ * them at full level as before (for comparisons only). FH_FILM_SOUND_DUMP=PREFIX writes each film's sound as handed
+ * to SDL, with the game's and the player's volume applied, to PREFIX-N.f32 (it works with no sound device); the
+ * close line gives the film's peak and its samples over full scale. */
 #include "fh_movie.h"
 
+#include <math.h>                   /* [fh] 2026-12-01 fabsf, log10: the sound's level */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +65,8 @@
 #include "recomp_types.h"           /* MEM32: guest memory */
 #include "xbox_memory_layout.h"     /* XBOX_PTR, xbox_HeapAlloc */
 #include "kernel.h"                 /* xbox_translate_path: d:\ to the game's folder on the PC */
+#include "fh_settings.h"            /* [acct2-fh] 11-29 sound.volume, sound.mute (the SOUND page) */
+#include "fh_d3d.h"                 /* [fh-native] 2026-12-07 fh_d3d_cpu_picture_written */
 
 #ifdef _WIN32
 #include <windows.h>
@@ -104,10 +121,20 @@
 #define BINK_MAX_HEIGHT     4800
 #define MAX_FRAME_BYTES     (64u << 20)     /* more than this is a damaged frame table */
 /* [r17] 2026-11-24: a call this many pictures behind the clock or more decodes the pictures that are due first,
- * at most CATCH_UP_MOST in one call; one more than RESTART_BEHIND behind (a load) starts the clock again */
+ * at most CATCH_UP_MOST in one call; one more than RESTART_BEHIND behind (a load) starts the clock again.
+ * [fh-native] 2026-12-07 (fh-fps-audit M1): 30 and 30, one second of film, were 8 and 15. With 8 a call, under
+ * 3.75 game frames a second (30 / 8) more pictures came due than a call decoded, the film fell 15 behind and its
+ * clock restarted every few calls: it played at 8 x the frame rate with gaps of about 20% in its sound. Now it
+ * keeps its own pace, and its sound (decoded with its pictures) keeps coming, down to 1 game frame a second; only
+ * a stall of over a second (a load) restarts the clock, as before. Every due picture is still decoded, not only
+ * the last: Bink's pictures are built on the one before (its blocks copy from the last picture), so a skipped
+ * decode would break the ones after it until the next key frame. A call decodes at most 30 (a few ms each). */
 #define CATCH_UP_BEHIND     2u
-#define CATCH_UP_MOST       8u
-#define RESTART_BEHIND      15u
+#define CATCH_UP_MOST       30u
+#define RESTART_BEHIND      30u
+/* [fh] 2026-12-01 the XDK's default voice headroom (see the top), in millibels, and its gain */
+#define XBOX_VOICE_HEADROOM_MB  600
+#define XBOX_HEADROOM_GAIN      0.50118723f     /* 10^(-600 / 2000) */
 
 struct movie {
     uint32_t handle;                /* the guest block the game holds, 0 when the slot is free */
@@ -140,7 +167,11 @@ struct movie {
 #endif
 #if FH_HAVE_SDL3
     SDL_AudioStream *sound;
+    float game_gain;                /* [acct2-fh] 11-29 the game's own BinkSetVolume, 0..1; 1 until it sets one */
 #endif
+    FILE *sound_dump;               /* [fh] 2026-12-01 FH_FILM_SOUND_DUMP: the sound as handed to SDL */
+    float sound_peak;               /* [fh] 2026-12-01 the highest sample handed to SDL, with its gain */
+    uint64_t sound_over;            /* [fh] 2026-12-01 samples handed to SDL at or over full scale, with its gain */
 };
 
 static struct movie movies[MAX_MOVIES];
@@ -229,6 +260,59 @@ static int skip(FILE *f, long bytes)
 }
 #endif
 
+#if FH_HAVE_SDL3
+/* [acct2-fh] 2026-11-29 The SOUND page's volume and mute (fh.toml [sound]): 0 when muted, else volume / 100, the
+ * volume held to 0..100. For the whole screen: there is one sound, not one per player. */
+static float player_gain(void)
+{
+    double volume;
+
+    if (fh_setting_bool("sound.mute", "FH_MUTE", 0))
+        return 0.0f;
+    volume = fh_setting_number("sound.volume", "FH_VOLUME", 100.0);
+    if (!(volume > 0.0))        /* NaN too */
+        return 0.0f;
+    if (volume > 100.0)
+        volume = 100.0;
+    return (float)(volume / 100.0);
+}
+
+/* [fh] 2026-12-01 The Xbox's voice headroom on the films' sound: on unless sound.film_headroom is off */
+static float headroom_gain(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = fh_setting_bool("sound.film_headroom", "FH_FILM_HEADROOM", 1);
+        fprintf(stderr, "[movie] films' sound at %s (the Xbox's voice headroom %s)\n", on ? "-6 dB" : "full level",
+                on ? "600 mB, as on the console" : "off: sound.film_headroom");
+    }
+    return on ? XBOX_HEADROOM_GAIN : 1.0f;
+}
+
+/* The film's stream at the game's volume times the player's. SDL applies a stream's gain as the sound leaves it,
+ * so a change reaches what is already queued too. */
+static void put_gain(SDL_AudioStream *s, float game_gain)
+{
+    static int said;
+
+    if (s && !SDL_SetAudioStreamGain(s, game_gain * player_gain() * headroom_gain()) && !said++)
+        fprintf(stderr, "[movie] the volume could not be set (%s)\n", SDL_GetError());
+}
+
+/* put_gain again when a setting has changed since the last time (F2's SOUND page, the console) */
+static void follow_sound_settings(SDL_AudioStream *s, float game_gain)
+{
+    static unsigned seen;
+    const unsigned generation = fh_settings_generation();
+
+    if (s && generation != seen) {
+        seen = generation;
+        put_gain(s, game_gain);
+    }
+}
+#endif
+
 #if FH_HAVE_FFMPEG && FH_HAVE_SDL3
 static SDL_AudioStream *open_sound(int rate, int channels)
 {
@@ -250,6 +334,8 @@ static SDL_AudioStream *open_sound(int rate, int channels)
             fprintf(stderr, "[movie] no sound: no audio device (%s)\n", SDL_GetError());
         return NULL;
     }
+    put_gain(s, 1.0f);              /* [acct2-fh] 11-29 before it starts, so nothing is heard louder first */
+    fprintf(stderr, "[movie] sound at %d%%\n", (int)(player_gain() * 100.0f + 0.5f));
     SDL_ResumeAudioStreamDevice(s);
     return s;
 }
@@ -308,13 +394,10 @@ static void queue_sound(struct movie *m, const AVFrame *f)
     const int channels = f->channels;
     const size_t n = (size_t)f->nb_samples * (size_t)channels;
 
-    if (!m->sound || channels <= 0 || !f->nb_samples)
+    if ((!m->sound && !m->sound_dump) || channels <= 0 || !f->nb_samples)   /* [fh] 2026-12-01 or written out */
         return;
-    if (f->format == AV_SAMPLE_FMT_FLT) {
-        SDL_PutAudioStreamData(m->sound, f->data[0], (int)(n * sizeof(float)));
-        return;
-    }
-    if (f->format != AV_SAMPLE_FMT_FLTP)
+    follow_sound_settings(m->sound, m->game_gain);  /* [acct2-fh] 11-29 a volume or mute changed during the film */
+    if (f->format != AV_SAMPLE_FMT_FLT && f->format != AV_SAMPLE_FMT_FLTP)
         return;
     if (n > room) {
         float *bigger = realloc(mixed, n * sizeof(float));
@@ -324,13 +407,35 @@ static void queue_sound(struct movie *m, const AVFrame *f)
         mixed = bigger;
         room = n;
     }
-    for (int c = 0; c < channels; c++) {
-        const float *from = (const float *)f->extended_data[c];
+    if (f->format == AV_SAMPLE_FMT_FLT)
+        memcpy(mixed, f->data[0], n * sizeof(float));
+    else
+        for (int c = 0; c < channels; c++) {
+            const float *from = (const float *)f->extended_data[c];
 
-        for (int i = 0; i < f->nb_samples; i++)
-            mixed[(size_t)i * channels + c] = from[i];
+            for (int i = 0; i < f->nb_samples; i++)
+                mixed[(size_t)i * channels + c] = from[i];
+        }
+    {   /* [fh] 2026-12-01 the level that leaves SDL (its stream gain), for the close line and the dump */
+        const float gain = m->game_gain * player_gain() * headroom_gain();
+
+        for (size_t i = 0; i < n; i++) {
+            const float a = fabsf(mixed[i] * gain);
+
+            if (a > m->sound_peak)
+                m->sound_peak = a;
+            if (a >= 1.0f)
+                m->sound_over++;
+        }
+        if (m->sound_dump)
+            for (size_t i = 0; i < n; i++) {
+                const float y = mixed[i] * gain;
+
+                fwrite(&y, sizeof y, 1, m->sound_dump);
+            }
     }
-    SDL_PutAudioStreamData(m->sound, mixed, (int)(n * sizeof(float)));
+    if (m->sound)
+        SDL_PutAudioStreamData(m->sound, mixed, (int)(n * sizeof(float)));
 #else
     (void)m;
     (void)f;
@@ -416,6 +521,9 @@ static void decode_next_picture(struct movie *m)
 
 static void close_film(struct movie *m)
 {
+    if (m->sound_dump)                  /* [fh] 2026-12-01 */
+        fclose(m->sound_dump);
+    m->sound_dump = NULL;
 #if FH_HAVE_SDL3
     if (m->sound)
         SDL_DestroyAudioStream(m->sound);
@@ -534,6 +642,18 @@ static int open_film(struct movie *m)
         if (open_decoder(&m->audio)) {
 #if FH_HAVE_SDL3
             m->sound = open_sound(m->audio->sample_rate, m->audio->channels);
+            {   /* [fh] 2026-12-01 FH_FILM_SOUND_DUMP=PREFIX: each film's sound as handed to SDL, in PREFIX-N.f32 */
+                static unsigned dumps;
+                const char *dump = getenv("FH_FILM_SOUND_DUMP");
+                char at[1100];
+
+                if (dump && *dump) {
+                    snprintf(at, sizeof at, "%s-%u.f32", dump, dumps++);
+                    m->sound_dump = fopen(at, "wb");
+                    fprintf(stderr, "[movie] sound written to %s (%d Hz, %d channels, 32-bit float)%s\n", at,
+                            m->audio->sample_rate, m->audio->channels, m->sound_dump ? "" : ": can't be made");
+                }
+            }
 #endif
         } else
             fprintf(stderr, "[movie] FFmpeg's Bink sound decoder did not start: the film plays without sound\n");
@@ -596,6 +716,9 @@ uint32_t fh_movie_open(uint32_t name, uint32_t flags)
     }
     m = &movies[slot];
     memset(m, 0, sizeof *m);
+#if FH_HAVE_SDL3
+    m->game_gain = 1.0f;            /* [acct2-fh] 11-29 as recorded, until the game sets a volume */
+#endif
 #if FH_HAVE_FFMPEG
     m->file = open_host_file(xbox_path, m->path, sizeof m->path);
     if (!m->file) {
@@ -685,10 +808,12 @@ uint32_t fh_movie_pause(uint32_t bink, uint32_t pause)
     }
 #if FH_HAVE_SDL3
     if (m->sound) {
-        if (m->paused)
+        if (m->paused) {
             SDL_PauseAudioStreamDevice(m->sound);
-        else
+        } else {
+            follow_sound_settings(m->sound, m->game_gain);  /* [acct2-fh] 11-29 changed while it was paused */
             SDL_ResumeAudioStreamDevice(m->sound);
+        }
     }
 #endif
     return (uint32_t)m->paused;
@@ -707,7 +832,8 @@ uint32_t fh_movie_set_volume(uint32_t bink, uint32_t track_id, uint32_t volume)
 
         /* [r17] 32768 is the sound as recorded; the game unmutes with 0x10000, and the Xbox's DirectSound
          * can't play louder than recorded (0 dB), so more than 32768 is as recorded */
-        SDL_SetAudioStreamGain(m->sound, gain > 1.0f ? 1.0f : gain);
+        m->game_gain = gain > 1.0f ? 1.0f : gain;
+        put_gain(m->sound, m->game_gain);   /* [acct2-fh] 11-29 times the SOUND page's volume */
     }
 #else
     (void)volume;
@@ -754,6 +880,8 @@ uint32_t fh_movie_copy_to_buffer(uint32_t bink, uint32_t dest, uint32_t pitch, u
         columns = (uint32_t)p->width < pitch / 4 - x ? (uint32_t)p->width : pitch / 4 - x;
         for (uint32_t r = 0; r < rows; r++)
             picture_row(p, (int)r, (uint8_t *)XBOX_PTR(dest + (y + r) * pitch + x * 4), (int)columns);
+        if (x == 0 && y == 0)
+            fh_d3d_cpu_picture_written(dest);  /* [fh-native] 2026-12-07 under the draws that follow */
     }
 #else
     (void)pitch;
@@ -840,6 +968,10 @@ uint32_t fh_movie_close(uint32_t bink)
             "%u decoded to keep to the clock, %u clock restarts, %u loops)\n",
             m->frame_num, m->frames, m->pictures, m->pictures ? m->y_low : 0, m->pictures ? m->y_high : 0,
             m->caught_up, m->restarts, m->loops);
+    if (m->audio)                                       /* [fh] 2026-12-01 its sound's level */
+        fprintf(stderr, "[movie] sound: peak %.3f (%.1f dBFS), %llu samples at or over full scale\n",
+                m->sound_peak, 20.0 * log10(m->sound_peak > 0.0f ? m->sound_peak : 1e-6f),
+                (unsigned long long)m->sound_over);
     close_film(m);
 #else
     fprintf(stderr, "[movie] closed at frame %u of %u\n", m->frame_num, m->frames);

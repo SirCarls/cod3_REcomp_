@@ -283,7 +283,10 @@ class PipelineHelpersTests(unittest.TestCase):
         self.assertIn('set PYW="', bat)
         self.assertIn("100%%", bat)   # a % in the path is escaped for cmd
         self.assertIn(":no_python", bat)
-        self.assertIn("where pyw", bat)
+        # [setup-layout] 2026-12-01 Under Wine "where" finds everything and "&&" runs after a missing command.
+        self.assertNotIn("where ", bat)
+        self.assertNotIn("&&", bat)
+        self.assertIn("if not defined PYW if not errorlevel 1 set PYW=pyw -3", bat)
         self.assertNotIn("set PYW=\"", pipeline.launcher_bat(None))
 
     def test_visual_cpp_runtime_from_system32(self):
@@ -308,6 +311,12 @@ class SetupBatTests(unittest.TestCase):
                        'if not exist "%~dp0cod3_waw_setup.py"', ":install_failed"):
             self.assertIn(marker, inner)
         self.assertIn(":not_extracted", top)
+        # [setup-layout] 2026-12-01 A bare Wine prefix "found" py -3: Wine's cmd runs "&&" after a missing command.
+        self.assertNotIn("&& set PY", inner)
+        for tried in ('py -3 -c "%CHECK%"', 'python -c "%CHECK%"', '"%PYDIR%\\python.exe" -c "%CHECK%"'):
+            for line in (x for x in inner.splitlines() if x.startswith(tried)):
+                self.assertEqual(line, tried + " >nul 2>&1")
+        self.assertEqual(inner.count("if not errorlevel 1 set PY="), 5)
         # No parenthesized blocks: a ")" in a folder name would end them early.
         for text in (inner, top):
             for line in text.splitlines():

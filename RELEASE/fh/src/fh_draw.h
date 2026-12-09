@@ -32,9 +32,18 @@ int fh_draw_frame_has_draws(void);
  * and clearing the depth. 1 when done; 0 when no frame is open or the pass could not start again with the clear. */
 int fh_draw_clear_depth(float z, uint32_t stencil);
 
+/* [fh] 2026-12-01 A clear of the whole back buffer's color (argb, D3DCOLOR) the game asked for: before the frame's
+ * first draw the frame starts with that color instead of the buffer kept from before; after it, the pass is
+ * started again with the color cleared and the depth kept. 1 when done (or set for the frame's start). */
+int fh_draw_clear_color(uint32_t argb);
+
 /* At Swap, for a frame with draws: puts the CPU picture on top when the game wrote one this frame (pixels not NULL:
  * width x height, pitch bytes a row, 32-bit X8R8G8B8), closes the frame and shows it. Returns 0 when it was shown. */
 int fh_draw_frame_end(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
+
+/* [fh-native] 2026-12-07 Draws the CPU picture into the open frame now (opening one if needed), so the draws after it go over
+ * it, as they do over a film frame the game copied into the back buffer. Returns 1 when it was drawn. */
+int fh_draw_cpu_picture(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
 
 /* Draws this run so far, for the log: drawn, and left out (with the first reason). */
 void fh_draw_report(void);

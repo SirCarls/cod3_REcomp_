@@ -37,7 +37,7 @@ def windows():
 
 def make_header(include: Path) -> Path:
     (include / "vulkan").mkdir(parents=True)
-    (include / "vulkan" / "vulkan.h").write_text("/* stand-in */\n")
+    (include / "vulkan" / "vulkan.h").write_bytes(b"/* stand-in */\n")
     return include
 
 
@@ -54,13 +54,14 @@ class GlslcTests(unittest.TestCase):
     def test_linux_rows_are_optional_and_name_the_renderer(self):
         self.patched(linux())
         rows = {name: (found, detail) for name, found, detail in deps.Toolchain().rows()}
-        for name in ("glslc (optional)", "Vulkan headers (optional)"):   # "optional": shown as "Not installed"
+        # [setup-layout] 2026-12-01 glslc isn't "(optional)" any more: Call of Duty 3's build stops without it
+        for name in ("glslc", "Vulkan headers (optional)"):
             self.assertIn(name, rows)
             self.assertFalse(rows[name][0])
             self.assertIn("native renderer", rows[name][1])
         rows = {name: (found, detail) for name, found, detail in
                 deps.Toolchain(glslc=Path("/usr/bin/glslc"), vulkan_headers=Path("/usr/include")).rows()}
-        self.assertEqual(rows["glslc (optional)"], (True, "/usr/bin/glslc"))
+        self.assertEqual(rows["glslc"], (True, "/usr/bin/glslc"))
         self.assertEqual(rows["Vulkan headers (optional)"], (True, "/usr/include"))
 
     def test_not_a_problem(self):
@@ -93,9 +94,75 @@ class GlslcTests(unittest.TestCase):
         self.patched(windows())
         tc = deps.Toolchain()
         names = [r[0] for r in tc.rows()]
-        self.assertNotIn("glslc (optional)", names)
+        self.assertNotIn("glslc", names)
         self.assertNotIn("Vulkan headers (optional)", names)
         self.assertEqual(self.renderer_notes(pc_check.tool_notes(tc, recomp=True)), [])
+
+    # [setup-layout] 2026-12-01 (owner 2026-12-01 "Check for missing dependencies too ... the end user starts from
+    # almost nothing"): glslang counts as glslc, and a missing shader compiler alone brings the build packages.
+    def test_glslang_counts_as_glslc(self):
+        self.patched(linux())
+        tc = deps.Toolchain(glslang=Path("/usr/bin/glslangValidator"), vulkan_headers=Path("/usr/include"))
+        rows = {name: (found, detail) for name, found, detail in tc.rows()}
+        self.assertTrue(rows["glslc"][0])
+        self.assertIn("glslangValidator", rows["glslc"][1])
+        self.assertFalse(tc.shader_compiler_missing())
+        self.assertEqual(self.renderer_notes(pc_check.tool_notes(tc, recomp=True)), [])
+        self.assertTrue(deps.Toolchain().shader_compiler_missing())
+
+    def test_windows_never_lacks_a_shader_compiler_here(self):
+        self.patched(windows())
+        self.assertFalse(deps.Toolchain().shader_compiler_missing())   # the build downloads glslang there
+
+    def everything_but_glslc(self):
+        return deps.Toolchain(git=Path("/usr/bin/git"), cmake=Path("/usr/bin/cmake"), cmake_version=(3, 31),
+                              ninja=Path("/usr/bin/ninja"), cc=Path("/usr/bin/clang-20"),
+                              cxx=Path("/usr/bin/clang++-20"), clang_version=20, cargo=Path("/usr/bin/cargo"),
+                              rust_version=(1, 90), linker=Path("/usr/bin/cc"), sevenzip=Path("/usr/bin/7z"))
+
+    def test_only_glslc_missing_still_brings_the_build_packages(self):
+        self.patched(linux() + [mock.patch.object(deps, "_linux_package_manager", lambda: "apt"),
+                                mock.patch.object(deps, "immutable_system", lambda: None)])
+        with tempfile.TemporaryDirectory() as tmp:
+            tc = self.everything_but_glslc()
+            self.assertEqual(tc.problems(recomp=True), [])
+            keys = [i.key for i in deps.plan(tc, Path(tmp), allow_install=True, recomp=True)]
+            self.assertIn("system-packages", keys)
+            self.assertIn("glslc", deps.plan(tc, Path(tmp), True, recomp=True)[0].what)
+            tc.glslang = Path("/usr/bin/glslang")
+            self.assertNotIn("system-packages", [i.key for i in deps.plan(tc, Path(tmp), True, recomp=True)])
+            self.assertEqual(deps.plan(tc, Path(tmp), allow_install=False, recomp=True), [])
+
+    def test_only_glslc_missing_installs_the_build_packages(self):
+        installs = []
+        found = self.everything_but_glslc()
+        self.patched(linux() + [mock.patch.object(deps, "detect", lambda tools_dir, runner: found),
+                                mock.patch.object(deps, "install_linux",
+                                                  lambda tc, runner, log, **kw: installs.append(kw)),
+                                mock.patch.object(deps, "_linux_package_manager", lambda: "apt"),
+                                mock.patch.object(deps, "immutable_system", lambda: None),
+                                mock.patch.object(deps.APPROVAL, "require", lambda items, log: None)])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Log(sinks=[])
+            deps.ensure(Path(tmp), Runner(log, threading.Event()), log, threading.Event(), allow_install=True)
+        self.assertEqual(len(installs), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "makes a stand-in glslangValidator program")
+    def test_detect_finds_glslang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "glslangValidator"
+            fake.write_bytes(b"#!/bin/sh\nexit 0\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            self.patched(linux() + [mock.patch.dict(os.environ, {"PATH": str(bin_dir)}),
+                                    mock.patch.object(deps, "find_cargo", lambda tools_dir=None: None),
+                                    mock.patch.object(deps, "_pkgconfig_missing", lambda runner, env: [])])
+            os.environ.pop("VULKAN_SDK", None)
+            tc = deps.detect(Path(tmp) / "tools", Runner(Log(sinks=[]), threading.Event()))
+            self.assertIsNone(tc.glslc)
+            self.assertEqual(tc.glslang, fake)
+            self.assertFalse(tc.shader_compiler_missing())
 
     def test_build_packages_bring_glslc(self):
         self.assertEqual(set(GLSLC_PACKAGE), set(deps.LINUX_PACKAGES))
@@ -121,7 +188,7 @@ class GlslcTests(unittest.TestCase):
             sdk = Path(tmp) / "sdk"
             (sdk / "bin").mkdir(parents=True)
             fake = sdk / "bin" / "glslc"
-            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.write_bytes(b"#!/bin/sh\nexit 0\n")
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
             make_header(sdk / "include")
             empty = Path(tmp) / "empty"

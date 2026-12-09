@@ -147,6 +147,15 @@ static double gathered;                     /* 60ths gathered from frames shorte
 static double gathered_seconds;             /* their real time, for the camera shake's frame time */
 static int updates_this_frame = 1;          /* 0 when this frame's step was held at 0 (fh_frame_clock_updates) */
 static int drawing_held = 0;                /* 1 while this timer draws a held frame (fh_frame_clock_drawing_held) */
+/* [fh-native] 12-07 A2: game.whole_60ths_below_60 (fh_frame_split.c) */
+#define SPLIT_SLACK         0.1           /* a frame within this of a whole number of 60ths counts as it */
+#define SPLIT_MOST          5             /* updates in one frame at most: the game's limit of 5 */
+static int split = -1;                      /* game.whole_60ths_below_60 */
+static int split_more;                      /* updates still due this frame after the one running */
+static int split_extra_call;                /* 1 when the timer's next call is one of them */
+static double split_seconds;                /* the frame's real time / its updates (the camera shake) */
+static double draw_owed, draw_owed_unlimited;   /* the steps since the in-play drawing last ran */
+static int draw_was_skipped;                /* the in-play drawing was skipped for a further update */
 
 /* [waw-decomp/fh2] 11-23: a steady clock on both systems (QueryPerformanceCounter on Windows, where this read the
  * wall clock, which a time sync can move; fh_host.c) */
@@ -215,6 +224,17 @@ static void read_setting(void)
             updates_this_frame = 1;
         }
     }
+    {   /* [fh-native] 12-07 A2 (fh_frame_split.c) */
+        int was = split;
+
+        split = fh_setting_bool("game.whole_60ths_below_60", "FH_WHOLE_60THS", 1);
+        if (split != was)
+            fprintf(stderr, "[fh] the game's update below 60 frames a second: %s\n", split
+                    ? "once per whole 60th, the frame drawn after the last (game.whole_60ths_below_60)"
+                    : "once a frame, with the frame's own step (game.whole_60ths_below_60 off)");
+        if (!split)
+            split_more = 0;
+    }
 }
 
 /* The step from the time and the limit: STEP_UNLIMITED = step, STEP = step or the limit (the original compares the
@@ -232,11 +252,49 @@ static void set_step(double step)
     }
 }
 
+/* [fh-native] 12-07 A2 (fh_frame_split.c): a frame of 0.9 of a 60th or more with game.whole_60ths_below_60:
+ * n = whole part of (its 60ths + the carry + SPLIT_SLACK) updates of a step of 1 (x the time scale), at most
+ * SPLIT_MOST, the rest carried (between -SPLIT_SLACK and 1). Under 0.9 with the carry: held, as a short frame.
+ * The first update is this call's; fh_frame_split.c runs the rest. */
+static void split_long_frame(double sixtieths, double seconds)
+{
+    double total = sixtieths + gathered, most = total + SPLIT_SLACK;
+    int n = most > 0.0 ? (int)most : 0;
+
+    if (n <= 0) {
+        gathered = total;
+        gathered_seconds += seconds;
+        set_float(STEP, 0.0f);
+        set_float(STEP_UNLIMITED, 0.0f);
+        updates_this_frame = 0;
+        split_more = 0;
+        stats.held_frames++;
+        return;
+    }
+    if (n > SPLIT_MOST) {   /* a longer stall: the rest dropped, as the original's limit drops it */
+        n = SPLIT_MOST;
+        total = n;
+        stats.limited_steps++;
+    }
+    gathered = total - n;
+    split_seconds = (gathered_seconds + seconds) / n;
+    gathered_seconds = split_seconds;   /* the first update's camera shake time (fh_frame_clock_step) */
+    set_step(1.0 * get_float(TIME_SCALE));
+    updates_this_frame = 1;
+    split_more = n - 1;
+    if (n > 1)
+        stats.split_frames++;
+}
+
 /* game.fixed_step_above_60 (see the top of the file): a frame shorter than a 60th adds to what is gathered and gets a
  * step only once a whole 60th is there; a frame of a 60th or more takes its own time and whatever is gathered. */
 static void gather_step(double sixtieths, double seconds)
 {
     if (sixtieths >= GATHER_BELOW) {        /* a long frame after short ones: all of it now, as the original would */
+        if (split) {                        /* [fh-native] 12-07 A2: whole 60ths, the rest carried */
+            split_long_frame(sixtieths, seconds);
+            return;
+        }
         set_step((sixtieths + gathered) * get_float(TIME_SCALE));
         gathered = gathered_seconds = 0.0;
         updates_this_frame = 1;
@@ -287,6 +345,44 @@ static int draw_held_frame(void)
     return 1;
 }
 
+/* [fh-native] 12-07 A2: a further update of this frame (fh_frame_split.c): a step of 1 (x the time scale), the
+ * countdown, the game's time and frame count and the camera shake's time, as the original's tail does; the
+ * tick counts and the frame's real time are left (they were taken by the frame's first call). */
+static uint32_t split_extra_update(void)
+{
+    int32_t mode = (int32_t)MEM32(MODE);
+
+    split_extra_call = 0;
+    set_step(1.0 * get_float(TIME_SCALE));
+    if (get_float(COUNTDOWN) > 0.0f) {
+        if (mode >= 0 && (mode <= 3 || mode == 5)) {
+            float left = get_float(COUNTDOWN) - get_float(STEP);
+
+            set_float(COUNTDOWN, left);
+            if (left <= 0.0f) {
+                set_float(COUNTDOWN, -1.0f);
+                if (mode == 2)
+                    MEM32(COUNTDOWN_DONE) = 3;
+                MEM32(MODE) = 0;
+            }
+        }
+    } else if (mode == 3) {
+        MEM32(MODE) = 0;
+    }
+    set_float(GAME_TIME, get_float(GAME_TIME) + get_float(STEP));
+    if (by_time) {
+        set_float(SHAKE_FRAME_SECONDS, (float)split_seconds);
+        MEM32(SHAKE_GUARD) = MEM32(SHAKE_GUARD) | 1u;
+    }
+    MEM32(FRAME_COUNT) = MEM32(FRAME_COUNT) + 1;
+    frames_counted = MEM32(FRAME_COUNT);
+    updates_this_frame = 1;
+    draw_owed += get_float(STEP);
+    draw_owed_unlimited += get_float(STEP_UNLIMITED);
+    stats.split_updates++;
+    return written_last;
+}
+
 uint32_t fh_frame_clock_step(void)
 {
     uint32_t last = MEM32(LAST_TICKS), now_ticks, ticks, end;
@@ -298,6 +394,8 @@ uint32_t fh_frame_clock_step(void)
 
     read_setting();
     updates_this_frame = 1;
+    if (split_extra_call)       /* [fh-native] 12-07 A2: a further update of this frame (fh_frame_split.c) */
+        return split_extra_update();
     if (last == 0 && MEM32(NOW_TICKS) == 0) {
         /* before the first frame */
         set_float(STEP, 1.0f);
@@ -322,10 +420,12 @@ uint32_t fh_frame_clock_step(void)
         } else if (mode == 0 || mode == 6) {
             double sixtieths = elapsed_ms * get_float(MS_TO_STEP);     /* the frame's time in 60ths, unscaled */
 
-            if (fixed_step && fine && in_play && (sixtieths < GATHER_BELOW || gathered > 0.0)) {
+            /* [fh-native] 12-07 A2: every in-play frame with game.whole_60ths_below_60; the carry can be
+             * a little under 0 */
+            if (fixed_step && fine && in_play && (split || sixtieths < GATHER_BELOW || gathered != 0.0)) {
                 gather_step(sixtieths, elapsed_ms / 1000.0);
             } else {
-                if (gathered > 0.0) {       /* another loop's frame after held ones: what was gathered, now */
+                if (gathered != 0.0) {      /* another loop's frame after held ones: what was gathered, now */
                     sixtieths += gathered;
                     gathered = gathered_seconds = 0.0;
                 }
@@ -423,6 +523,12 @@ uint32_t fh_frame_clock_step(void)
     } else {
         stats.other_modes++;
     }
+    if (in_play) {      /* [fh-native] 12-07 A2: the steps the in-play drawing is owed (fh_frame_split.c) */
+        if (!draw_was_skipped)
+            draw_owed = draw_owed_unlimited = 0.0;
+        draw_owed += get_float(STEP);
+        draw_owed_unlimited += get_float(STEP_UNLIMITED);
+    }
     /* a frame held at 0 in the in-play loop: drawn and shown here, as the loop's own draw-only path draws */
     if (!updates_this_frame && in_play && !(MEM32(PLAY_FLAGS) & PLAY_DRAW_ONLY) && draw_held_frame())
         stats.held_drawn++;
@@ -469,4 +575,42 @@ double fh_frame_clock_game_time(void)
 uint32_t fh_frame_clock_frame_count(void)
 {
     return MEM32(FRAME_COUNT);
+}
+
+/* [fh-native] 12-07 A2: for fh_frame_split.c (fh_frame_clock.h) */
+int fh_frame_clock_split_on(void)
+{
+    read_setting();
+    return split && fixed_step && fine;
+}
+
+int fh_frame_clock_split_more(void)
+{
+    return split_more;
+}
+
+void fh_frame_clock_split_next(void)
+{
+    if (split_more > 0) {
+        split_more--;
+        split_extra_call = 1;
+    }
+}
+
+void fh_frame_clock_split_drop(void)
+{
+    split_more = 0;
+    split_extra_call = 0;
+}
+
+void fh_frame_clock_split_draw_skipped(int skipped)
+{
+    draw_was_skipped = skipped;
+}
+
+void fh_frame_clock_split_draw_steps(double *owed, double *owed_unlimited, double *limit)
+{
+    *owed = draw_owed;
+    *owed_unlimited = draw_owed_unlimited;
+    *limit = get_float(STEP_LIMIT);
 }

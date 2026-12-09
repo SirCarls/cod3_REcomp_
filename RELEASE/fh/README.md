@@ -81,6 +81,23 @@ cmake --build fh/out -j
 The xboxrecomp checkout is the one Big Red One's port uses, with its lazy-decode patch (`bro/patches/`), and
 `patches/xboxrecomp-case-insensitive-paths.patch` (`git apply`): on Linux the game's paths are found whatever the
 case of the extracted disc's folders and files, as on the console.
+Last, after fh/patches' three kernel scripts, Big Red One's
+`bro/patches/xboxrecomp-x-native-kernel.patch` (`git apply`; [fh-native] 2026-12-08): the native sync layer
+(threads, waits, timers) with real guest suspend and resume, which the level streamer's per-frame suspend at
+0x000DCB90 needs. It builds on CreateSuspended, so it goes after `patches/xboxrecomp_create_suspended.py`.
+Tested in L_1_2's gameplay at 20/30/60/144/uncapped on Linux and Wine.
+
+**Linux and Windows** ([acct2-fh] 2026-11-28, owner 11-28 11:23: "Every game needs to work on both windows and linux.
+Make this an absolute rule."). The setup tool builds both: `python3 cod3_waw_setup.py fh build DISC` makes `bin/fh` on
+Linux and `bin/fh.exe` on Windows; on Linux `--windows` makes `bin/fh.exe` and `play.bat` too, cross-compiled
+(`COD_3_WAW_Setup-tool/c3w/fh_windows.py`, on Big Red One's `c3w/bro_windows.py`). The Windows build is this same
+CMake project with llvm-mingw (clang for x86_64-w64-mingw32, one static program that needs only Windows' own DLLs and
+the Vulkan loader): a toolchain file for that compiler, SDL3 built as a static library with it (`FH_SDL3_INCLUDE_DIR`,
+`FH_SDL3_LIBRARY`), the Vulkan headers and an import library made from the Vulkan loader's `vulkan-1.def` with
+llvm-mingw's dlltool (`Vulkan_INCLUDE_DIR`, `NGL_VK_VULKAN_INCLUDE_DIR`, `Vulkan_LIBRARY`), glslc (`FH_GLSLC`,
+`NGL_VK_GLSLC`), Dear ImGui (`FH_IMGUI_DIR`), the films' FFmpeg source (`FH_FFMPEG_SOURCE_DIR`),
+`-DCMAKE_C_FLAGS=-Wno-error=int-conversion` (xboxrecomp's generated `memcpy(XBOX_PTR(...))`) and
+`-DCMAKE_EXE_LINKER_FLAGS=-static`.
 
 ## Run
 
@@ -171,6 +188,21 @@ The game's clears (`src/fh_d3d_state.c`, 2026-11-22): D3DDevice_Clear is answere
 the middle of a frame (as before the first-person arms and gun) is done in the frame with `video.depth_clear`
 (`FH_DEPTH_CLEAR`, on by default). The frame-rate log's `[clears]` line counts them. Why:
 `dev/agents/acct2-fh/FRAMERATE-AUDIT.md` F3, F10 and F11.
+
+Picture details from the 11-28 audit (acct2-bro's, `results/acct2-bro-1128/fh-audit/AUDIT.md`; 2026-11-28):
+- `video.pixel_offset` (`FH_PIXEL_OFFSET`, on): the Xbox's Direct3D adds 0.53125 of a pixel to every screen position
+  (0x0022E200, SetScreenSpaceOffset 0x00220A60); every draw is placed half a game pixel right and down (the NV2A's and
+  Vulkan's pixel centres), so 2D and full-screen quads meet the screen's edges as on the Xbox (`src/fh_draw.c`,
+  set_viewport).
+- The alpha test compares 8-bit values as the NV2A does (`shaders/fixed.frag`); a depth bias's slope factor is
+  multiplied by the picture's width over 640.
+- The 26 render-state handlers the game also calls directly (its state block 0x001836C1, RenderWare's camera-clear
+  quads) store their state as SetRenderState does (`config/stand_in_functions.tsv`, states 136-165 but 138, 142, 146,
+  148). Pixel shaders get a handle (their definition's address), SetPixelShader and GetPixelShader keep it, and
+  SetRenderTarget calls to anything but the back buffer are logged (`[ps]`, `[targets]`); the draws made while a
+  pixel shader is set are counted in the draw report, still drawn with stage 0 (`src/fh_d3d_state.c`).
+- Counted in the draw report: draws with more than 65,536 indices (left out) and with ZENABLE 2 (a W-buffer, drawn
+  with Z).
 
 Where the main thread's frames go (`src/fh_profile.c`, 2026-11-13): `FH_PROFILE=<file>` samples the thread that
 calls Swap 1000 times a second of wall-clock time (`FH_PROFILE_HZ=<n>` another rate) and writes each sample's

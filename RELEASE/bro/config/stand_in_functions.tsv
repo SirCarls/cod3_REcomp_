@@ -45,7 +45,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0007A420	nglIndexBuffer_Write	mesh	12	ecx	void	zero	void * this, undefined4 * param_1, uint param_2, uint param_3	41	
 0007A4C0	nglMeshSection_FreeBuffers	mesh	0		void	zero	int param_1	75	
 000669A0	nglVertexBuffer_Free	mesh	4	ecx	void	zero	void * this, int param_1	63	
-00078890	nglDrawMeshSection	mesh	0		void	zero	int param_1	83	
+00078890	nglDrawMeshSection	mesh	0		void	bro_fx_mesh_draw_section(MEM32(g_esp + 4))	int param_1	83	
 0001F0B0	nglVertexWriter_Init	mesh	0		void	zero	void	49	
 0005E270	nglListAddQuad	quad	0		void	zero	undefined4 * param_1	209	
 0009D5B0	nglQuadBatch_SetMaterial	quad	0		void	(ngl_quad_batch_set_material(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16)), 0)	int param_1, undefined4 param_2, byte param_3, int param_4	628	
@@ -61,7 +61,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 000658C0	nglFindFontAddRef	text	0		void	ngl_font_find(MEM32(g_esp + 4))	undefined4 param_1	40	
 00063630	nglReleaseTexture	texture	0		void	zero	undefined4 param_1	21	
 000635A0	nglLoadTexture	texture	0		int *	ngl_texture_load(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16))	undefined4 * param_1, uint * param_2, uint param_3	94	
-0006A760	nglSetTexture	texture	0		void	zero	int param_1, int param_2, byte param_3, undefined4 param_4	179	
+0006A760	nglSetTexture	texture	0		void	bro_fx_mesh_set_texture(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2, byte param_3, undefined4 param_4	179	
 0006A6C0	nglUnbindTextures	texture	0		void	zero	void	158	
 00063530	nglFindTexture	texture	0		void	ngl_texture_lookup(MEM32(g_esp + 4))	undefined4 param_1	17	
 00063570	nglFindTextureAddRef	texture	0		int *	ngl_texture_lookup(MEM32(g_esp + 4))	undefined4 param_1	39	
@@ -156,7 +156,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 003E72B0	D3D8LTCG__D3DDevice_SetVertexShader	direct3d	4	ecx	undefined	zero	uint param_1	362	
 003E7420	D3D8LTCG__D3DDevice_GetVertexShader	direct3d	4		undefined	zero	undefined4 * param_1	20	
 003E7440	D3D8LTCG__D3DDevice_SetVertexShaderConstant1Fast	direct3d	0		undefined	zero	undefined4 param_1, undefined4 * param_2	73	
-003E7490	D3D8LTCG__D3DDevice_SetVertexShaderConstantNotInlineFast	direct3d	4	edx	undefined	zero	uint param_1, uint * param_2, uint param_3	208	
+003E7490	D3D8LTCG__D3DDevice_SetVertexShaderConstantNotInlineFast	direct3d	4	edx	undefined	bro_fx_mesh_vs_constants(g_ecx, g_edx, MEM32(g_esp + 4))	uint param_1, uint * param_2, uint param_3	208	
 003E7570	D3D8LTCG__D3DDevice_SetVertexShaderConstantNotInline	direct3d	4	ecx	undefined	zero	uint param_1, uint * param_2, uint param_3	49	
 003E75B0	D3D8LTCG__D3DDevice_GetVertexShaderConstant	direct3d	12		undefined	zero	int param_1, undefined4 * param_2, int param_3	45	
 003E7620	D3D8LTCG__D3DDevice_SetVertexShaderInput	direct3d	12		undefined	zero	int param_1, int param_2, undefined4 * param_3	435	
@@ -247,3 +247,50 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 0027A7B0	CG_GetViewFov	view	0		float	native bro_cg_get_view_fov	void	796	
 002DB7D0	PM_UpdateStickyAim	input	0	ecx	void	native bro_pm_update_sticky_aim	pmove (ecx), 2 stack args	3036	
 00332230	FE_PlayFilm	frontend	0	esi	void	native bro_play_front_end_film	const char *name (esi), 1 stack arg	349	
+0031FC10	UIScreenMgr_HandleInput	frontend	0	ecx	void	native bro_ui_handle_input	void *manager (ecx)	356	
+00321160	UITextBase_Draw	frontend	0	ecx	void	native bro_ui_text_draw	void *text (ecx)	276	
+00318840	HudCompTankHealth_Update	hud	0	ecx	void	native bro_tank_health_update	void *component (ecx), float dt	612	
+007AA976	XInitDevices	online	8		void	native bro_x_init_devices	DWORD prealloc_count, PXDEVICE_PREALLOC_TYPE prealloc_types	121	
+0037A3E0	XOnlineStartup	online	4		HRESULT	native bro_xonline_startup	PXONLINE_STARTUP_PARAMS params	253	
+00379E96	XOnlineGetUsers	online	8		HRESULT	native bro_xonline_get_users	PXONLINE_USER users, DWORD * user_count	11	
+0037A4DD	XOnlineCleanup	online	0		HRESULT	native bro_xonline_cleanup	void	111	
+0039A248	WSAStartup	online	8		int	native bro_wsa_startup	WORD version_requested, LPWSADATA wsa_data	27	
+000DF37C	XNetGetEthernetLinkStatus	online	0		DWORD	native bro_xnet_get_ethernet_link_status	void	72	
+001E7EE1	XGetVideoFlags	settings	0		DWORD	typed bro_x_get_video_flags -> u	void	73	
+001EDFDE	XGetAVPack	settings	0		DWORD	typed bro_x_get_av_pack -> u	void	8	
+001E75DF	XGetVideoStandard	settings	0		DWORD	typed bro_x_get_video_standard -> u	void	41	
+001E6D14	ExQueryNonVolatileSetting	settings	20		NTSTATUS	native bro_ex_query_non_volatile_setting	ULONG index, PULONG type, PVOID value, ULONG length, PULONG result_length	6	import thunk (jmp [0x007B2FE0]); unhandled indexes go to sub_001E6D14_lifted
+001E7D56	CreateFileA	files	28		HANDLE	native bro_xapi_create_file_a	LPCSTR name, DWORD access, DWORD share, void * security, DWORD disposition, DWORD flags, HANDLE template	395	
+001E7F2A	ReadFile	files	20		BOOL	native bro_xapi_read_file	HANDLE file, void * buffer, DWORD bytes, DWORD * read, OVERLAPPED * overlapped	237	
+001E8017	WriteFile	files	20		BOOL	native bro_xapi_write_file	HANDLE file, const void * buffer, DWORD bytes, DWORD * written, OVERLAPPED * overlapped	214	
+001E8398	ReadFileEx	files	20		BOOL	native bro_xapi_read_file_ex	HANDLE file, void * buffer, DWORD bytes, OVERLAPPED * overlapped, void * completion	81	
+001E83E9	WriteFileEx	files	20		BOOL	native bro_xapi_write_file_ex	HANDLE file, const void * buffer, DWORD bytes, OVERLAPPED * overlapped, void * completion	81	
+001E7CF1	GetOverlappedResult	files	16		BOOL	native bro_xapi_get_overlapped_result	HANDLE file, OVERLAPPED * overlapped, DWORD * transferred, BOOL wait	101	
+001E86F2	CancelIo	files	4		BOOL	native bro_xapi_cancel_io	HANDLE file	201	
+001E8171	SetFilePointer	files	16		DWORD	native bro_xapi_set_file_pointer	HANDLE file, LONG distance, LONG * distance_high, DWORD method	250	
+001E826B	SetFilePointerEx	files	20		BOOL	native bro_xapi_set_file_pointer_ex	HANDLE file, LARGE_INTEGER distance, LARGE_INTEGER * position, DWORD method	200	
+001E84E1	GetFileSize	files	8		DWORD	native bro_xapi_get_file_size	HANDLE file, DWORD * size_high	59	
+001E835A	GetFileSizeEx	files	8		BOOL	native bro_xapi_get_file_size_ex	HANDLE file, LARGE_INTEGER * size	62	
+001E80ED	SetEndOfFile	files	4		BOOL	native bro_xapi_set_end_of_file	HANDLE file	132	
+001E8333	FlushFileBuffers	files	4		BOOL	native bro_xapi_flush_file_buffers	HANDLE file	39	
+001E843A	XGetFilePhysicalSortKey	files	4		DWORD	native bro_xapi_get_file_sort_key	HANDLE file	167	
+001E7B0B	CloseHandle	files	4		BOOL	native bro_xapi_close_handle	HANDLE object	30	
+001E79AD	FindFirstFileA	files	8		HANDLE	native bro_xapi_find_first_file_a	LPCSTR pattern, WIN32_FIND_DATAA * data	269	
+001E7ABA	FindNextFileA	files	8		BOOL	native bro_xapi_find_next_file_a	HANDLE search, WIN32_FIND_DATAA * data	81	
+001E9440	XFindClose	files	4		BOOL	native bro_xapi_find_close	HANDLE search	86	
+001E9E84	DeleteFileA	files	4		BOOL	native bro_xapi_delete_file_a	LPCSTR name	142	
+001ED5D0	CreateDirectoryA	files	8		BOOL	native bro_xapi_create_directory_a	LPCSTR name, void * security	108	
+001ED63C	RemoveDirectoryA	files	4		BOOL	native bro_xapi_remove_directory_a	LPCSTR name	142	
+001E9827	GetDiskFreeSpaceExA	files	16		BOOL	native bro_xapi_get_disk_free_space_ex_a	LPCSTR folder, ULARGE_INTEGER * free_to_caller, ULARGE_INTEGER * total, ULARGE_INTEGER * total_free	244	
+001E9E02	GetFileAttributesExA	files	12		BOOL	native bro_xapi_get_file_attributes_ex_a	LPCSTR name, int level, WIN32_FILE_ATTRIBUTE_DATA * data	130	
+001E9CC8	XGetDiskClusterSizeA	files	4		DWORD	native bro_xapi_get_disk_cluster_size_a	LPCSTR root	159	
+001E8FBC	XCreateSaveGame	saves	24		DWORD	native bro_xapi_create_save_game	LPCSTR root, LPCWSTR name, DWORD disposition, DWORD flags, LPSTR path, UINT path_size	611	
+001E921F	XDeleteSaveGame	saves	8		DWORD	native bro_xapi_delete_save_game	LPCSTR root, LPCWSTR name	208	
+001E92EF	XFindFirstSaveGame	saves	8		HANDLE	native bro_xapi_find_first_save_game	LPCSTR root, XGAME_FIND_DATA * data	266	
+001E93F9	XFindNextSaveGame	saves	8		BOOL	native bro_xapi_find_next_save_game	HANDLE search, XGAME_FIND_DATA * data	71	
+001E9B66	XMountUtilityDrive	saves	4		BOOL	native bro_xapi_mount_utility_drive	BOOL format_clean	261	
+000CB8D0	FileDevice_IssueIo	files	0		int	native bro_file_device_issue_io	file_request * request	208	
+000CF1E0	Movie_QueueReads	files	0		void	native bro_movie_queue_reads	movie * film	304	
+00274660	G_RunFrame	frame	0		void	native bro_turret_g_run_frame	int msec	2512	
+00288DF0	Turret_UpdateTurnFxAndBones	turret	0	edi,edx	void	native bro_turret_update_turn_fx_and_bones	gentity_t * turret (edi), bool from_player_clamp (dl)	896	
+0028ACC0	CG_PredictPlayerState	turret	0		void	native bro_turret_predict_player_state	void	1376	

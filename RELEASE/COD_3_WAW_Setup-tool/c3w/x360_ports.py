@@ -16,7 +16,7 @@ the second account's chats acct2-cod2, acct2-waw and acct2-cod4. A build here:
 5. Packs each program with the libraries it needs into <output>/<game>/bin (and bin-windows for the Windows version
    made on Linux), with launchers and <game>.json.
 
-Graphics are the SDK's Xenos GPU emulation for now (Vulkan; Direct3D 12 or Vulkan on Windows), as for Call of Duty
+Graphics are the SDK's Xenos GPU emulation for now (Vulkan on Linux and Windows), as for Call of Duty
 3 before its native renderer; each game's native renderer comes later from its own chat. The disc is only read; what
 runs is the recompiled code.
 
@@ -416,6 +416,7 @@ class PortPipeline(Pipeline):
         return [self.tc.cmake, "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                 f"-DCMAKE_C_COMPILER={self.tc.cc}", f"-DCMAKE_CXX_COMPILER={self.tc.cxx}",
                 f"-DCMAKE_MAKE_PROGRAM={self.tc.ninja}", f"-DCMAKE_PREFIX_PATH={self.sdk_install}",
+                "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",   # [rexglue-native thread2] 2026-12-08 no package registry: ~/.cmake/packages can name another lane's SDK
                 *self._extra_args(), *self._speed_args(build)]   # [waw-decomp/speed1] 2026-11-23 (Pipeline._speed_args)
 
     def _translate_and_compile(self, configure: Callable[[Path, Path], list], build_name: str, label: str) -> \
@@ -590,7 +591,11 @@ def run_build(p: Port, source: str, opts: BuildOptions, log: Log, cancel: thread
 
 
 # ---------------------------------------------------------------------- play
-GRAPHICS_APIS = ("auto", "vulkan", "d3d12")
+# [setup-layout] 2026-12-01 native only (owner 2026-12-01 10:55 UTC): Vulkan is the one graphics API, as for
+# Call of Duty 3. The Play page has no Graphics API row any more; on Windows every start passes Vulkan, so a "d3d12"
+# line an older tool or F2 left in the game's settings file no longer picks Direct3D 12, and the next Save or Play
+# rewrites it.
+GRAPHICS_API = "vulkan"
 
 
 @dataclass
@@ -603,7 +608,6 @@ class PlayOptions:
     skip_films: bool = False
     fov: float = 0.0             # 0 = the game's own
     max_fps: int = -1            # -1 = the port's own default
-    graphics_api: str = "auto"   # Windows
     # [setup-layout] 2026-11-24 c3w/port_hd.py: the HD pack when there is one, and saving the textures it's made from
     hd_textures: bool = True
     capture_textures: bool = False
@@ -618,8 +622,6 @@ class PlayOptions:
             out.append("the field of view goes from 40 to 140")
         if self.max_fps not in (-1,) and not (0 <= self.max_fps <= p.max_fps_top):
             out.append(f"the frame limit goes from 0 ({p.max_fps_zero}) to {p.max_fps_top}")
-        if self.graphics_api not in GRAPHICS_APIS:
-            out.append(f"the graphics API is one of {', '.join(GRAPHICS_APIS)}")
         return out
 
     def arguments(self, p: Port) -> List[str]:
@@ -635,15 +637,15 @@ class PlayOptions:
             args.append(f"--{p.fov}={round(self.fov)}" if p.fov_whole else f"--{p.fov}={self.fov:g}")
         if self.max_fps >= 0 and p.max_fps:
             args.append(f"--{p.max_fps}={self.max_fps}")
-        if IS_WINDOWS and self.graphics_api != "auto":
-            args.append(f"--{p.settings_prefix}_graphics_api={self.graphics_api}")
+        if IS_WINDOWS:   # [setup-layout] 2026-12-01 native only: always Vulkan (see GRAPHICS_API)
+            args.append(f"--{p.settings_prefix}_graphics_api={GRAPHICS_API}")
         return args + list(self.extra)
 
     def to_settings(self, p: Port) -> dict:
         k = f"port_{p.id}_"
         return {k + "program": self.program, k + "fullscreen": self.fullscreen, k + "mute": self.mute,
                 k + "skip_films": self.skip_films, k + "fov": int(round(self.fov)), k + "max_fps": self.max_fps,
-                k + "graphics_api": self.graphics_api, k + "hd_textures": self.hd_textures,
+                k + "hd_textures": self.hd_textures,
                 k + "capture_textures": self.capture_textures, k + "hd_build": self.hd_build}
 
     @classmethod
@@ -659,8 +661,6 @@ class PlayOptions:
             o.fov = float(s[k + "fov"])
         if isinstance(s.get(k + "max_fps"), int) and not isinstance(s.get(k + "max_fps"), bool):
             o.max_fps = s[k + "max_fps"]
-        if s.get(k + "graphics_api") in GRAPHICS_APIS:
-            o.graphics_api = s[k + "graphics_api"]
         return o
 
 
@@ -686,9 +686,9 @@ def game_settings_of(p: Port) -> List["game_settings.Setting"]:
     if p.max_fps:
         out.append(setting(p.max_fps, "Frame limit", f"Frames a second; 0 = {p.max_fps_zero}.", "int", min=0,
                            max=p.max_fps_top, default=p.max_fps_default))
-    out.append(setting(f"{p.settings_prefix}_graphics_api", "Graphics API",
-                       "auto: Vulkan, or Direct3D 12 when Vulkan can't start.", "choice",
-                       tuple((a, a) for a in GRAPHICS_APIS), default="auto", platforms=("windows",)))
+    # [setup-layout] 2026-12-01 kept (no row) so the file's line can be set back to Vulkan; see GRAPHICS_API
+    out.append(setting(f"{p.settings_prefix}_graphics_api", "Graphics API", "Vulkan, the one graphics API.",
+                       "choice", ((GRAPHICS_API, "Vulkan"),), default=GRAPHICS_API, platforms=("windows",)))
     return out
 
 
@@ -697,8 +697,13 @@ def load_game_settings(p: Port, output: Path, program: str = "") -> Tuple[dict, 
     for)."""
     folder, name, settings = Path(output) / p.subdir, settings_file_name(p, program), game_settings_of(p)
     found = game_settings.read_values(folder, name)
-    return (game_settings.load(folder, settings=settings, file_name=name),
-            {s.key for s in settings if any(n in found for n in s.names)})
+    values = game_settings.load(folder, settings=settings, file_name=name)
+    # [setup-layout] 2026-12-01 native only: a graphics API line other than Vulkan ("d3d12", "auto") counts as not
+    # loaded, so the Play page's Vulkan differs from it and the next Save or Play writes Vulkan over it
+    api = f"{p.settings_prefix}_graphics_api"
+    if api in values and found.get(api, GRAPHICS_API) != GRAPHICS_API:
+        del values[api]
+    return values, {s.key for s in settings if any(n in found for n in s.names)}
 
 
 def save_game_settings(p: Port, output: Path, values: dict, program: str = "") -> None:
@@ -748,5 +753,5 @@ def last_build(p: Port, output: Path) -> str:
 
 __all__ = ["Program", "Port", "PORTS", "PORT_ORDER", "COD2", "WAW", "COD4", "port", "Disc", "read_disc",
            "check_disc", "buildable", "PortPipeline", "run_build", "PlayOptions", "play_command", "installed",
-           "last_build", "launcher_name", "GRAPHICS_APIS", "settings_file_name", "game_settings_of",
+           "last_build", "launcher_name", "GRAPHICS_API", "settings_file_name", "game_settings_of",
            "load_game_settings", "save_game_settings"]

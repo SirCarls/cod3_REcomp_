@@ -478,7 +478,12 @@ def add(source: Path, target: Path, log: Log, cancel: Optional[threading.Event] 
             if p.rel.lower() not in on_disc:
                 raise SetupError(f"{p.rel} isn't on {disc.name}: is the image complete?")
             todo.append((p, has))
-        if has == own:
+        # [acct2-main] 2026-11-28 (owner 12:00 "check for flaws with building and censoring"): a disc of the game's
+        # own release gives back the game's own files when the store lost them while the other version is in use (a
+        # deleted assets/censored/ folder): it was always refused, and the Textures page asks for exactly this disc to
+        # switch back, so such a game couldn't be switched back at all (a new build of the same disc switches the
+        # campaign as it was again). Refused as before when there is nothing to give back.
+        if has == own and not todo and not _own_levels_wanted(assets, own):
             raise SetupError(f"The game already uses the files of {disc.name}: "
                              + ("add the German disc's to switch to the censored campaign." if has == UNCUT else
                                 "add the USA/Europe or Fr/Es/It disc's to switch to the uncut campaign."))
@@ -520,11 +525,74 @@ def add(source: Path, target: Path, log: Log, cancel: Optional[threading.Event] 
         src.close()
 
 
+def _own_levels_wanted(assets: Path, own: str) -> List[str]:
+    """[acct2-main] 2026-11-28 The level archives whose copy is in use while the game's own file is gone from
+    assets/censored/<own>/ (a disc of the game's own release gives it back: _add_levels)."""
+    store = assets / STORE
+    if store.is_symlink():
+        return []
+    out = []
+    for rel, r in _read_levels(store).items():
+        if r.own != own or rel not in levels():
+            continue
+        live, keep = assets / rel, store / own / rel
+        try:
+            if keep.is_file() and not keep.is_symlink() and keep.stat().st_size == r.orig.size:
+                continue
+            if live.is_file() and not live.is_symlink() and live.stat().st_size == r.made.size \
+                    and _md5(live) == r.made.md5:
+                out.append(rel)
+        except OSError:
+            continue
+    return out
+
+
+def _give_back_levels(src, disc, own: str, assets: Path, on_disc: Dict[str, Tuple[str, int]], log: Log,
+                      cancel: threading.Event) -> Tuple[int, int, List[str]]:
+    """[acct2-main] 2026-11-28 _add_levels for a disc of the game's own release: each level archive whose copy is in
+    use and whose own file is gone from the store gets that file again from the disc, when the disc's is the very
+    file the game was built with (its MD5 in levels.tsv: another release of the same version has another language).
+    Returns (given back, nothing to do, skipped with why)."""
+    store = _store(assets)
+    rows = _read_levels(store)
+    wanted = _own_levels_wanted(assets, own)
+    given = 0
+    skipped: List[str] = []
+    for rel in wanted:
+        if cancel.is_set():
+            raise Cancelled()
+        r = rows[rel]
+        dest = store / own / rel
+        if rel.lower() not in on_disc:
+            skipped.append(f"{rel}: not on {disc.name}")
+            continue
+        data = b"".join(src.chunks(on_disc[rel.lower()][0]))
+        if hashlib.md5(data).hexdigest() != r.orig.md5:
+            skipped.append(f"{rel}: {disc.name}'s file isn't the one this game was built with (another language?)")
+            continue
+        if dest.is_symlink() or not is_within(dest.parent, store):
+            raise SetupError(f"Unsafe path (a link out of the game folder?): {rel}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        with open(tmp, "xb") as o:
+            o.write(data)
+        tmp.replace(dest)
+        given += 1
+        log.info(f"Censored campaign: {rel}: the game's own file put back into {STORE}/{own}/ from {disc.name}.")
+    for why in skipped:
+        log.warn(f"Censored campaign: {why}")
+    return given, len(levels()) - len(wanted), skipped
+
+
 def _add_levels(src, disc, has: str, own: str, assets: Path, on_disc: Dict[str, Tuple[str, int]], log: Log,
                 cancel: threading.Event) -> Tuple[int, int, List[str]]:
     """The level archives' copies: the game's own file with this disc's textures at the same
     items, saved as assets/censored/<has>/<path> and listed in levels.tsv. Returns (made,
     already there, skipped with why)."""
+    if has == own:   # [acct2-main] 2026-11-28 the game's own disc: only gives back the game's own files
+        return _give_back_levels(src, disc, own, assets, on_disc, log, cancel)
     store = _store(assets)
     rows = _read_levels(store)
     own_lists = [disc_files.known_files(disc_files.disc_by_key(k))

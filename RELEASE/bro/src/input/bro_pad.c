@@ -49,6 +49,7 @@
 #include "inputkit/stick.h"
 #include "inputkit/inputkit.h"  /* [input-port] 2026-11-24 the mouse motion queue (input.mouse_resample) */
 #include "bro_pad.h"
+#include "bro_menu_mouse.h"     /* [waw-decomp/bro1] 2026-11-25 the mouse in the menus */
 #include "bro_settings.h"
 #include "ngl_mesh.h"          /* ngl_mesh_world_fov */
 #include "../runtime/bro_relaunch.h"   /* [acct2-bro] 2026-11-28 bro_relaunch_page */
@@ -367,6 +368,8 @@ static int bind_held(const int keys_of_bind[MAX_KEYS_A_BIND], const bool *keys, 
         if (in_play && bro_binds_claims(code))
             continue;
         if (code >= MOUSE_KEY_BASE) {
+            if (bro_menu_mouse_pointing())  /* [waw-decomp/bro1] a menu's pointer: the buttons are its clicks */
+                continue;
             if (focused && (mouse & SDL_BUTTON_MASK(code - MOUSE_KEY_BASE)))
                 return 1;
         } else if (keys[code]) {
@@ -563,12 +566,14 @@ static void raw_mouse(float dx, float dy, int aiming)
     static unsigned polls;
     static uint32_t last_slot = 2;
     static long long last_flip_ms;
+    static uint32_t last_flip_frame;            /* [waw-decomp/bro1] 2026-12-01 J */
     uint32_t slot = MEM32(CL_MOUSE_INDEX) & 1u;
     float zoom = mem_float(CL_GAME_SENSITIVITY), degrees;
 
     if (slot != last_slot) {
         last_slot = slot;
         last_flip_ms = now_ms();
+        last_flip_frame = MEM32(0x008DDA98u);   /* [waw-decomp/bro1] 2026-12-01 J: Com_Frame's count */
     }
     if (test < 0) {
         const char *setting = getenv("BRO_MOUSE_TEST");
@@ -582,7 +587,12 @@ static void raw_mouse(float dx, float dy, int aiming)
             fprintf(stderr, "[mouse] poll %u: view pitch %.2f yaw %.2f, game sensitivity %.3f\n", polls - 1,
                     mem_float(CL_VIEW_PITCH), mem_float(CL_VIEW_YAW), zoom);
     }
-    if (now_ms() - last_flip_ms > MOUSE_LOOK_IDLE_MS || (dx == 0.0f && dy == 0.0f))
+    /* [waw-decomp/bro1] 2026-12-01 item J's root cause here too: commands are made once a game frame, so "recently"
+     * is counted in game frames (3), not 250 ms of wall time (mouse look stopped below 4 fps); BRO_BINDS_BY_TIME=1:
+     * the old test */
+    if ((getenv("BRO_BINDS_BY_TIME") && getenv("BRO_BINDS_BY_TIME")[0] == '1'
+             ? now_ms() - last_flip_ms > MOUSE_LOOK_IDLE_MS : MEM32(0x008DDA98u) - last_flip_frame > 3u) ||
+        (dx == 0.0f && dy == 0.0f))
         return;
     if (!(zoom > 0.0f && zoom <= 4.0f))     /* not set (or not a number): as it is outside the sights */
         zoom = 1.0f;
@@ -822,6 +832,7 @@ uint32_t bro_pad_get_state(uint32_t handle, uint32_t state)
     } else
 #endif
     real_pad(&digital, &analog, analog_values, thumbs);
+    bro_menu_mouse_pad(&digital, &analog, analog_values);  /* [waw-decomp/bro1] the menu pointer's taps */
 #endif
     if (digital != last_digital || analog != last_analog || memcmp(thumbs, last_thumbs, sizeof thumbs)) {
         packet++;

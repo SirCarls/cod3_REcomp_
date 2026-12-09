@@ -46,6 +46,8 @@ struct fh_d3d_state {
     uint8_t light_on[FH_D3D_LIGHTS];
     uint32_t material[FH_D3D_MATERIAL_WORDS];
     uint8_t material_set;
+    uint32_t pixel_shader;              /* [acct2-fh] 11-28 SetPixelShader's handle (0: none); not drawn yet: the draws
+                                         * made while one is set are counted (fh_draw.c) */
 };
 
 /* The state as it is now. */
@@ -114,6 +116,22 @@ struct fh_d3d_clear_stats {
 };
 void fh_d3d_take_clear_stats(struct fh_d3d_clear_stats *out);
 int fh_d3d_depth_clear_on(void);
+
+/* [acct2-fh] 2026-11-28 (acct2-bro's fh audit, 11-28, #1 and #5): three calls that were stand-ins doing nothing, now
+ * counted and named in the log, still without drawing anything new, so a campaign run tells which levels use them:
+ *   0x0022C440 CreatePixelShader(pDefinition, pHandle): read from its code, it keeps a copy of the 0xF0-byte
+ *     definition in a block of its own and writes the block's address to *pHandle. Here *pHandle is the definition's
+ *     own address (never 0, one per shader), logged ("[ps]").
+ *   0x0022C4B0 GetPixelShader(pHandle): *pHandle = the handle set (the game's state block, 0x001835DC, saves it and
+ *     sets it back).
+ *   0x0022C4F0 SetPixelShader(Handle) (ret 4; 0 is "none"): the handle is kept in the state (pixel_shader) and the
+ *     non-zero ones logged; the real one copies the definition's 57 combiner words into render states 0-56.
+ *   0x0021F560 SetRenderTarget(pRenderTarget, pNewZStencil): every target other than the back buffer is logged
+ *     ("[targets]"): the draws after it still go to the picture. */
+uint32_t fh_d3d_create_pixel_shader(uint32_t definition, uint32_t handle_out);
+uint32_t fh_d3d_get_pixel_shader(uint32_t handle_out);
+uint32_t fh_d3d_set_pixel_shader(uint32_t handle);
+uint32_t fh_d3d_set_render_target(uint32_t target, uint32_t z_stencil);
 
 /* 0x00222000 D3DDevice_DrawIndexedVertices(PrimitiveType, VertexCount, pIndexData): VertexCount is the number of
  * 16-bit indices at pIndexData. */

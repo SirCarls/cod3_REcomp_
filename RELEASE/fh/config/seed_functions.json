@@ -1,0 +1,5 @@
+[
+  {"start": "0x001BE760", "observed": true, "note": "[acct2-fh] 2026-11-29 Indirect-call target observed at runtime (155 of 163 logs, about 1.2 million skipped calls, return 0x001BF300); decodes as a function body. RenderWare stores it in a function table (mov [eax+0x407DCC], 0x1BE760 at 0x001BF394) beside 0x1BEAC0, 0x1BEB70 and 0x1BEE70, which the disassembly finds by itself."},
+  {"start": "0x001E6030", "observed": true, "note": "[acct2-fh] 2026-11-29 Indirect-call target observed at runtime (156 of 163 logs, about 826,000 skipped calls, return 0x001E6DEC); decodes as a function body (fstp st0; fstp st0; fldz; ret): an x87 special-case handler from the C library's table at 0x00331D64."},
+  {"start": "0x001E60D2", "observed": false, "note": "[acct2-fh] 2026-11-29 Not seen called yet; the most frequent entry of the same x87 handler table at 0x00331D64 (fstp st0; fstp st0; fld tword [0x332188]; ...). The table's other entries (0x1E5D75, 0x1E6069, 0x1E606B, 0x1E6093) the disassembly finds by itself."}
+]

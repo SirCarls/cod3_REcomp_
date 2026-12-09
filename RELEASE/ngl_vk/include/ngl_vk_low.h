@@ -284,6 +284,12 @@ struct ngl_vk_low_counts {
 };
 void ngl_vk_low_frame_counts(struct ngl_vk_low_counts *counts);
 
+/* [rexglue-native thread2] 2026-12-07 dead-slots: (debug) things the deferred-free queue caught being destroyed twice
+ * since the program started: a queue slot reused while it still held handles (always checked), and, with
+ * NGL_VK_DOUBLE_FREE_LOG=1 in the environment, a handle freed while it was already waiting to be (not destroyed
+ * again). 0 in a healthy run; the first one also prints one line. */
+uint32_t ngl_vk_low_double_frees(void);
+
 #ifdef __cplusplus
 }
 #endif

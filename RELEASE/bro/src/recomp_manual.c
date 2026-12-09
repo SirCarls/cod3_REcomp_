@@ -18,6 +18,11 @@
 #include "bro_media.h"
 #include "ngl_movie.h"
 
+#if defined(BRO_HAVE_F2)
+int bro_menus_take_over_ready(void);     /* [menus-native] 2026-11-30 src/menus/bro_menus.h, in bro_f2 */
+void bro_menus_take_over_options(void);
+#endif
+
 recomp_func_t ngl_stand_in_for(uint32_t xbox_va);      /* generated: stand_ins.c */
 
 /* ScrCall_ScrIface_atof 0x0011DA40, called only through the script interface's function table, so the disassembly
@@ -46,6 +51,32 @@ static void crt_trandisp_zero(void)
     g_esp += 4;     /* ret */
 }
 
+/* [menus-native] 2026-11-30 Pause > Options. 0x00336670 is the pause menu's item-chosen method (vtable 0x008289F8
+ * +0x38, the only reference to it: no direct calls), thiscall(int index), ret 4, through a jump table at 0x003366F0:
+ * 0 Resume, 1 Options (manager->vtable[+0x0C](1): screen 1, the game's Options), 2 XBoxLive, 3 Restart, 4 Quit. Index
+ * 1 opens the native page at the next frame instead (src/menus/bro_menus.cpp) and returns as ret 4 does; any other
+ * index runs the game's own. Only while the page can open (bro_menus_take_over_ready): else the game's own. */
+#if defined(BRO_HAVE_F2)
+#define BRO_PAUSE_ITEM_CHOSEN 0x00336670u
+
+static void bro_pause_item_chosen(void)
+{
+    recomp_func_t game;
+
+    if (MEM32(g_esp + 4) == 1u) {
+        bro_menus_take_over_options();
+        g_esp += 8;     /* ret 4: the return address and the index; eax as it came (its caller, 0x0030EF20, is
+                         * vtable +0x60, Accept, and hands eax on: the item's +0x24 answer, al 0) */
+        return;
+    }
+    game = recomp_lookup(BRO_PAUSE_ITEM_CHOSEN);
+    if (game)
+        game();
+    else
+        g_esp += 8;     /* not lifted (it is: vtable data): nothing to run, return as ret 4 */
+}
+#endif
+
 /* Game functions done natively until a reseeded disassembly lifts them. */
 static recomp_func_t unlifted_function(uint32_t xbox_va)
 {
@@ -62,6 +93,10 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     recomp_func_t movie = ngl_movie_method_for(xbox_va);    /* [acct2-bro-game] the movie decoder's gate */
     recomp_func_t stand_in;
 
+#if defined(BRO_HAVE_F2)
+    if (xbox_va == BRO_PAUSE_ITEM_CHOSEN && bro_menus_take_over_ready())
+        return bro_pause_item_chosen;
+#endif
     if (media)
         return media;
     if (movie)

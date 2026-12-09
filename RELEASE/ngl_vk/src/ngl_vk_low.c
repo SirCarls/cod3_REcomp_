@@ -202,6 +202,21 @@ struct low_dead {
 };
 LOW_TABLE(struct low_dead, g_dead);
 
+/* [rexglue-native thread2] 2026-12-07 dead-slots: the deferred-free queue's debug counter. A queue slot is reused
+ * once its entry is destroyed (low_free_deferred compacts the queue), so before this every field a slot's last
+ * entry set could outlive it: low_free_later set four handles and left the framebuffer, and the stale framebuffer
+ * was destroyed a second time (a texture freed after a render target's framebuffers went: Finest Hour's resize).
+ * Now every slot past the queue's count is all zero and every new entry starts from zero. What is counted:
+ *  - a slot handed out that isn't zero (a slot left dirty: the bug coming back), always checked (one compare);
+ *  - with NGL_VK_DOUBLE_FREE_LOG=1 in the environment, a handle queued while it is already queued (a caller
+ *    freeing one thing twice); that handle isn't queued again, since destroying it twice is never right.
+ * The first one found prints one line; ngl_vk_low_double_frees() gives the count to log. Kept outside g, which
+ * ngl_vk_low_shutdown clears, so a restart of the layer doesn't hide an earlier one. */
+static struct {
+    uint32_t found;     /* dirty slots plus repeated handles, since the program started */
+    int scan;           /* NGL_VK_DOUBLE_FREE_LOG set (read at ngl_vk_low_init) */
+} g_dead_check;
+
 static struct {
     int ready;
     uint64_t frame_number;
@@ -327,6 +342,7 @@ static struct low_buffer *low_buffer_at(uint32_t handle) {
 
 /* Destroys what was freed at least frames_in_flight frames ago (everything when all is set). */
 static void low_free_deferred(int all) {
+    const uint32_t before = g_dead.count;
     uint32_t kept = 0;
     for (uint32_t i = 0; i < g_dead.count; ++i) {
         struct low_dead *d = &g_dead.items[i];
@@ -341,13 +357,51 @@ static void low_free_deferred(int all) {
         if (d->memory) vkFreeMemory(g.dev.device, d->memory, NULL);
     }
     g_dead.count = kept;
+    /* the slots past the kept ones hold destroyed handles (or copies of kept ones): zero, so no later entry can
+     * inherit one */
+    if (before > kept) memset(&g_dead.items[kept], 0, (size_t)(before - kept) * sizeof(*g_dead.items));
+}
+
+static void low_dead_found(const char *what, uint64_t handle) {
+    if (g_dead_check.found++ == 0)
+        fprintf(stderr, "ngl_vk_low: deferred free: %s (0x%llx, frame %llu); ngl_vk_low_double_frees() counts them\n",
+                what, (unsigned long long)handle, (unsigned long long)g.frame_number);
+}
+
+/* With NGL_VK_DOUBLE_FREE_LOG: whether this handle is already in the queue (counted; the caller then drops it) */
+static int low_dead_queued(uint64_t handle, const char *what) {
+    if (!g_dead_check.scan || !handle) return 0;
+    for (uint32_t i = 0; i < g_dead.count; ++i) {
+        const struct low_dead *d = &g_dead.items[i];
+        if ((uint64_t)d->buffer == handle || (uint64_t)d->image == handle || (uint64_t)d->view == handle ||
+            (uint64_t)d->memory == handle || (uint64_t)d->framebuffer == handle) {
+            low_dead_found(what, handle);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A new queue entry, every field zero and its frame set; NULL when out of memory (the caller's handles are then
+ * leaked rather than freed while in use) */
+static struct low_dead *low_dead_slot(void) {
+    static const struct low_dead zero;
+    const int index = LOW_PUSH(g_dead);
+    if (index < 0) return NULL;
+    struct low_dead *d = &g_dead.items[index];
+    if (memcmp(d, &zero, sizeof(*d)) != 0) low_dead_found("a reused slot still held handles", (uint64_t)d->framebuffer);
+    memset(d, 0, sizeof(*d));
+    d->frame = g.frame_number;
+    return d;
 }
 
 static void low_free_later(VkBuffer buffer, VkImage image, VkImageView view, VkDeviceMemory memory) {
-    const int index = LOW_PUSH(g_dead);
-    if (index < 0) return;   /* out of memory: leaked rather than freed while in use */
-    struct low_dead *d = &g_dead.items[index];
-    d->frame = g.frame_number;
+    if (low_dead_queued((uint64_t)buffer, "a buffer freed twice")) buffer = VK_NULL_HANDLE;
+    if (low_dead_queued((uint64_t)image, "an image freed twice")) image = VK_NULL_HANDLE;
+    if (low_dead_queued((uint64_t)view, "an image view freed twice")) view = VK_NULL_HANDLE;
+    if (low_dead_queued((uint64_t)memory, "memory freed twice")) memory = VK_NULL_HANDLE;
+    struct low_dead *d = low_dead_slot();
+    if (!d) return;   /* out of memory: leaked rather than freed while in use */
     d->buffer = buffer;
     d->image = image;
     d->view = view;
@@ -365,12 +419,9 @@ static void low_forget_view(VkImageView view) {
             g_framebuffers.items[kept++] = *f;
             continue;
         }
-        const int index = LOW_PUSH(g_dead);
-        if (index >= 0) {
-            memset(&g_dead.items[index], 0, sizeof(g_dead.items[index]));
-            g_dead.items[index].frame = g.frame_number;
-            g_dead.items[index].framebuffer = f->framebuffer;
-        }
+        if (low_dead_queued((uint64_t)f->framebuffer, "a framebuffer freed twice")) continue;
+        struct low_dead *d = low_dead_slot();
+        if (d) d->framebuffer = f->framebuffer;
     }
     g_framebuffers.count = kept;
 }
@@ -459,6 +510,7 @@ static VkFramebuffer low_framebuffer(VkRenderPass pass, const VkImageView *views
         return VK_NULL_HANDLE;
     }
     struct low_framebuffer *f = &g_framebuffers.items[index];
+    memset(f, 0, sizeof(*f));   /* a slot low_forget_view compacted away still holds its old views and handle */
     f->pass = pass;
     memcpy(f->views, views, view_count * sizeof(*views));
     f->view_count = view_count;
@@ -492,6 +544,10 @@ int ngl_vk_low_init(void) {
     if (g.ready) return 0;
     if (low_take_device(&g.dev) != 0) return -1;
     if (g.dev.frames_in_flight == 0 || g.dev.frames_in_flight > LOW_FRAME_SLOTS_MAX) return -1;
+    {   /* [rexglue-native thread2] 2026-12-07 dead-slots: (debug) look for handles freed twice */
+        const char *scan = getenv("NGL_VK_DOUBLE_FREE_LOG");
+        g_dead_check.scan = scan && scan[0] && scan[0] != '0';
+    }
     vkGetPhysicalDeviceMemoryProperties(g.dev.physical, &g.memory_types);
 
     VkDescriptorSetLayoutBinding bindings[3 + NGL_VK_LOW_MAX_TEXTURES];
@@ -1324,6 +1380,8 @@ void ngl_vk_low_label_end(void) {
     if (!g.ready || g.commands == VK_NULL_HANDLE || !g.label_end) return;
     g.label_end(g.commands);
 }
+
+uint32_t ngl_vk_low_double_frees(void) { return g_dead_check.found; }
 
 void ngl_vk_low_frame_counts(struct ngl_vk_low_counts *counts) {
     if (counts) *counts = g.counts;

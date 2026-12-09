@@ -231,11 +231,18 @@ static const uint32_t program_vert_spirv[] =
 #define MAX_TEXTURE_SIDE        4096u
 #define MAX_INDICES             65536u
 
-enum skip_reason { SKIP_FVF, SKIP_PROGRAM, SKIP_DECLARATION, SKIP_PRIMITIVE, SKIP_NO_STREAM, SKIP_ROOM, SKIP_REASONS };
+/* [acct2-fh] 11-28 SKIP_INDICES: a draw with more than MAX_INDICES indices was dropped without a word (acct2-bro's fh
+ * audit, 11-28, #11); now it is counted */
+enum skip_reason { SKIP_FVF, SKIP_PROGRAM, SKIP_DECLARATION, SKIP_PRIMITIVE, SKIP_NO_STREAM, SKIP_ROOM, SKIP_INDICES,
+                   SKIP_REASONS };
 static const char *const skip_names[SKIP_REASONS] = {
     "an FVF without position, diffuse color and texture coordinates", "a vertex shader program",
     "a declaration this file cannot draw yet", "a primitive type not written yet", "no vertex buffer",
-    "no room left in the frame"};
+    "no room left in the frame", "more than 65,536 indices"};
+
+/* [fh] 2026-12-01 The Xbox's back buffers kept between frames: up to this many (the game's BackBufferCount + 1;
+ * Finest Hour asks for 1, so 2). */
+#define KEPT_BUFFERS 4
 
 static struct {
     int ready;
@@ -292,6 +299,12 @@ static struct {
     unsigned long odd_coords;           /* [fh5] draws whose stage 0 takes another coordinate set, generated or
                                          * transformed ones: drawn with set 0 as it is */        /* [fh5] draws with the stencil test on, for the report */
     int z_enable;                       /* FH_ZENABLE: follow D3DRS_ZENABLE (default 1); 0 as before build36 */
+    unsigned long pixel_shader_draws;   /* [acct2-fh] 11-28 draws while a pixel shader was set (fh_d3d_set_pixel_shader) */
+    unsigned long w_buffer_draws;       /* [acct2-fh] 11-28 draws with ZENABLE 2 (D3DZB_USEW, a W-buffer), drawn with
+                                         * Z: acct2-bro's audit reads that D3D's init and RenderWare set it to 1 at once
+                                         * (0x00225657, 0x001C9463); this counts what a run sees */
+    int pixel_offset;                   /* [acct2-fh] 11-28 video.pixel_offset (FH_PIXEL_OFFSET): -1 not read */
+    unsigned pixel_offset_generation;
     int depth_bias;                     /* FH_DEPTH_BIAS: the game's polygon offset (ZBIAS) (default 1) */
     int screen_reads;                   /* [fh4] FH_SCREEN_READS: draws that read the back buffer as a texture read
                                          * the picture drawn so far (default 1); 0 draws them untextured, as before */
@@ -300,6 +313,17 @@ static struct {
     uint32_t screen_width, screen_height;
     unsigned long screen_frame, screen_drawn;  /* the frame and draw.drawn it was copied at */
     unsigned long screen_copies, screen_draws;  /* for the report */
+    /* [fh] 2026-12-01 the back buffers kept between frames (frame_begin, keep_back_buffer) */
+    int keep_buffers;                   /* video.keep_back_buffers (FH_KEEP_BACK_BUFFERS, default 1); -1 unread */
+    uint32_t kept[KEPT_BUFFERS];        /* what each of the game's buffers held when it was last shown */
+    unsigned long kept_frame[KEPT_BUFFERS];     /* the frame (fh_d3d_frame) it holds, 0 for none */
+    uint32_t kept_width, kept_height;
+    unsigned long clear_pending;        /* a color clear came before the frame's first draw: the frame, its color */
+    float clear_rgba[4];
+    unsigned long kept_started, black_started, color_started, color_mid;  /* for the report */
+    unsigned long white_textures[3];    /* [fh] 2026-12-01 a texture drawn white: unreadable, not made, not written */
+    unsigned long white_levels;         /* a mip level not written: the texture kept with the levels before it */
+    unsigned long white_screens;        /* screen-wide draws without a picture (a fade, a flash) */
     unsigned long later_stages[FH_D3D_STAGES];  /* [fh4] draws whose stage 1-3 was on, with or without a texture */
     unsigned later_setups;                      /* [fh4] how many of those setups were logged */
 } draw;
@@ -351,6 +375,21 @@ static unsigned texture_count;
 static uint32_t textures_to_free[MAX_TEXTURES];  /* let go of: freed when the next frame begins */
 static unsigned textures_to_free_count;
 static unsigned long textures_remade, textures_dropped;  /* for the report: after a lock; the list full */
+
+/* [fh] 2026-12-01 Pixels written to a texture wait in ngl_vk_low's queue until a pass begins or the frame ends; a draw
+ * inside the pass would read the texture before them (uploads_before_draw). uploads_waiting: some wait. */
+static int uploads_waiting;
+static unsigned long upload_breaks;     /* for the report: passes begun again so a draw reads its new pixels */
+
+static int texture_write(uint32_t texture, uint32_t level, uint32_t layer, const void *data, size_t size,
+                         uint32_t row_pitch)
+{
+    const int failed = ngl_vk_low_texture_write(texture, level, layer, data, size, row_pitch);
+
+    if (!failed)
+        uploads_waiting = 1;
+    return failed;
+}
 
 static uint8_t *scratch;                /* a texture's pixels on their way to the GPU */
 static size_t scratch_size;
@@ -821,7 +860,7 @@ static uint32_t hd_texture(uint32_t width, uint32_t height)
                 uint32_t nw = w / 2 ? w / 2 : 1, nh = h / 2 ? h / 2 : 1;
                 uint8_t *swap;
 
-                if (ngl_vk_low_texture_write(handle, l, 0, level, (size_t)w * h * 4, w * 4)) {
+                if (texture_write(handle, l, 0, level, (size_t)w * h * 4, w * 4)) {
                     ngl_vk_low_texture_free(handle);
                     handle = 0;
                     break;
@@ -861,6 +900,19 @@ static uint32_t hd_texture(uint32_t width, uint32_t height)
 #endif
 }
 
+/* [fh] 2026-12-01 A texture drawn white instead, counted by why (0 its pixels unreadable, 1 not made on Vulkan, 2 its
+ * first level not written), the first few in the log with the frame. */
+static uint32_t white_because(unsigned why, uint32_t texture, uint32_t width, uint32_t height)
+{
+    static const char *const whys[3] = {"its pixels can't be read", "not made", "its first level not written"};
+
+    if (draw.white_textures[0] + draw.white_textures[1] + draw.white_textures[2] < 8)
+        fprintf(stderr, "[fh] draw: texture 0x%08X (%u x %u, format 0x%02X) drawn white: %s (frame %lu)\n", texture,
+                width, height, (MEM32(texture + 12) >> 8) & 0xFF, whys[why], fh_d3d_frame());
+    draw.white_textures[why]++;
+    return draw.white;
+}
+
 /* ngl_vk_low's texture for the guest texture (and palette) a draw uses, made the first time; draw.white for none. */
 static uint32_t texture_for(uint32_t texture, uint32_t palette)
 {
@@ -887,7 +939,7 @@ static uint32_t texture_for(uint32_t texture, uint32_t palette)
     last_picture = 0;
     last_rect_width = last_rect_height = 0;
     if (!texture_pixels(texture, palette, 0, &width, &height))
-        return draw.white;
+        return white_because(0, texture, 0, 0);
     if (size) {
         last_rect_width = width;
         last_rect_height = height;
@@ -905,18 +957,22 @@ static uint32_t texture_for(uint32_t texture, uint32_t palette)
     if (!handle)
         handle = ngl_vk_low_texture(NGL_VK_LOW_2D, VK_FORMAT_B8G8R8A8_UNORM, width, height, 1, levels);
     if (!handle)
-        return draw.white;
-    if (levels && ngl_vk_low_texture_write(handle, 0, 0, scratch, (size_t)width * height * 4, width * 4)) {
+        return white_because(1, texture, width, height);
+    if (levels && texture_write(handle, 0, 0, scratch, (size_t)width * height * 4, width * 4)) {
         ngl_vk_low_texture_free(handle);    /* not drawn with yet */
-        return draw.white;
+        return white_because(2, texture, width, height);
     }
     for (uint32_t level = 1; level < levels; level++) {     /* scratch is copied at each write */
         uint32_t level_width, level_height;
 
         if (!texture_pixels(texture, palette, level, &level_width, &level_height) ||
-            ngl_vk_low_texture_write(handle, level, 0, scratch, (size_t)level_width * level_height * 4,
-                                     level_width * 4))
+            texture_write(handle, level, 0, scratch, (size_t)level_width * level_height * 4,
+                                     level_width * 4)) {
+            if (draw.white_levels++ < 8)    /* [fh] 2026-12-01 */
+                fprintf(stderr, "[fh] draw: texture 0x%08X (%u x %u): level %u of %u not written (frame %lu)\n",
+                        texture, width, height, level, levels, fh_d3d_frame());
             break;
+        }
     }
     if (texture_count == MAX_TEXTURES) {     /* full: the one drawn longest ago goes, if not drawn this frame */
         unsigned oldest = 0;
@@ -1054,6 +1110,8 @@ static void pipeline_state(struct ngl_vk_low_state *s, enum ngl_vk_low_topology 
     if (!s->color_mask)
         s->no_color_write = 1;
     s->depth_compare = compare_from_xbox(render_state(RS_ZFUNC));
+    if (render_state(RS_ZENABLE) == 2)
+        draw.w_buffer_draws++;          /* [acct2-fh] 11-28 a W-buffer asked for (drawn as Z): counted */
     if (draw.z_enable)
         s->depth_test = render_state(RS_ZENABLE) != 0;
     else
@@ -1067,6 +1125,10 @@ static void pipeline_state(struct ngl_vk_low_state *s, enum ngl_vk_low_topology 
         s->depth_bias_slope = as_float(render_state(RS_POLYGONOFFSETZSLOPESCALE));
         if (!(s->depth_bias == s->depth_bias) || !(s->depth_bias_slope == s->depth_bias_slope))
             s->depth_bias = s->depth_bias_slope = 0.0f;   /* not numbers: none */
+        /* [acct2-fh] 11-28 (acct2-bro's fh audit #9): the slope factor multiplies the depth's change per pixel, and at
+         * N times the Xbox's width a pixel is 1/N of the Xbox's, so the depth changes N times less across one: times
+         * N, the bias stays the Xbox's in the world. (RenderWare sets ZBIAS 0 at its start, 0x001C94E2; none seen.) */
+        s->depth_bias_slope *= (float)draw.target_width / (float)draw.game_width;
     }
     /* [fh5] the stencil test: the game clears the stencil with the depth (Flags 0x3) in the middle of frames, so
      * something in it draws with the stencil; before this the test was always off. */
@@ -1283,7 +1345,9 @@ static void pixel_constants(float c[4 * PIXEL_CONSTANTS], int textured, enum fog
  * above 60. The project's rule is that the game behaves alike at any frame rate, so the alpha of such a draw is
  * raised to the frame's length in 60ths (fixed.frag, c2.w): 0.8 per 60th of a second at any rate (0.8^3 = 0.51 a
  * frame at 20, 0.8^(1/3) = 0.93 at 180). A frame after a pause (over a quarter second, or not the next frame) counts
- * as one 60th. FH_BLUR_BY_TIME=0 keeps the per-frame 0.8. */
+ * as one 60th. FH_BLUR_BY_TIME=0 keeps the per-frame 0.8. [fh-native] 2026-12-07 (fh-fps-audit D1):
+ * no quarter-second cut: a long frame that follows the last one counts up to the limit
+ * of 5, as the game's own step does, a load hitch no longer 5x too long. */
 static float screen_blend_exponent(void)
 {
     static unsigned long last_frame;
@@ -1301,7 +1365,7 @@ static float screen_blend_exponent(void)
         return 0.0f;
     if (!seen || frame != last_frame) {
         const double dt = seen ? (double)(t - last_ns) / 1e9 : 0.0;
-        n = (!seen || frame != last_frame + 1 || dt <= 0.0 || dt > 0.25) ? 1.0f : (float)(dt * 60.0);
+        n = (!seen || frame != last_frame + 1 || dt <= 0.0) ? 1.0f : (float)(dt * 60.0);  /* [fh-native] 12-07 D1 */
         if (n < 0.05f)
             n = 0.05f;
         if (n > 5.0f)
@@ -1345,45 +1409,167 @@ static uint32_t sampler_for_stage0(void)
 /* ------------------------------------------------------------------------------------------------------------------
  * The frame */
 
-/* [fh15] 2026-11-24 In-between drawing above 60 (game.draw_between; the project's any-FPS rule, after CoD3's
- * FRAMERATE-AUDIT): above 60 frames a second the game updates in whole 60ths (game.fixed_step_above_60) and the
- * frames between are held frames, drawn again by fh_frame_clock.c with the same state, so the picture moved 60 times
- * a second whatever the frame rate. Each draw's vertex constants (fixed function: world x view x projection and the
- * lights; a vertex program: the game's 192 registers, which hold its camera and bones) are kept from the last two
- * updates, keyed by what the draw draws (its vertices, indices, count, texture, shader) and the how-many-th such draw
- * of the frame it is. While held frames are being drawn every frame draws its constants part way from the last
- * update's to this one's, by the time since this update over the time between the two (so 1 update of lag, as any
- * interpolation has). A draw with no match in the last update, or whose constants jumped (a camera cut, two draws of
- * one model swapped), is drawn as it is. Screen draws (XYZRHW) are left alone. */
-#define BETWEEN_SLOTS 4096                              /* a power of 2: twice the draws a frame, at least */
-#define BETWEEN_FLOATS (FH_VSH_CONSTANT_REGISTERS * 4)
-#define BETWEEN_POOL (2048u * BETWEEN_FLOATS)
+/* [fh] 2026-12-01 In-between frames above 60 move the camera only (game.draw_between, on by default; owner's choice,
+ * 12-01 08:33Z; results/waw-decomp-fh2/flicker/FINDINGS.md E). Above 60 frames a second the game updates in whole
+ * 60ths (game.fixed_step_above_60) and the frames between are held frames, drawn again by fh_frame_clock.c with the
+ * same state. Every object is drawn exactly as the game drew it at its newest update; only the camera moves, between
+ * its last two updates, and by one transform for the whole picture. Row vectors, as Direct3D: clip = x W V P. For a
+ * camera with view V and projection P at the newest update and Vp, Pp at the last, the frame at share a of the time
+ * between updates is drawn at Vi = V (V^-1 Vp)^(1-a) and Pi = P + (Pp - P)(1-a), so clip' = clip K with
+ * K = P^-1 (V^-1 Vp)^(1-a) Pi. V^-1 Vp is a rigid move of the view (any constant mirror or uniform scale in V cancels);
+ * its power is the rotation's by quaternion (slerp from no turn) and the translation's by share. The update's own
+ * frame has a = 0 (the last update's camera), so the camera never runs ahead of the game and never jumps back: 1
+ * update of lag, as any in-between drawing has. Every draw of one camera gets the same K, so no object can part
+ * from its neighbours, be paired with another, or change shape (the [fh15] per-draw mixing this replaces could).
+ * Cameras are the (VIEW, PROJECTION) pairs the 3D draws use, listed on each update frame; a held frame's draw finds
+ * its pair exactly (the game draws the same state again), and a pair's last pose is the last update's pair of the
+ * same projection kind that moved least. A new camera, a cut (more than BETWEEN_CUT_TURN degrees or
+ * BETWEEN_CUT_STEP units in one update) or a view that is not a rigid move is drawn as it is. Screen, 2D and
+ * full-screen draws are never moved. */
+#define BETWEEN_CAMERAS 8
+#define BETWEEN_CUT_TURN 30.0                           /* degrees in one update (1800 deg/s); see the census line */
+#define BETWEEN_CUT_STEP 100.0                          /* the game's units in one update; see the census line */
 
-struct between_entry {
-    uint64_t key;
-    uint32_t generation;
-    uint32_t floats;
-    uint32_t at;                                        /* in the pool */
+struct between_camera {
+    float view[16], projection[16];
+    float k[16];                                        /* this frame's move: clip' = clip x k */
+    uint32_t k_frame;                                   /* the frame k was made for */
+    int k_ok;
+    unsigned long draws[3];                             /* fixed function, program on the CPU, program on the GPU */
 };
 
 static struct {
     int setting;                                        /* -1 not read yet */
-    struct between_entry *table[2];
-    float *pool[2];
-    uint32_t pool_used[2], generation[2];
-    int cur;                                            /* this update's table; the last update's is cur ^ 1 */
-    struct { uint64_t sig; uint32_t frame, n; } *seen; /* how many draws of a kind this frame */
+    struct between_camera cam[2][BETWEEN_CAMERAS];
+    int count[2];
+    int cur;                                            /* this update's cameras; the last update's are cur ^ 1 */
     uint32_t frame;
     int64_t update_ns, last_update_ns, held_ns, report_ns;
     int update_frame, active;
     float alpha;
-    unsigned long lerped, snapped, missing, stored, frames_active;
-} between = {-1};
+    unsigned long frames_active, moved, as_is_new, as_is_cut, as_is_shape, unknown, full, updates;
+    unsigned long as_is_view;                           /* [fh-native] 12-08 view model draws, as they are */
+    int map_setting;                                    /* [fh-native] 12-08 -1 not read yet */
+    struct between_camera other[BETWEEN_CAMERAS];       /* this frame's cameras not in the update, mapped */
+    int other_count;
+    uint32_t other_frame;
+    unsigned long mapped;
+    double map_turn_most, map_step_most;
+    unsigned long kind_draws[4][3];                     /* the census: cameras 0-3's draws over the updates */
+    int cameras_most;
+    double turn_most, step_most;                        /* of the cameras moved, per update */
+} between = {-1, .map_setting = -1};
 
-static uint64_t between_mix(uint64_t h, uint64_t v)
+/* out = m^-1 for a 4 x 4 matrix, in doubles; 0 if m has no inverse */
+static int between_invert(float out[16], const float m[16])
 {
-    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-    return h * 0xFF51AFD7ED558CCDull;
+    double a[16], inv[16], det;
+
+    for (int i = 0; i < 16; i++)
+        a[i] = m[i];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] +
+             a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] -
+             a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] +
+             a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] -
+              a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] -
+             a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] +
+             a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] -
+             a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] +
+              a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] +
+             a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] -
+             a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] +
+              a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] -
+              a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] -
+             a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] +
+             a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] -
+              a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] +
+              a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (!(fabs(det) > 1e-30))
+        return 0;
+    for (int i = 0; i < 16; i++)
+        out[i] = (float)(inv[i] / det);
+    return 1;
+}
+
+/* The move from the newest view to the last, m = V^-1 Vp, as a turn and a step: 1 if it is a rigid move (the 3 x 3
+ * orthonormal with determinant +1, the last column 0 0 0 1), with its quaternion q (w, x, y, z; w >= 0), the angle
+ * in degrees and the step's length. */
+static int between_rigid(const float m[16], double q[4], double *turn, double *step)
+{
+    double a[3][3], det, s;
+
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            a[r][c] = m[r * 4 + c];
+    if (fabs(m[3]) > 1e-4 || fabs(m[7]) > 1e-4 || fabs(m[11]) > 1e-4 || fabs(m[15] - 1.0) > 1e-4)
+        return 0;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) {
+            const double dot = a[r][0] * a[c][0] + a[r][1] * a[c][1] + a[r][2] * a[c][2];
+
+            if (fabs(dot - (r == c ? 1.0 : 0.0)) > 1e-3)
+                return 0;
+        }
+    det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+          a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (det <= 0.0)
+        return 0;
+    /* Shepperd's method; between_power turns q back with the same convention, so the power is the matrix's */
+    if (a[0][0] + a[1][1] + a[2][2] > 0.0) {
+        s = sqrt(a[0][0] + a[1][1] + a[2][2] + 1.0) * 2.0;
+        q[0] = 0.25 * s, q[1] = (a[2][1] - a[1][2]) / s, q[2] = (a[0][2] - a[2][0]) / s, q[3] = (a[1][0] - a[0][1]) / s;
+    } else if (a[0][0] > a[1][1] && a[0][0] > a[2][2]) {
+        s = sqrt(1.0 + a[0][0] - a[1][1] - a[2][2]) * 2.0;
+        q[0] = (a[2][1] - a[1][2]) / s, q[1] = 0.25 * s, q[2] = (a[0][1] + a[1][0]) / s, q[3] = (a[0][2] + a[2][0]) / s;
+    } else if (a[1][1] > a[2][2]) {
+        s = sqrt(1.0 + a[1][1] - a[0][0] - a[2][2]) * 2.0;
+        q[0] = (a[0][2] - a[2][0]) / s, q[1] = (a[0][1] + a[1][0]) / s, q[2] = 0.25 * s, q[3] = (a[1][2] + a[2][1]) / s;
+    } else {
+        s = sqrt(1.0 + a[2][2] - a[0][0] - a[1][1]) * 2.0;
+        q[0] = (a[1][0] - a[0][1]) / s, q[1] = (a[0][2] + a[2][0]) / s, q[2] = (a[1][2] + a[2][1]) / s, q[3] = 0.25 * s;
+    }
+    if (q[0] < 0.0)
+        for (int i = 0; i < 4; i++)
+            q[i] = -q[i];
+    *turn = 2.0 * atan2(sqrt(q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), q[0]) * (180.0 / 3.14159265358979323846);
+    *step = sqrt((double)m[12] * m[12] + (double)m[13] * m[13] + (double)m[14] * m[14]);
+    return 1;
+}
+
+/* out = m^s for the rigid move m with quaternion q: the turn by s of its angle about the same axis, the step by s */
+static void between_power(float out[16], const float m[16], const double q[4], double s)
+{
+    const double v = sqrt(q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    double w = 1.0, x = 0.0, y = 0.0, z = 0.0;
+
+    if (v > 1e-12) {
+        const double half = s * atan2(v, q[0]), k = sin(half) / v;
+
+        w = cos(half), x = q[1] * k, y = q[2] * k, z = q[3] * k;
+    }
+    out[0] = (float)(1.0 - 2.0 * (y * y + z * z)), out[1] = (float)(2.0 * (x * y - z * w));
+    out[2] = (float)(2.0 * (x * z + y * w)), out[3] = 0.0f;
+    out[4] = (float)(2.0 * (x * y + z * w)), out[5] = (float)(1.0 - 2.0 * (x * x + z * z));
+    out[6] = (float)(2.0 * (y * z - x * w)), out[7] = 0.0f;
+    out[8] = (float)(2.0 * (x * z - y * w)), out[9] = (float)(2.0 * (y * z + x * w));
+    out[10] = (float)(1.0 - 2.0 * (x * x + y * y)), out[11] = 0.0f;
+    out[12] = (float)(m[12] * s), out[13] = (float)(m[13] * s), out[14] = (float)(m[14] * s), out[15] = 1.0f;
 }
 
 static void between_frame_begin(void)
@@ -1392,16 +1578,8 @@ static void between_frame_begin(void)
 
     if (between.setting < 0) {
         between.setting = fh_setting_bool("game.draw_between", "FH_DRAW_BETWEEN", 1);
-        if (between.setting) {
-            for (int i = 0; i < 2; i++) {
-                between.table[i] = calloc(BETWEEN_SLOTS, sizeof *between.table[i]);
-                between.pool[i] = malloc((size_t)BETWEEN_POOL * sizeof(float));
-            }
-            between.seen = calloc(BETWEEN_SLOTS, sizeof *between.seen);
-            if (!between.table[0] || !between.table[1] || !between.pool[0] || !between.pool[1] || !between.seen)
-                between.setting = 0;
-        }
-        fprintf(stderr, "[fh] in-between drawing above 60: %s (game.draw_between)\n", between.setting ? "on" : "off");
+        fprintf(stderr, "[fh] in-between frames above 60: %s (game.draw_between: the camera moves, objects as the "
+                "game drew them)\n", between.setting ? "on" : "off");
     }
     if (!between.setting)
         return;
@@ -1412,10 +1590,10 @@ static void between_frame_begin(void)
     } else {
         between.update_frame = 1;
         between.cur ^= 1;
-        between.generation[between.cur]++;
-        between.pool_used[between.cur] = 0;
+        between.count[between.cur] = 0;
         between.last_update_ns = between.update_ns;
         between.update_ns = now;
+        between.updates++;
     }
     {
         const int64_t span = between.update_ns - between.last_update_ns;
@@ -1433,110 +1611,408 @@ static void between_frame_begin(void)
     if (!between.report_ns)
         between.report_ns = now;
     if (now - between.report_ns >= 5000000000ll) {
-        if (between.frames_active)
-            fprintf(stderr, "[fh] in-between drawing: %lu frames, %lu draws drawn between, %lu drawn as they are "
-                    "(jumped), %lu with no match; %lu kept\n", between.frames_active, between.lerped, between.snapped,
-                    between.missing, between.stored);
+        if (between.updates) {
+            fprintf(stderr, "[fh] in-between frames: %lu frames, %lu draws moved with their camera, as they are: "
+                    "%lu new camera, %lu cut, %lu not a rigid move, %lu camera not in the update, %lu past %d cameras; "
+                    "cameras an update up to %d; moved cameras turned up to %.2f deg, stepped up to %.2f an update\n",
+                    between.frames_active, between.moved, between.as_is_new, between.as_is_cut, between.as_is_shape,
+                    between.unknown, between.full, BETWEEN_CAMERAS, between.cameras_most, between.turn_most,
+                    between.step_most);
+            fprintf(stderr, "[fh] in-between frames: %lu view model draws fixed to the view\n", between.as_is_view);
+            fprintf(stderr, "[fh] in-between frames: %lu draws of a camera not in the update moved with the update's "
+                    "camera (apart by up to %.2f deg, %.2f)\n", between.mapped, between.map_turn_most,
+                    between.map_step_most);
+            for (int i = 0; i < 4 && i < between.count[between.cur]; i++) {
+                const struct between_camera *c = &between.cam[between.cur][i];
+
+                fprintf(stderr, "[fh] in-between camera %d: draws an update %.1f fixed, %.1f program (CPU), %.1f "
+                        "program (GPU); projection %.4g %.4g %.4g %.4g %.4g %.4g; view row 3 %.4g %.4g %.4g\n", i,
+                        (double)between.kind_draws[i][0] / between.updates,
+                        (double)between.kind_draws[i][1] / between.updates,
+                        (double)between.kind_draws[i][2] / between.updates, (double)c->projection[0],
+                        (double)c->projection[5], (double)c->projection[10], (double)c->projection[11],
+                        (double)c->projection[14], (double)c->projection[15], (double)c->view[12],
+                        (double)c->view[13], (double)c->view[14]);
+            }
+        }
         between.report_ns = now;
-        between.frames_active = between.lerped = between.snapped = between.missing = between.stored = 0;
+        between.frames_active = between.moved = between.as_is_new = between.as_is_cut = between.as_is_shape = 0;
+        between.unknown = between.full = between.updates = between.as_is_view = between.mapped = 0;
+        between.map_turn_most = between.map_step_most = 0.0;
+        memset(between.kind_draws, 0, sizeof between.kind_draws);
+        between.cameras_most = 0;
+        between.turn_most = between.step_most = 0.0;
     }
 }
 
-static struct between_entry *between_find(int which, uint64_t key, int add)
+/* [fh-native] 2026-12-08 the view model (the gun and the hands; owner 12-07: "objects seem to move or shift when
+ * looking up or down"). The game draws it with the very view of the world's camera and a projection of its own with a
+ * nearer near plane (1 against the world's 20: the census lines of runs/film6), and its world matrix is its place in
+ * the view times the view's inverse: x W V P = x A V^-1 V P = x A P, fixed on the screen. Moved with the camera as the
+ * world is, it was drawn at x A (V^-1 Vp)^(1-a) Pi: turned against the screen by what is left of the update's turn,
+ * and back at the next update, so it wobbled against the world whenever the view turned above 60 frames a second.
+ * Fixed to the view, it is drawn as the game drew it: K is not applied. A camera is the view model's when another
+ * camera of this update has the same view, bit for bit, and a near plane at least twice as far. Camera-relative
+ * order is safe: the view model is drawn after the world, whose camera is listed by then. Perspective only.
+ * FH_BETWEEN_VIEW_MODEL=0 moves it with the camera as before (comparison runs). */
+static float between_near(const float p[16])
 {
-    struct between_entry *table = between.table[which];
-    const uint32_t generation = between.generation[which];
+    return p[11] != 0.0f && p[10] != 0.0f ? -p[14] / p[10] : 0.0f;    /* -_43 / _33: z' = z _33 + _43 is 0 there */
+}
 
-    for (uint32_t i = 0, at = (uint32_t)(key >> 20) & (BETWEEN_SLOTS - 1); i < BETWEEN_SLOTS / 2;
-         i++, at = (at + 1) & (BETWEEN_SLOTS - 1)) {
-        struct between_entry *e = &table[at];
+static int between_view_model(const struct between_camera *c)
+{
+    static int on = -1;
+    const float near_plane = between_near(c->projection);
 
-        if (e->generation != generation) {
-            if (!add)
-                return NULL;
-            e->generation = generation;
-            e->key = key;
-            e->floats = 0;
-            return e;
-        }
-        if (e->key == key)
-            return e;
+    if (on < 0) {
+        const char *v = getenv("FH_BETWEEN_VIEW_MODEL");
+
+        on = !(v && !strcmp(v, "0"));
+        fprintf(stderr, "[fh] in-between frames: the view model %s\n",
+                on ? "fixed to the view" : "moved with the camera (FH_BETWEEN_VIEW_MODEL=0)");
     }
+    if (!on || !(near_plane > 0.0f))
+        return 0;
+    for (int j = 0; j < between.count[between.cur]; j++) {
+        const struct between_camera *o = &between.cam[between.cur][j];
+
+        if (o != c && !memcmp(o->view, c->view, 64) && between_near(o->projection) >= 2.0f * near_plane)
+            return 1;
+    }
+    return 0;
+}
+
+/* The move for a 3D draw with this view and projection (kind 0 fixed function, 1 a program on the CPU, 2 one on the
+ * GPU): K, or NULL to draw it as it is. */
+static void between_make_k(struct between_camera *c);
+static const float *between_other(const float view[16], const float projection[16]);
+
+static const float *between_camera(const float view[16], const float projection[16], int kind)
+{
+    struct between_camera *c = NULL;
+    const int cur = between.cur;
+    int i;
+
+    if (!between.setting)
+        return NULL;
+    for (i = 0; i < between.count[cur]; i++)
+        if (!memcmp(between.cam[cur][i].view, view, 64) && !memcmp(between.cam[cur][i].projection, projection, 64)) {
+            c = &between.cam[cur][i];
+            break;
+        }
+    if (!c) {
+        if (!between.update_frame)
+            return between_other(view, projection);         /* [fh-native] 12-08 */
+        if (between.count[cur] == BETWEEN_CAMERAS) {
+            between.full++;
+            return NULL;
+        }
+        c = &between.cam[cur][between.count[cur]];
+        i = between.count[cur]++;
+        memcpy(c->view, view, 64);
+        memcpy(c->projection, projection, 64);
+        c->k_frame = 0;
+        if (between.count[cur] > between.cameras_most)
+            between.cameras_most = between.count[cur];
+    }
+    if (between.update_frame && i < 4)
+        between.kind_draws[i][kind]++;
+    if (!between.active)
+        return NULL;
+    between_make_k(c);
+    if (c->k_ok == 1) {
+        between.moved++;
+        return c->k;
+    }
+    if (c->k_ok == -3)
+        between.as_is_view++;
+    else if (c->k_ok == -2)
+        between.as_is_cut++;
+    else if (c->k_ok == -1)
+        between.as_is_shape++;
+    else
+        between.as_is_new++;
     return NULL;
 }
 
-static void between_constants(float *c, unsigned registers, uint64_t sig)
+/* This frame's K for camera c of this update (k_ok as in struct between_camera), made once a frame */
+static void between_make_k(struct between_camera *c)
 {
-    uint32_t n = 0, floats = registers * 4;
-    uint64_t key;
-    struct between_entry *e;
+    struct between_camera *last = NULL;
+    const int cur = between.cur;
+    double best = INFINITY, q[4] = {1, 0, 0, 0}, turn = 0, step = 0;
+    float vinv[16], pinv[16], m[16], ms[16], pi[16];
+    int view_model;                                     /* [fh-native] 12-08 */
 
-    if (!between.setting || floats > BETWEEN_FLOATS)
+    if (c->k_frame == between.frame)
         return;
-    /* the how-many-th draw of this kind this frame */
-    for (uint32_t i = 0, at = (uint32_t)(sig >> 24) & (BETWEEN_SLOTS - 1); i < BETWEEN_SLOTS / 2;
-         i++, at = (at + 1) & (BETWEEN_SLOTS - 1)) {
-        if (between.seen[at].frame != between.frame) {
-            between.seen[at].frame = between.frame;
-            between.seen[at].sig = sig;
-            between.seen[at].n = 0;
+    c->k_frame = between.frame;
+    c->k_ok = 0;
+    view_model = between_view_model(c);             /* [fh-native] 12-08 fixed to the view: drawn as it is */
+    /* the last update's camera of the same projection kind (perspective or not) that moved least */
+    if (!view_model && between_invert(vinv, c->view) && between_invert(pinv, c->projection))
+        for (int j = 0; j < between.count[cur ^ 1]; j++) {
+            struct between_camera *p = &between.cam[cur ^ 1][j];
+            double pq[4], pturn, pstep;
+            float pm[16];
+
+            if (fabsf(p->projection[11] - c->projection[11]) > 1e-3f ||
+                fabsf(p->projection[15] - c->projection[15]) > 1e-3f)
+                continue;
+            multiply(pm, vinv, p->view);
+            if (!between_rigid(pm, pq, &pturn, &pstep))
+                continue;
+            if (pturn / BETWEEN_CUT_TURN + pstep / BETWEEN_CUT_STEP < best) {
+                best = pturn / BETWEEN_CUT_TURN + pstep / BETWEEN_CUT_STEP;
+                last = p;
+                memcpy(m, pm, sizeof m);
+                memcpy(q, pq, sizeof q);
+                turn = pturn;
+                step = pstep;
+            }
         }
-        if (between.seen[at].sig == sig) {
-            n = between.seen[at].n++;
+    if (view_model) {
+        c->k_ok = -3;
+    } else if (!last) {
+        c->k_ok = between.count[cur ^ 1] ? -1 : 0;         /* -1: none rigid; 0: no camera last update */
+    } else if (turn > BETWEEN_CUT_TURN || step > BETWEEN_CUT_STEP) {
+        c->k_ok = -2;
+    } else {
+        const double s = 1.0 - (double)between.alpha;
+
+        between_power(ms, m, q, s);
+        for (int e = 0; e < 16; e++)
+            pi[e] = c->projection[e] + (last->projection[e] - c->projection[e]) * (float)s;
+        multiply(c->k, pinv, ms);
+        multiply(c->k, c->k, pi);
+        c->k_ok = 1;
+        between.turn_most = turn > between.turn_most ? turn : between.turn_most;
+        between.step_most = step > between.step_most ? step : between.step_most;
+    }
+}
+/* [fh-native] 2026-12-08 a held frame's draw whose camera is not in the update (owner 12-08: "you can literally see
+ * building slightly shift in the boat in the first mission"). On the boat the game sets the view again between
+ * updates (runs/sh3 and sh4: 16-75% of a held frame's 3D draws), so such draws were drawn as they are, at the newest
+ * camera, while the rest of the frame was drawn at the camera between the last two updates: x W Vc m^s Pi. The two
+ * parts of the picture then stood apart by what is left of the update's move (s of it: up to 0.79 deg and 7 units
+ * an update in sh4), and the parts swapped as the share changed: the buildings slid against the ground and the boat.
+ * Such a camera u is drawn with the update's camera c of the same projection that it is a rigid move from, at the
+ * same time as c's draws: K_u = Pu^-1 (Vu^-1 Vc) Pc K_c, so x W Vu Pu K_u = x W Vc m^s Pi, the very place c's draws
+ * take. A camera with no such c (another shape, or a projection more than 2% off) is drawn as it is, as before.
+ * game.draw_between_other = false (FH_BETWEEN_OTHER=0) draws them all as they are (comparison runs). */
+static const float *between_other(const float view[16], const float projection[16])
+{
+    struct between_camera *u = NULL, *best_c = NULL;
+    const int cur = between.cur;
+    double best = INFINITY, q[4], turn, step, best_turn = 0, best_step = 0;
+    float vinv[16], pinv[16], a[16], best_a[16];
+
+    if (!between.active)
+        return NULL;
+    if (between.map_setting < 0) {
+        between.map_setting = fh_setting_bool("game.draw_between_other", "FH_BETWEEN_OTHER", 1);
+        fprintf(stderr, "[fh] in-between frames: draws of a camera not in the update %s\n", between.map_setting ?
+                "move with the update's camera" : "drawn as they are (game.draw_between_other off)");
+    }
+    if (!between.map_setting) {
+        between.unknown++;
+        return NULL;
+    }
+    if (between.other_frame != between.frame) {
+        between.other_frame = between.frame;
+        between.other_count = 0;
+    }
+    for (int i = 0; i < between.other_count; i++)
+        if (!memcmp(between.other[i].view, view, 64) && !memcmp(between.other[i].projection, projection, 64)) {
+            u = &between.other[i];
             break;
         }
-    }
-    key = between_mix(sig, n);
-    if (between.update_frame && between.pool_used[between.cur] + floats <= BETWEEN_POOL &&
-        (e = between_find(between.cur, key, 1)) != NULL && !e->floats) {
-        e->at = between.pool_used[between.cur];
-        e->floats = floats;
-        memcpy(&between.pool[between.cur][e->at], c, floats * sizeof(float));
-        between.pool_used[between.cur] += floats;
-        between.stored++;
-    }
-    if (!between.active || between.alpha >= 1.0f)
-        return;
-    e = between_find(between.cur ^ 1, key, 0);
-    if (!e || e->floats != floats) {
-        between.missing++;
-        return;
-    }
-    {
-        const float *p = &between.pool[between.cur ^ 1][e->at];
-        float most = 0.0f, moved = 0.0f;
-
-        for (uint32_t i = 0; i < floats; i++) {
-            const float m = fabsf(c[i]), d = fabsf(c[i] - p[i]);
-
-            if (m > most)
-                most = m;
-            if (d > moved)
-                moved = d;
+    if (!u) {
+        if (between.other_count == BETWEEN_CAMERAS) {
+            between.unknown++;
+            return NULL;
         }
-        if (!(moved <= 0.5f * most + 1e-6f)) {     /* a jump (or a NaN): drawn as it is */
-            between.snapped++;
-            return;
+        u = &between.other[between.other_count++];
+        memcpy(u->view, view, 64);
+        memcpy(u->projection, projection, 64);
+        u->k_ok = 0;
+        if (between_invert(vinv, view) && between_invert(pinv, projection))
+            for (int j = 0; j < between.count[cur]; j++) {
+                struct between_camera *c = &between.cam[cur][j];
+                double far_off = 0.0, size = 0.0;
+
+                for (int e = 0; e < 16; e++) {
+                    far_off = fmax(far_off, fabs((double)c->projection[e] - projection[e]));
+                    size = fmax(size, fabs((double)projection[e]));
+                }
+                if (far_off > 0.02 * size)
+                    continue;
+                multiply(a, vinv, c->view);
+                if (!between_rigid(a, q, &turn, &step) || turn > BETWEEN_CUT_TURN || step > BETWEEN_CUT_STEP)
+                    continue;
+                if (turn / BETWEEN_CUT_TURN + step / BETWEEN_CUT_STEP < best) {
+                    best = turn / BETWEEN_CUT_TURN + step / BETWEEN_CUT_STEP;
+                    best_c = c;
+                    memcpy(best_a, a, sizeof a);
+                    best_turn = turn;
+                    best_step = step;
+                }
+            }
+        if (best_c) {
+            between_make_k(best_c);
+            if (best_c->k_ok == 1) {
+                multiply(u->k, pinv, best_a);
+                multiply(u->k, u->k, best_c->projection);
+                multiply(u->k, u->k, best_c->k);
+                u->k_ok = 1;
+                between.map_turn_most = fmax(between.map_turn_most, best_turn);
+                between.map_step_most = fmax(between.map_step_most, best_step);
+            } else {
+                u->k_ok = best_c->k_ok == -3 ? -3 : 0;
+            }
         }
-        for (uint32_t i = 0; i < floats; i++)
-            c[i] = p[i] + (c[i] - p[i]) * between.alpha;
-        between.lerped++;
     }
+    if (u->k_ok == 1) {
+        between.mapped++;
+        return u->k;
+    }
+    if (u->k_ok == -3)
+        between.as_is_view++;
+    else
+        between.unknown++;
+    return NULL;
+}
+
+/* [fh-native] 2026-12-08 test only (FH_TEST_PROGRAM_CAMERA=1; owner 12-08: world objects slide against the ground
+ * when looking up or down, at any frame rate). A program draw carries its own W V P in c0-c3 (the game builds it per
+ * draw, VERTEX-SHADERS.md); a fixed-function draw is drawn with the VIEW and PROJECTION set. When both use the same
+ * camera, X = M P^-1 V^-1 is the draw's world matrix: affine, its last column (0, 0, 0, 1), its 3 x 3 a turn times a
+ * scale. Logs X, with P's _11 _22 _31 _32, for one program draw every 0.25 s (400 lines at most). */
+static void program_camera_check(float c[][4], const float view[16], const float projection[16])
+{
+    static int on = -1;
+    static uint64_t next_ns;
+    static unsigned lines;
+    float m[16], vinv[16], pinv[16], x[16];
+    const uint64_t now = now_ns();
+
+    if (on < 0) {
+        const char *v = getenv("FH_TEST_PROGRAM_CAMERA");
+
+        on = v && *v && strcmp(v, "0") != 0;
+    }
+    if (!on || now < next_ns || lines >= 400)
+        return;
+    next_ns = now + 250000000u;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            m[i * 4 + j] = c[96 + j][i];        /* oPos.j = v0 . c_j: c0-c3 are M's columns (register 96 is c0) */
+    if (!between_invert(vinv, view) || !between_invert(pinv, projection))
+        return;
+    multiply(x, m, pinv);
+    multiply(x, x, vinv);
+    lines++;
+    fprintf(stderr, "[fh] program-camera: P %.4f %.4f %.4f %.4f X", (double)projection[0], (double)projection[5],
+            (double)projection[8], (double)projection[9]);
+    for (int e = 0; e < 16; e++)
+        fprintf(stderr, " %.5g", (double)x[e]);
+    fprintf(stderr, "\n");
+}
+
+static void picture_quad(uint32_t texture, int whole);
+
+/* [fh] 2026-12-01 The Xbox's back buffers are kept between frames: Swap shows the one drawn into and the game draws
+ * the next frame into the next one (Finest Hour asks for one back buffer: two buffers, taken in turn), which holds
+ * what was drawn into it two frames before until the game clears it. Its loading screens count on that: the picture
+ * is drawn once (two frames, one into each buffer) and then only the progress bar, frame after frame (film3, frames
+ * 1417-1444: the bar alone on black, as the port cleared each frame). So each frame's picture is copied at its end
+ * into the buffer's copy, and a frame starts from the copy of its buffer when that buffer's last frame was the one
+ * just before its turn came round (a frame without draws, a film shown by ngl_vk_draw_picture, leaves none) and the
+ * game didn't clear the color first. video.keep_back_buffers (FH_KEEP_BACK_BUFFERS) 0 starts every frame black, as
+ * before. */
+static int in_swap;                         /* fh_draw_begin_frame's frame_begin, and keep_back_buffer: in Swap */
+
+static unsigned long frame_now(void)
+{
+    return fh_d3d_frame() - (in_swap ? 1 : 0);  /* fh_present_swap counts the frame before it shows it */
+}
+
+static unsigned kept_count(void)
+{
+    const uint32_t buffers = fh_d3d_back_buffer_count() + 1;
+
+    return buffers < KEPT_BUFFERS ? buffers : KEPT_BUFFERS;
+}
+
+static int keep_buffers_on(void)
+{
+    if (draw.keep_buffers < 0) {
+        draw.keep_buffers = fh_setting_bool("video.keep_back_buffers", "FH_KEEP_BACK_BUFFERS", 1);
+        fprintf(stderr, "[fh] draw: the back buffers %s\n", draw.keep_buffers
+                ? "are kept between frames, as on the Xbox (video.keep_back_buffers)"
+                : "start black each frame (video.keep_back_buffers off)");
+    }
+    return draw.keep_buffers;
+}
+
+/* The copy a frame starts from: the buffer's, when its last frame came just one turn before; else 0. */
+static uint32_t kept_for_frame(unsigned long frame)
+{
+    const unsigned count = kept_count(), slot = (unsigned)(frame % count);
+
+    if (!keep_buffers_on() || !draw.kept[slot] || frame <= count || draw.kept_frame[slot] != frame - count ||
+        draw.kept_width != draw.target_width || draw.kept_height != draw.target_height)
+        return 0;
+    return draw.kept[slot];
+}
+
+/* At a frame's end, before ngl_vk shows it: the picture into its buffer's copy (outside the pass). */
+static void keep_back_buffer(void)
+{
+    const unsigned long frame = fh_d3d_frame() - 1;     /* called in Swap: the frame just ended */
+    const unsigned count = kept_count(), slot = (unsigned)(frame % count);
+
+    if (!keep_buffers_on())
+        return;
+    if (draw.kept_width != draw.target_width || draw.kept_height != draw.target_height) {
+        for (unsigned i = 0; i < KEPT_BUFFERS; i++) {
+            free_later(draw.kept[i]);
+            draw.kept[i] = 0;
+            draw.kept_frame[i] = 0;
+        }
+        draw.kept_width = draw.target_width;
+        draw.kept_height = draw.target_height;
+    }
+    if (!draw.kept[slot])
+        draw.kept[slot] = ngl_vk_low_target(draw.formats.color[0], draw.kept_width, draw.kept_height, 1, 0);
+    draw.kept_frame[slot] = 0;
+    if (!draw.kept[slot])
+        return;
+    ngl_vk_low_end_pass();
+    if (ngl_vk_low_copy(ngl_vk_low_main_color(), 0, 0, draw.kept_width, draw.kept_height, draw.kept[slot], 0, 0) == 0)
+        draw.kept_frame[slot] = frame;
 }
 
 static int frame_begin(void)
 {
     struct ngl_vk_low_pass pass;
+    uint32_t kept;
 
     if (draw.frame_open)
         return 1;
     ngl_vk_low_frame_begin();
     free_forgotten_textures();
+    if (draw.clear_pending != frame_now())
+        draw.clear_pending = 0;             /* from a frame without draws: that frame was shown without it */
+    kept = draw.clear_pending ? 0 : kept_for_frame(frame_now());
     memset(&pass, 0, sizeof pass);
     pass.color[0] = ngl_vk_low_main_color();
     pass.color_count = 1;
     pass.depth = ngl_vk_low_main_depth();
     pass.clear_color = 1;
+    if (draw.clear_pending)
+        memcpy(pass.clear_rgba, draw.clear_rgba, sizeof pass.clear_rgba);   /* [fh] 2026-12-01 the game's clear */
     pass.clear_rgba[3] = 1.0f;
     pass.clear_depth = 1;
     pass.clear_depth_value = 1.0f;
@@ -1545,8 +2021,17 @@ static int frame_begin(void)
         ngl_vk_low_frame_end();
         return 0;
     }
+    uploads_waiting = 0;                    /* [fh] 2026-12-01 the pass's start recorded them */
     draw.frame_open = 1;
     draw.frame_first_drawn = draw.drawn;
+    if (draw.clear_pending)
+        draw.color_started++;
+    else if (kept) {
+        picture_quad(kept, 1);              /* [fh] 2026-12-01 the buffer as it was left */
+        draw.kept_started++;
+    } else
+        draw.black_started++;
+    draw.clear_pending = 0;
     between_frame_begin();    /* [fh15] */
     return 1;
 }
@@ -1577,16 +2062,41 @@ static void screen_part(int flat, float *x, float *y, float *width, float *heigh
 
 /* The game's viewport (D3DVIEWPORT8, in the 640 x 480 back buffer) on ngl_vk's picture: across the whole picture,
  * or its middle 4:3 part for a 2D draw (screen_part). */
+/* [acct2-fh] 2026-11-28 video.pixel_offset (FH_PIXEL_OFFSET, default on): the Xbox's half pixel (acct2-bro's fh audit,
+ * 11-28, #2). The Xbox's Direct3D adds 0.53125 of a pixel to every screen position it hands the NV2A: the constant at
+ * 0x0022E200, which SetScreenSpaceOffset (0x00220A60) adds to the game's own offset (0, 0 from D3D's start, 0x002256B9)
+ * into the device's +0xEF8 / +0xEFC, which GetViewportOffsetAndScale (0x002223F0) and the pass-through constants
+ * (0x00221B35) add. Direct3D numbers a pixel by its centre (pixel 3 spans 2.5 to 3.5); the NV2A, as Vulkan, samples a
+ * pixel at its centre + 0.5 (pixel 3 spans 3 to 4). The 0.5 maps one onto the other; the 1/32 left over is the NV2A's
+ * rounding bias, below a pixel's sampling, and is left out. So every draw (the world, 2D, screen vertices) is placed
+ * half a game pixel right and down of where this file put it before: the viewport moved by 0.5 of a game pixel, which
+ * is sx / 2 picture pixels (1 at 1280 x 960). Without it 2D sat half a pixel up and left and full-screen quads drawn
+ * from -0.5 to 639.5 stopped short of the last column and row. Read again when the settings change (the console, F2). */
+static float pixel_offset(void)
+{
+    if (draw.pixel_offset < 0 || draw.pixel_offset_generation != fh_settings_generation()) {
+        const int was = draw.pixel_offset;
+
+        draw.pixel_offset_generation = fh_settings_generation();
+        draw.pixel_offset = fh_setting_bool("video.pixel_offset", "FH_PIXEL_OFFSET", 1);
+        if (draw.pixel_offset != was)
+            fprintf(stderr, "[fh] the Xbox's half-pixel offset: %s (video.pixel_offset)\n",
+                    draw.pixel_offset ? "on, every draw half a game pixel right and down" : "off");
+    }
+    return draw.pixel_offset ? 0.5f : 0.0f;
+}
+
 static void set_viewport(const struct fh_d3d_state *st, int flat)
 {
     float part_x, part_y, part_width, part_height, sx, sy;
     uint32_t w = st->viewport[2] ? st->viewport[2] : draw.game_width;
     uint32_t h = st->viewport[3] ? st->viewport[3] : draw.game_height;
+    const float half = pixel_offset();
 
     screen_part(flat, &part_x, &part_y, &part_width, &part_height);
     sx = part_width / (float)draw.game_width;
     sy = part_height / (float)draw.game_height;
-    ngl_vk_low_viewport(part_x + st->viewport[0] * sx, part_y + st->viewport[1] * sy, w * sx, h * sy,
+    ngl_vk_low_viewport(part_x + (st->viewport[0] + half) * sx, part_y + (st->viewport[1] + half) * sy, w * sx, h * sy,
                         st->viewport_depth[0],
                         st->viewport_depth[1] > st->viewport_depth[0] ? st->viewport_depth[1] : 1.0f);
 }
@@ -1639,6 +2149,29 @@ static uint32_t screen_copy(void)
     draw.screen_drawn = draw.drawn;
     draw.screen_copies++;
     return draw.screen_texture;
+}
+
+/* [fh] 2026-12-01 Before a draw: when pixels written since the pass began still wait (texture_write), the pass is
+ * ended, so ngl_vk_low records their copies, and begun again with the colors and the depth kept. */
+static void uploads_before_draw(void)
+{
+    struct ngl_vk_low_pass pass;
+
+    if (!uploads_waiting || !draw.frame_open)
+        return;
+    uploads_waiting = 0;
+    ngl_vk_low_end_pass();
+    memset(&pass, 0, sizeof pass);
+    pass.color[0] = ngl_vk_low_main_color();
+    pass.color_count = 1;
+    pass.depth = ngl_vk_low_main_depth();
+    pass.label = "Finest Hour frame, after new pixels";
+    if (ngl_vk_low_begin_pass(&pass) == 0) {
+        upload_breaks++;
+        return;
+    }
+    ngl_vk_low_frame_end();
+    draw.frame_open = 0;
 }
 
 /* [fh4] Stage 0's coordinates as fixed.frag reads them (c7: scale x, y, then offset x, y). A swizzled texture's are
@@ -2180,7 +2713,7 @@ static void draw_vertices(uint32_t primitive_type, uint32_t count, const struct 
     int flat;                               /* [acct2-fh] a 2D draw: kept in the screen's 4:3 part (set_viewport) */
     uint32_t expanded_stride = 0;           /* its inputs rewritten as floats (fh_vsh_expand): a vertex's bytes */
     uint32_t gpu_words[40];                 /* its bool/loop block */
-    static float gpu_vs[FH_VSH_CONSTANT_REGISTERS][4], gpu_ps[256][4];
+    static float gpu_vs[FH_VSH_CONSTANT_REGISTERS + 4][4], gpu_ps[256][4];   /* [fh] 12-01 +4: K */
     uint32_t lowest = 0xFFFFFFFFu, highest = 0, used, data, triangles, index_count, texture, pipeline,
              vertex_room_buffer, index_room_buffer, out_stride;
     size_t vertex_room_offset, index_room_offset, vertex_bytes;
@@ -2194,8 +2727,12 @@ static void draw_vertices(uint32_t primitive_type, uint32_t count, const struct 
     enum fog_source fog;
     uint64_t started = now_ns(), mark;
 
-    if (!draw.ready || !count || count > MAX_INDICES)
+    if (!draw.ready || !count)
         return;
+    if (count > MAX_INDICES) {          /* [acct2-fh] 11-28 counted (the report's "left out" list) */
+        leave_out(SKIP_INDICES);
+        return;
+    }
     spent.draws++;
     if (fvf & 1) {
         declared = st->program_selected ? fh_vsh_selected(fvf, st->program_address) : fh_vsh_find(fvf);
@@ -2482,21 +3019,30 @@ static void draw_vertices(uint32_t primitive_type, uint32_t count, const struct 
     d.pixel_constant_count = PIXEL_CONSTANTS;
     if (on_gpu) {   /* the 192 constant registers; fixed.frag's four, then the program (shaders/program.vert) */
         fh_vsh_gpu_constants(gpu_vs);
+        program_camera_check(gpu_vs, st->transforms[TRANSFORM_VIEW],     /* [fh-native] 12-08 test only */
+                             st->transforms[TRANSFORM_PROJECTION]);
         memset(&gpu_ps[0][0], 0, GPU_FIRST_INSTRUCTION * 4 * sizeof(float));
         memcpy(gpu_ps, ps, sizeof ps);
         memcpy(gpu_ps[GPU_FIRST_INSTRUCTION], declared->program, (size_t)declared->instructions * 16);
         d.vertex_constants = &gpu_vs[0][0];
-        d.vertex_constant_count = FH_VSH_CONSTANT_REGISTERS;
+        d.vertex_constant_count = FH_VSH_CONSTANT_REGISTERS + 4;     /* [fh] 12-01 192-195: K */
         d.pixel_constants = &gpu_ps[0][0];
         d.pixel_constant_count = GPU_FIRST_INSTRUCTION + declared->instructions;
         d.bool_loop_constants = gpu_words;
     }
-    if (!on_screen && !reads_screen) {   /* [fh15] the in-between drawing above 60 (between_constants) */
-        uint64_t sig = between_mix(between_mix(between_mix(vertex_data, stride), count), primitive_type);
+    /* [fh] 2026-12-01 the in-between frames above 60 move the camera only: every 3D draw of one camera gets the same
+     * K (between_camera), after c0-c3 for the fixed-function and CPU-run draws, in registers 192-195 for
+     * program.vert; screen, 2D and screen-reading draws never move */
+    {
+        static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        const float *k = on_screen || flat || reads_screen ? NULL :
+                         between_camera(st->transforms[TRANSFORM_VIEW], st->transforms[TRANSFORM_PROJECTION],
+                                        on_gpu ? 2 : declared && !declared->fixed_function ? 1 : 0);
 
-        sig = between_mix(between_mix(sig, numbers->indices), numbers->first);
-        sig = between_mix(between_mix(sig, st->textures[0]), st->vertex_shader);
-        between_constants(on_gpu ? &gpu_vs[0][0] : vs, d.vertex_constant_count, sig);
+        if (on_gpu)
+            memcpy(gpu_vs[FH_VSH_CONSTANT_REGISTERS], k ? k : identity, sizeof identity);
+        else if (k)
+            multiply(vs, vs, k);
     }
     d.texture[0] = texture;
     d.sampler[0] = sampler_for_stage0();
@@ -2505,11 +3051,19 @@ static void draw_vertices(uint32_t primitive_type, uint32_t count, const struct 
      * picture's, as the 3D */
     flat = on_screen || (declared && !declared->fixed_function && declared->program &&
                          declared->instructions <= draw.flat_program_instructions);
-    if (on_screen && texture == draw.white && spans_screen())
+    if (on_screen && texture == draw.white && spans_screen()) {
         flat = 0;
+        if (draw.white_screens++ < 8)     /* [fh] 2026-12-01 */
+            fprintf(stderr, "[fh] draw: a screen-wide draw without a picture (texture 0x%08X) at frame %lu\n",
+                    st->textures[0], fh_d3d_frame());
+    }
+    uploads_before_draw();                  /* [fh] 2026-12-01 its textures' pixels first */
     set_viewport(st, flat);
-    if (ngl_vk_low_draw(&d) == 0)
+    if (ngl_vk_low_draw(&d) == 0) {
         draw.drawn++;
+        if (st->pixel_shader)           /* [acct2-fh] 11-28 drawn with stage 0 while the game had a pixel shader set */
+            draw.pixel_shader_draws++;
+    }
     spent.vulkan += now_ns() - mark;
     spent.all += now_ns() - started;
 }
@@ -2554,6 +3108,41 @@ int fh_draw_frame_has_draws(void)
     return draw.frame_open && draw.drawn > draw.frame_first_drawn;
 }
 
+int fh_draw_clear_color(uint32_t argb)
+{
+    struct ngl_vk_low_pass pass;
+
+    if (!draw.ready || !keep_buffers_on())
+        return 0;
+    draw.clear_rgba[0] = (float)((argb >> 16) & 0xFF) / 255.0f;
+    draw.clear_rgba[1] = (float)((argb >> 8) & 0xFF) / 255.0f;
+    draw.clear_rgba[2] = (float)(argb & 0xFF) / 255.0f;
+    draw.clear_rgba[3] = 1.0f;
+    if (!draw.frame_open) {
+        draw.clear_pending = frame_now();   /* frame_begin starts with it */
+        return 1;
+    }
+    ngl_vk_low_end_pass();
+    memset(&pass, 0, sizeof pass);
+    pass.color[0] = ngl_vk_low_main_color();
+    pass.color_count = 1;
+    pass.depth = ngl_vk_low_main_depth();
+    pass.clear_color = 1;
+    memcpy(pass.clear_rgba, draw.clear_rgba, sizeof pass.clear_rgba);
+    pass.label = "Finest Hour frame, after a color clear";
+    if (ngl_vk_low_begin_pass(&pass) == 0) {
+        draw.color_mid++;
+        return 1;
+    }
+    pass.clear_color = 0;                   /* could not: go on without the clear rather than lose the frame */
+    pass.label = "Finest Hour frame, after a color clear that failed";
+    if (ngl_vk_low_begin_pass(&pass) == 0)
+        return 0;
+    ngl_vk_low_frame_end();
+    draw.frame_open = 0;
+    return 0;
+}
+
 int fh_draw_clear_depth(float z, uint32_t stencil)
 {
     struct ngl_vk_low_pass pass;
@@ -2584,20 +3173,7 @@ int fh_draw_clear_depth(float z, uint32_t stencil)
 /* The CPU picture over the whole screen, opaque: two triangles in clip space with an identity transform. */
 static void draw_picture_quad(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch)
 {
-    /* an identity transform, and c4.x 0: no fog input (the fog is off below) */
-    static const float identity[4 * VERTEX_CONSTANTS] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0};
-    /* x, y, z, color (white, opaque), u, v: clip space has y up, so the picture's top row is at y = 1 */
-    static const struct { float x, y, z; uint32_t color; float u, v; } corners[4] = {
-        {-1.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
-        {-1.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f}, {1.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f}};
-    struct ngl_vk_low_layout layout;
-    struct ngl_vk_low_state state;
-    struct ngl_vk_low_draw d;
-    uint32_t vertex_buffer, pipeline;
-    size_t vertex_offset;
-    void *room;
     uint8_t *rows;
-    float ps[4 * PIXEL_CONSTANTS];
 
     if (!draw.picture) {
         draw.picture = ngl_vk_low_texture(NGL_VK_LOW_2D, VK_FORMAT_B8G8R8A8_UNORM, width, height, 1, 1);
@@ -2611,8 +3187,29 @@ static void draw_picture_quad(const uint8_t *pixels, uint32_t width, uint32_t he
         for (uint32_t x = 0; x < width; x++)
             rows[((size_t)y * width + x) * 4 + 3] = 0xFF;   /* X8R8G8B8: the fourth byte is unused */
     }
-    if (ngl_vk_low_texture_write(draw.picture, 0, 0, rows, (size_t)width * height * 4, width * 4))
+    if (texture_write(draw.picture, 0, 0, rows, (size_t)width * height * 4, width * 4))
         return;
+    picture_quad(draw.picture, 0);
+}
+
+/* [fh] 2026-12-01 A texture over the screen, opaque: the CPU picture over the screen's 4:3 part (whole 0), or a kept
+ * back buffer over the whole picture (whole 1, one texel to a pixel). */
+static void picture_quad(uint32_t texture, int whole)
+{
+    /* an identity transform, and c4.x 0: no fog input (the fog is off below) */
+    static const float identity[4 * VERTEX_CONSTANTS] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    /* x, y, z, color (white, opaque), u, v: clip space has y up, so the picture's top row is at y = 1 */
+    static const struct { float x, y, z; uint32_t color; float u, v; } corners[4] = {
+        {-1.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+        {-1.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f}, {1.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f}};
+    struct ngl_vk_low_layout layout;
+    struct ngl_vk_low_state state;
+    struct ngl_vk_low_draw d;
+    uint32_t vertex_buffer, pipeline;
+    size_t vertex_offset;
+    void *room;
+    float ps[4 * PIXEL_CONSTANTS];
+
     room = ngl_vk_low_frame_room(NGL_VK_LOW_VERTICES, sizeof corners, &vertex_buffer, &vertex_offset);
     if (!room || !fvf_layout(0x142, sizeof corners[0], &layout))
         return;
@@ -2639,12 +3236,13 @@ static void draw_picture_quad(const uint8_t *pixels, uint32_t width, uint32_t he
     d.vertex_constant_count = UNLIT_CONSTANTS;
     d.pixel_constants = ps;
     d.pixel_constant_count = PIXEL_CONSTANTS;
-    d.texture[0] = draw.picture;
+    d.texture[0] = texture;
     d.sampler[0] = ngl_vk_low_sampler(1, 2, 2, 2, 2, 1.0f, 0);
     {   /* [acct2-fh] the films and the game's CPU text: the screen's 4:3 part of the picture (screen_part) */
         float x, y, width, height;
 
-        screen_part(1, &x, &y, &width, &height);
+        uploads_before_draw();              /* [fh] 2026-12-01 the picture's pixels first */
+        screen_part(!whole, &x, &y, &width, &height);
         ngl_vk_low_viewport(x, y, width, height, 0.0f, 1.0f);
     }
     ngl_vk_low_draw(&d);
@@ -2688,7 +3286,7 @@ static void draw_text_quad(void)
         return;
     memcpy(texels, pixels + (size_t)top * width * 4, (size_t)rows * width * 4);
     memset(texels + (size_t)rows * width * 4, 0, (size_t)(draw.text_rows - rows) * width * 4);
-    if (ngl_vk_low_texture_write(draw.text_texture, 0, 0, texels, (size_t)width * draw.text_rows * 4, width * 4))
+    if (texture_write(draw.text_texture, 0, 0, texels, (size_t)width * draw.text_rows * 4, width * 4))
         return;
     /* clip space has y up: the picture's top row at y = 1 */
     y0 = 1.0f - 2.0f * (float)top / (float)height;
@@ -2734,6 +3332,7 @@ static void draw_text_quad(void)
     d.pixel_constant_count = PIXEL_CONSTANTS;
     d.texture[0] = draw.text_texture;
     d.sampler[0] = ngl_vk_low_sampler(0, 2, 2, 2, 2, 1.0f, 0);     /* nearest: one texel to a pixel */
+    uploads_before_draw();                  /* [fh] 2026-12-01 the text's pixels first */
     ngl_vk_low_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
     ngl_vk_low_draw(&d);
 }
@@ -2757,7 +3356,26 @@ int fh_draw_screen_area(float *x, float *y, float *width, float *height)
 
 int fh_draw_begin_frame(void)
 {
-    return draw.ready ? frame_begin() : 0;
+    int open;
+
+    if (!draw.ready)
+        return 0;
+    in_swap = 1;                            /* [fh] 2026-12-01 called in Swap (fh_present.c): frame_now */
+    open = frame_begin();
+    in_swap = 0;
+    return open;
+}
+
+/* [fh-native] 2026-12-07 The game's CPU picture (a film frame BinkCopyToBuffer wrote into the back buffer), drawn now, where
+ * the game wrote it in the frame: what the game draws after it goes over it. The front end copies fend.bik in first
+ * and draws its menus after (0x000A53D0 calls the copy, 0x000B1AC0 -> 0x0012CF60, before 0x0011DCF0 and 0x000A5040
+ * draw), as Direct3D's back buffer keeps a CPU write under the draws that follow. Returns 1 when drawn. */
+int fh_draw_cpu_picture(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    if (!draw.ready || !pixels || !width || !height || !frame_begin())
+        return 0;
+    draw_picture_quad(pixels, width, height, pitch);
+    return 1;
 }
 
 int fh_draw_frame_end(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch)
@@ -2771,6 +3389,7 @@ int fh_draw_frame_end(const uint8_t *pixels, uint32_t width, uint32_t height, ui
     if (pixels)
         draw_picture_quad(pixels, width, height, pitch);
     draw_text_quad();       /* [waw-decomp-fh2 r19] the game's text on top, at the picture's size */
+    keep_back_buffer();     /* [fh] 2026-12-01 what this buffer holds when the game's turn comes round to it again */
     ngl_vk_low_frame_counts(&counts);
     if (counts.frame_room_used > spent.room_most)
         spent.room_most = counts.frame_room_used;
@@ -2806,9 +3425,10 @@ int fh_draw_start(uint32_t game_width, uint32_t game_height)
                                            sizeof fixed_vert_spirv / sizeof fixed_vert_spirv[0]);
     draw.pixel_shader = ngl_vk_low_shader(NGL_VK_LOW_PIXEL_SHADER, fixed_frag_spirv,
                                           sizeof fixed_frag_spirv / sizeof fixed_frag_spirv[0]);
+    draw.keep_buffers = -1;                 /* [fh] 2026-12-01 read at the first frame (keep_buffers_on) */
     draw.white = ngl_vk_low_texture(NGL_VK_LOW_2D, VK_FORMAT_B8G8R8A8_UNORM, 1, 1, 1, 1);
     if (!draw.vertex_shader || !draw.pixel_shader || !draw.white ||
-        ngl_vk_low_texture_write(draw.white, 0, 0, &white, 4, 4)) {
+        texture_write(draw.white, 0, 0, &white, 4, 4)) {
         fprintf(stderr, "[fh] draw: the shaders or the white texture couldn't be made; the game's draws are left out\n");
         return -1;
     }
@@ -2839,6 +3459,7 @@ int fh_draw_start(uint32_t game_width, uint32_t game_height)
     draw.cull_probe = getenv("FH_CULL_PROBE") ? strtoul(getenv("FH_CULL_PROBE"), NULL, 10) : 0;
     draw.stencil = !(getenv("FH_STENCIL") && strcmp(getenv("FH_STENCIL"), "0") == 0);
     draw.z_enable = !(getenv("FH_ZENABLE") && strcmp(getenv("FH_ZENABLE"), "0") == 0);
+    draw.pixel_offset = -1;                 /* [acct2-fh] 11-28 read at the first viewport (pixel_offset) */
     draw.depth_bias = !(getenv("FH_DEPTH_BIAS") && strcmp(getenv("FH_DEPTH_BIAS"), "0") == 0);
     if (!draw.program_shader)
         fprintf(stderr, "[fh] draw: shaders/program.vert couldn't be made; vertex programs run on the CPU\n");
@@ -2868,6 +3489,10 @@ void fh_draw_stop(void)
     draw.vertex_shader = draw.pixel_shader = draw.program_shader = 0;
     draw.screen_texture = 0;                /* [fh4] ngl_vk_low_shutdown freed it */
     draw.screen_width = draw.screen_height = 0;
+    memset(draw.kept, 0, sizeof draw.kept); /* [fh] 2026-12-01 freed too: the next frames start black */
+    memset(draw.kept_frame, 0, sizeof draw.kept_frame);
+    draw.kept_width = draw.kept_height = 0;
+    draw.clear_pending = 0;
     last_picture = 0;
     last_picture_format = 0;
 }
@@ -2876,6 +3501,12 @@ void fh_draw_report(void)
 {
     const double frames = spent.frames ? (double)spent.frames : 1.0;
 
+    /* [fh] 2026-12-01 how the frames started, and the textures drawn white */
+    fprintf(stderr, "[fh] draw: frames started from the buffer kept %lu, black %lu, the game's color clear %lu; color "
+            "clears in a frame %lu; textures drawn white: unreadable %lu, not made %lu, not written %lu; mip levels "
+            "not written %lu; screen-wide draws without a picture %lu; passes begun again for new pixels %lu\n",
+            draw.kept_started, draw.black_started, draw.color_started, draw.color_mid, draw.white_textures[0],
+            draw.white_textures[1], draw.white_textures[2], draw.white_levels, draw.white_screens, upload_breaks);
     fprintf(stderr, "[fh] draw: %lu drawn", draw.drawn);
     for (int i = 0; i < SKIP_REASONS; i++)
         if (draw.skipped[i])
@@ -2901,6 +3532,11 @@ void fh_draw_report(void)
         fprintf(stderr, "; %lu with other coordinates on stage 0", draw.odd_coords);
     if (draw.stencil_draws)
         fprintf(stderr, "; %lu with the stencil test", draw.stencil_draws);
+    if (draw.pixel_shader_draws)        /* [acct2-fh] 11-28 */
+        fprintf(stderr, "; %lu while a pixel shader was set (drawn with stage 0's fixed function)",
+                draw.pixel_shader_draws);
+    if (draw.w_buffer_draws)            /* [acct2-fh] 11-28 */
+        fprintf(stderr, "; %lu with ZENABLE 2 (a W-buffer, drawn with Z)", draw.w_buffer_draws);
     if (draw.later_stages[1])
         fprintf(stderr, "; %lu with stage 1 on, %lu stage 2, %lu stage 3 (not drawn yet)", draw.later_stages[1],
                 draw.later_stages[2], draw.later_stages[3]);
@@ -2969,6 +3605,15 @@ void fh_draw_vertices_up(uint32_t primitive_type, uint32_t count, uint32_t data,
 
 int fh_draw_frame_open(void)
 {
+    return 0;
+}
+
+int fh_draw_cpu_picture(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    (void)pixels;
+    (void)width;
+    (void)height;
+    (void)pitch;
     return 0;
 }
 

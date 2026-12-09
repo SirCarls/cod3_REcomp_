@@ -428,6 +428,13 @@ int fh_game_var_set(int index, const char *text)
     }
 }
 
+int fh_game_paused(void)
+{
+    const unsigned flags = MEM8(LEVEL_CHANGING);    /* the game's state bits (0x003B46D0) */
+
+    return (flags & 0x10u) != 0 && (flags & 0x80u) == 0;
+}
+
 int fh_game_debug_menu_open(void)
 {
     return MEM32(MENU + MENU_SHOWN) != 0;

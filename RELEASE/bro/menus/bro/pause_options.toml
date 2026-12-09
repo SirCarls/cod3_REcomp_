@@ -1,0 +1,75 @@
+# Call of Duty 2: Big Red One: Options (the pause menu's and the front end's), in menukit's format.
+# [acct2-fh] 2026-11-29, made by dev/agents/acct2-fh/menus/genmenus2.py from the game's F2 rows, organized by
+# MENU-STYLE-GUIDE.md (catalog.py): Call of Duty 3's pages are the master, one place and one label per option
+# in every game. Rows are "setting:<name>" (labels, values and ranges in settings.toml beside this file; text in
+# ../common/text_en.toml); `note` is the help line's text key; `when` hides a row until the switch named is on;
+# `only` marks a row one program has. Sections are the comments; the drawer shows them as small headings.
+# Not built or tested yet (owner 2026-11-29 00:35: tests go to the game's own chat).
+
+[menu]
+id = "pause_options"
+title = "OPT_MENU_TITLE"
+takes_over = ""   # the game's own Options page (its adapter)
+back = "game"
+
+# The screen sits on the game's own picture from the player's disc, ripped once and upscaled at setup; no
+# picture, the color (owner 2026-11-29 01:00). Never shipped or published: it comes from the player's copy.
+[menu.backdrop]
+art = ""   # Big Red One's menu picture: acct2-bro names it from its rip
+file = "userdata/bro/menus/backdrop.png"   # upscaled to the screen
+fallback = "#5C1C1C"
+dim = 0.72   # dark layer under the options panel, so the text reads on any picture
+
+[[page]]
+id = "gameplay"
+label = "OPT_PAGE_GAMEPLAY"
+title = "OPT_PAGE_GAMEPLAY"
+rows = [
+  # View
+  { row = "setting:display.fov", note = "OPT_FIELD_OF_VIEW_HELP" },
+  # Films
+  { row = "setting:display.skip_movies", note = "OPT_SKIP_FILMS_HELP" },
+  { row = "setting:display.movie_pacing", note = "OPT_FILM_PACING_HELP" },
+]
+
+[[page]]
+id = "controller"
+label = "OPT_PAGE_CONTROLLER"
+title = "OPT_PAGE_CONTROLLER"
+rows = [
+  # Sticks
+  { row = "setting:input.dead_zone", note = "OPT_DEAD_ZONE_HELP" },
+]
+
+[[page]]
+id = "mouse"
+label = "OPT_PAGE_MOUSE"
+title = "OPT_PAGE_MOUSE"
+rows = [
+  # Mode
+  { row = "setting:input.raw_mouse", note = "OPT_RAW_INPUT_HELP" },
+  # Sensitivity
+  { row = "setting:input.mouse_sensitivity", note = "OPT_MOUSE_SENSITIVITY_HELP" },
+  { row = "setting:input.mouse_scale_x", note = "OPT_MOUSE_HORIZONTAL_HELP" },
+  { row = "setting:input.mouse_scale_y", note = "OPT_MOUSE_VERTICAL_HELP" },
+  { row = "setting:input.invert_y", note = "OPT_INVERT_MOUSE_HELP" },
+  # Aiming Down Sights
+  { row = "setting:input.zoom_sensitivity", note = "OPT_ADS_SENSITIVITY_HELP" },
+  # Keys
+  { row = "setting:input.binds", note = "OPT_COD3_KEY_LAYOUT_HELP" },
+]
+
+[[page]]
+id = "video"
+label = "OPT_PAGE_VIDEO"
+title = "OPT_PAGE_VIDEO"
+rows = [
+  # Display
+  { row = "setting:display.fullscreen", note = "OPT_DISPLAY_MODE_HELP" },
+  { row = "setting:display.vsync", note = "OPT_VSYNC_HELP" },
+  # Resolution
+  { row = "setting:display.size", note = "OPT_RESOLUTION_HELP" },
+  # Frame Rate
+  { row = "setting:display.max_fps", note = "OPT_FRAME_RATE_LIMIT_HELP" },
+  { row = "setting:display.show_fps", note = "OPT_SHOW_FRAME_RATE_HELP" },
+]

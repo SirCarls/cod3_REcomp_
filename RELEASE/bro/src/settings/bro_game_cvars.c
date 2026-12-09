@@ -290,6 +290,13 @@ void bro_game_cvar_set(const char *name, const char *value)
     load_kept();
     if (strlen(name) >= NAME_CHARS || strlen(value) >= VALUE_CHARS)
         return;
+    {   /* [menus-native] 2026-12-07 f2cheat: a cheat setting isn't changed or kept by F2 */
+        struct bro_cvar c;
+        if (bro_game_cvar_find(name, &c) && (c.flags & BRO_CVAR_CHEAT)) {
+            fprintf(stderr, "[f2] %s is a cheat setting; F2 doesn't change it\n", c.name);
+            return;
+        }
+    }
     queue(name, value, 0);
     slot = kept_slot(name, 1);
     if (slot >= 0) {
@@ -332,7 +339,11 @@ static void put_in(const char *name, const char *value)
             fprintf(stderr, "[f2] %s is the game's own (read-only); left at \"%s\"\n", c.name, c.value);
             return;
         }
-        game_set(name, value, (c.flags & BRO_CVAR_CHEAT) != 0);
+        if (c.flags & BRO_CVAR_CHEAT) {  /* [menus-native] 2026-12-07 f2cheat: never forced (CoD3's rule) */
+            fprintf(stderr, "[f2] %s is a cheat setting; F2 doesn't change it\n", c.name);
+            return;
+        }
+        game_set(name, value, 0);
     } else
         game_set(name, value, 0);   /* the game makes it, as its own "set" command would */
 }
@@ -351,6 +362,14 @@ static void watch_kept(void)
         }
         if (bro_game_cvar_read_only(c.flags))
             continue;
+        if (c.flags & BRO_CVAR_CHEAT) {
+            /* [menus-native] 2026-12-07 f2cheat: a cheat value in bro.toml's [cvars] (from before) is ignored, as
+             * Call of Duty 3 drops cheat lines from its configs; the game's own value stands */
+            if (kept[i].seen != -2)
+                fprintf(stderr, "[f2] bro.toml keeps the cheat setting %s; ignored\n", c.name);
+            kept[i].seen = -2;
+            continue;
+        }
         if (kept[i].seen >= 0 && c.modification_count == kept[i].seen)
             continue;               /* nothing changed since our last look */
         if (strcmp(c.value, kept[i].value) != 0 && !(c.latched && !strcmp(c.latched, kept[i].value))) {
@@ -360,7 +379,7 @@ static void watch_kept(void)
                 if (kept[i].seen >= 0 && kept[i].puts_back++ < 3)
                     fprintf(stderr, "[f2] the game put %s back to \"%s\"; it is \"%s\" again\n", c.name, c.value,
                             kept[i].value);
-                game_set(kept[i].name, kept[i].value, (c.flags & BRO_CVAR_CHEAT) != 0);
+                game_set(kept[i].name, kept[i].value, 0);
                 bro_game_cvar_at(kept[i].index, &c);
             } else if (c.flags & BRO_CVAR_ARCHIVE) {
                 /* an ARCHIVE cvar (the player's profile) the game set to another value itself: its own menu or the

@@ -398,7 +398,16 @@ void ngl_frame_clock_end_frame(void)
     uint32_t interval = MEM32(NGL_FRAME_INTERVAL);
     uint64_t vblank, due;
 
-    bro_server_step_restore();      /* [waw-decomp/bro1] 2026-11-25 drawn: the server's entities back (G1) */
+    /* [waw-decomp/bro1] 2026-11-30 the server's entities back (G1) once the picture is made: skinned draws read their
+     * bones from the game's memory while ngl_present_frame draws, so a restore before it showed the limbs at the last
+     * update while the bodies were drawn between updates (above the update rate). BRO_RESTORE_AFTER_DRAW=0: as before
+     * (restore first). bro_server_step.c restores again before the next update in any case. */
+    static int restore_after = -1;
+
+    if (restore_after < 0)
+        restore_after = getenv("BRO_RESTORE_AFTER_DRAW") ? atoi(getenv("BRO_RESTORE_AFTER_DRAW")) != 0 : 1;
+    if (!restore_after)
+        bro_server_step_restore();
     if (!clock_start) {
         read_frame_limit();
         clock_start = now;
@@ -429,6 +438,8 @@ void ngl_frame_clock_end_frame(void)
     ngl_quad_end_frame();
     ngl_mesh_end_frame();
     ngl_quad_batch_end_frame();
+    if (restore_after)
+        bro_server_step_restore();      /* [waw-decomp/bro1] 2026-11-30 after the picture (see above) */
     drawn = now_ns();
 
     vblank = vblank_at(now);

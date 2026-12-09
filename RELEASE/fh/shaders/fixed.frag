@@ -95,15 +95,21 @@ vec4 combine(int op, vec4 a, vec4 b, vec4 z, vec4 texel, bool alpha)
     return a * b;               // MODULATE, and the operations not written yet
 }
 
+// [acct2-fh] 2026-11-28 (acct2-bro's fh audit #8): the NV2A compares the fragment's alpha as the 8-bit number it keeps
+// (0-255) with ALPHAREF's low byte, not as a float: alpha 0.5 (127.5 -> 128) passes "greater than 127" there, and
+// equal / not-equal against a reference only work on whole steps. reference is ALPHAREF / 255 (fh_draw.c c[10]).
 bool alpha_passes(float alpha, int compare, float reference)
 {
+    int a = int(round(clamp(alpha, 0.0, 1.0) * 255.0));
+    int r = int(round(reference * 255.0));
+
     if (compare == 0) return false;
-    if (compare == 1) return alpha < reference;
-    if (compare == 2) return alpha == reference;
-    if (compare == 3) return alpha <= reference;
-    if (compare == 4) return alpha > reference;
-    if (compare == 5) return alpha != reference;
-    if (compare == 6) return alpha >= reference;
+    if (compare == 1) return a < r;
+    if (compare == 2) return a == r;
+    if (compare == 3) return a <= r;
+    if (compare == 4) return a > r;
+    if (compare == 5) return a != r;
+    if (compare == 6) return a >= r;
     return true;
 }
 

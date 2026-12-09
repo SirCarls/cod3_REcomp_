@@ -25,10 +25,20 @@ if defined C3W_WINE echo Running under Wine.
 rem A usable Python: 3.9 or newer, 64-bit (a 32-bit one can't start every
 rem build tool), with Tkinter (the window).
 set "CHECK=import sys, tkinter; sys.exit(sys.version_info < (3, 9) or sys.maxsize < 2**32)"
+rem Each try is judged by errorlevel on its own line, never by "&&": Wine's cmd runs "&&" even after
+rem a command it can't find (errorlevel 9009), so a bare prefix "found" py -3 and failed.
+rem [setup-layout] 2026-12-01 (fresh-prefix test)
 set PY=
-if exist "%PYDIR%\python.exe" "%PYDIR%\python.exe" -c "%CHECK%" >nul 2>&1 && set PY="%PYDIR%\python.exe"
-if not defined PY py -3 -c "%CHECK%" >nul 2>&1 && set PY=py -3
-if not defined PY python -c "%CHECK%" >nul 2>&1 && set PY=python
+if not exist "%PYDIR%\python.exe" goto try_py
+"%PYDIR%\python.exe" -c "%CHECK%" >nul 2>&1
+if not errorlevel 1 set PY="%PYDIR%\python.exe"
+:try_py
+if defined PY goto run
+py -3 -c "%CHECK%" >nul 2>&1
+if not errorlevel 1 set PY=py -3
+if defined PY goto run
+python -c "%CHECK%" >nul 2>&1
+if not errorlevel 1 set PY=python
 if defined PY goto run
 if defined C3W_WINE goto wine_python
 where winget >nul 2>&1
@@ -51,13 +61,17 @@ exit /b 1
 rem --source winget: not the Microsoft Store's catalog (blocked on some PCs).
 rem --architecture x64: also on Windows on ARM, where the build needs the x64 one.
 winget install -e --id Python.Python.3.12 --source winget --architecture x64 --scope user --location "%PYDIR%" --accept-package-agreements --accept-source-agreements
-if exist "%PYDIR%\python.exe" "%PYDIR%\python.exe" -c "%CHECK%" >nul 2>&1 && set PY="%PYDIR%\python.exe"
+if not exist "%PYDIR%\python.exe" goto try_other
+"%PYDIR%\python.exe" -c "%CHECK%" >nul 2>&1
+if not errorlevel 1 set PY="%PYDIR%\python.exe"
 if defined PY goto run
+:try_other
 rem winget installs nothing when Python 3.12 is there already, and some
 rem versions put it in its usual folder instead.
 set "OTHER=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
 if not exist "%OTHER%" goto install_failed
-"%OTHER%" -c "%CHECK%" >nul 2>&1 && set PY="%OTHER%"
+"%OTHER%" -c "%CHECK%" >nul 2>&1
+if not errorlevel 1 set PY="%OTHER%"
 if defined PY goto run
 echo.
 echo Python 3.12 is installed in "%LOCALAPPDATA%\Programs\Python\Python312"

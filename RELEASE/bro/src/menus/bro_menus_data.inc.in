@@ -1,0 +1,7 @@
+// [menus-native] 2026-11-30 (Finest Hour's) Written by CMake (bro/CMakeLists.txt) from bro/menus/ into the build
+// folder: the native Options'
+// files as they were at the build, for bro_menus.cpp when the copies beside the program are missing. Edit bro/menus/,
+// never the copy in the build folder.
+constexpr char kPauseOptions[] = R"BROMENUS(@BRO_MENU_PAUSE_OPTIONS@)BROMENUS";
+constexpr char kSettings[] = R"BROMENUS(@BRO_MENU_SETTINGS@)BROMENUS";
+constexpr char kText[] = R"BROMENUS(@BRO_MENU_TEXT@)BROMENUS";

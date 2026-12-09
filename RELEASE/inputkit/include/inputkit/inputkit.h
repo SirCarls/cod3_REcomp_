@@ -70,6 +70,8 @@ void ik_motion_free(ik_motion *m);
 void ik_motion_add(ik_motion *m, float dx, float dy, int64_t now_ns, int resample);
 void ik_motion_take(ik_motion *m, int64_t now_ns, float *dx, float *dy);
 void ik_motion_clear(ik_motion *m);
+unsigned long ik_motion_folded(ik_motion *m);   /* [waw-decomp/bro1] 2026-12-01 */
+void ik_motion_set_join(ik_motion *m, int join);   /* [waw-decomp/bro1] 2026-12-01 0: no join (A/B) */
 
 typedef struct ik_turn {
     double sensitivity, m_yaw, m_pitch, zoom_ratio, zoom_sensitivity, multiplier, scale_x, scale_y;

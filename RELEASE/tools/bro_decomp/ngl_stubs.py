@@ -192,6 +192,59 @@ def native_function(row):
     return policy[1] if len(policy) == 2 and policy[0] == 'native' else None
 
 
+# [waw-decomp/bro1-native1] 2026-12-01 WS6 stage 0 (NATIVE-PLAN.md): "typed NAME ARG... -> RET" rows. The glue reads
+# the arguments the way the game passes them and calls a plain C function with typed arguments, so native code no
+# longer reads the guest stack itself (the step before guest addresses can go: today's pointers are still 32-bit
+# guest addresses, typed "u"). ARG is TYPE:WHERE, TYPE u (uint32_t), i (int32_t) or f (float), WHERE eax/ecx/edx/
+# ebx/esi/edi or sN (the N-th stack word after the return address, from 0). RET is v (nothing), u/i (eax) or f (st0,
+# as an x87 return). The glue pops the return address plus the row's stack_bytes, as the game's "ret N".
+# Example: "typed bro_native_water_height u:s0 f:s1 f:s2 -> f".
+TYPED_C = {'u': 'uint32_t', 'i': 'int32_t', 'f': 'float'}
+TYPED_REGS = ('eax', 'ecx', 'edx', 'ebx', 'esi', 'edi')
+
+
+def typed_function(row):
+    """(name, [(type, where)], return type) for a "typed" row, or None. Raises ValueError on a malformed one."""
+    policy = row['stand_in_return'].split()
+    if not policy or policy[0] != 'typed':
+        return None
+    if len(policy) < 4 or '->' not in policy or policy.index('->') != len(policy) - 2:
+        raise ValueError(f'{row["name"]}: typed row needs "typed NAME ARG... -> RET": {row["stand_in_return"]!r}')
+    args = []
+    for a in policy[2:-2]:
+        kind, _, where = a.partition(':')
+        if kind not in TYPED_C or not (where in TYPED_REGS or re.fullmatch(r's\d+', where)):
+            raise ValueError(f'{row["name"]}: bad typed argument {a!r}')
+        args.append((kind, where))
+    ret = policy[-1]
+    if ret not in ('v', 'u', 'i', 'f'):
+        raise ValueError(f'{row["name"]}: bad typed return {ret!r}')
+    return policy[1], args, ret
+
+
+def typed_glue(row):
+    """The C lines of a typed row: a prototype and sub_<address> reading the game's arguments."""
+    name, args, ret = typed_function(row)
+    addr = int(row['address'], 16)
+    proto_args = ', '.join(TYPED_C[k] for k, _ in args) or 'void'
+    rtype = {'v': 'void', 'u': 'uint32_t', 'i': 'int32_t', 'f': 'float'}[ret]
+    reads = []
+    for k, where in args:
+        if where in TYPED_REGS:
+            reads.append(f'({TYPED_C[k]})g_{where}' if k != 'f' else f'*(const float *)&g_{where}')
+        else:
+            off = 4 + 4 * int(where[1:])
+            reads.append({'u': f'MEM32(g_esp + {off})', 'i': f'(int32_t)MEM32(g_esp + {off})',
+                          'f': f'MEMF(g_esp + {off})'}[k])
+    call = f'{name}({", ".join(reads)})'
+    popped = 4 + (int(row['stack_bytes']) if row['stack_bytes'] not in ('', '?') else 0)
+    body = {'v': f'{call};', 'u': f'g_eax = {call};', 'i': f'g_eax = (uint32_t){call};',
+            'f': f'{{ const float r = {call}; g_fp_top = (g_fp_top + 7u) & 7u; g_fp_stack[g_fp_top] = (double)r; }}'}[ret]
+    return [f'/* {row["name"]} 0x{row["address"]}: native {name}() with typed arguments */',
+            f'{rtype} {name}({proto_args});',
+            f'void sub_{addr:08X}(void) {{ {body} g_esp += {popped}; }}']
+
+
 def stack_params(params):
     """How many of the declared parameters are on the stack ("this" travels in ecx)."""
     return len([p for p in params.split(',') if p.strip() and p.strip() != 'void' and not p.strip().endswith('this')])
@@ -219,10 +272,15 @@ def write_c(rows, path):
         '#include "bro_media.h"',
         '#include "bro_sound.h"',
         '#include "bro_script_threads.h"',
+        '#include "bro_native_rows.h"',      # [bro1-native1] native rows' prototypes
+        '#include "bro_xapi_files.h"',       # [bro1-native1] WS1 files and saves
         '',
     ]
     for r in rows:
         n = c_name(r['name'])
+        if typed_function(r):
+            lines += typed_glue(r) + ['']
+            continue
         native = native_function(r)
         if native:
             # done entirely in native code, which reads its own arguments and pops the stack itself
@@ -267,7 +325,9 @@ def write_c(rows, path):
     lines.append('{')
     lines.append('    switch (xbox_va) {')
     for r in rows:
-        target = native_function(r) or f'ngl_stand_in_{c_name(r["name"])}'
+        typed = typed_function(r)
+        target = (f'sub_{int(r["address"], 16):08X}' if typed else
+                  native_function(r) or f'ngl_stand_in_{c_name(r["name"])}')
         lines.append(f'    case 0x{r["address"]}u: return {target};')
     lines.append('    default: return 0;')
     lines.append('    }')

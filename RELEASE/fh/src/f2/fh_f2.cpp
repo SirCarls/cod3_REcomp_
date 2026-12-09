@@ -47,7 +47,9 @@
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 #include "fh_f2_store.h"
+#include "menus/fh_menus.h"  // [acct2-fh] 2026-11-29 the native in-game Options (copied from Call of Duty 3's)
 #include "ngl_vk_backend.h"
+#include "ngl_vk.h"  // [fh] 2026-12-01 ngl_vk_set_window_overlay
 #include <rex/cvar.h>  // shim/rex/cvar.h
 
 extern "C" {
@@ -187,15 +189,16 @@ const char* const kVideoSettings[] = {
     "display.mode",       "display.monitor",           "display.refresh_rate",   "display.fullscreen_size",
     "display.window_size", "display.vsync",            "display.fit",            "display.render_resolution",
     "display.render_percent", "display.live_resolution", "display.aspect_ratio", "display.scaling",
-    "display.max_fps",
+    "display.max_fps",    "display.fov_percent",       "display.show_fps",  // [acct2-fh] 11-29
 };
 
 void DrawVideo(f2::PageContext& c) {
+  // [fh-native] 2026-12-08 mouse rows: every VIDEO row (f2-function AUDIT.md: it skipped display.fov_percent and
+  // display.show_fps, the last two of kVideoSettings, and the CAS and FSR rows under Quality)
   if (f2::ResetButton("reset_video", "display and resolution settings")) {
-    c.restart |= f2::ResetSettings({kVideoSettings[0], kVideoSettings[1], kVideoSettings[2], kVideoSettings[3],
-                                    kVideoSettings[4], kVideoSettings[5], kVideoSettings[6], kVideoSettings[7],
-                                    kVideoSettings[8], kVideoSettings[9], kVideoSettings[10], kVideoSettings[11],
-                                    kVideoSettings[12]});
+    for (const char* name : kVideoSettings) c.restart |= f2::ResetSettings({name});
+    c.restart |= f2::ResetSettings({"display.cas_sharpness", "display.fsr_sharpness_reduction",
+                                    "display.fsr_passes"});
     c.dirty = true;
   }
   {
@@ -238,7 +241,9 @@ void DrawVideo(f2::PageContext& c) {
           c.dirty |= f2::Choice("Window size", "display.window_size", v, n, static_cast<int>(std::size(v)),
                                 Applies::kAtOnce, &c.restart);
           c.dirty |= f2::TextRow("Window size (any)", "display.window_size", &c.restart);
-          Help("<width>x<height>; the window can also be dragged to any size.");
+          // [fh] 2026-11-30 resolution audit F4
+          Help("<width>x<height>; the window can also be dragged to any size. Used while the render resolution is "
+               "automatic: a render resolution of its own makes the window that size.");
         }
         {
           const char* v[] = {"true", "false", "immediate"};
@@ -261,16 +266,25 @@ void DrawVideo(f2::PageContext& c) {
           c.dirty |= f2::Choice("Render resolution", "display.render_resolution", v, n, static_cast<int>(std::size(v)),
                                 Applies::kAtOnce, &c.restart);
           c.dirty |= f2::TextRow("Render resolution (any)", "display.render_resolution", &c.restart);
-          Help("What the game is drawn at, apart from the window: any <width>x<height> from 64x48 to the graphics card's "
-               "largest (16384 a side on most). Bigger than the window is shrunk to fit it (supersampling).");
+          // [fh] 2026-11-30 resolution audit F4/F6: a size is drawn at the size it is shown
+          Help("What the game is drawn at: any <width>x<height> from 64x48 to the graphics card's largest (16384 a "
+               "side on most). In a window, the window is made that size, so it is drawn at the size shown. Full "
+               "screen keeps its lines and scales it to the screen; exclusive full screen picks the screen mode "
+               "nearest it when Full-screen size is empty. Render scale draws more or fewer pixels.");
         }
         c.dirty |= f2::SliderInt("Render scale", "display.render_percent", static_cast<int>(FH_MIN_PERCENT),
                                  static_cast<int>(FH_MAX_PERCENT), "%d%%", Applies::kAtOnce, &c.restart);
         Help("Each side times this: 50% draws a quarter of the pixels, 200% four times as many. Not for 640 x 480.");
         {
-          const char* v[] = {"bars", "stretch"};
-          const char* n[] = {"Keep the shape (black bars)", "Stretch to the window"};
-          c.dirty |= f2::Choice("Fit", "display.fit", v, n, 2, Applies::kAtOnce, &c.restart);
+          // [fh] 2026-12-01 three fits; "bars" (fit's earlier name) is shown as fit and saved so
+          if (rex::cvar::GetFlagByName("display.fit") == "bars") rex::cvar::SetFlagByName("display.fit", "fit");
+          const char* v[] = {"stretch", "fit", "center"};
+          const char* n[] = {"Stretch", "Fit", "Center"};
+          c.dirty |= f2::Choice("Fit mode", "display.fit", v, n, 3, Applies::kAtOnce, &c.restart);
+          Help("Stretch fills the whole screen; a picture of another aspect ratio is stretched to it. Fit keeps the "
+               "aspect ratio and scales the picture to the screen, with black bars at the sides or top and bottom. "
+               "Center shows the picture at its exact size, without scaling, on black; it is shrunk only when it is "
+               "larger than the screen.");
         }
         c.dirty |= f2::Check("Change it while playing", "display.live_resolution", Applies::kAtOnce, &c.restart);
         Help("A new size (a setting here, the window resized) is made at once; off keeps the size the game started with.");
@@ -285,6 +299,12 @@ void DrawVideo(f2::PageContext& c) {
           c.dirty |= f2::TextRow("Aspect ratio (any)", "display.aspect_ratio", &c.restart);
           Help("Wider shows more of the world at the sides, narrower less; the view up and down stays the game's. Any "
                "\"W:H\", \"WxH\" or number from 1:4 to 8:1. The HUD, the menus and the films stay 4:3 in the middle.");
+          // [acct2-fh] 11-29: the field of view (fh_aspect.c, read_fov)
+          c.dirty |= f2::SliderInt("Field of view", "display.fov_percent", 50, 200, "%d%%", Applies::kAtOnce,
+                                   &c.restart);
+          Help("The view's angle as a share of the game's own (100%, 60 degrees across at 4:3): higher shows more "
+               "around the middle, lower less. The picture keeps its shape; aiming and binoculars zoom by the game's "
+               "own amount. For the whole screen. The console's cg_fov takes degrees.");
         }
        }},
       {video::kFrameRate, [](f2::PageContext& c) {
@@ -300,6 +320,10 @@ void DrawVideo(f2::PageContext& c) {
           Help("Frames a second at most. The game moves by the time between frames, so its speed stays the same; with "
                "V-Sync on the display's refresh rate is the most. What can still differ above 60 is in the frame-rate "
                "audit.");
+          // [acct2-fh] 11-29: the frame rate on screen (fh_present.c, DrawFrameRateCorner)
+          c.dirty |= f2::Check("Show frame rate", "display.show_fps", Applies::kAtOnce, &c.restart);
+          Help("The frames a second in the picture's top right corner and in the window's title, and every 5 seconds "
+               "in the log. For the whole screen.");
         }
        }},
       {video::kQuality, [](f2::PageContext& c) {
@@ -342,6 +366,48 @@ void DrawVideo(f2::PageContext& c) {
 
 // [acct2-fh] 11-14: the game's own settings. The console's language is read by the game once, at its start
 // (XGetLanguage, 0x001320BE; main.c), so a change here is for the next start.
+// [acct2-fh] 2026-11-29 SOUND > Output (f2/f2_layout.h; the shared page's names and rows, f2_common.cpp
+// DrawSoundPage): the volume and mute of fh_movie.c's sound, read again whenever a setting changes. Only the films
+// are heard in this port so far, so there is no device or speaker row and no Audio engine subtab.
+// [f2-function] 2026-12-08 fh-surround: fh_sound.c, the output channels in effect (0: no device)
+extern "C" int fh_sound_output_channels(void);
+
+void DrawSound(f2::PageContext& c) {
+  if (f2::ResetButton("reset_sound", "sound settings")) {
+    c.restart |= f2::ResetSettings({"sound.volume", "sound.mute", "sound.speakers", "sound.upmix"});
+    c.dirty = true;
+  }
+  f2::DrawSubTabs("##sound_views", c, {{f2::layout::sound::kOutput, [](f2::PageContext& c) {
+  Section("Output");
+  c.dirty |= f2::SliderInt("Volume", "sound.volume", 0, 100, "%d%%", Applies::kAtOnce, &c.restart);
+  Help("How loud the sound is: 100% is as it was made. The game's own sound and the films both follow it. For the "
+       "whole screen.");
+  c.dirty |= f2::Check("Mute all sound", "sound.mute", Applies::kAtOnce, &c.restart);
+  Help("No sound at all; the volume above is kept for when this is off again.");
+  {
+    // [f2-function] 2026-12-08 fh-surround: Call of Duty 3's Speakers row, without Headphones (Finest Hour has no
+    // virtual-surround mixer; its stereo is panned at constant power). fh_sound.c reopens the device on a change.
+    const char* v[] = {"auto", "stereo", "5.1", "7.1"};
+    const char* n[] = {"Automatic", "Stereo speakers", "5.1 surround", "7.1 surround"};
+    c.dirty |= f2::Choice("Speakers", "sound.speakers", v, n, static_cast<int>(std::size(v)), Applies::kAtOnce,
+                          &c.restart);
+    const int ch = fh_sound_output_channels();  // what is in effect, after matching the device
+    ImGui::TextDisabled("Mixing for: %s", ch == 8 ? "7.1 (8 channels)" : ch == 6 ? "5.1 (6 channels)"
+                                          : ch == 2 ? "stereo (2 channels)" : "no output device yet");
+    Help("What the game's sound is made for. Automatic uses the output device's own channels. 5.1 and 7.1 put the "
+         "center, the low-frequency channel and the rears on their own speakers; stereo folds them in. 5.1 on a "
+         "7.1 device stays 5.1 (the side speakers stay silent); 7.1 on a 5.1 device is made as 5.1. Applies at "
+         "once. For the whole screen.");
+    // [fh-native] 2026-12-08 the center and subwoofer fill (fh_sound.c fill_center, lfe_fill; up.md)
+    c.dirty |= f2::Check("Fill center and subwoofer", "sound.upmix", Applies::kAtOnce, &c.restart);
+    Help("Finest Hour's own mix never uses the center or the subwoofer. On: with 5.1 or 7.1, a sound in front also "
+         "plays from the center (the left and right keep it 3 dB lower, at the same total loudness), and the "
+         "subwoofer gets the bass below 80 Hz. Off: those two stay silent, as the game made it. Stereo is the same "
+         "either way. Applies at once. For the whole screen.");
+  }
+  }}});
+}
+
 // [acct2-main] 2026-11-28 LANGUAGE > Console language (was GAME's Language section), as Call of Duty 3's.
 void DrawLanguage(f2::PageContext& c) {
   f2::DrawSubTabs("##language_views", c, {{f2::layout::language::kConsoleLanguage, [](f2::PageContext& c) {
@@ -358,7 +424,7 @@ void DrawLanguage(f2::PageContext& c) {
 
 void DrawGame(f2::PageContext& c) {
   if (f2::ResetButton("reset_game", "game settings")) {
-    c.restart |= f2::ResetSettings({"game.fine_frame_clock", "game.frame_clocks_by_time"});
+    c.restart |= f2::ResetSettings({"game.fine_frame_clock", "game.frame_clocks_by_time", "game.skip_all_films"});
     c.dirty = true;
   }
   f2::DrawSubTabs("##game_views", c, {{f2::layout::game::kOptions, [](f2::PageContext& c) {
@@ -373,20 +439,57 @@ void DrawGame(f2::PageContext& c) {
        "wobble, and the shake's own frame time, which the game works out once, at the first shake. Above 60 frames a "
        "second the shakes wobble too fast and end too soon (4 times at 240); on, both follow the time the frames "
        "took.");
+  // [acct2-fh] 11-29: the films (main.c, read at the start)
+  Section("Films");
+  c.dirty |= f2::Check("Skip all films", "game.skip_all_films", Applies::kAfterRestart, &c.restart);
+  Help("Every film stops as soon as it starts: the start-up films and the ones between missions. From the next "
+       "start. For the whole screen.");
   }}});
 }
 
 // [input-port] 2026-11-24 (owner 15:55: port what we can of Call of Duty 3's F2 menu to the other games; the menus
 // thread's matrix, menus-native/f2-port-matrix.md): CONTROLS, which Finest Hour's window didn't have. Its rows are the
 // settings fh_pad.c reads (fh.toml [input]), again whenever a setting changes, so they apply at once. Finest Hour has
-// no mouse look and no rumble, so CoD3's mouse, acceleration, per-weapon and vibration rows don't apply here.
+// no rumble, so CoD3's acceleration, per-weapon and vibration rows don't apply here.
+// [fh-native] 2026-12-08 mouse rows (f2-function's fh-mouserows, rebased onto these files): it does have mouse look
+// (fh_mouse_look.c), so the Mouse subtab, first as in Call of Duty 3: Mouse aim, Sensitivity and Invert vertical.
+// The polling rate is not a row (owner 12-08: up to 8 kHz, on by default, not in F2): fh_pad.c sums every count.
 void DrawControls(f2::PageContext& c) {
   if (f2::ResetButton("reset_controls", "control settings")) {
-    c.restart |= f2::ResetSettings({"input.binds_kbm", "input.dead_zone"});
+    c.restart |= f2::ResetSettings({"input.binds_kbm", "input.dead_zone", "input.mouse_look",
+                                    "input.mouse_sensitivity", "input.invert_mouse"});
     c.dirty = true;
   }
   namespace controls = f2::layout::controls;  // [acct2-main] 2026-11-28 Call of Duty 3's subtabs
-  f2::DrawSubTabs("##controls_views", c, {{controls::kController, [](f2::PageContext& c) {
+  f2::DrawSubTabs("##controls_views", c, {{controls::kMouse, [](f2::PageContext& c) {
+  Section("Mouse");
+  {
+    // Call of Duty 3's "Mouse aim" choice. Finest Hour's mouse turns the view itself, so there is no right-stick
+    // emulation: Raw input or Off (fh_pad.c: kb.mouse_look).
+    const char* names[] = {"Raw input (1:1)", "Off"};
+    int pick = f2::GetBool("input.mouse_look") ? 0 : 1;
+    if (ImGui::Combo("Mouse aim", &pick, names, 2)) {
+      rex::cvar::SetFlagByName("input.mouse_look", pick == 0 ? "true" : "false");
+      c.dirty = true;
+    }
+    Help("Raw input: the mouse turns the view by its own counts, the same at any frame rate. Applies at once.");
+  }
+  if (f2::GetBool("input.mouse_look")) {
+    // Sensitivity in Call of Duty 3's sense with its m_yaw of 0.022: degrees a count = sensitivity x 0.022, so
+    // Finest Hour's own 0.022 degrees a count (the calibrated default) is 1. 0.1 to 30 stays inside
+    // fh_mouse_look.c's 0 to 2 degrees a count.
+    float sensitivity = static_cast<float>(f2::GetDouble("input.mouse_sensitivity", 0.022) / 0.022);
+    if (!(sensitivity > 0.0f)) sensitivity = 1.0f;
+    if (ImGui::SliderFloat("Sensitivity", &sensitivity, 0.1f, 30.0f, "%.2f",
+                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
+      rex::cvar::SetFlagByName("input.mouse_sensitivity", Number(sensitivity * 0.022f));
+      c.dirty = true;
+    }
+    Help("How far the view turns for the mouse's movement: degrees a count = sensitivity x 0.022 (m_yaw), as Call "
+         "of Duty 3 and the PC games count it. 1 is the game's default. Applies at once.");
+    c.dirty |= f2::Check("Invert vertical", "input.invert_mouse", Applies::kAtOnce, &c.restart);
+  }
+  }}, {controls::kController, [](f2::PageContext& c) {
   Section("Controller");
   c.dirty |= f2::SliderDouble("Stick dead zone", "input.dead_zone", 0.0, 0.9, "%.2f", Applies::kAtOnce, &c.restart);
   Help("A push smaller than this part of a full push counts as none, and the rest of the stick's travel is stretched "
@@ -575,9 +678,11 @@ struct Page {
 };
 // [input-port] 2026-11-24 CONTROLS after GAME, as in Call of Duty 3's window.
 // [acct2-main] 2026-11-28 the shared names and order (f2/f2_layout.h), LANGUAGE (the console's language) its own page.
-const Page kPages[] = {{f2::layout::kVideo, DrawVideo},         {f2::layout::kLanguage, DrawLanguage},
-                       {f2::layout::kGame, DrawGame},           {f2::layout::kControls, DrawControls},
-                       {f2::layout::kInterface, DrawInterface}, {f2::layout::kConsole, DrawConsole}};
+// [acct2-fh] 2026-11-29 SOUND after VIDEO, the shared order.
+const Page kPages[] = {{f2::layout::kVideo, DrawVideo},         {f2::layout::kSound, DrawSound},
+                       {f2::layout::kLanguage, DrawLanguage},   {f2::layout::kGame, DrawGame},
+                       {f2::layout::kControls, DrawControls},   {f2::layout::kInterface, DrawInterface},
+                       {f2::layout::kConsole, DrawConsole}};
 constexpr int kConsolePage = static_cast<int>(std::size(kPages)) - 1;
 
 // ------------------------------------------------------------------------------------------------ the window
@@ -651,6 +756,10 @@ VkRenderPass g_pass = VK_NULL_HANDLE;
 VkFramebuffer g_framebuffer = VK_NULL_HANDLE;
 VkImageView g_framebuffer_view = VK_NULL_HANDLE;
 struct ngl_vk_backend g_vk{};
+#if defined(NGL_VK_WINDOW_OVERLAY)
+bool g_window_backend = false;     // [fh] 2026-12-01 ImGui's backend made for the window's pass
+uint32_t g_window_format = 0, g_window_images = 0;
+#endif
 
 bool MakeFramebuffer() {
   if (g_framebuffer) vkDestroyFramebuffer(g_vk.device, g_framebuffer, nullptr);
@@ -716,6 +825,12 @@ bool StartVulkan() {
   pool.maxSets = 16;
   pool.poolSizeCount = 1;
   pool.pPoolSizes = &size;
+#if defined(NGL_VK_WINDOW_OVERLAY)
+  // [fh] 2026-12-01 ImGui's backend comes with the window overlay's first call (StartWindowBackend)
+  if (vkCreateDescriptorPool(g_vk.device, &pool, nullptr, &g_pool) != VK_SUCCESS) return false;
+  g_vk_ready = true;
+  return true;
+#else
   if (vkCreateDescriptorPool(g_vk.device, &pool, nullptr, &g_pool) != VK_SUCCESS || !MakePass()) return false;
   ImGui_ImplVulkan_InitInfo info{};
   info.ApiVersion = VK_API_VERSION_1_0;
@@ -733,6 +848,7 @@ bool StartVulkan() {
   if (!ImGui_ImplVulkan_Init(&info)) return false;
   g_vk_ready = true;
   return true;
+#endif
 }
 
 void StopVulkan() {
@@ -740,7 +856,12 @@ void StopVulkan() {
   g_vk_ready = false;
   g_skip_draw = true;  // the picture already made this frame names textures of the old device
   vkDeviceWaitIdle(g_vk.device);
+#if defined(NGL_VK_WINDOW_OVERLAY)
+  if (g_window_backend) ImGui_ImplVulkan_Shutdown();  // [fh] 2026-12-01
+  g_window_backend = false;
+#else
   ImGui_ImplVulkan_Shutdown();
+#endif
   if (g_framebuffer) vkDestroyFramebuffer(g_vk.device, g_framebuffer, nullptr);
   if (g_pass) vkDestroyRenderPass(g_vk.device, g_pass, nullptr);
   if (g_pool) vkDestroyDescriptorPool(g_vk.device, g_pool, nullptr);
@@ -768,11 +889,82 @@ void DrawOverlay(VkCommandBuffer commands, void*) {
   vkCmdEndRenderPass(commands);
 }
 
+#if defined(NGL_VK_WINDOW_OVERLAY)
+// [fh] 2026-12-01 ImGui's backend for the window overlay: made at its first call, for the window's render pass, and
+// again when the window's format or image count changes (a pipeline stays good for any pass of the same format).
+bool StartWindowBackend(const struct ngl_vk_window_overlay_frame* frame) {
+  if (g_window_backend && frame->format == g_window_format && frame->image_count == g_window_images) return true;
+  if (g_window_backend) {
+    vkDeviceWaitIdle(g_vk.device);
+    ImGui_ImplVulkan_Shutdown();
+    g_window_backend = false;
+  }
+  ImGui_ImplVulkan_InitInfo info{};
+  info.ApiVersion = VK_API_VERSION_1_0;
+  info.Instance = g_vk.instance;
+  info.PhysicalDevice = g_vk.gpu;
+  info.Device = g_vk.device;
+  info.QueueFamily = g_vk.queue_family;
+  info.Queue = g_vk.queue;
+  info.DescriptorPool = g_pool;
+  info.MinImageCount = frame->image_count < 2 ? 2 : frame->image_count;
+  info.ImageCount = info.MinImageCount;
+  info.PipelineInfoMain.RenderPass = (VkRenderPass)(frame->render_pass);
+  info.PipelineInfoMain.Subpass = 0;
+  info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+  if (!ImGui_ImplVulkan_Init(&info)) {
+    std::fprintf(stderr, "[f2] Dear ImGui didn't start in the window's pass (format %u): the F2 window is off\n",
+                 frame->format);
+    return false;
+  }
+  g_window_backend = true;
+  g_window_format = frame->format;
+  g_window_images = frame->image_count;
+  std::fprintf(stderr, "[f2] drawn in the window at %ux%u (format %u, %u images)\n", frame->width, frame->height,
+               frame->format, frame->image_count);
+  return true;
+}
+
+// [fh] 2026-12-01 the window overlay: inside ngl_vk's render pass over the window, after the picture's copy.
+void DrawWindowOverlay(const struct ngl_vk_window_overlay_frame* frame, void*) {
+  if (!g_ready || !g_vk_ready || !frame || !StartWindowBackend(frame)) return;
+  ImDrawData* data = ImGui::GetDrawData();
+  if (g_skip_draw || !data || data->CmdListsCount == 0) return;  // closed: nothing spent
+  ImGui_ImplVulkan_RenderDrawData(data, (VkCommandBuffer)(frame->commands));
+}
+#endif
+
+// [acct2-fh] 2026-11-29 (owner 00:35, the menus): the frame rate in the picture's top right corner while
+// display.show_fps is on (fh.toml, F2, the in-game Options; FH_SHOW_FPS on top), read the same way as fh_present.c's
+// title and log, again only when a setting changes. ImGui's own average of the last frames' times, so it reads right
+// at any frame rate. Drawn through the foreground list, which DrawOverlay renders with this window closed too: one
+// small pass a frame, and only while it is on. The whole screen's (Finest Hour's split screen isn't ported yet; when
+// it is, one corner each).
+void DrawFrameRateCorner(const ImGuiIO& io) {
+  static int show = -1;
+  static unsigned generation = 0;
+  if (show < 0 || generation != fh_settings_generation()) {
+    generation = fh_settings_generation();
+    show = fh_setting_bool("display.show_fps", "FH_SHOW_FPS", 0);
+  }
+  if (!show || io.Framerate <= 0.0f) return;
+  char text[32];
+  std::snprintf(text, sizeof text, "%.0f fps", io.Framerate);
+  const ImVec2 size = ImGui::CalcTextSize(text);
+  const float pad = 6.0f;
+  const ImVec2 at(io.DisplaySize.x - size.x - pad * 3.0f, pad * 2.0f);
+  ImDrawList* list = ImGui::GetForegroundDrawList();
+  list->AddRectFilled(ImVec2(at.x - pad, at.y - pad * 0.5f), ImVec2(at.x + size.x + pad, at.y + size.y + pad * 0.5f),
+                      IM_COL32(0, 0, 0, 160), 4.0f);
+  list->AddText(at, IM_COL32(255, 255, 255, 255), text);
+}
+
 // ------------------------------------------------------------------------------------------------ the layout
 // How the target sits in the window (ngl_vk fits it in, centered): the window's pixels per point, the window's pixels
 // per target pixel, and the picture's top left corner in the window's pixels.
 struct Shown {
   float density = 1.0f, scale = 1.0f, left = 0.0f, top = 0.0f;
+  float window_w = 0.0f, window_h = 0.0f;  // [fh] 2026-12-01 the window's size in points
   bool known = false;
 };
 
@@ -783,6 +975,8 @@ Shown WhereShown() {
       ww <= 0 || wh <= 0 || pw <= 0 || ph <= 0 || !g_vk.width || !g_vk.height)
     return s;
   s.density = static_cast<float>(pw) / static_cast<float>(ww);
+  s.window_w = static_cast<float>(ww);
+  s.window_h = static_cast<float>(wh);
   s.scale = std::min(static_cast<float>(pw) / static_cast<float>(g_vk.width),
                      static_cast<float>(ph) / static_cast<float>(g_vk.height));
   s.left = (static_cast<float>(pw) - static_cast<float>(g_vk.width) * s.scale) * 0.5f;
@@ -851,6 +1045,8 @@ void RunTest() {
       const unsigned before = fh_settings_generation();
       fh_console_run(a.c_str() + 8);
       if (fh_settings_generation() != before) g_page.dirty = true;
+    } else if (a.rfind("options", 0) == 0) {  // [acct2-fh] 11-29 the native Options: "options", "options down" ...
+      std::fprintf(stderr, "[f2] test: %s %s\n", a.c_str(), fh::menus::TestStep(a) ? "ok" : "refused");
     } else if (a.rfind("print ", 0) == 0) {
       const std::string name = a.substr(6);
       const rex::cvar::FlagInfo* info = rex::cvar::GetFlagInfo(name);
@@ -894,7 +1090,11 @@ extern "C" int fh_f2_init(SDL_Window* window) {
     std::fprintf(stderr, "[f2] Dear ImGui didn't start on ngl_vk's device: the F2 window is off\n");
     return -1;
   }
+#if defined(NGL_VK_WINDOW_OVERLAY)
+  ngl_vk_set_window_overlay(DrawWindowOverlay, nullptr);  // [fh] 2026-12-01 at the window's resolution
+#else
   ngl_vk_set_overlay(DrawOverlay, nullptr);
+#endif
   ReadTest();
   std::atexit(SaveAtExit);
   g_ready = true;
@@ -948,27 +1148,50 @@ extern "C" void fh_f2_events(void) {
     ImGui_ImplSDL3_ProcessEvent(&e);
   }
   if (g_pad.Poll(f2::GetBool("interface.pad_shortcut"))) SetOpen(!g_open);
+  fh::menus::Events(events, n, g_open);  // [acct2-fh] 11-29 the native Options' keys (closed while F2 is open)
 
+#if defined(NGL_VK_WINDOW_OVERLAY)
+  if (!g_window_backend) return;  // [fh] 2026-12-01 until the window overlay's first call makes ImGui's backend
+#endif
   ImGui_ImplVulkan_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   ImGuiIO& io = ImGui::GetIO();
-  // Laid out in the window's points, drawn into the target at its pixels per point (at least one).
   const Shown shown = WhereShown();
+#if defined(NGL_VK_WINDOW_OVERLAY)
+  // [fh] 2026-12-01 laid out in the window's points and drawn at its pixels (the window overlay), whatever the
+  // picture's size and fit: the mouse is where it is
+  const float per_point = shown.known ? shown.density : 1.0f;
+  if (shown.known) io.DisplaySize = ImVec2(shown.window_w, shown.window_h);
+#else
+  // Laid out in the window's points, drawn into the target at its pixels per point (at least one).
   const float per_point = shown.known ? std::max(1.0f, shown.density / shown.scale) : 1.0f;
   io.DisplaySize = ImVec2(static_cast<float>(g_vk.width) / per_point, static_cast<float>(g_vk.height) / per_point);
+#endif
   io.DisplayFramebufferScale = ImVec2(per_point, per_point);
-  if (g_open && shown.known) {
+  float pointer_x = -1.0f, pointer_y = -1.0f;  // [acct2-fh] 11-29 the mouse in ImGui's display, for the native Options
+  if ((g_open || fh::menus::Up()) && shown.known) {
     float mx = 0, my = 0;
     SDL_GetMouseState(&mx, &my);
+#if defined(NGL_VK_WINDOW_OVERLAY)
+    pointer_x = mx;
+    pointer_y = my;
+#else
     const float tx = (mx * shown.density - shown.left) / shown.scale, ty = (my * shown.density - shown.top) / shown.scale;
-    io.AddMousePosEvent(tx / per_point, ty / per_point);
+    pointer_x = tx / per_point;
+    pointer_y = ty / per_point;
+#endif
+    if (g_open) io.AddMousePosEvent(pointer_x, pointer_y);
   }
   if (!g_first_ms) g_first_ms = SDL_GetTicks();
   RunTest();
   ImGui::NewFrame();
   g_pad.FeedNavigation(io, g_open);
   f2::ApplyThemeIfChanged();
+  DrawFrameRateCorner(io);
   if (g_open && !DrawWindow()) SetOpen(false);  // its close box
+  // [acct2-fh] 11-29 the native Options: its controller, the pointer, its layout and its picture (under F2's window)
+  fh::menus::Frame(io, pointer_x, pointer_y,
+                   pointer_x >= 0.0f && pointer_y >= 0.0f && pointer_x < io.DisplaySize.x && pointer_y < io.DisplaySize.y);
   ImGui::Render();  // drawn by DrawOverlay when ngl_vk reaches the end of this frame
   g_skip_draw = false;
 }
@@ -976,6 +1199,7 @@ extern "C" void fh_f2_events(void) {
 extern "C" int fh_f2_game_gets_input(void) {
   if (!g_ready) return 1;
   if (g_open) return 0;
+  if (fh_menus_hold_input()) return 0;  // [acct2-fh] 11-29 the native Options are up, or their last keys are still down
   if (g_wait_release) {
     int count = 0;
     const bool* keys = SDL_GetKeyboardState(&count);

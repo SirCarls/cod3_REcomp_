@@ -276,7 +276,29 @@ static int decode_level(const uint8_t *src, size_t bytes, uint32_t width, uint32
 }
 
 /* A cut-out's smaller levels keep level 0's share of texels at alpha 128 or over: each level's alpha is scaled so
- * that the same share passes the cut (CoD3's KeepCoverage in ngl_side.cpp, the same rule). */
+ * that the same share passes the cut (CoD3's KeepCoverage in ngl_side.cpp, the same rule).
+ * [waw-decomp/bro1] 2026-12-01 OFF by default (BRO_KEEP_COVERAGE=1: on, the A/B): the Xbox drew the disc's own
+ * levels as they are, and this rule broke one-bit cut-outs: where a level's opaque share was at least level 0's, the
+ * keep-th largest alpha was 255, so every opaque texel became 255 x 128 / 255 + 0.5 = 128.5 -> 128, which the cut
+ * (greater than 128, the game's ALPHAREF 0x80 GREATER) drops: that whole level drew nothing, a bush vanishing at the
+ * distance and angle where that level was picked (FOLIAGE-MATH.md, suspect 1). CoD3 turned its KeepCoverage off on
+ * 11-13 (rn63a) for the same reason of look. Each level the old rule would empty is counted in the log. */
+static unsigned long coverage_levels_emptied;
+
+static int keep_coverage_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("BRO_KEEP_COVERAGE");
+
+        on = e && e[0] == '1';
+        fprintf(stderr, "[tex] cut-outs' smaller levels: %s\n", on ? "rescaled to keep level 0's coverage "
+                "(BRO_KEEP_COVERAGE=1, the old rule)" : "the disc's own, as the Xbox drew them");
+    }
+    return on;
+}
+
 static void keep_coverage(struct ngl_loaded_texture *t)
 {
     size_t count = (size_t)t->width * t->height, passing = 0, i;
@@ -306,10 +328,24 @@ static void keep_coverage(struct ngl_loaded_texture *t)
         }
         if (cut == 0)
             continue;
-        for (i = 0; i < texels; i++) {
-            double a = p[i * 4 + 3] * 128.0 / cut + 0.5;
+        {
+            size_t left = 0;     /* [waw-decomp/bro1] texels this level would still show (alpha over 128) */
 
-            p[i * 4 + 3] = a >= 255.0 ? 255 : (uint8_t)a;
+            for (i = 0; i < texels; i++) {
+                double a = p[i * 4 + 3] * 128.0 / cut + 0.5;
+                const uint8_t v = a >= 255.0 ? 255 : (uint8_t)a;
+
+                left += v > 128;
+                if (keep_coverage_on())
+                    p[i * 4 + 3] = v;
+            }
+            if (!left && !coverage_levels_emptied++)
+                fprintf(stderr, "[tex] the old coverage rule would empty a cut-out's level %u (%ux%u) of a %ux%u "
+                        "texture: nothing of it drawn (%s)\n", level, w, h, t->width, t->height,
+                        keep_coverage_on() ? "as now" : "kept as on the disc");
+            else if (!left && !(++coverage_levels_emptied & (coverage_levels_emptied - 1)))
+                fprintf(stderr, "[tex] the old coverage rule would empty %lu cut-out levels so far\n",
+                        coverage_levels_emptied);
         }
     }
 }

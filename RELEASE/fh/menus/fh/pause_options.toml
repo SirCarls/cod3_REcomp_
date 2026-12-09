@@ -1,0 +1,89 @@
+# Call of Duty: Finest Hour: Options (the pause menu's and the front end's), in menukit's format.
+# [acct2-fh] 2026-11-29, made by dev/agents/acct2-fh/menus/genmenus2.py from the game's F2 rows, organized by
+# MENU-STYLE-GUIDE.md (catalog.py): Call of Duty 3's pages are the master, one place and one label per option
+# in every game. Rows are "setting:<name>" (labels, values and ranges in settings.toml beside this file; text in
+# ../common/text_en.toml); `note` is the help line's text key; `when` hides a row until the switch named is on;
+# `only` marks a row one program has. Sections are the comments; the drawer shows them as small headings.
+# Not built or tested yet (owner 2026-11-29 00:35: tests go to the game's own chat).
+
+[menu]
+id = "pause_options"
+title = "OPT_MENU_TITLE"
+takes_over = ""   # the game's own Options page (its adapter)
+back = "game"
+
+# The screen sits on the game's own picture from the player's disc, ripped once and upscaled at setup; no
+# picture, the color (owner 2026-11-29 01:00). Never shipped or published: it comes from the player's copy.
+[menu.backdrop]
+art = "default.xbe:$$XTIMAGE"   # the title image in Finest Hour's default.xbe (to confirm), until its front-end pictures are ripped
+file = "userdata/fh/menus/backdrop.png"   # upscaled to the screen
+fallback = "#3B4527"
+dim = 0.72   # dark layer under the options panel, so the text reads on any picture
+
+[[page]]
+id = "gameplay"
+label = "OPT_PAGE_GAMEPLAY"
+title = "OPT_PAGE_GAMEPLAY"
+rows = [
+  # View
+  { row = "setting:display.fov_percent", note = "OPT_FIELD_OF_VIEW_PERCENT_HELP" },
+  # Films
+  { row = "setting:game.skip_all_films", note = "OPT_SKIP_ALL_FILMS_HELP" },
+]
+
+[[page]]
+id = "controller"
+label = "OPT_PAGE_CONTROLLER"
+title = "OPT_PAGE_CONTROLLER"
+rows = [
+  # Sticks
+  { row = "setting:input.dead_zone", note = "OPT_DEAD_ZONE_HELP" },
+]
+
+[[page]]
+id = "mouse"
+label = "OPT_PAGE_MOUSE"
+title = "OPT_PAGE_MOUSE"
+rows = [
+  # Keys
+  { row = "setting:input.binds_kbm", note = "OPT_KEY_BINDINGS_HELP" },
+]
+
+[[page]]
+id = "video"
+label = "OPT_PAGE_VIDEO"
+title = "OPT_PAGE_VIDEO"
+rows = [
+  # Display
+  { row = "setting:display.mode", note = "OPT_DISPLAY_MODE_HELP" },
+  { row = "setting:display.window_size", note = "OPT_WINDOW_SIZE_HELP" },
+  { row = "setting:display.vsync", note = "OPT_VSYNC_HELP" },
+  { row = "setting:display.aspect_ratio", note = "OPT_ASPECT_RATIO_HELP" },
+  # Resolution
+  { row = "setting:display.render_resolution", note = "OPT_RESOLUTION_HELP" },
+  { row = "setting:display.render_percent", note = "OPT_RENDER_SCALE_HELP" },
+  { row = "setting:display.fit", note = "OPT_FIT_HELP" },
+  { row = "setting:display.scaling", note = "OPT_UPSCALING_HELP" },
+  # Frame Rate
+  { row = "setting:display.max_fps", note = "OPT_FRAME_RATE_LIMIT_HELP" },
+  { row = "setting:display.show_fps", note = "OPT_SHOW_FRAME_RATE_HELP" },
+]
+
+[[page]]
+id = "audio"
+label = "OPT_PAGE_AUDIO"
+title = "OPT_PAGE_AUDIO"
+rows = [
+  # Volume
+  { row = "setting:sound.volume", note = "OPT_VOLUME_HELP" },
+  { row = "setting:sound.mute", note = "OPT_MUTE_HELP" },
+]
+
+[[page]]
+id = "interface"
+label = "OPT_PAGE_INTERFACE"
+title = "OPT_PAGE_INTERFACE"
+rows = [
+  # Language
+  { row = "setting:game.language", note = "OPT_LANGUAGE_HELP" },
+]

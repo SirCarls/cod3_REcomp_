@@ -220,10 +220,12 @@ class GlslcTests(unittest.TestCase):
         self.assertIn('--glslang "C:\\t\\glslang.exe" %*', text)
         self.assertTrue(text.endswith("\r\n"))
 
-    def test_glslc_is_needed_on_linux(self):
+    def test_linux_without_glslc_leaves_the_search_to_cmake(self):
         log, _ = _log()
-        with mock.patch.object(bro_windows, "IS_WINDOWS", False), self.assertRaises(SetupError):
-            bro_windows.ensure_glslc(Path("/t"), None, log, threading.Event())
+        with mock.patch.object(bro_windows, "IS_WINDOWS", False):
+            self.assertIsNone(bro_windows.ensure_glslc(Path("/t"), None, log, threading.Event()))
+        self.assertEqual(bro_windows.glslc_arguments(None, "BRO"), [])
+        self.assertIn("-DFH_GLSLC=/g/glslc", bro_windows.glslc_arguments(Path("/g/glslc"), "FH"))
         self.assertEqual(bro_windows.ensure_glslc(Path("/t"), Path("/usr/bin/glslc"), log, threading.Event()),
                          Path("/usr/bin/glslc"))
 

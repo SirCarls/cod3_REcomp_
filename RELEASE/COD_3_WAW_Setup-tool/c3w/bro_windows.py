@@ -20,7 +20,7 @@ into tools/bro-windows-src/ (listed for approval first, like every download):
 - the Vulkan headers, and the Vulkan loader's vulkan-1.def (the import library is made from it with llvm-mingw's
   dlltool);
 - Dear ImGui (the F2 window).
-The shaders: glslc where there is one (Linux: the distribution's package); on Windows, Khronos' glslang (a pinned
+The shaders: glslc where there is one (Linux: the distribution's package, else its glslang, which the Khronos' glslang (a pinned
 download) through c3w/bro_glslc.py, which takes glslc's arguments and writes glslc's output.
 """
 from __future__ import annotations
@@ -282,13 +282,13 @@ def bat_bytes(text: str) -> bytes:
         return text.encode("utf-8")
 
 
-def ensure_glslc(tools: Path, found: Optional[Path], log: Log, cancel: threading.Event) -> Path:
-    """The glslc the build uses: the one found, else (Windows) glslang through bro_glslc.py."""
+def ensure_glslc(tools: Path, found: Optional[Path], log: Log, cancel: threading.Event) -> Optional[Path]:
+    """The glslc to give the build: the one found, else (Windows) glslang through bro_glslc.py. None on Linux without
+    glslc: the game's CMake finds glslang there and wraps it itself (xplat_find_port_glslc)."""
     if found:
         return Path(found)
     if not IS_WINDOWS:
-        raise SetupError("glslc wasn't found (it turns the graphics shaders into SPIR-V): install your "
-                         "distribution's glslc or shaderc package and build again.")
+        return None
     folder = fetch("bro-glslang-win", tools, log, cancel)
     glslang = find_glslang(folder)
     if glslang is None:
@@ -302,6 +302,14 @@ def ensure_glslc(tools: Path, found: Optional[Path], log: Log, cancel: threading
     shutil.copyfile(Path(__file__).resolve().with_name(GLSLC_SCRIPT), wrapper.with_name(GLSLC_SCRIPT))
     wrapper.write_bytes(bat_bytes(glslc_wrapper_text(console_python(), glslang)))
     return wrapper
+
+
+def glslc_arguments(glslc: Optional[Path], port: str) -> List[str]:
+    """CMake's -D options that give a port (BRO, FH) and ngl_vk `glslc`; none without one, so that CMake looks."""
+    if glslc is None:
+        return []
+    path = Path(glslc).as_posix()
+    return [f"-DVulkan_GLSLC_EXECUTABLE={path}", f"-D{port}_GLSLC={path}", f"-DNGL_VK_GLSLC={path}"]
 
 
 # ---------------------------------------------------------------------------
@@ -401,9 +409,8 @@ def configure_folder(cmd: Sequence, folder: Path, keep: bool, lay, runner: Runne
 # The game
 # ---------------------------------------------------------------------------
 def configure_command(cmake: Path, ninja: Optional[Path], bro_src: Path, build: Path, toolchain: Path,
-                      xboxrecomp: Path, gen: Path, libs: Libraries, glslc: Path, python: str) -> List[str]:
+                      xboxrecomp: Path, gen: Path, libs: Libraries, glslc: Optional[Path], python: str) -> List[str]:
     vk = Path(libs.vulkan_include).as_posix()
-    glslc_s = Path(glslc).as_posix()
     return [str(cmake), "-S", str(bro_src), "-B", str(build), *generator_args(ninja),
             f"-DCMAKE_TOOLCHAIN_FILE={toolchain}", "-DCMAKE_BUILD_TYPE=Release",
             f"-DXBOXRECOMP_DIR={xboxrecomp}", f"-DBRO_GEN_DIR={gen}", f"-DPython3_EXECUTABLE={python}",
@@ -412,7 +419,7 @@ def configure_command(cmake: Path, ninja: Optional[Path], bro_src: Path, build: 
             f"-DVulkan_INCLUDE_DIR={vk}", f"-DNGL_VK_VULKAN_INCLUDE_DIR={vk}",
             f"-DVulkan_LIBRARY={Path(libs.vulkan_library).as_posix()}",
             # glslc for ngl_vk's shaders (bro/ and ngl_vk/ look it up by name; given here, they take this one)
-            f"-DVulkan_GLSLC_EXECUTABLE={glslc_s}", f"-DBRO_GLSLC={glslc_s}", f"-DNGL_VK_GLSLC={glslc_s}",
+            *glslc_arguments(glslc, "BRO"),
             f"-DBRO_IMGUI_DIR={Path(libs.imgui).as_posix()}", f"-DCMAKE_C_FLAGS={C_FLAGS}",
             # one program: libc++, libunwind and the C runtime's own parts inside bro.exe
             "-DCMAKE_EXE_LINKER_FLAGS=-static"]
@@ -584,5 +591,5 @@ def ensure_host_tools(t: HostTools, tools: Path, allow_install: bool, runner: Ru
 
 __all__ = ["DOWNLOADS", "SOURCES", "COMMON_SOURCES", "EXE", "LAUNCHER_BAT", "LAUNCHER_BAT_TEXT", "HostTools",
            "Libraries", "build",
-           "configure_command", "downloads", "ensure_glslc", "fetch_toolchain", "find_host_tools",
+           "configure_command", "downloads", "ensure_glslc", "glslc_arguments", "fetch_toolchain", "find_host_tools",
            "ensure_host_tools", "host_downloads", "toolchain_file_text", "check_imports"]

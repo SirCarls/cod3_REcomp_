@@ -65,7 +65,6 @@ def configure_command(cmake: Path, ninja: Optional[Path], fh_src: Path, build: P
                       ffmpeg: Path) -> List[str]:
     """fh/CMakeLists.txt's configure for Windows (fh_build2.sh's windows case, with the setup tool's own parts)."""
     vk = Path(libs.vulkan_include).as_posix()
-    glslc_s = Path(glslc).as_posix()
     return [str(cmake), "-S", str(fh_src), "-B", str(build), *bro_windows.generator_args(ninja),
             f"-DCMAKE_TOOLCHAIN_FILE={toolchain}", "-DCMAKE_BUILD_TYPE=Release",
             f"-DXBOXRECOMP_DIR={xboxrecomp}", f"-DFH_GEN_DIR={gen}", f"-DPython3_EXECUTABLE={python}",
@@ -74,7 +73,7 @@ def configure_command(cmake: Path, ninja: Optional[Path], fh_src: Path, build: P
             f"-DVulkan_INCLUDE_DIR={vk}", f"-DNGL_VK_VULKAN_INCLUDE_DIR={vk}",
             f"-DVulkan_LIBRARY={Path(libs.vulkan_library).as_posix()}",
             # glslc for fh's and ngl_vk's shaders (both look it up by name; given here, they take this one)
-            f"-DVulkan_GLSLC_EXECUTABLE={glslc_s}", f"-DFH_GLSLC={glslc_s}", f"-DNGL_VK_GLSLC={glslc_s}",
+            *bro_windows.glslc_arguments(glslc, "FH"),
             f"-DFH_IMGUI_DIR={Path(libs.imgui).as_posix()}", f"-DCMAKE_C_FLAGS={bro_windows.C_FLAGS}",
             # one program: libc++, libunwind and the C runtime's own parts inside fh.exe
             "-DCMAKE_EXE_LINKER_FLAGS=-static", f"-DFH_FFMPEG_SOURCE_DIR={Path(ffmpeg).as_posix()}"]

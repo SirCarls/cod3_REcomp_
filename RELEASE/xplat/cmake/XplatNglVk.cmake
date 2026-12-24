@@ -19,9 +19,12 @@
 # OFF) a missing piece stops the configure, saying which and how to get it.
 include_guard(GLOBAL)
 
-get_filename_component(_XPLAT_PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)  # xplat/cmake -> the project
-set(_XPLAT_GLSLANG_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../tools/glslc_glslang.py")
-set(_XPLAT_GLSLC_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/../tools/glslc_launcher.c")
+# Cached, not plain variables: include_guard(GLOBAL) runs this top part only in the first folder that includes the
+# file (Big Red One adds xplat/ first), while the functions below also run in the folders that come after.
+get_filename_component(project_dir "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)  # xplat/cmake -> the project
+set(_XPLAT_PROJECT_DIR "${project_dir}" CACHE INTERNAL "")
+set(_XPLAT_GLSLANG_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../tools/glslc_glslang.py" CACHE INTERNAL "")
+set(_XPLAT_GLSLC_LAUNCHER "${CMAKE_CURRENT_LIST_DIR}/../tools/glslc_launcher.c" CACHE INTERNAL "")
 
 # glslc for the native renderer's shaders. Given ones first (a file, used as it is): NGL_VK_GLSLC,
 # <PREFIX>_NGL_VK_GLSLC, Vulkan_GLSLC_EXECUTABLE (the setup tool gives all three). Then glslc on PATH or in the
@@ -226,6 +229,23 @@ function(xplat_find_ngl_vk prefix)
     endif()
     set(NGL_VK_VULKAN_INCLUDE_DIR "${NGL_VK_VULKAN_INCLUDE_DIR}" PARENT_SCOPE)
     set(${prefix}_NGL_VK_WHY "${why}" PARENT_SCOPE)
+endfunction()
+
+# The shader compiler of a port that adds ngl_vk itself (Big Red One, Finest Hour): <prefix>_GLSLC where it is given
+# (the setup tool, on Windows), else what xplat_find_glslc finds: glslc, or glslang behind the wrapper (Ubuntu 22.04
+# and Mint 21 have no glslc package). Sets <prefix>_GLSLC in the cache, <prefix>_GLSLC-NOTFOUND when there is none
+# (the setup tool reads that), and gives ngl_vk the same program.
+function(xplat_find_port_glslc prefix)
+    if(NOT ${prefix}_GLSLC)
+        xplat_find_glslc(found)
+        if(NOT found)
+            set(found "${prefix}_GLSLC-NOTFOUND")
+        endif()
+        set(${prefix}_GLSLC "${found}" CACHE FILEPATH "glslc for the shaders" FORCE)
+    endif()
+    if(${prefix}_GLSLC)
+        set(NGL_VK_GLSLC "${${prefix}_GLSLC}" CACHE FILEPATH "glslc for ngl_vk's shaders" FORCE)
+    endif()
 endfunction()
 
 # The ReXGlue SDK's renderdoc_app.h, which the SDK's Vulkan presenter headers include by its bare name but which is on

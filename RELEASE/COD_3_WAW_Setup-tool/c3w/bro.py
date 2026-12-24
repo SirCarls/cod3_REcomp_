@@ -160,7 +160,7 @@ DEFAULT_MOUSE_SPEED = 1600
 MIN_CMAKE = (3, 20)
 PKGCONFIG = {"sdl2": "SDL2", "vulkan": "the Vulkan loader", "libcrypto": "OpenSSL"}
 LINUX_PACKAGES: Dict[str, List[str]] = {
-    "apt": ["git", "cmake", "build-essential", "pkg-config", "libsdl2-dev", "libvulkan-dev", "glslc", "libssl-dev",
+    "apt": ["git", "cmake", "build-essential", "pkg-config", "libsdl2-dev", "libvulkan-dev", "glslc", "glslang-tools", "libssl-dev",
             "python3-venv"],
     "dnf": ["git", "cmake", "gcc", "make", "pkgconf-pkg-config", "SDL2-devel", "sdl2-compat-devel",
             "vulkan-loader-devel", "vulkan-headers", "glslc", "openssl-devel"],
@@ -511,6 +511,7 @@ class Tools:
     ninja: Optional[Path] = None
     cc: Optional[Path] = None
     glslc: Optional[Path] = None
+    glslang: Optional[Path] = None  # Linux: taken in glslc's place (xplat_find_port_glslc), where no glslc package is
     pkgconfig: Optional[Path] = None
     missing_modules: List[str] = field(default_factory=list)   # pkg-config names
     venv: bool = True
@@ -526,8 +527,8 @@ class Tools:
             out.append(f"cmake >= {'.'.join(map(str, MIN_CMAKE))}")
         if not self.cc:
             out.append("a C compiler (gcc or clang)")
-        if not self.glslc:
-            out.append("glslc (turns the graphics shaders into SPIR-V)")
+        if not (self.glslc or self.glslang):
+            out.append("glslc or glslang (turns the graphics shaders into SPIR-V)")
         if not self.pkgconfig:
             out.append("pkg-config")
         out += [f"{PKGCONFIG.get(m, m)} (development files)" for m in self.missing_modules]
@@ -546,6 +547,7 @@ def find_tools(runner: Runner) -> Tools:
     which = shutil.which
     t = Tools(git=_path(which("git")), cmake=_path(which("cmake")), ninja=_path(which("ninja")),
               cc=_path(which("cc") or which("gcc") or which("clang")), glslc=_path(which("glslc")),
+              glslang=_path(which("glslang") or which("glslangValidator")),
               pkgconfig=_path(which("pkg-config") or which("pkgconf")))
     if t.cmake:
         t.cmake_version = _version(runner.capture([t.cmake, "--version"])[1])
@@ -1697,7 +1699,7 @@ def build(lay: Layout, t: Tools, jobs: int, runner: Runner, log: Log, keep: bool
     text = cache.read_text(encoding="utf-8", errors="replace") if cache.is_file() else ""
     if "BRO_GLSLC:FILEPATH=BRO_GLSLC-NOTFOUND" in text or "Vulkan_INCLUDE_DIR:PATH=Vulkan_INCLUDE_DIR-NOTFOUND" in text:
         raise SetupError("The build found no Vulkan or no glslc, so the game couldn't draw anything: install them "
-                         "(Vulkan development files and glslc) and build again.")
+                         "(Vulkan development files and glslc or glslang-tools) and build again.")
     return exe
 
 

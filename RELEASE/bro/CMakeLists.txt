@@ -199,7 +199,8 @@ if(WIN32)
 endif()
 # NGL on Vulkan (../ngl_vk), when the Vulkan headers, loader and glslc are there; without it frames are not drawn
 find_package(Vulkan)
-find_program(BRO_GLSLC NAMES glslc HINTS "${Vulkan_GLSLC_EXECUTABLE}")
+include("${BRO_REPO_DIR}/xplat/cmake/XplatNglVk.cmake")
+xplat_find_port_glslc(BRO)
 if(Vulkan_FOUND AND BRO_GLSLC)
     add_subdirectory("${BRO_REPO_DIR}/ngl_vk" "${CMAKE_BINARY_DIR}/ngl_vk")
     target_link_libraries(bro PRIVATE ngl_vk)
@@ -211,7 +212,7 @@ if(Vulkan_FOUND AND BRO_GLSLC)
         target_link_libraries(bro PRIVATE Vulkan::Vulkan)  # [acct2-ocr]
     endif()                                                # [acct2-ocr]
 else()
-    message(WARNING "Vulkan or glslc not found: building without ngl_vk, so frames are not drawn")
+    message(WARNING "Vulkan or a shader compiler (glslc or glslang) not found: building without ngl_vk, so frames are not drawn")
 endif()
 
 # [f2-menus] The F2 settings window (src/f2/, dev/agents/f2-menus/bro/BRO-F2.md): Call of Duty 3's window, shared with

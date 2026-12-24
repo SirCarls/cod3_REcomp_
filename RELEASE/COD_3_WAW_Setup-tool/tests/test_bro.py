@@ -267,6 +267,22 @@ class StepTests(unittest.TestCase):
         for word in ("cmake >= 3.20", "SDL2", "venv"):
             self.assertIn(word, problems)
 
+    def test_glslang_serves_where_there_is_no_glslc_package(self):
+        t = bro.Tools(git=Path("git"), cmake=Path("cmake"), cmake_version=(3, 22), cc=Path("cc"),
+                      glslang=Path("glslang"), pkgconfig=Path("pkg-config"))   # Ubuntu 22.04, Mint 21
+        self.assertEqual(t.problems(), [])
+        t.glslang = None
+        self.assertIn("glslang", " ".join(t.problems()))
+        self.assertIn("glslc", bro.LINUX_PACKAGES["apt"])
+        self.assertIn("glslang-tools", bro.LINUX_PACKAGES["apt"])
+
+    def test_both_ports_find_the_shader_compiler_the_shared_way(self):
+        project = Path(__file__).resolve().parents[2]
+        for folder, prefix in (("bro", "BRO"), ("fh", "FH")):
+            text = (project / folder / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn(f"xplat_find_port_glslc({prefix})", text)
+            self.assertNotIn(f"find_program({prefix}_GLSLC", text)
+
     def test_package_script_holds_only_the_list(self):
         for pm, wanted in bro.LINUX_PACKAGES.items():
             script = bro.install_script(pm, wanted)

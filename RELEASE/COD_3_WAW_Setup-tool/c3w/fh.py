@@ -494,7 +494,7 @@ def build(lay: Layout, t: "bro.Tools", parts: SdkParts, jobs: int, runner: Runne
     text = cache.read_text(encoding="utf-8", errors="replace") if cache.is_file() else ""
     if "FH_GLSLC:FILEPATH=FH_GLSLC-NOTFOUND" in text or "Vulkan_INCLUDE_DIR:PATH=Vulkan_INCLUDE_DIR-NOTFOUND" in text:
         raise SetupError("The build found no Vulkan or no glslc, so the game couldn't draw anything: install them "
-                         "(Vulkan development files and glslc) and build again.")
+                         "(Vulkan development files and glslc or glslang-tools) and build again.")
     return exe
 
 

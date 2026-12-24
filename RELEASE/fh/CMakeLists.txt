@@ -235,7 +235,8 @@ endif()
 # The pictures through NGL on Vulkan (../ngl_vk, shared with Big Red One and Call of Duty 3), when the Vulkan headers
 # and glslc are there; without it frames are not drawn
 find_package(Vulkan)
-find_program(FH_GLSLC NAMES glslc HINTS "${Vulkan_GLSLC_EXECUTABLE}")
+include("${FH_REPO_DIR}/xplat/cmake/XplatNglVk.cmake")
+xplat_find_port_glslc(FH)
 if(Vulkan_FOUND AND FH_GLSLC)
     add_subdirectory("${FH_REPO_DIR}/ngl_vk" "${CMAKE_BINARY_DIR}/ngl_vk")
     target_link_libraries(fh PRIVATE ngl_vk)
@@ -263,7 +264,7 @@ if(Vulkan_FOUND AND FH_GLSLC)
     target_sources(fh PRIVATE ${FH_SHADERS})
     target_include_directories(fh PRIVATE "${FH_SHADER_DIR}")
 else()
-    message(WARNING "Vulkan or glslc not found: building without ngl_vk, so frames are not drawn")
+    message(WARNING "Vulkan or a shader compiler (glslc or glslang) not found: building without ngl_vk, so frames are not drawn")
 endif()
 # [acct2-fh] 2026-11-14 The F2 settings window (src/f2/, dev/agents/acct2-fh/RESOLUTION.md stage 4): Call of Duty 3's
 # window, shared with the other games' ports (FH_F2_SHARED_DIR: COD_3_WAW_Setup-tool/recomp/src), drawn with Dear

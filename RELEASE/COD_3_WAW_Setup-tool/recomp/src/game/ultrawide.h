@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include "game/prompt_placement.h"
 #include <cstdint>
 #include <string>
 
@@ -93,6 +94,32 @@ void UpdateDisplayAspect(uint32_t window_width, uint32_t window_height);
 // The shape the game draws with now; 16/9 is the game's own and every hook
 // passes through.
 float DisplayAspect();
+
+// [acct2-bro] 2026-11-29 D14: the projection shape the view being drawn was given (the scene setup's nglSetAspect,
+// after this file's hook): the picture's, a cod3mp half view's (twice it), 1 for the game's square renders; 0 before
+// the first view. Set before the setup builds the game's view check (view_cull.cpp).
+float SceneViewAspect();
+
+// [acct2-bro] 2026-11-29 (owner 01:13: the key caps "don't seem to be mapped correctly. Please consider alternate
+// aspect ratios and custom resolutions"; "consider per-player too"): where the game's own 2D map puts an x of the
+// 640x480 virtual screen now, in the picture's 640 units: on a wider picture with the HUD kept 16:9, the squeeze
+// around the middle of the part being drawn (a cod3mp quarter view's own half of the width, else the screen's),
+// as nglListAddString's hook does to the text; the same x when nothing is squeezed (16:9 and narrower, the HUD
+// stretched, 2D inside the 3D view, a list drawn into a target). The game's main thread, while it records 2D.
+// 2026-12-21 a whole box, up and down too (a picture narrower than the game's layout moves the HUD and menus that way).
+prompts::PromptBox HudMappedBox(uint8_t* base, const prompts::PromptBox& box);
+// [acct2-bro] 2026-11-29 whether the 2D being recorded now lands on the picture in the 640x480 virtual screen's units
+// (a list drawn into the back buffer, outside the 3D view's own 2D); false for a list drawn into a target. The game's
+// main thread, while it records 2D.
+bool HudDrawsOnScreen(uint8_t* base);
+// [acct2-bro] 2026-11-29 the local player whose 2D is being drawn, plus 1 (cod3mp's CG_Draw2D, once per view in split
+// screen); 0 outside a player's 2D and in the campaign. The game's main thread.
+uint32_t HudView();
+// [acct2-bro] 2026-11-29 (owner 02:21: "make sure the death screen glyphs in splitscreen logic is good"): the local
+// player whose split-screen view holds the point (x, y) of the 640x480 virtual screen, well inside it; -1 when none
+// does (one player, no 3D view drawn this frame: the front end, a loading screen; on the line between views; the
+// campaign).
+int32_t HudPlayerAt(uint8_t* base, float x, float y);
 
 // At start, before the window opens: drop a guest display size the port set
 // in an earlier session and the settings window saved (it would also set the

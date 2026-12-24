@@ -40,13 +40,23 @@ SKIP_FILES = {"*.pyc", "*.swp", ".DS_Store", "Thumbs.db", "desktop.ini", "*.AppI
 # Made by the setup tool on each machine.
 SKIP_PATHS = ["config/*",   # the setup tool's own settings (not recomp/config/, which is source)
               "COD_3_WAW_Setup-tool/recomp/generated/*", "COD_3_WAW_Setup-tool/recomp/assets/*",
-              "COD_3_WAW_Setup-tool/recomp/out/*", "engine/bin/*"]
+              "COD_3_WAW_Setup-tool/recomp/out/*", "engine/bin/*",
+              # [glyph-align-1221] 2026-12-22 glyphkit/ ships its library, its tests and the tool that draws the preview
+              # sheets. Not shipped: the sheets that tool makes (25 MB), the run scripts and the CoD3 copy they patch
+              # (test tools of the PC they were written on), and the working notes.
+              "glyphkit/sheets/*", "glyphkit/run/*", "glyphkit/cod3/*", "glyphkit/HANDOFF*.md",
+              "glyphkit/ART-BRIEF.md",
+              # [cod3-release] 2026-12-22 pages for work on this project only: how to ask its own consoles, and the
+              # classes of the setup tool and the developer tools; the plan for swapping levels without a break, and
+              # the audit of the clocks
+              "docs/ORACLES.md", "docs/CLASSES-TOOLS.md", "docs/SEAMLESS-SWAP.md", "docs/CLOCK_EFFECTS_AUDIT.md"]
 KEEP_PATHS = ["COD_3_WAW_Setup-tool/recomp/generated/rexglue.cmake"]
 # [acct2-main] 2026-11-27 What a release holds at its top (the release protocol, AGENTS.md "Releases"). Anything else at
 # the top of the project folder stays out: agent settings (.claude/, .gemini/, .mcp.json), notes (HANDOFF.md), players'
 # logs, test results, local scripts. Outside a git checkout every file was a candidate, and those would have shipped.
 # A new top folder of source goes here, and tools/check_release.py names top folders that aren't listed.
-RELEASE_TOP_DIRS = {"COD_3_WAW_Setup-tool", "engine", "tools", "docs", "bro", "fh", "ngl_vk", "inputkit", "xplat"}
+RELEASE_TOP_DIRS = {"COD_3_WAW_Setup-tool", "engine", "tools", "docs", "bro", "fh", "ngl_vk", "inputkit", "xplat",
+                    "glyphkit"}
 # AGENTS.md and CLAUDE.md are the agents' working rules for this folder (the board, the work drive, the owner's
 # notes); they stay here and are not published (owner 2026-11-27 11:13).
 RELEASE_TOP_FILES = {".gitattributes", ".gitignore", "LICENSE", "README.md", "setup.bat", "setup.sh"}
@@ -84,9 +94,9 @@ in the output folder. It takes 30 to 120 minutes the first time.
 
 Everything it makes stays in this folder: input/ (your discs), output/
 (the game, saves, logs), work/ (build files; work/tools keeps the
-downloaded tools) and config/ (its settings). Only Linux system packages
-and, on Windows, Visual Studio's Build Tools go where their own installers
-put them. "Where things go" in the setup tool lists every folder.
+downloaded tools) and config/ (its settings). Only Linux system packages go
+where their own installer puts them; on Windows nothing is installed.
+"Where things go" in the setup tool lists every folder.
 
 Read README.md for the details, docs/ for how everything works, and
 LICENSE for the terms. Nothing in this folder comes from a game disc.

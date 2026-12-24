@@ -1,5 +1,5 @@
 """The game tabs across the top of the setup tool's window: Call of Duty 3,
-Big Red One, Finest Hour, World at War, Call of Duty 2, Call of Duty 4 and United Offensive. Each tab has its own
+Big Red One, Finest Hour, World at War, Call of Duty 2, Call of Duty 4, Black Ops and United Offensive. Each tab has its own
 sidebar of pages, its own look (theme.py has the colors) and its own main
 action in the bottom bar.
 
@@ -15,10 +15,11 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 COD3, BRO, WAW, COD2, CODUO = "cod3", "bro", "waw", "cod2", "coduo"
 COD4 = "cod4"   # [waw-decomp]
+BO1 = "bo1"     # [portable-1221] 2026-12-22 Black Ops
 FH = "fh"       # [acct2-decomp] 2026-11-21 Call of Duty: Finest Hour (c3w/fh.py, c3w/gui_fh.py)
 # [waw-decomp] The tabs whose game is recompiled from its Xbox 360 disc on Call of Duty 3's SDK (c3w/x360_ports.py):
 # their Set up and Play pages and Build / Play buttons are gui_ports.py's.
-X360_PORTS = (WAW, COD2, COD4)
+X360_PORTS = (WAW, COD2, COD4, BO1)
 DEFAULT_GAME = COD3
 
 
@@ -39,24 +40,25 @@ class Game:
 # shared: everything the tool and the programs it starts write goes there).
 PAGE_LABELS: Dict[str, str] = {
     # [rexglue-native-settings] 2026-11-11 (owner 08:28: "a texture and censoring tab"): "Textures & censoring"
-    "setup": "Set up", "play": "Play", "textures": "Textures & censoring", "tools": "Tools", "log": "Log",
+    "setup": "Set up", "play": "Play", "textures": "Textures & censoring", "camos_gloves": "Camos & gloves",
+    "tools": "Tools", "log": "Log",
     "about": "About",
     "bro_setup": "Set up", "bro_play": "Play",   # [acct2-bro]
     "fh_setup": "Set up", "fh_play": "Play",   # [acct2-decomp] 2026-11-21
     "waw_setup": "Set up", "waw_play": "Play", "cod2_setup": "Set up", "cod2_play": "Play",   # [waw-decomp]
-    "cod4_setup": "Set up", "cod4_play": "Play",
+    "cod4_setup": "Set up", "cod4_play": "Play", "bo1_setup": "Set up", "bo1_play": "Play",
     "waw_content": "Content", "maps": "Mods & maps",
     "coduo_copy": "New copy", "coduo_server": "LAN server",
 }
 # [setup-layout] 2026-11-24 (owner 08:00: "Please add chat dedicated to organizing the setup tool. Please review every
 # tab and sub tab."): every tab's sidebar has one order: Set up (United Offensive: its New copy and LAN server), Play,
-# the game's own pages (Call of Duty 3's Textures & censoring, World at War's Content and Mods & maps), Tools, Log,
-# About. The Port status pages (six tabs had one, Call of Duty 3 none) became the first section of each About page
-# (PORT_STATUS below); a status page saved by an older tool opens that About page (OLD_PAGES).
+# the game's own pages (Call of Duty 3's Textures & censoring and Camos & gloves, World at War's Content and Mods &
+# maps), Tools, Log, About. The Port status pages (six tabs had one, Call of Duty 3 none) became the first section of
+# each About page (PORT_STATUS below); a status page saved by an older tool opens that About page (OLD_PAGES).
 OLD_PAGES: Dict[str, str] = {f"{gid}_status": f"{gid}_about" for gid in (BRO, FH, WAW, COD2, COD4, CODUO)}
 # [acct2-ocr] 2026-11-22 (owner 00:26: "the other game's tabs need to be more akin to cod3's"): every tab has its own
 # Tools and About pages, as Call of Duty 3's has (gui_tabkit.py); its sidebar ends as Call of Duty 3's does.
-KIT_TABS = (BRO, FH, WAW, COD2, COD4, CODUO)
+KIT_TABS = (BRO, FH, WAW, COD2, COD4, BO1, CODUO)
 PAGE_LABELS.update({f"{gid}_{page}": label for gid in KIT_TABS for page, label in (("tools", "Tools"),
                                                                                     ("about", "About"))})
 SHARED_PAGES = ("log",)
@@ -64,7 +66,7 @@ SHARED_PAGES = ("log",)
 GAMES: Tuple[Game, ...] = (
     Game(COD3, "Call of Duty 3", "Call of Duty 3", "CoD3", ("CALL OF DUTY", "3"),
          "Recompiled for PC from your own disc", "cod3",
-         ("setup", "play", "textures", "tools", "log", "about"), ("build", "play")),
+         ("setup", "play", "textures", "camos_gloves", "tools", "log", "about"), ("build", "play")),
     # [acct2-bro] Call of Duty 2: Big Red One (the original Xbox game), built like Call of Duty 3 (c3w/bro.py).
     Game(BRO, "Call of Duty 2: Big Red One", "Big Red One", "BRO", ("CALL OF DUTY 2", "BIG RED ONE"),
          "The Xbox original, recompiled for PC from your own disc", "bro",
@@ -89,6 +91,10 @@ GAMES: Tuple[Game, ...] = (
     Game(COD4, "Call of Duty 4: Modern Warfare", "Call of Duty 4", "CoD4", ("CALL OF DUTY 4", "MODERN WARFARE"),
          "Recompiled for PC from your own Xbox 360 disc", "cod4",
          ("cod4_setup", "cod4_play", "cod4_tools", "log", "cod4_about"), ("build", "play")),
+    # [portable-1221] 2026-12-22 (owner: "yes it [...] can. We have tests for black ops.")
+    Game(BO1, "Call of Duty: Black Ops", "Black Ops", "BO", ("CALL OF DUTY", "BLACK OPS"),
+         "Recompiled for PC from your own Xbox 360 disc", "bo1",
+         ("bo1_setup", "bo1_play", "bo1_tools", "log", "bo1_about"), ("build", "play")),
     Game(CODUO, "Call of Duty: United Offensive", "United Offensive", "UO", ("CALL OF DUTY", "UNITED OFFENSIVE"),
          "Tools for your PC game: a data-only copy and a LAN server", "coduo",   # [f2-menus] no "Rust engine"
          ("coduo_copy", "coduo_server", "coduo_tools", "log", "coduo_about"), ("copy", "server")),
@@ -252,6 +258,7 @@ _PC_PORT = (
     Milestone("Gameplay", NEXT, "Spawning, movement, weapons, game types."),
     Milestone("Own client", LATER, "Joining servers with a program of our own."),   # [f2-menus] was "Rust client"
 )
+# How native each game is, part by part, with the evidence: docs/NATIVE_STATUS.md. Change both in the same job.
 PORT_STATUS: Dict[str, Tuple[Milestone, ...]] = {
     BRO: (   # [acct2-bro] dev/agents/acct2-bro/NOTES.md has the runs behind these
         Milestone("Recompile", READY, "Your default.xbe to C with xboxrecomp; every call lifted."),
@@ -261,7 +268,7 @@ PORT_STATUS: Dict[str, Tuple[Milestone, ...]] = {
         Milestone("Levels", TESTING, "Most levels checked for a few minutes each, no crash."),
         # [setup-layout] 2026-11-24 wording from the Big Red One thread (bro.supported(): 64-bit Windows builds)
         Milestone("Windows", TESTING, "Builds for 64-bit Windows; tested under Wine so far, not yet on a Windows PC."),
-        Milestone("Multiplayer", LATER, "Not started."),
+        Milestone("Multiplayer", TESTING, "Matches on a home network; no Xbox Live."),
     ),
     FH: (   # [acct2-decomp] 2026-11-21 from fh/README.md and fh/config/discs.tsv (the port is acct2-fh's)
         Milestone("Recompile", READY, "Your default.xbe to C with xboxrecomp: the Europe disc."),
@@ -269,9 +276,9 @@ PORT_STATUS: Dict[str, Tuple[Milestone, ...]] = {
         Milestone("Controls", TESTING, "A gamepad, or the keyboard as an Xbox pad."),
         Milestone("Levels", TESTING, "Levels load; a level change restarts the game, as on the console."),
         Milestone("Settings", TESTING, "The F2 window and a console, saved in fh.toml."),
-        Milestone("Sound and music", NEXT, "The game's DirectSound is not done yet."),
+        Milestone("Sound and music", TESTING, "The game's own sound and music, mixed on the PC."),
+        Milestone("Windows", TESTING, "Builds for 64-bit Windows; tested under Wine so far."),
         Milestone("USA disc", NEXT, "Its level loader is at another address: not built yet."),
-        Milestone("Windows", NEXT, "Builds on Linux for now."),
         Milestone("Multiplayer", LATER, "Not started."),
     ),
     # [waw-decomp] 2026-11-09, from the second account's notes (dev/agents/acct2-waw, acct2-cod2, acct2-cod4)
@@ -281,21 +288,29 @@ PORT_STATUS: Dict[str, Tuple[Milestone, ...]] = {
         Milestone("Content ripper", READY, "Fastfiles to open formats, for Call of Duty 3 (Content page)."),
         Milestone("Campaign", TESTING, "All 15 levels load and play; level-start saves; Nacht der Untoten loads."),
         Milestone("Frame rate", TESTING, "A frame limit up to 1000; films keep their speed; jump height next."),
-        Milestone("Native renderer", NEXT, "Counting what it draws; skinning done natively."),
+        Milestone("Native renderer", NEXT, "Draws levels, but unfinished: switched off for now."),
         Milestone("Multiplayer", LATER, "Not started."),
     ),
     COD2: (
         Milestone("Recompile", READY, "Your Xbox 360 programs on Call of Duty 3's SDK, Linux and Windows."),
         Milestone("Campaign", TESTING, "All 27 levels load and play; a 60 fps limit with fixed movement steps."),
         Milestone("Multiplayer", TESTING, "System link between two copies through the menus."),
-        Milestone("Native renderer", NEXT, "Recording each draw (step N1)."),
+        Milestone("Native renderer", NEXT, "Draws levels, but unfinished: switched off for now."),
     ),
     COD4: (
         Milestone("Recompile", READY, "Your Xbox 360 programs on Call of Duty 3's SDK, Linux and Windows."),
         Milestone("Campaign", TESTING, "All 21 levels load and write their level-start saves."),
         Milestone("Multiplayer", TESTING, "A two-player system-link match through the game's menus."),
         Milestone("Controls", TESTING, "Keys, mouse look and a pad; field of view."),
-        Milestone("Native renderer", NEXT, "Design notes; counting what it draws next."),
+        Milestone("Native renderer", NEXT, "Draws levels, but unfinished: switched off for now."),
+    ),
+    BO1: (   # [portable-1221] 2026-12-22 from recomp_bo1/ and CLOCK_EFFECTS_AUDIT.md (K1 to K4; not in a release)
+        Milestone("Recompile", READY, "Your Xbox 360 default.xex on Call of Duty 3's SDK, Linux and Windows."),
+        Milestone("Campaign and Zombies", TESTING, "Levels load and play."),
+        Milestone("Controls", TESTING, "Keys, mouse look and a pad."),
+        Milestone("Frame rate", NEXT, "No frame limit of its own yet; its physics follow the frame rate."),
+        Milestone("Native renderer", NEXT, "Drawn by the SDK's graphics emulation for now."),
+        Milestone("Multiplayer", LATER, "Not started."),
     ),
     CODUO: _PC_PORT,
 }

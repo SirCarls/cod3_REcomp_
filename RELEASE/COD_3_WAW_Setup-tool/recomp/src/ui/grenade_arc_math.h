@@ -18,6 +18,11 @@
 //     at the hit point moved off the surface (the normal times a constant, its height at most another) at the frame's
 //     end (the rest of that frame is not flown).
 //   - It goes off when its fuse runs out (a cooked grenade: what was left of it).
+// [acct2-ocr] 2026-11-29 (owner 04:17: "refine the trail logic for grenades") Each bounce and rest keeps its surface's
+// normal (the rest's ring lies on that surface); EndMarkOf says how the end is shown (a ring where it lies, a burst
+// where it goes off in the air, nothing where the followed bounces run out, since it flies on); NextFlightNs paces
+// the flights by what they cost, so the arc keeps up with a turning view at every frame rate (ui/hud_overlay.cpp also
+// flies a changing throw in stretches twice as long, and again at the full step once it holds still).
 #pragma once
 
 #include <algorithm>
@@ -92,6 +97,7 @@ struct Point {
   Vec3 p;
   uint8_t kind = kPath;
   float time = 0.0f;  // seconds after the throw
+  Vec3 normal;        // [acct2-ocr] 2026-11-29 a bounce's or a rest's surface (0 elsewhere)
 };
 
 // Flies the throw and writes its points (at most `max_points`): the start, two points a step (the step's middle on
@@ -102,8 +108,8 @@ template <class Trace>
 int Fly(const Throw& t, const Flight& f, int bounces, Trace&& trace, Point* out, int max_points) {
   if (max_points < 2 || !Finite(t.start) || !Finite(t.velocity) || !(f.step > 0.0f)) return 0;
   int n = 0;
-  auto put = [&](Vec3 p, uint8_t kind, float time) {
-    if (n < max_points) out[n++] = Point{p, kind, time};
+  auto put = [&](Vec3 p, uint8_t kind, float time, Vec3 normal = {}) {
+    if (n < max_points) out[n++] = Point{p, kind, time, normal};
   };
   put(t.start, kPath, 0.0f);
   Vec3 base = t.start, vel = t.velocity;  // the trajectory: base + vel x s - g s^2 / 2, s from `since`
@@ -147,10 +153,10 @@ int Fly(const Throw& t, const Flight& f, int bounces, Trace&& trace, Point* out,
     v = Add(v, Scale(h.normal, d * f.reflect));
     v = Scale(v, f.bounce);
     if (h.normal.z > f.rest_normal_z && Length(v) < f.rest_speed) {
-      put(hit, kRest, hit_time);
+      put(hit, kRest, hit_time, h.normal);
       return n;
     }
-    put(hit, kBounce, hit_time);
+    put(hit, kBounce, hit_time, h.normal);
     if (++bounced > bounces) return n;
     Vec3 off = Scale(h.normal, f.nudge);
     off.z = std::min(off.z, f.nudge_up_most);
@@ -177,11 +183,55 @@ inline int CutAtFuse(const Point* in, int n, float fuse, Point* out, int max_poi
     if (i > 0) {
       const float span = in[i].time - in[i - 1].time;
       const float u = span > 0.0f ? (fuse - in[i - 1].time) / span : 1.0f;
-      out[k++] = Point{Lerp(in[i - 1].p, in[i].p, std::clamp(u, 0.0f, 1.0f)), kBang, fuse};
+      out[k++] = Point{Lerp(in[i - 1].p, in[i].p, std::clamp(u, 0.0f, 1.0f)), kBang, fuse, {}};
     }
     break;
   }
   return k;
+}
+
+// [acct2-ocr] 2026-11-29 How the end of a flight (its last point) is shown.
+enum EndMark : uint8_t {
+  kMarkNone = 0,   // the last bounce followed (it flies on), or the flight stopped inside something
+  kMarkRing = 1,   // it comes to rest there and goes off where it lies: a ring on that surface
+  kMarkBurst = 2,  // it goes off in flight: a burst at that point
+};
+inline EndMark EndMarkOf(const Point& end) {
+  return end.kind == kRest ? kMarkRing : end.kind == kBang ? kMarkBurst : kMarkNone;
+}
+
+// Two unit vectors at right angles to each other and to `n` (a surface's plane; n = 0 or not finite: the ground's).
+inline void Plane(Vec3 n, Vec3* u, Vec3* v) {
+  const float len = Length(n);
+  n = std::isfinite(len) && len > 1e-6f ? Scale(n, 1.0f / len) : Vec3{0, 0, 1};
+  const Vec3 other = std::fabs(n.z) < 0.9f ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+  // u = other x n, made unit; v = n x u
+  Vec3 a{other.y * n.z - other.z * n.y, other.z * n.x - other.x * n.z, other.x * n.y - other.y * n.x};
+  a = Scale(a, 1.0f / Length(a));
+  *u = a;
+  *v = Vec3{n.y * a.z - n.z * a.y, n.z * a.x - n.x * a.z, n.x * a.y - n.y * a.x};
+}
+
+// [acct2-ocr] 2026-11-29 How long after a flight that took `cost_ns` a changed throw is flown again: so that the
+// flights of all `views` with an arc take at most `share` of the time, and at least every `most_ns` (the first arc
+// fixed 30 flights a second, so at 144 frames a second and more it lagged a turning view; a cheap flight is now flown
+// again each frame, a dear one less often).
+inline int64_t NextFlightNs(int64_t cost_ns, int views, double share = 0.1, int64_t most_ns = 100'000'000) {
+  if (!(share > 0.0)) return most_ns;
+  const double wait = double(std::max<int64_t>(cost_ns, 0)) * double(std::max(views, 1)) / share;
+  return wait >= double(most_ns) ? most_ns : int64_t(wait);
+}
+
+// [acct2-ocr] 2026-11-29 The distance from `p` to the nearest of a flight's stops (its bounces, its rest, its bang),
+// or -1 when it has none: cod3_debug_grenade_arc's measure of a real grenade's bounce against the arc.
+inline float NearestStop(const Point* pts, int n, Vec3 p) {
+  float best = -1.0f;
+  for (int i = 0; i < n; ++i) {
+    if (pts[i].kind == kPath) continue;
+    const float d = Length(Sub(p, pts[i].p));
+    if (best < 0.0f || d < best) best = d;
+  }
+  return best;
 }
 
 // A view: its origin, its forward / left / up axes, and tan(half its field of view) across and down.

@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import bro, bro_glslc, bro_windows, deps  # noqa: E402
+from c3w import bro, bro_glslc, bro_windows, common, deps  # noqa: E402
 from c3w.common import Cancelled, Log, SetupError  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
@@ -61,17 +61,20 @@ class WhereItBuildsTests(unittest.TestCase):
 class PinsTests(unittest.TestCase):
     def test_downloads_are_pinned(self):
         for key, (url, sub, sha) in bro_windows.DOWNLOADS.items():
-            self.assertTrue(url.startswith("https://github.com/"), key)
+            # [bro1-native1] 2026-12-15 libsodium: its own release site (docs/SOURCES.md)
+            self.assertTrue(url.startswith(("https://github.com/", "https://download.libsodium.org/")), key)
             self.assertRegex(sha, r"^[0-9a-f]{64}$")
             self.assertIn(key, bro_windows.DOWNLOAD_INFO)
-        # the same llvm-mingw release as the Linux one Call of Duty 3's Windows version uses
-        linux = deps.PORTABLE[bro_windows.LLVM_MINGW_LINUX][0]
-        release = re.search(r"/download/(\d+)/", linux).group(1)
-        self.assertIn(f"/download/{release}/", bro_windows.DOWNLOADS["bro-llvm-mingw-win"][0])
-        self.assertIn(release, bro_windows.DOWNLOADS["bro-llvm-mingw-win"][1])
+        # [portable-1221] 2026-12-22 one compiler for every game's Windows version (deps.PORTABLE): the same release
+        # of llvm-mingw on Linux and on Windows, so both make the same programs
+        releases = {re.search(r"/download/(\d+)/", deps.PORTABLE[key][0]).group(1)
+                    for key in ("llvm-mingw-linux", "llvm-mingw-win")}
+        self.assertEqual(len(releases), 1)
+        self.assertFalse([key for key in bro_windows.DOWNLOADS if "llvm" in key])
 
     def test_sources_are_pinned_commits(self):
-        self.assertEqual(set(bro_windows.SOURCES), {"sdl3", "vulkan-headers", "vulkan-loader", "imgui"})
+        self.assertEqual(set(bro_windows.COMMON_SOURCES), {"sdl3", "vulkan-headers", "vulkan-loader", "imgui"})
+        self.assertEqual(set(bro_windows.SOURCES), {*bro_windows.COMMON_SOURCES, "FFmpeg"})   # Finest Hour's films
         for name, (url, commit) in bro_windows.SOURCES.items():
             self.assertTrue(url.startswith("https://github.com/"), name)
             self.assertRegex(commit, r"^[0-9a-f]{40}$")
@@ -86,7 +89,7 @@ class ToolchainTests(unittest.TestCase):
         self.assertIn('set(CMAKE_CXX_COMPILER "/t/llvm-mingw/bin/x86_64-w64-mingw32-clang++")', text)
         self.assertIn('"/t/llvm-mingw/x86_64-w64-mingw32" "/t/sdl3"', text)
         self.assertIn("CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER", text)   # glslc and Python: this system's
-        with mock.patch.object(bro_windows, "IS_WINDOWS", True):
+        with mock.patch.object(common, "IS_WINDOWS", True):
             text = bro_windows.toolchain_file_text(Path("/t/llvm-mingw/bin"))
             self.assertIn("x86_64-w64-mingw32-clang.exe", text)
             self.assertIn("x86_64-w64-mingw32-windres.exe", text)
@@ -308,19 +311,34 @@ class ApprovalTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.lay = bro.layout(Path(self.tmp.name) / "out", Path(self.tmp.name) / "work")
         self.ready = bro.Tools(git=Path("git"), cmake=Path("cmake"), cmake_version=(3, 28), cc=Path("cc"),
-                               glslc=Path("glslc"), pkgconfig=Path("pkg-config"), system_sdl3=True)
+                               glslc=Path("glslc"), pkgconfig=Path("pkg-config"))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_linux_with_the_windows_version(self):
         r = Recorder()   # nothing there: no git answers
-        with mock.patch.object(bro_windows, "IS_WINDOWS", False), mock.patch.object(bro, "IS_WINDOWS", False):
+        with mock.patch.object(bro_windows, "IS_WINDOWS", False), mock.patch.object(bro, "IS_WINDOWS", False), \
+                mock.patch.object(bro.Layout, "steps", bro.BuildSteps((), multiplayer=True)):   # a port with bromp
             keys = [i.key for i in bro.downloads(self.lay, self.ready, r, True, windows=True)]
-            self.assertEqual(keys, ["xboxrecomp", "bro-capstone", bro_windows.LLVM_MINGW_LINUX, "bro-src-sdl3",
+            self.assertEqual(keys, ["xboxrecomp", "bro-capstone", "bro-libsodium", "llvm-mingw-linux",
+                                    "bro-src-sdl3",
                                     "bro-src-vulkan-headers", "bro-src-vulkan-loader", "bro-src-imgui"])
             self.assertEqual([i.key for i in bro.downloads(self.lay, self.ready, r, True)],
-                             ["xboxrecomp", "bro-capstone"])
+                             ["xboxrecomp", "bro-capstone", "bro-libsodium"])
+
+    def test_a_busy_disk_gets_time(self):   # [bro1-native1] 2026-12-15
+        asked = []
+
+        class Slow:
+            @staticmethod
+            def capture(cmd, timeout=60, **kw):
+                asked.append(timeout)
+                return (0, "abc\n") if "rev-parse" in cmd else (0, "") if timeout >= 600 else (-1, "too slow")
+        folder = Path(self.tmp.name) / "source"
+        (folder / ".git").mkdir(parents=True)
+        self.assertTrue(bro_windows._at_commit(Path("git"), folder, "abc", Slow()))
+        self.assertEqual(len(asked), 2)
 
     def test_call_of_duty_3s_sdk_has_the_sources(self):
         commits = {str(bro_windows.sdk_thirdparty(self.lay.tools) / n): c for n, (_, c) in bro_windows.SOURCES.items()}
@@ -335,7 +353,7 @@ class ApprovalTests(unittest.TestCase):
         r = Recorder(answer)
         with mock.patch.object(bro_windows, "IS_WINDOWS", False):
             keys = [i.key for i in bro_windows.downloads(self.lay.tools, Path("git"), Path("glslc"), r)]
-        self.assertEqual(keys, [bro_windows.LLVM_MINGW_LINUX])
+        self.assertEqual(keys, ["llvm-mingw-linux"])
         # a changed checkout doesn't count
         r = Recorder(lambda cmd: answer(cmd) if "rev-parse" in cmd else (0, " M src/x.c\n"))
         with mock.patch.object(bro_windows, "IS_WINDOWS", False):
@@ -344,9 +362,10 @@ class ApprovalTests(unittest.TestCase):
 
     def test_windows(self):
         r = Recorder()
-        with mock.patch.object(bro_windows, "IS_WINDOWS", True):
+        with mock.patch.object(bro_windows, "IS_WINDOWS", True), mock.patch.object(deps, "IS_WINDOWS", True):
             keys = [i.key for i in bro_windows.downloads(self.lay.tools, None, None, r)]
-            self.assertEqual(keys[:2], ["bro-llvm-mingw-win", "bro-glslang-win"])
+            self.assertEqual(keys[:2], ["llvm-mingw-win", "bro-glslang-win"])
+            self.assertEqual(keys[2:], [f"bro-src-{name}" for name in bro_windows.COMMON_SOURCES])
             keys = [i.key for i in bro_windows.downloads(self.lay.tools, None, Path("glslc.exe"), r)]
             self.assertNotIn("bro-glslang-win", keys)
             host = bro_windows.HostTools()
@@ -358,8 +377,8 @@ class ApprovalTests(unittest.TestCase):
             self.assertIn("Git, CMake, Ninja", str(e.exception))
 
     def test_a_download_says_where_it_goes(self):
-        item = bro_windows.download_install("bro-llvm-mingw-win", self.lay.tools)
-        self.assertEqual(item.where, str(self.lay.tools / "bro-llvm-mingw-win"))
+        item = bro_windows.download_install("bro-glslang-win", self.lay.tools)
+        self.assertEqual(item.where, str(self.lay.tools / "bro-glslang-win"))
         self.assertEqual(item.source, "github.com")
         src = bro_windows.source_install("sdl3", self.lay.tools)
         self.assertIn(bro_windows.SOURCES["sdl3"][1][:12], src.what)

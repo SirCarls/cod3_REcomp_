@@ -1,0 +1,312 @@
+diff --git a/include/rex/ppc/console_float/dot_product_counter.h b/include/rex/ppc/console_float/dot_product_counter.h
+new file mode 100644
+index 0000000..ee34f00
+--- /dev/null
++++ b/include/rex/ppc/console_float/dot_product_counter.h
+@@ -0,0 +1,48 @@
++// Counts the vector dot products a game does. Only in a build made with REXGLUE_COUNT_DOT_PRODUCTS, which is for
++// measuring: XenonDotProduct costs a few nanoseconds more than the PC's own instruction, so what it costs a frame is
++// that times this count. A normal build has none of this.
++//
++// Each thread counts for itself, so the threads don't slow each other down. Linux only as a whole-game count: there
++// all of a game's modules share one counter, on Windows each DLL has its own.
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <list>
++#include <mutex>
++
++namespace rex::ppc {
++
++class DotProductCounter {
++ public:
++  static void CountOne() noexcept {
++    static thread_local std::atomic<uint64_t>& mine = NewThreadCount();
++    mine.store(mine.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++  }
++
++  // Of all threads since the start, also those that have ended.
++  static uint64_t Total() {
++    ThreadCounts& all = All();
++    std::lock_guard lock(all.mutex);
++    uint64_t total = 0;
++    for (const auto& count : all.counts) total += count.load(std::memory_order_relaxed);
++    return total;
++  }
++
++ private:
++  struct ThreadCounts {
++    std::mutex mutex;
++    std::list<std::atomic<uint64_t>> counts;  // a list: a count stays where it is while others are added
++  };
++  static ThreadCounts& All() {
++    static ThreadCounts all;
++    return all;
++  }
++  static std::atomic<uint64_t>& NewThreadCount() {
++    ThreadCounts& all = All();
++    std::lock_guard lock(all.mutex);
++    return all.counts.emplace_back(0);
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/xenon_dot_product.h b/include/rex/ppc/console_float/xenon_dot_product.h
+new file mode 100644
+index 0000000..1029c5b
+--- /dev/null
++++ b/include/rex/ppc/console_float/xenon_dot_product.h
+@@ -0,0 +1,176 @@
++// The Xbox 360's vector dot products (vmsum3fp128, vmsum4fp128), bit for bit.
++//
++// How the console's adder works, worked out from its own answers (2026-12-21):
++//   1. Each input below 2^-126 (a denormal) is read as a zero of its sign.
++//   2. Each product is kept exact (48 bits) with its own sign.
++//   3. All products are lined up to the largest product's exponent and cut off (not rounded) 28 bits below it.
++//   4. The adder works in the sign most products have (negative only if more than half are negative). A product
++//      of the other sign is added as its one's complement (all bits flipped, with no +1), so it counts one unit
++//      (2^-28 of the largest product) more than its true size.
++//   5. If the total comes out negative it is flipped the same way, and the result takes the other sign.
++//   6. The total is cut off to 24 bits. It is never rounded.
++//   7. Too large: an exponent of exactly 255 is stored as it is (the bits read as a NaN or an infinity); above that
++//      the result is 0x7FC00000 with the result's sign. Too small: a signed zero, except that an exponent of
++//      exactly 0 is stored as it is.
++//   8. A NaN input, or infinity times zero, or infinities of both signs, gives 0x7FC00000. Otherwise an infinity
++//      gives that infinity.
++// The same answers came back with the VSCR's non-Java bit set and clear.
++//
++// Evidence: every one of 2,290,089,984 random cases the Xbox 360 hashed (garlic-queue sweeps x360-vmx128-fp-4M,
++// x360-gpu-math-deep-64M and x360-1B, both instructions) and 3,560 single answers (job 06-vmx128, the 12-20
++// characterization matrix, the 12-16 overnight run).
++// Not covered by a PS3: these two instructions exist only on the Xbox 360.
++//
++// The arithmetic is done in doubles and small whole numbers in which every step is exact, or cut off on purpose. So
++// the host's rounding mode, flush mode and CPU maker change nothing. SSE2 only.
++#pragma once
++
++#include <bit>
++#include <cstdint>
++
++#include <simde/x86/sse2.h>
++
++#ifdef REXGLUE_COUNT_DOT_PRODUCTS
++#include <rex/ppc/console_float/dot_product_counter.h>
++#endif
++
++namespace rex::ppc {
++
++class XenonDotProduct {
++ public:
++  using Lanes = simde__m128;
++
++  // Registers are in the SDK's order: lane 3 is the console's first element. Both instructions put the result in all
++  // four lanes.
++
++  // vmsum3fp128: the first three elements (lanes 3, 2 and 1).
++  static Lanes Dot3(Lanes a, Lanes b) noexcept { return Splat<kThreeTerms>(a, b); }
++
++  // vmsum4fp128: all four elements.
++  static Lanes Dot4(Lanes a, Lanes b) noexcept { return Splat<kFourTerms>(a, b); }
++
++ private:
++  // Which lanes take part, as the bits movemask gives.
++  static constexpr uint32_t kThreeTerms = 0b1110, kFourTerms = 0b1111;
++
++  static constexpr uint32_t kSignBit = 0x80000000u, kMagnitudeMask = 0x7FFFFFFFu, kInfinity = 0x7F800000u;
++  static constexpr uint32_t kFractionMask = 0x007FFFFFu, kDefaultNan = 0x7FC00000u;
++  static constexpr int kSingleBias = 127, kDoubleBias = 1023, kDoubleFractionBits = 52;
++  static constexpr int kKeptBits = 28;  // bits the adder keeps below the largest product's exponent
++
++  template <uint32_t kTerms>
++  static Lanes Splat(Lanes a, Lanes b) noexcept {
++#ifdef REXGLUE_COUNT_DOT_PRODUCTS
++    DotProductCounter::CountOne();
++#endif
++    return simde_mm_castsi128_ps(simde_mm_set1_epi32(int32_t(Compute<kTerms>(a, b))));
++  }
++
++  template <uint32_t kTerms>
++  static uint32_t Compute(Lanes a, Lanes b) noexcept {
++    const simde__m128i exponentsA = Exponents(a), exponentsB = Exponents(b);
++    const simde__m128i special = simde_mm_or_si128(IsAllOnes(exponentsA), IsAllOnes(exponentsB));
++    if (LaneMask(special) & kTerms) [[unlikely]] return ComputeWithInfinityOrNan<kTerms>(a, b);
++
++    // The products' exponents, in the form (exponent of a) + (exponent of b), 0 for a product that is zero.
++    const simde__m128i isZero = simde_mm_or_si128(IsZero(exponentsA), IsZero(exponentsB));
++    const simde__m128i isUsed = simde_mm_andnot_si128(isZero, UsedLanes<kTerms>());
++    const int largestExponent = Largest(simde_mm_and_si128(isUsed, simde_mm_add_epi32(exponentsA, exponentsB)));
++    const simde__m128i signs = simde_mm_xor_si128(simde_mm_castps_si128(a), simde_mm_castps_si128(b));
++    const uint32_t negatives = LaneMask(signs) & kTerms;
++    if (largestExponent == 0) return negatives == kTerms ? kSignBit : 0;  // every product is zero
++
++    // Every product in units of 2^-28 of the largest one's exponent, seen from the adder's own sign: products of that
++    // sign are positive. Below 2^30 units each, so the whole numbers fit.
++    const uint32_t adderSign = MostAreNegative<kTerms>(negatives) ? kSignBit : 0;
++    const simde__m128d unitsPerOne = simde_mm_castsi128_pd(simde_mm_set1_epi64x(int64_t(
++        uint64_t(adderSign) << 32 |
++        uint64_t(kDoubleBias + kKeptBits + 2 * kSingleBias - largestExponent) << kDoubleFractionBits)));
++    const Lanes usedA = simde_mm_and_ps(a, simde_mm_castsi128_ps(isUsed));
++    const Lanes usedB = simde_mm_and_ps(b, simde_mm_castsi128_ps(isUsed));
++    const simde__m128i low = WholeUnits(usedA, usedB, unitsPerOne);
++    const simde__m128i high = WholeUnits(simde_mm_movehl_ps(usedA, usedA), simde_mm_movehl_ps(usedB, usedB), unitsPerOne);
++
++    // Rule 4: one unit more for each product of the other sign, a zero product too.
++    const simde__m128i isOtherSign = simde_mm_and_si128(
++        UsedLanes<kTerms>(), simde_mm_srai_epi32(simde_mm_xor_si128(signs, simde_mm_set1_epi32(int32_t(adderSign))), 31));
++    const simde__m128i units = simde_mm_add_epi32(simde_mm_unpacklo_epi64(low, high), isOtherSign);
++    const double total = Sum(units);
++    return Result(total, largestExponent, adderSign);
++  }
++
++  // Rules 5 to 7. `total` is a whole number below 2^33.
++  static uint32_t Result(double total, int largestExponent, uint32_t adderSign) noexcept {
++    // Rule 5: a negative total is one's complement, so its size is one unit less.
++    const bool isNegative = total < 0;
++    const uint64_t bits = std::bit_cast<uint64_t>(isNegative ? -(total + 1.0) : total);
++    const uint32_t sign = isNegative ? adderSign ^ kSignBit : adderSign;
++    const int doubleExponent = int(bits >> kDoubleFractionBits) & 0x7FF;
++    if (doubleExponent == 0) return 0;  // the total is zero
++    const int exponent = doubleExponent - kDoubleBias + largestExponent - kSingleBias - kKeptBits;
++    if (exponent > 255) return sign | kDefaultNan;
++    if (exponent < 0) return sign;
++    return sign | uint32_t(exponent) << 23 | (uint32_t(bits >> 29) & kFractionMask);
++  }
++
++  // The lower two lanes' products, exact, in units, cut off toward zero: whole numbers in the lower two lanes.
++  static simde__m128i WholeUnits(Lanes a, Lanes b, simde__m128d unitsPerOne) noexcept {
++    const simde__m128d products = simde_mm_mul_pd(simde_mm_cvtps_pd(a), simde_mm_cvtps_pd(b));
++    return simde_mm_cvttpd_epi32(simde_mm_mul_pd(products, unitsPerOne));
++  }
++
++  static double Sum(simde__m128i units) noexcept {  // exact
++    const simde__m128d pairs = simde_mm_add_pd(simde_mm_cvtepi32_pd(units),
++                                               simde_mm_cvtepi32_pd(simde_mm_unpackhi_epi64(units, units)));
++    return simde_mm_cvtsd_f64(simde_mm_add_sd(pairs, simde_mm_unpackhi_pd(pairs, pairs)));
++  }
++
++  template <uint32_t kTerms>
++  static bool MostAreNegative(uint32_t negatives) noexcept {
++    return std::popcount(negatives) * 2 > std::popcount(kTerms);
++  }
++
++  template <uint32_t kTerms>
++  static simde__m128i UsedLanes() noexcept {
++    return simde_mm_set_epi32(-1, -1, -1, kTerms & 1 ? -1 : 0);
++  }
++
++  static simde__m128i Exponents(Lanes x) noexcept {
++    return simde_mm_and_si128(simde_mm_srli_epi32(simde_mm_castps_si128(x), 23), simde_mm_set1_epi32(0xFF));
++  }
++  static simde__m128i IsAllOnes(simde__m128i exponents) noexcept {
++    return simde_mm_cmpeq_epi32(exponents, simde_mm_set1_epi32(0xFF));
++  }
++  static simde__m128i IsZero(simde__m128i exponents) noexcept {
++    return simde_mm_cmpeq_epi32(exponents, simde_mm_setzero_si128());
++  }
++  static uint32_t LaneMask(simde__m128i lanes) noexcept {
++    return uint32_t(simde_mm_movemask_ps(simde_mm_castsi128_ps(lanes)));
++  }
++  static int Largest(simde__m128i smallNumbers) noexcept {  // of four numbers below 2^15
++    const simde__m128i pairs = simde_mm_max_epi16(smallNumbers, simde_mm_unpackhi_epi64(smallNumbers, smallNumbers));
++    return simde_mm_cvtsi128_si32(simde_mm_max_epi16(pairs, simde_mm_shuffle_epi32(pairs, 1)));
++  }
++
++  // Rule 8: some input is an infinity or a NaN, so the result is an infinity or 0x7FC00000.
++  template <uint32_t kTerms>
++  static uint32_t ComputeWithInfinityOrNan(Lanes lanesA, Lanes lanesB) noexcept {
++    alignas(16) uint32_t a[4], b[4];
++    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(a), simde_mm_castps_si128(lanesA));
++    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(b), simde_mm_castps_si128(lanesB));
++    bool positiveInfinity = false, negativeInfinity = false;
++    for (int lane = kTerms & 1 ? 0 : 1; lane < 4; ++lane) {
++      const uint32_t x = a[lane] & kMagnitudeMask, y = b[lane] & kMagnitudeMask;
++      if (x > kInfinity || y > kInfinity) return kDefaultNan;  // a NaN input
++      if (x == kInfinity || y == kInfinity) {
++        if (IsZeroOrDenormal(x) || IsZeroOrDenormal(y)) return kDefaultNan;  // infinity times zero
++        ((a[lane] ^ b[lane]) & kSignBit ? negativeInfinity : positiveInfinity) = true;
++      }
++    }
++    if (positiveInfinity && negativeInfinity) return kDefaultNan;
++    return positiveInfinity ? kInfinity : kSignBit | kInfinity;
++  }
++  static bool IsZeroOrDenormal(uint32_t magnitude) noexcept { return magnitude <= kFractionMask; }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+index 8eeeceb..f42bad8 100755
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -35,6 +35,7 @@
+ #include <rex/ppc/console_float/vmx_float.h>
+ #include <rex/ppc/console_float/vmx_pack.h>
+ #include <rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h>
++#include <rex/ppc/console_float/xenon_dot_product.h>
+ #include <rex/types.h>
+ 
+ #include <bit>
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index 22636c4..f5d7ecc 100755
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -31,16 +31,6 @@ namespace rex::codegen {
+ // This file uses several magic constants from Intel SSE/SSE4 intrinsics.
+ // Here are the key constants and their meanings:
+ //
+-// === Dot Product Masks (simde_mm_dp_ps) ===
+-// The mask byte controls which elements participate in the dot product and
+-// where the result is broadcast. Format: 0bAAAABBBB
+-//   High nibble (AAAA): Which source elements to multiply (bit 7=x, 6=y, 5=z, 4=w)
+-//   Low nibble (BBBB):  Which destination elements receive the result
+-//
+-// 0xEF = 0b11101111: Dot product of elements y,z,w (bits 765 set), result to all (bits 3210 set)
+-//        This computes dot(yzw) due to guest->host vector element reversal.
+-// 0xFF = 0b11111111: Full 4-element dot product, result broadcast to all elements
+-//
+ // === Floating-Point Sign Bit ===
+ // 0x80000000: IEEE 754 sign bit mask for 32-bit float
+ //             Used for negation via XOR and sign extraction
+@@ -179,31 +169,25 @@ bool build_vlogefp(BuilderContext& ctx) {
+ // Vector Dot Products
+ //=============================================================================
+ 
+-bool build_vmsum3fp128(BuilderContext& ctx) {
+-  // 3-element dot product accounting for guest->host vector element reversal
+-  // 0xEF = dot(yzw) with result broadcast to all elements (see constants doc)
+-  ctx.emit_set_flush_mode(true);
++// Prints a call of rex::ppc::XenonDotProduct, which works the same in every rounding and flush mode.
++static void emitDotProduct(BuilderContext& ctx, const char* function) {
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32), 0xEF));",
+-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
++      "\tsimde_mm_store_ps({}.f32, rex::ppc::XenonDotProduct::{}(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32)));",
++      ctx.v(ctx.insn.operands[0]), function, ctx.v(ctx.insn.operands[1]),
++      ctx.v(ctx.insn.operands[2]));
++}
++
++bool build_vmsum3fp128(BuilderContext& ctx) {
++  emitDotProduct(ctx, "Dot3");
+   return true;
+ }
+ 
+ bool build_vmsum4fp128(BuilderContext& ctx) {
+-  // 4-element dot product: 0xFF = all 4 elements, result to all (see constants doc)
+-  ctx.emit_set_flush_mode(true);
+-  ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_dp_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32), 0xFF));",
+-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
++  emitDotProduct(ctx, "Dot4");
+   return true;
+ }
+ 
+-//=============================================================================
+-// Vector Rounding
+-//=============================================================================
+-
+ bool build_vrfim(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+   ctx.emit_vec_fp_unary_expr(

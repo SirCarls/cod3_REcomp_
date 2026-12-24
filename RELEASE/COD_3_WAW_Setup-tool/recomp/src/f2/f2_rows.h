@@ -35,12 +35,20 @@ bool Check(const char* label, const char* name, Applies applies, bool* restart);
 // A combo over `count` values, each shown by its name.
 bool Choice(const char* label, const char* name, const char* const* values, const char* const* names, int count,
             Applies applies, bool* restart);
+// [waw-decomp] 2026-12-07 menus batch: the test script's "pick" step (f2::TestScript): the next Choice drawn for `name`
+// picks `value`
+// as a click on it would.
+void TestPick(const std::string& name, const std::string& value);
+// The test script's "subtab" step: the next subtab bar drawn with a tab of this name shows that tab.
+void TestSubTab(const std::string& label);
 
 // A slider with a number box (Call of Duty 3's "sliders + textbox", ui/slider_box.h).
 bool SliderInt(const char* label, const char* name, int min, int max, const char* format, Applies applies,
                bool* restart);
 bool SliderDouble(const char* label, const char* name, double min, double max, const char* format, Applies applies,
                   bool* restart);
+// [menus-native] 2026-12-01 a 0..max fraction shown as 0..max x 100 % (Call of Duty 3's "Master volume" 0-100%).
+bool SliderPercent(const char* label, const char* name, double max, Applies applies, bool* restart);
 
 // A text setting, applied when Enter is pressed or the box loses focus (the SDK's key names: "Space", "Shift+Up").
 bool TextRow(const char* label, const char* name, bool* restart);

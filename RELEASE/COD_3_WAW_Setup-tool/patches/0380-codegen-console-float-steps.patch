@@ -1,0 +1,1691 @@
+diff --git a/include/rex/ppc/console_float/exact_multiply_add.h b/include/rex/ppc/console_float/exact_multiply_add.h
+new file mode 100644
+index 0000000..b3337b7
+--- /dev/null
++++ b/include/rex/ppc/console_float/exact_multiply_add.h
+@@ -0,0 +1,187 @@
++// a * c + b worked out exactly and rounded once, in the current rounding mode. That is what a fused multiply-add
++// instruction does; this needs no such instruction and no C library.
++//
++// std::fma is an instruction only on CPUs from about 2013 on (and only in builds that ask for it). Everywhere else it
++// is a C library routine, and those differ: Wine 9's gives +0 where the exact result is a negative number too small
++// for a double and b is zero (it should be -0), and glibc's takes about 130 ns. Here everything is whole-number
++// arithmetic, so every system and every CPU gives the same bits.
++//
++// A CPU with a fused multiply-add instruction gives those bits too (compared on 1.2 billion operand sets), about
++// 10 ns faster a call. It is used where the CPU has it, looked up once when the program starts.
++//
++// A NaN result has no particular sign or payload; callers put the console's NaN there (powerpc_nan.h).
++//
++// Evidence: exact_multiply_add_test.cpp compares it with the CPU's own instruction in the four rounding modes.
++#pragma once
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
++
++#include "host_rounding.h"
++
++namespace rex::ppc {
++
++class ExactMultiplyAdd {
++ public:
++  static double Compute(double a, double c, double b) noexcept {
++#if defined(__FMA__) || defined(__aarch64__)
++    return __builtin_fma(a, c, b);  // the build only targets CPUs that have the instruction
++#else
++#if defined(__x86_64__)
++    if (kCpuHasInstruction) [[likely]]
++      return WithInstruction(a, c, b);
++#endif
++    return WithWholeNumbers(a, c, b);
++#endif
++  }
++
++  // The same result without the instruction. Public so that the test can compare the two.
++  [[gnu::noinline]] static double WithWholeNumbers(double a, double c, double b) noexcept {
++    if (IsZeroOrNotFinite(a) || IsZeroOrNotFinite(c))
++      return a * c + b;  // the product is a zero, an infinity or a NaN: nothing is rounded before the sum
++    if (!std::isfinite(b))
++      return b;  // a * c is a finite number, even where it is too large for a double
++    if (b == 0.0)
++      return a * c;  // rounded once, and a product too small for a double keeps its own sign
++
++    const Term product = Term::Product(a, c), addend = Term::Number(b);
++    const Term sum = product.exponent >= addend.exponent ? AlignedSum(product, addend) : AlignedSum(addend, product);
++    if (sum.magnitude == 0)
++      return b - b;  // the terms cancel exactly: +0, or -0 when rounding down
++    return Rounded(sum);
++  }
++
++ private:
++#if defined(__x86_64__)
++  static inline const bool kCpuHasInstruction = __builtin_cpu_supports("fma");  // also asks whether the OS saves AVX state
++
++  [[gnu::noinline, gnu::target("fma")]] static double WithInstruction(double a, double c, double b) noexcept {
++    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(c), _mm_set_sd(b)));
++  }
++#endif
++
++  using Wide = unsigned __int128;
++
++  static constexpr uint64_t kSignBit = 0x8000000000000000ull;
++  static constexpr uint64_t kFractionMask = 0x000FFFFFFFFFFFFFull;
++  static constexpr uint64_t kInfinityBits = 0x7FF0000000000000ull;
++  static constexpr int kSmallestExponent = -1074;  // the smallest double is 2^-1074
++  static constexpr int kAlignedTopBit = 124;       // a term's highest set bit is this one or the next
++
++  // A finite non-zero number as magnitude * 2^exponent, with the magnitude's highest set bit at 124 or 125: room for
++  // the whole product (106 bits), for bits shifted out below it and for one carry above it.
++  struct Term {
++    Wide magnitude;
++    int exponent;
++    bool negative;
++
++    static Term Number(double value) noexcept {
++      const uint64_t bits = std::bit_cast<uint64_t>(value);
++      const Significand part = Significand::Of(bits);
++      constexpr int shift = kAlignedTopBit - 52;
++      return {Wide(part.digits) << shift, part.exponent - shift, (bits & kSignBit) != 0};
++    }
++
++    static Term Product(double a, double c) noexcept {
++      const uint64_t aBits = std::bit_cast<uint64_t>(a), cBits = std::bit_cast<uint64_t>(c);
++      const Significand aPart = Significand::Of(aBits), cPart = Significand::Of(cBits);
++      constexpr int shift = kAlignedTopBit - 104;
++      return {Wide(aPart.digits) * cPart.digits << shift, aPart.exponent + cPart.exponent - shift,
++              ((aBits ^ cBits) & kSignBit) != 0};
++    }
++  };
++
++  // The 53 significant bits of a double (highest bit set, also for a denormal) and the power of two they count.
++  struct Significand {
++    uint64_t digits;
++    int exponent;
++
++    static Significand Of(uint64_t bits) noexcept {
++      const uint64_t fraction = bits & kFractionMask;
++      const int exponentField = int(bits >> 52 & 0x7FF);
++      if (exponentField != 0)
++        return {fraction | 1ull << 52, exponentField - 1075};
++      const int shift = std::countl_zero(fraction) - 11;
++      return {fraction << shift, kSmallestExponent - shift};
++    }
++  };
++
++  static bool IsZeroOrNotFinite(double value) noexcept { return value == 0.0 || !std::isfinite(value); }
++
++  // Shifts right; when set bits fall off the end, the lowest bit left over is set to remember it.
++  static Wide ShiftedRightKeepingTrace(Wide magnitude, int places) noexcept {
++    if (places == 0) return magnitude;
++    if (places > 127) return 1;
++    return magnitude >> places | Wide((magnitude << (128 - places)) != 0);
++  }
++
++  // Sum of two terms; `high` has the larger exponent. Bits are only lost when the terms are more than 20 places
++  // apart, and then the sum keeps over 100 bits, so the trace bit is all that rounding needs.
++  static Term AlignedSum(const Term& high, const Term& low) noexcept {
++    const Wide lowMagnitude = ShiftedRightKeepingTrace(low.magnitude, high.exponent - low.exponent);
++    if (high.negative == low.negative)
++      return {high.magnitude + lowMagnitude, high.exponent, high.negative};
++    if (high.magnitude >= lowMagnitude)
++      return {high.magnitude - lowMagnitude, high.exponent, high.negative};
++    return {lowMagnitude - high.magnitude, high.exponent, low.negative};
++  }
++
++  static int HighestSetBit(Wide value) noexcept {
++    const uint64_t upperHalf = uint64_t(value >> 64);
++    return upperHalf != 0 ? 127 - std::countl_zero(upperHalf) : 63 - std::countl_zero(uint64_t(value));
++  }
++
++  static double Rounded(const Term& exact) noexcept {
++    // The result counts in units of 2^unit: 53 bits below the highest one, but never finer than the smallest double.
++    int unit = HighestSetBit(exact.magnitude) + exact.exponent - 52;
++    if (unit < kSmallestExponent)
++      unit = kSmallestExponent;
++    const int droppedBits = unit - exact.exponent;
++
++    uint64_t digits = 0;
++    bool halfUnit = false, belowHalf = true;  // what a number far below the smallest double leaves
++    if (droppedBits <= 0) {
++      digits = uint64_t(exact.magnitude << -droppedBits);
++      belowHalf = false;
++    } else if (droppedBits < 128) {
++      digits = uint64_t(exact.magnitude >> droppedBits);
++      halfUnit = (exact.magnitude >> (droppedBits - 1) & 1) != 0;
++      belowHalf = (exact.magnitude & ((Wide(1) << (droppedBits - 1)) - 1)) != 0;
++    }
++
++    const uint64_t sign = exact.negative ? kSignBit : 0;
++    if (halfUnit || belowHalf)
++      digits += RoundsAwayFromZero(HostRounding::Current(), exact.negative, (digits & 1) != 0, halfUnit, belowHalf);
++    // The exponent field of a number with bit 52 set is unit + 1075. Adding the digits brings that last 1, and a
++    // carry out of the rounding moves on into the exponent by itself.
++    const uint64_t bits = (uint64_t(unit - kSmallestExponent) << 52) + digits;
++    if (unit <= kSmallestExponent + 0x7FF && bits < kInfinityBits)
++      return std::bit_cast<double>(sign | bits);
++    return TooLarge(exact.negative);
++  }
++
++  static bool RoundsAwayFromZero(RoundingMode mode, bool negative, bool lastDigitIsOdd, bool halfUnit,
++                                 bool belowHalf) noexcept {
++    switch (mode) {
++      case RoundingMode::ToNearestEven: return halfUnit && (belowHalf || lastDigitIsOdd);
++      case RoundingMode::Up: return !negative;
++      case RoundingMode::Down: return negative;
++      case RoundingMode::TowardZero: break;
++    }
++    return false;
++  }
++
++  // Beyond the largest double: infinity, or the largest double when the mode rounds toward zero on this side.
++  static double TooLarge(bool negative) noexcept {
++    const RoundingMode mode = HostRounding::Current();
++    const bool toInfinity = mode == RoundingMode::ToNearestEven || mode == (negative ? RoundingMode::Down : RoundingMode::Up);
++    return std::bit_cast<double>((negative ? kSignBit : 0) | (kInfinityBits - (toInfinity ? 0 : 1)));
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/host_rounding.h b/include/rex/ppc/console_float/host_rounding.h
+new file mode 100644
+index 0000000..5083d2b
+--- /dev/null
++++ b/include/rex/ppc/console_float/host_rounding.h
+@@ -0,0 +1,22 @@
++// The rounding mode this PC's float unit is in right now. The guest sets it through its FPSCR and the runtime copies
++// it to the host (FPSCRRegister), so this is also the rounding mode the console code asked for.
++#pragma once
++
++#include <rex/platform/fpscr.h>
++
++namespace rex::ppc {
++
++enum class RoundingMode { ToNearestEven, TowardZero, Up, Down };  // in the order of the PowerPC FPSCR's RN field
++
++class HostRounding {
++ public:
++  static RoundingMode Current() noexcept {
++    using Host = rex::platform::FPSCRPlatform;
++    const auto hostMode = Host::getcsr() & Host::RoundMaskVal;
++    if (hostMode == Host::GuestToHost[0]) return RoundingMode::ToNearestEven;
++    if (hostMode == Host::GuestToHost[1]) return RoundingMode::TowardZero;
++    return hostMode == Host::GuestToHost[2] ? RoundingMode::Up : RoundingMode::Down;
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/powerpc_nan.h b/include/rex/ppc/console_float/powerpc_nan.h
+new file mode 100644
+index 0000000..9c06d5d
+--- /dev/null
++++ b/include/rex/ppc/console_float/powerpc_nan.h
+@@ -0,0 +1,55 @@
++// The NaN a PowerPC float instruction returns.
++//
++// x86 gets two things differently, so generated code must not take the NaN the PC's adder made:
++//   1. An invalid operation (inf - inf, 0 * inf, 0 / 0, inf / inf, square root of a negative) gives a
++//      positive NaN on the console (7FF8000000000000, 7FC00000 in a vector lane). x86 gives a negative one.
++//   2. With more than one NaN operand the console keeps the first in the order frA, frB, frC (vA, vB for
++//      vectors). x86 keeps the first operand of the machine instruction, and the compiler is free to swap
++//      the operands of an add or a multiply.
++// A kept NaN is made quiet and keeps its sign and its whole payload. That holds for the single-precision
++// instructions too (fadds, fmuls, fmadds, ...): they do not cut the payload down to what a single can hold.
++//
++// Evidence: Xbox 360 answers in results/console-oracle/x360/results/04-rounding.jsonl (for example fadds of
++// 0 and 7FF8000000001234 gives 7FF8000000001234, and of 0 and the signalling 7FF0000000000001 gives
++// 7FF8000000000001), 176 PS3 answers (dev/agents/console-oracle-check/nan-batch-20261214), and the
++// Xbox 360 sweeps named in dev/agents/cpu-rounding/FINDINGS.md, which the instructions using this class
++// reproduce bit for bit.
++#pragma once
++
++#include <bit>
++#include <cstdint>
++#include <initializer_list>
++
++namespace rex::ppc {
++
++class PowerPcNan {
++ public:
++  static constexpr uint64_t kDefaultDoubleBits = 0x7FF8000000000000ull;
++  static constexpr uint32_t kDefaultSingleBits = 0x7FC00000u;
++
++  static bool IsNan(double value) noexcept { return value != value; }
++  static bool IsNanBits(uint32_t bits) noexcept { return (bits & 0x7FFFFFFFu) > 0x7F800000u; }
++
++  // Result of a scalar instruction that produced a NaN. Operands go in the order frA, frB, frC.
++  static double Result(std::initializer_list<double> operandsInConsoleOrder) noexcept {
++    for (const double operand : operandsInConsoleOrder)
++      if (IsNan(operand))
++        return std::bit_cast<double>(std::bit_cast<uint64_t>(operand) | kQuietDoubleBit);
++    return std::bit_cast<double>(kDefaultDoubleBits);
++  }
++
++  // One lane of a vector instruction (vaddfp, vsubfp, vmulfp128) that produced a NaN.
++  static uint32_t VectorLaneResult(uint32_t laneOfA, uint32_t laneOfB) noexcept {
++    if (IsNanBits(laneOfA))
++      return laneOfA | kQuietSingleBit;
++    if (IsNanBits(laneOfB))
++      return laneOfB | kQuietSingleBit;
++    return kDefaultSingleBits;
++  }
++
++ private:
++  static constexpr uint64_t kQuietDoubleBit = 0x0008000000000000ull;
++  static constexpr uint32_t kQuietSingleBit = 0x00400000u;
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/scalar_double.h b/include/rex/ppc/console_float/scalar_double.h
+new file mode 100644
+index 0000000..4b95bbf
+--- /dev/null
++++ b/include/rex/ppc/console_float/scalar_double.h
+@@ -0,0 +1,72 @@
++// PowerPC double-precision float arithmetic (fadd, fsub, fmul, fdiv, fsqrt, fmadd, fmsub, fnmadd, fnmsub).
++//
++// These are the PC's own IEEE operations, which give the same bits on every x86-64 and ARM64 processor,
++// plus the console's NaN (see powerpc_nan.h). The four multiply-adds use exact_multiply_add.h instead of the
++// C library's fma, which is not right on every system.
++//
++// The host rounding mode must already follow the guest FPSCR (FPSCRRegister::disableFlushMode does that).
++// Build generated code without fused contraction and without fast-math, or the compiler may change the
++// operations below.
++//
++// Evidence: each form reproduces the Xbox 360's hash over 16,777,216 random cases (sets parity-fp16M-*)
++// and every single console answer in results/console-oracle/x360/results/04-rounding.jsonl and
++// 05-denormals.jsonl, in all four rounding modes. See dev/agents/cpu-rounding/FINDINGS.md.
++#pragma once
++
++#include <cmath>
++
++#include "exact_multiply_add.h"
++#include "powerpc_nan.h"
++
++namespace rex::ppc {
++
++class ScalarDouble {
++ public:
++  static double Add(double a, double b) noexcept {
++    const double sum = a + b;
++    return PowerPcNan::IsNan(sum) ? PowerPcNan::Result({a, b}) : sum;
++  }
++
++  static double Subtract(double a, double b) noexcept {
++    const double difference = a - b;
++    return PowerPcNan::IsNan(difference) ? PowerPcNan::Result({a, b}) : difference;
++  }
++
++  static double Multiply(double a, double c) noexcept {
++    const double product = a * c;
++    return PowerPcNan::IsNan(product) ? PowerPcNan::Result({a, c}) : product;
++  }
++
++  static double Divide(double a, double b) noexcept {
++    const double quotient = a / b;
++    return PowerPcNan::IsNan(quotient) ? PowerPcNan::Result({a, b}) : quotient;
++  }
++
++  static double SquareRoot(double b) noexcept {
++    const double root = std::sqrt(b);
++    return PowerPcNan::IsNan(root) ? PowerPcNan::Result({b}) : root;
++  }
++
++  // fmadd, fmsub, fnmadd and fnmsub: a * c + b (or - b) rounded once. A NaN result is never negated.
++  static double MultiplyAdd(double a, double c, double b) noexcept {
++    const double result = ExactMultiplyAdd::Compute(a, c, b);
++    return PowerPcNan::IsNan(result) ? PowerPcNan::Result({a, b, c}) : result;
++  }
++
++  static double MultiplySubtract(double a, double c, double b) noexcept {
++    const double result = ExactMultiplyAdd::Compute(a, c, -b);
++    return PowerPcNan::IsNan(result) ? PowerPcNan::Result({a, b, c}) : result;
++  }
++
++  static double NegativeMultiplyAdd(double a, double c, double b) noexcept {
++    const double result = ExactMultiplyAdd::Compute(a, c, b);
++    return PowerPcNan::IsNan(result) ? PowerPcNan::Result({a, b, c}) : -result;
++  }
++
++  static double NegativeMultiplySubtract(double a, double c, double b) noexcept {
++    const double result = ExactMultiplyAdd::Compute(a, c, -b);
++    return PowerPcNan::IsNan(result) ? PowerPcNan::Result({a, b, c}) : -result;
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/scalar_estimates.h b/include/rex/ppc/console_float/scalar_estimates.h
+new file mode 100644
+index 0000000..49b7b00
+--- /dev/null
++++ b/include/rex/ppc/console_float/scalar_estimates.h
+@@ -0,0 +1,120 @@
++// fres and frsqrte as the Xbox 360 and PS3 processors compute them.
++//
++// Both are table lookups with no interpolation, so the PC's exact 1/x and 1/sqrt(x) differ from the console
++// on almost every input.
++//   fres:    result fraction = table[top 7 fraction bits], 12 bits wide; result exponent = 2045 - exponent.
++//            A result too large for a single becomes infinity or the largest single, as the rounding mode asks.
++//            An input of 2^150 or more gives zero in every rounding mode.
++//   frsqrte: result fraction = table[exponent parity, top 3 fraction bits], 8 bits wide;
++//            result exponent = (3068 - exponent) / 2, rounded down.
++// The tables were read from 8,165 (fres) and 7,941 (frsqrte) single answers of both consoles, which never
++// disagree (W/results/console-oracle/{x360,ps3}/results/09-estimates.jsonl, records/, feed/reservoir/).
++//
++// Evidence: fres reproduces the Xbox 360's hash over all 2^32 single inputs and frsqrte over all 2^32
++// single inputs widened to double (sets parity-2p32-fres and parity-2p32-frsqrte), and both over 16,777,216
++// random cases (parity-fp16M-*). In the other three rounding modes both reproduce it over 1,048,576 random cases each.
++//
++// The border at 2^150 comes from 192 answers for inputs of 2^136 to 2^152, 48 in each rounding mode
++// (x360/instruction-questions-1222/second).
++#pragma once
++
++#include <bit>
++#include <cstdint>
++
++#include "host_rounding.h"
++#include "powerpc_nan.h"
++
++namespace rex::ppc {
++
++class ScalarReciprocalEstimate {
++ public:
++  static double Compute(double x) noexcept {
++    const uint64_t bits = std::bit_cast<uint64_t>(x);
++    const uint64_t sign = bits & kSignBit;
++    const int exponent = int((bits >> 52) & 0x7FF);
++    const uint64_t fraction = bits & kFractionMask;
++    if (exponent == 0x7FF)
++      return fraction != 0 ? PowerPcNan::Result({x}) : std::bit_cast<double>(sign);
++    if (exponent < kSmallestExponentWithFiniteResult) {  // zero, or so small that the result overflows a single
++      const bool isZero = exponent == 0 && fraction == 0;
++      return std::bit_cast<double>(sign | (isZero || OverflowsToInfinity(sign != 0) ? kInfinity : kLargestSingle));
++    }
++    const int resultExponent = kExponentSum - exponent;
++    if (resultExponent < kSmallestResultExponent)
++      return std::bit_cast<double>(sign);
++    const uint64_t resultFraction = uint64_t(kFraction[fraction >> 45]) << 40;
++    return std::bit_cast<double>(sign | (uint64_t(resultExponent) << 52) | resultFraction);
++  }
++
++ private:
++  static constexpr uint64_t kSignBit = 0x8000000000000000ull;
++  static constexpr uint64_t kInfinity = 0x7FF0000000000000ull;
++  static constexpr uint64_t kLargestSingle = 0x47EFFFFFE0000000ull;
++  static constexpr uint64_t kFractionMask = 0x000FFFFFFFFFFFFFull;
++  static constexpr int kExponentSum = 2045;
++  static constexpr int kSmallestExponentWithFiniteResult = 895;  // 2^-128; its estimate is just under 2^128
++  static constexpr int kSmallestResultExponent = 873;            // 2^-150; an input of 2^150 would give one less
++
++  static bool OverflowsToInfinity(bool negative) noexcept {
++    switch (HostRounding::Current()) {
++      case RoundingMode::ToNearestEven: return true;
++      case RoundingMode::TowardZero: return false;
++      case RoundingMode::Up: return !negative;
++      case RoundingMode::Down: return negative;
++    }
++    return true;
++  }
++
++  static constexpr uint16_t kFraction[128] = {
++      0xFE0, 0xFA1, 0xF63, 0xF26, 0xEEA, 0xEAE, 0xE74, 0xE3C, 0xE00, 0xDC8, 0xD94, 0xD5C, 0xD28, 0xCF0, 0xCC0, 0xC8C,
++      0xC58, 0xC28, 0xBF8, 0xBC8, 0xB98, 0xB68, 0xB38, 0xB08, 0xAE0, 0xAB0, 0xA80, 0xA58, 0xA30, 0xA00, 0x9D8, 0x9B0,
++      0x980, 0x960, 0x930, 0x910, 0x8E8, 0x8C0, 0x898, 0x870, 0x850, 0x830, 0x800, 0x7E0, 0x7C0, 0x7A0, 0x778, 0x758,
++      0x730, 0x710, 0x6F0, 0x6D0, 0x6B0, 0x690, 0x670, 0x650, 0x630, 0x610, 0x5F0, 0x5D8, 0x5C0, 0x5A0, 0x580, 0x560,
++      0x540, 0x530, 0x510, 0x4F0, 0x4D8, 0x4C0, 0x4A0, 0x488, 0x470, 0x450, 0x440, 0x420, 0x400, 0x3F0, 0x3D0, 0x3C0,
++      0x3A0, 0x390, 0x370, 0x360, 0x340, 0x330, 0x320, 0x300, 0x2F0, 0x2D0, 0x2C0, 0x2B0, 0x290, 0x280, 0x270, 0x250,
++      0x240, 0x230, 0x210, 0x200, 0x1F0, 0x1E0, 0x1C0, 0x1B0, 0x1A0, 0x190, 0x170, 0x160, 0x150, 0x140, 0x130, 0x120,
++      0x100, 0x0F0, 0x0E0, 0x0D0, 0x0C0, 0x0B0, 0x0A0, 0x090, 0x080, 0x070, 0x060, 0x050, 0x040, 0x030, 0x020, 0x000,
++  };
++};
++
++class ScalarReciprocalSqrtEstimate {
++ public:
++  static double Compute(double x) noexcept {
++    const uint64_t bits = std::bit_cast<uint64_t>(x);
++    const bool negative = (bits & kSignBit) != 0;
++    int exponent = int((bits >> 52) & 0x7FF);
++    uint64_t fraction = bits & kFractionMask;
++    if (exponent == 0x7FF) {
++      if (fraction != 0)
++        return PowerPcNan::Result({x});
++      return std::bit_cast<double>(negative ? PowerPcNan::kDefaultDoubleBits : uint64_t{0});
++    }
++    if (exponent == 0 && fraction == 0)
++      return std::bit_cast<double>((bits & kSignBit) | kInfinity);
++    if (negative)
++      return std::bit_cast<double>(PowerPcNan::kDefaultDoubleBits);
++    if (exponent == 0) {
++      // A denormal is read as the normal number it would be with a wider exponent range.
++      const int shift = std::countl_zero(fraction) - 11;
++      fraction = (fraction << shift) & kFractionMask;
++      exponent = 1 - shift;
++    }
++    const bool oddExponent = (exponent & 1) != 0;
++    const int resultExponent = ((oddExponent ? 3067 : 3068) - exponent) / 2;
++    const uint64_t resultFraction = uint64_t(kFraction[oddExponent ? 1 : 0][fraction >> 49]) << 44;
++    return std::bit_cast<double>((uint64_t(resultExponent) << 52) | resultFraction);
++  }
++
++ private:
++  static constexpr uint64_t kSignBit = 0x8000000000000000ull;
++  static constexpr uint64_t kInfinity = 0x7FF0000000000000ull;
++  static constexpr uint64_t kFractionMask = 0x000FFFFFFFFFFFFFull;
++
++  // Indexed by the parity of the stored (biased) exponent, then by the top 3 fraction bits.
++  static constexpr uint8_t kFraction[2][8] = {
++      {0x60, 0x4C, 0x3C, 0x30, 0x20, 0x18, 0x10, 0x08},
++      {0xF1, 0xD8, 0xC0, 0xA8, 0x98, 0x88, 0x80, 0x70},
++  };
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/scalar_single.h b/include/rex/ppc/console_float/scalar_single.h
+new file mode 100644
+index 0000000..537e021
+--- /dev/null
++++ b/include/rex/ppc/console_float/scalar_single.h
+@@ -0,0 +1,219 @@
++// PowerPC single-precision float arithmetic (fadds, fsubs, fmuls, fdivs, fsqrts, fmadds, fmsubs, fnmadds,
++// fnmsubs). The operands and the result sit in registers in double format.
++//
++// Three console rules the PC's "compute in double, then convert" does not follow:
++//   1. The exact result is rounded once, to single (see single_rounding.h).
++//   2. A NaN result is the console's NaN, with its whole payload (see powerpc_nan.h).
++//   3. These instructions expect operands of a single's size. A finite operand of another size (not zero, and below
++//      2^-149 or from 2^128 up, which only a double can hold) makes the additions, multiplications and multiply-adds
++//      give up: the result is the default NaN 7FF8000000000000, unless a NaN or an infinity among the operands already
++//      decides it. Division and square root give the double-precision result instead, not rounded to single.
++//
++// Nearly every call is a "plain case", where the PC's own way is certain to give the console's answer and none
++// of the three rules can apply: every operand is a single-precision number (see OperandsArePlain) and the
++// result is zero or in the range of normal singles. Why that is enough: two rounding steps differ from one
++// only when the double lands exactly halfway between two singles without the exact result being there, and
++// for +, -, *, / and square root that needs an operand with more than 24 significant bits (Figueroa, "When is
++// double rounding innocuous?", 1995). The multiply-add forms can still land there, so they also test the
++// result for the halfway bit pattern. Everything else takes the careful path, which works the rules out.
++//
++// The multiply-add plain case computes a * c + b in two steps: the product of two singles always fits a
++// double exactly, so the two-step sum is the fused sum, on a CPU with or without a fused multiply-add.
++//
++// The host rounding mode must already follow the guest FPSCR (FPSCRRegister::disableFlushMode does that).
++//
++// Evidence: every form reproduces the Xbox 360's hash over 16,777,216 random cases (sets parity-fp16M-*), and over
++// 1,048,576 more in each of the four rounding modes. Rules 1 and 3 reproduce its 19,320 single answers with operands
++// of all 53 bits and of every size, the borders 2^-149 and 2^128 included, and 4,000 more where another operand is a
++// NaN or an infinity (results/console-oracle/x360/instruction-questions-1222 and its folder second). The PS3 gives the
++// same answers to all of them. The plain case is checked against the careful path on 440 million operand sets of every
++// kind, on an Intel and an AMD processor (scalar_single_paths_test.cpp). See dev/agents/cpu-rounding/FINDINGS.md.
++#pragma once
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <initializer_list>
++
++#include "powerpc_nan.h"
++#include "single_rounding.h"
++
++namespace rex::ppc {
++
++class ScalarSingle {
++ public:
++  static double Add(double a, double b) noexcept {
++    const double sum = a + b;
++    if (OperandsArePlain(a, b) && IsZeroOrNormalSingleSized(sum)) [[likely]]
++      return double(float(sum));
++    return CarefulAdd(a, b, sum);
++  }
++
++  static double Subtract(double a, double b) noexcept {
++    const double difference = a - b;
++    if (OperandsArePlain(a, b) && IsZeroOrNormalSingleSized(difference)) [[likely]]
++      return double(float(difference));
++    return CarefulSubtract(a, b, difference);
++  }
++
++  static double Multiply(double a, double c) noexcept {
++    const double product = a * c;
++    if (OperandsArePlain(a, c) && IsZeroOrNormalSingleSized(product)) [[likely]]
++      return double(float(product));
++    return CarefulMultiply(a, c, product);
++  }
++
++  static double Divide(double a, double b) noexcept {
++    const double quotient = a / b;
++    if (OperandsArePlain(a, b) && IsZeroOrNormalSingleSized(quotient)) [[likely]]
++      return double(float(quotient));
++    return CarefulDivide(a, b, quotient);
++  }
++
++  static double SquareRoot(double b) noexcept {
++    const double root = std::sqrt(b);
++    if (OperandsArePlain(b, b) && IsZeroOrNormalSingleSized(root)) [[likely]]
++      return double(float(root));
++    return CarefulSquareRoot(b, root);
++  }
++
++  // fmadds, fmsubs, fnmadds and fnmsubs: a * c + b (or - b). A NaN result is never negated.
++  static double MultiplyAdd(double a, double c, double b) noexcept { return Fused(a, c, b, b, false); }
++  static double MultiplySubtract(double a, double c, double b) noexcept { return Fused(a, c, b, -b, false); }
++  static double NegativeMultiplyAdd(double a, double c, double b) noexcept { return Fused(a, c, b, b, true); }
++  static double NegativeMultiplySubtract(double a, double c, double b) noexcept { return Fused(a, c, b, -b, true); }
++
++ private:
++  static constexpr uint64_t kBitsBelowSingle = 0x1FFFFFFFull;   // the 29 fraction bits a single cannot hold
++  static constexpr uint64_t kHalfOfSingleStep = 0x10000000ull;  // those bits for a double halfway between two singles
++  // Exponent fields of a double, doubled along with the rest of the bits (doubling drops the sign bit):
++  static constexpr uint64_t kTwiceSmallestSingle = uint64_t(1023 - 149) << 53;        // 2^-149
++  static constexpr uint64_t kTwiceSingleSpan = uint64_t(277) << 53;                   // 2^-149 up to under 2^128
++  static constexpr uint64_t kTwiceSmallestNormalSingle = uint64_t(1023 - 126) << 53;  // 2^-126
++  static constexpr uint64_t kTwiceNormalSingleSpan = uint64_t(254) << 53;             // 2^-126 up to under 2^128
++
++  // Zero, or a finite number no smaller than the smallest single and no larger than the largest.
++  static bool IsZeroOrSingleSized(uint64_t bits) noexcept {
++    const uint64_t twiceBits = bits * 2;
++    return twiceBits - kTwiceSmallestSingle < kTwiceSingleSpan || twiceBits == 0;
++  }
++
++  // Both operands are finite single-precision numbers: a single's size, and no bits below a single's 24.
++  static bool OperandsArePlain(double first, double second) noexcept {
++    const uint64_t firstBits = std::bit_cast<uint64_t>(first), secondBits = std::bit_cast<uint64_t>(second);
++    return ((firstBits | secondBits) & kBitsBelowSingle) == 0 && IsZeroOrSingleSized(firstBits) &&
++           IsZeroOrSingleSized(secondBits);
++  }
++
++  // Zero, or a finite number from 2^-126 up to just under 2^128. Not a NaN, an infinity or a denormal single.
++  static bool IsZeroOrNormalSingleSized(double result) noexcept {
++    const uint64_t twiceBits = std::bit_cast<uint64_t>(result) * 2;
++    return twiceBits - kTwiceSmallestNormalSingle < kTwiceNormalSingleSpan || twiceBits == 0;
++  }
++
++  static bool IsHalfwayBitPattern(double result) noexcept {
++    return (std::bit_cast<uint64_t>(result) & kBitsBelowSingle) == kHalfOfSingleStep;
++  }
++
++  static double Fused(double a, double c, double b, double addend, bool negateResult) noexcept {
++    if (OperandsArePlain(a, c) && OperandsArePlain(b, b)) [[likely]] {
++      const double sum = a * c + addend;  // the product is exact, so this is the fused sum
++      if (IsZeroOrNormalSingleSized(sum) && !IsHalfwayBitPattern(sum)) [[likely]] {
++        const double rounded = double(float(sum));
++        return negateResult ? -rounded : rounded;
++      }
++    }
++    return CarefulFused(a, c, b, addend, negateResult);
++  }
++
++  // ---- The careful path: any operands, the three rules worked out ----
++  // Kept out of line: generated code calls this class in tens of thousands of places and hardly ever gets here.
++
++  [[gnu::noinline, gnu::cold]] static double CarefulAdd(double a, double b, double sum) noexcept {
++    if (NeedsConsoleRule(sum, a, b))
++      return ResultWithUnusualOperand(sum, {a, b});
++    return RoundOnce(sum, [&] { return SingleRounding::SignOfSumError(a, b, sum); });
++  }
++
++  [[gnu::noinline, gnu::cold]] static double CarefulSubtract(double a, double b, double difference) noexcept {
++    if (NeedsConsoleRule(difference, a, b))
++      return ResultWithUnusualOperand(difference, {a, b});
++    return RoundOnce(difference, [&] { return SingleRounding::SignOfSumError(a, -b, difference); });
++  }
++
++  [[gnu::noinline, gnu::cold]] static double CarefulMultiply(double a, double c, double product) noexcept {
++    if (NeedsConsoleRule(product, a, c))
++      return ResultWithUnusualOperand(product, {a, c});
++    return RoundOnce(product, [&] {
++      const int magnitudeError = SingleRounding::CompareProductMagnitude(a, c, product);
++      return std::signbit(product) ? -magnitudeError : magnitudeError;
++    });
++  }
++
++  [[gnu::noinline, gnu::cold]] static double CarefulDivide(double a, double b, double quotient) noexcept {
++    if (PowerPcNan::IsNan(quotient))
++      return PowerPcNan::Result({a, b});
++    if (IsWrongSize(a) || IsWrongSize(b))
++      return quotient;
++    return RoundOnce(quotient, [&] {
++      // |a / b| is above |quotient| exactly when |quotient * b| is below |a|.
++      const int magnitudeError = -SingleRounding::CompareProductMagnitude(quotient, b, a);
++      return std::signbit(quotient) ? -magnitudeError : magnitudeError;
++    });
++  }
++
++  [[gnu::noinline, gnu::cold]] static double CarefulSquareRoot(double b, double root) noexcept {
++    if (PowerPcNan::IsNan(root))
++      return PowerPcNan::Result({b});
++    if (IsWrongSize(b))
++      return root;
++    return RoundOnce(root, [&] { return -SingleRounding::CompareProductMagnitude(root, root, b); });
++  }
++
++  [[gnu::noinline, gnu::cold]] static double CarefulFused(double a, double c, double b, double addend, bool negateResult) noexcept {
++    const double sum = ExactMultiplyAdd::Compute(a, c, addend);
++    if (NeedsConsoleRule(sum, a, c) || IsWrongSize(b)) {
++      const double special = ResultWithUnusualOperand(sum, {a, b, c});
++      return negateResult && !PowerPcNan::IsNan(special) ? -special : special;
++    }
++    const double rounded = RoundOnce(sum, [&] { return SingleRounding::SignOfFusedSumError(a, c, addend, sum); });
++    return negateResult ? -rounded : rounded;
++  }
++
++  // A finite number that is not zero and too small or too large for a single (rule 3).
++  static bool IsWrongSize(double value) noexcept {
++    return std::isfinite(value) && !IsZeroOrSingleSized(std::bit_cast<uint64_t>(value));
++  }
++
++  static bool NeedsConsoleRule(double result, double first, double second) noexcept {
++    return PowerPcNan::IsNan(result) || IsWrongSize(first) || IsWrongSize(second);
++  }
++
++  // `result` is what IEEE arithmetic gave. A NaN operand wins, then an infinite operand (the IEEE result
++  // stands: an infinity, or the default NaN for an invalid operation such as infinity times zero). Otherwise
++  // the result is a NaN or an operand has the wrong size, and both give the default NaN.
++  static double ResultWithUnusualOperand(double result, std::initializer_list<double> operandsInConsoleOrder) noexcept {
++    bool hasInfiniteOperand = false;
++    for (const double operand : operandsInConsoleOrder) {
++      if (PowerPcNan::IsNan(operand))
++        return PowerPcNan::Result(operandsInConsoleOrder);
++      hasInfiniteOperand |= std::isinf(operand);
++    }
++    if (hasInfiniteOperand && !PowerPcNan::IsNan(result))
++      return result;
++    return std::bit_cast<double>(PowerPcNan::kDefaultDoubleBits);
++  }
++
++  // Rounds the double result to single. Only a double exactly halfway between two singles needs to know
++  // on which side the exact result lies; signOfExactMinusDouble is called for those alone.
++  template <typename SignOfError>
++  static double RoundOnce(double nearestDouble, SignOfError&& signOfExactMinusDouble) noexcept {
++    if (SingleRounding::IsHalfwayBetweenSingles(nearestDouble)) [[unlikely]]
++      return SingleRounding::RoundHalfway(nearestDouble, signOfExactMinusDouble);
++    return double(float(nearestDouble));
++  }
++
++  friend struct ScalarSinglePathsTest;  // compares the plain case with the careful path
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/single_rounding.h b/include/rex/ppc/console_float/single_rounding.h
+new file mode 100644
+index 0000000..edc4e03
+--- /dev/null
++++ b/include/rex/ppc/console_float/single_rounding.h
+@@ -0,0 +1,143 @@
++// Rounding an exact result once to single precision, as fadds, fsubs, fmuls, fdivs, fsqrts and the fused
++// single forms (fmadds, fmsubs, fnmadds, fnmsubs) do.
++//
++// Generated code computes these in double and then converts, which rounds twice. The two answers differ
++// only when the double lands exactly halfway between two singles while the exact result was not halfway:
++// the conversion then goes to the even neighbour instead of the nearer one. That needs an operand that is
++// not itself a single (a product or quotient of two singles always fits a double exactly enough, see
++// Figueroa, "When is double rounding innocuous?"), so games rarely reach it, but the console answer is the
++// once-rounded one. Only halfway doubles take the slow path here.
++//
++// Evidence: the rule is the IEEE definition of the instruction. The slow path is checked against exact
++// rational arithmetic (single_rounding_test.py); no saved console sweep reaches it, because the sweeps feed
++// single-precision instructions singles.
++#pragma once
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++
++#include "exact_multiply_add.h"
++#include "host_rounding.h"
++
++namespace rex::ppc {
++
++class SingleRounding {
++ public:
++  // True when the value is exactly halfway between two neighbouring singles (or between the largest single
++  // and the overflow threshold).
++  static bool IsHalfwayBetweenSingles(double value) noexcept {
++    const uint64_t bits = std::bit_cast<uint64_t>(value);
++    const int exponentField = int((bits >> 52) & 0x7FF);
++    if (exponentField >= kSmallestNormalSingleExponent)
++      return exponentField <= kLargestSingleExponent && (bits & kBitsBelowSingle) == kHalfOfSingleStep;
++    if (exponentField < kSmallestNormalSingleExponent - 24)
++      return false;  // below half of the smallest denormal single
++    // Denormal singles are 2^-149 apart whatever the value, so more of the double's bits are dropped.
++    const int droppedBits = 29 + (kSmallestNormalSingleExponent - exponentField);
++    const uint64_t significand = (bits & kFractionMask) | (1ull << 52);
++    return (significand & ((1ull << droppedBits) - 1)) == (1ull << (droppedBits - 1));
++  }
++
++  // nearestDouble is the exact result rounded to double and is halfway between two singles.
++  // signOfExactMinusDouble() gives the sign (-1, 0, 1) of the exact result minus nearestDouble. It is only
++  // called in round-to-nearest mode: in a directed mode rounding twice equals rounding once.
++  template <typename SignOfError>
++  static double RoundHalfway(double nearestDouble, SignOfError&& signOfExactMinusDouble) noexcept {
++    const float tieToEven = float(nearestDouble);
++    if (!HostRoundsToNearest())
++      return double(tieToEven);
++    const int exactMinusDouble = signOfExactMinusDouble();
++    if (exactMinusDouble == 0)
++      return double(tieToEven);  // a true tie
++    const bool evenIsAbove = double(tieToEven) > nearestDouble;
++    if ((exactMinusDouble > 0) == evenIsAbove)
++      return double(tieToEven);
++    return double(std::nextafterf(tieToEven, evenIsAbove ? -INFINITY : INFINITY));
++  }
++
++  // Sign of the exact a + b minus the rounded sum (Knuth's error-free sum). Needs round to nearest.
++  static int SignOfSumError(double a, double b, double sum) noexcept {
++    const double bAsAdded = sum - a;
++    const double error = (a - (sum - bAsAdded)) + (b - bAsAdded);
++    return error > 0.0 ? 1 : error < 0.0 ? -1 : 0;
++  }
++
++  // Sign of the exact a * c + addend minus the rounded sum. The product is split into two doubles that add
++  // up to it exactly, then the four parts are summed without error (Shewchuk's grow-expansion); the largest
++  // part left over carries the sign. Needs round to nearest.
++  static int SignOfFusedSumError(double a, double c, double addend, double sum) noexcept {
++    const double productHigh = a * c;
++    const double productLow = ExactMultiplyAdd::Compute(a, c, -productHigh);
++    const ExactSum highPlusAddend = ExactSum::Of(productHigh, addend);
++    const ExactSum minusRounded = ExactSum::Of(highPlusAddend.rounded, -sum);
++    const double parts[4] = {productLow, highPlusAddend.error, minusRounded.error, minusRounded.rounded};
++    double expansion[4];
++    int size = 0;
++    for (double part : parts) {
++      for (int i = 0; i < size; ++i) {
++        const ExactSum step = ExactSum::Of(part, expansion[i]);
++        expansion[i] = step.error;
++        part = step.rounded;
++      }
++      expansion[size++] = part;
++    }
++    for (int i = size - 1; i >= 0; --i)
++      if (expansion[i] != 0.0)
++        return expansion[i] > 0.0 ? 1 : -1;
++    return 0;
++  }
++
++  // Sign of |x * y| - |z| for finite non-zero doubles, exact.
++  static int CompareProductMagnitude(double x, double y, double z) noexcept {
++    const ScaledInteger scaledX = ScaledInteger::From(x), scaledY = ScaledInteger::From(y);
++    const ScaledInteger scaledZ = ScaledInteger::From(z);
++    const unsigned __int128 product = static_cast<unsigned __int128>(scaledX.significand) * scaledY.significand;
++    const int shift = scaledZ.exponent - (scaledX.exponent + scaledY.exponent);
++    if (shift < 0)
++      return 1;  // z is below one unit of a product that is at least 2^104 units
++    if (shift > 75)
++      return -1;
++    const unsigned __int128 zInProductUnits = static_cast<unsigned __int128>(scaledZ.significand) << shift;
++    return product > zInProductUnits ? 1 : product < zInProductUnits ? -1 : 0;
++  }
++
++ private:
++  static constexpr int kSmallestNormalSingleExponent = 1023 - 126;
++  static constexpr int kLargestSingleExponent = 1023 + 127;
++  static constexpr uint64_t kFractionMask = 0x000FFFFFFFFFFFFFull;
++  static constexpr uint64_t kBitsBelowSingle = 0x1FFFFFFFull;
++  static constexpr uint64_t kHalfOfSingleStep = 0x10000000ull;
++
++  // a + b as the rounded sum plus the exact rounding error.
++  struct ExactSum {
++    double rounded;
++    double error;
++
++    static ExactSum Of(double a, double b) noexcept {
++      const double sum = a + b;
++      const double bAsAdded = sum - a;
++      return {sum, (a - (sum - bAsAdded)) + (b - bAsAdded)};
++    }
++  };
++
++  // A finite non-zero double as a 53-bit integer times a power of two.
++  struct ScaledInteger {
++    uint64_t significand;
++    int exponent;
++
++    static ScaledInteger From(double value) noexcept {
++      const uint64_t bits = std::bit_cast<uint64_t>(value);
++      const uint64_t fraction = bits & kFractionMask;
++      const int exponentField = int((bits >> 52) & 0x7FF);
++      if (exponentField != 0)
++        return {fraction | (1ull << 52), exponentField - 1075};
++      const int shift = std::countl_zero(fraction) - 11;  // a denormal: bring its top bit to bit 52
++      return {fraction << shift, -1074 - shift};
++    }
++  };
++
++  static bool HostRoundsToNearest() noexcept { return HostRounding::Current() == RoundingMode::ToNearestEven; }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/stored_single.h b/include/rex/ppc/console_float/stored_single.h
+new file mode 100644
+index 0000000..24661f0
+--- /dev/null
++++ b/include/rex/ppc/console_float/stored_single.h
+@@ -0,0 +1,95 @@
++// How the Xbox 360 moves a single-precision number between memory and a float register
++// (lfs, lfsx, lfsu, lfsux and stfs, stfsx, stfsu, stfsux).
++//
++// A PowerPC float register always holds the 64-bit double format. The console changes format by moving
++// bits, never by arithmetic, so neither direction rounds, raises a flag or looks at the rounding mode:
++//   - A load widens the stored bits exactly. A signalling NaN stays signalling. (The PC's float-to-double
++//     conversion would turn it into a quiet NaN, which changes the bits of any non-float data that game
++//     code happens to copy through a float register.)
++//   - A store cuts the fraction off after 23 bits. It never rounds. (The PC's double-to-float conversion
++//     rounds to nearest, so a double that is not exactly a single lands one step higher about half the time.)
++//
++// Nearly every number moved this way is an ordinary single, and for those the PC's conversion is exact and gives the
++// same bits in one instruction. Load and Store use it, notice every case where it is not exact, and then move the
++// bits themselves (MoveUp, MoveDown). That is whole-number work, the same on every CPU.
++// Load needs the scalar float mode (FPSCRRegister::disableFlushMode, as every scalar float instruction): in the VMX
++// flush mode the PC reads a denormal as zero. Store is right in either mode.
++//
++// Evidence: the Xbox 360 answers in results/console-oracle/x360/results/08-memory.jsonl (lfsx 10 cases,
++// stfsx 14 cases) and x360/instruction-questions-1222 (stfsx 615 cases, numbers of every size). The deciding
++// ones: lfsx of 7F800001 leaves 7FF0000020000000 in the register (still signalling); stfsx of 0.1
++// (3FB999999999999A) writes 3DCCCCCC, where rounding would write 3DCCCCCD.
++// The rules are the ones in the PowerPC architecture book ("Floating-Point Load Instructions",
++// "Floating-Point Store Instructions"), which the console answers agree with.
++//
++// The architecture book calls the store of a number below the smallest single (2^-149) undefined. The console
++// writes a zero with the number's sign, which is what the same shifting gives when carried on (229 cases).
++#pragma once
++
++#include <bit>
++#include <cstdint>
++
++namespace rex::ppc {
++
++class StoredSingle {
++ public:
++  // lfs: the 32 bits read from memory, widened to the register's double format.
++  static double Load(uint32_t storedBits) noexcept {
++    const double widened = double(std::bit_cast<float>(storedBits));
++    if (widened != widened) [[unlikely]]
++      return MoveUp(storedBits);  // a NaN: the PC would make a signalling one quiet
++    return widened;
++  }
++
++  // stfs: the 32 bits written to memory for the register's value.
++  static uint32_t Store(double registerValue) noexcept {
++    const float converted = float(registerValue);
++    if (double(converted) == registerValue) [[likely]]
++      return std::bit_cast<uint32_t>(converted);
++    return MoveDown(registerValue);  // digits to cut off, a NaN, or a number of another size
++  }
++
++  // Load for any bits, without float arithmetic.
++  [[gnu::noinline, gnu::cold]] static double MoveUp(uint32_t storedBits) noexcept {
++    const uint64_t sign = uint64_t(storedBits >> 31) << 63;
++    const uint32_t exponent = (storedBits >> 23) & 0xFFu;
++    const uint64_t fraction = storedBits & 0x007FFFFFu;
++    if (exponent == 0xFFu)  // infinity or NaN: the fraction bits move across untouched
++      return std::bit_cast<double>(sign | 0x7FF0000000000000ull | (fraction << kFractionShift));
++    if (exponent != 0)
++      return std::bit_cast<double>(sign | (uint64_t(exponent + kExponentDifference) << 52) |
++                                   (fraction << kFractionShift));
++    if (fraction == 0)
++      return std::bit_cast<double>(sign);
++    // A single denormal is an ordinary (normal) double: move its top set bit up to the hidden-bit place.
++    const int shift = std::countl_zero(uint32_t(fraction)) - 8;
++    const uint64_t normalisedFraction = (fraction << shift) & 0x007FFFFFu;
++    return std::bit_cast<double>(sign | (uint64_t(kExponentDifference + 1 - shift) << 52) |
++                                 (normalisedFraction << kFractionShift));
++  }
++
++  // Store for any value, without float arithmetic.
++  [[gnu::noinline, gnu::cold]] static uint32_t MoveDown(double registerValue) noexcept {
++    const uint64_t bits = std::bit_cast<uint64_t>(registerValue);
++    const uint32_t exponent = uint32_t(bits >> 52) & 0x7FFu;
++    if (exponent > kLargestDenormalExponent || (bits << 1) == 0) {
++      // Sign and top exponent bit, then the low seven exponent bits and the top 23 fraction bits.
++      return uint32_t((bits >> 32) & 0xC0000000u) | uint32_t((bits >> kFractionShift) & 0x3FFFFFFFu);
++    }
++    const uint32_t sign = uint32_t(bits >> 32) & 0x80000000u;
++    if (exponent < kSmallestStorableExponent)
++      return sign;  // below 2^-149: see the note at the top
++    // The result is a single denormal: shift the fraction (with its hidden bit) down, dropping what falls off.
++    const uint64_t fractionWithHiddenBit = (bits & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull;
++    const uint64_t shifted = fractionWithHiddenBit >> (kLargestDenormalExponent + 1 - exponent);
++    return sign | uint32_t((shifted >> kFractionShift) & 0x007FFFFFu);
++  }
++
++ private:
++  static constexpr int kFractionShift = 29;                 // 52 fraction bits in a double, 23 in a single
++  static constexpr uint32_t kExponentDifference = 896;      // 1023 - 127
++  static constexpr uint32_t kLargestDenormalExponent = 896;  // doubles up to here are single denormals
++  static constexpr uint32_t kSmallestStorableExponent = 874;  // 2^-149, the smallest single denormal
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/vmx_float.h b/include/rex/ppc/console_float/vmx_float.h
+new file mode 100644
+index 0000000..01c54c9
+--- /dev/null
++++ b/include/rex/ppc/console_float/vmx_float.h
+@@ -0,0 +1,79 @@
++// vaddfp, vsubfp and vmulfp128 as the console computes them.
++//
++// The four lanes are the PC's own IEEE operations under the VMX flush mode (FPSCRRegister::enableFlushMode:
++// denormal inputs read as zero, tiny results flushed, round to nearest). Two results differ from the console and are
++// repaired, which is rare enough to test for both at once:
++//   - a NaN (see powerpc_nan.h);
++//   - a product a hair below 2^-126, the smallest normal number. The console sees that it is too small before it
++//     rounds, and returns zero. The PC rounds first, reaches 2^-126 and keeps it. A sum cannot fall between: sums of
++//     numbers this small are exact.
++//
++// Evidence: reproduces the Xbox 360's hash for vaddfp and vsubfp (2,097,152 random cases each, set
++// ps3-vs-x360-altivec-1M) and vmulfp128 (4,194,304 random cases, set x360-vmx128-fp-4M), and its 600 single products
++// around 2^-126 (results/console-oracle/x360/instruction-questions-1222, topic tiny-vector-products).
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++#include <simde/x86/sse2.h>
++
++#include "powerpc_nan.h"
++
++namespace rex::ppc {
++
++class VmxFloat {
++ public:
++  static simde__m128 Add(simde__m128 a, simde__m128 b) noexcept {
++    return WithConsoleNan(simde_mm_add_ps(a, b), a, b);
++  }
++
++  static simde__m128 Subtract(simde__m128 a, simde__m128 b) noexcept {
++    return WithConsoleNan(simde_mm_sub_ps(a, b), a, b);
++  }
++
++  static simde__m128 Multiply(simde__m128 a, simde__m128 b) noexcept {
++    const simde__m128 product = simde_mm_mul_ps(a, b);
++    const simde__m128 magnitude = simde_mm_andnot_ps(simde_mm_set1_ps(-0.0f), product);
++    const simde__m128 isNan = simde_mm_cmpunord_ps(product, product);
++    const simde__m128 isSmallestNormal = simde_mm_cmpeq_ps(magnitude, simde_mm_set1_ps(kSmallestNormal));
++    if (simde_mm_movemask_ps(simde_mm_or_ps(isNan, isSmallestNormal)) == 0) [[likely]]
++      return product;
++    return WithConsoleNan(WithTooSmallProductsZero(product, a, b), a, b);
++  }
++
++ private:
++  static constexpr float kSmallestNormal = 0x1p-126f;
++
++  // The product of two floats is exact in a double, which shows on which side of 2^-126 it lies.
++  static simde__m128 WithTooSmallProductsZero(simde__m128 product, simde__m128 a, simde__m128 b) noexcept {
++    float products[4], lanesOfA[4], lanesOfB[4];
++    simde_mm_storeu_ps(products, product);
++    simde_mm_storeu_ps(lanesOfA, a);
++    simde_mm_storeu_ps(lanesOfB, b);
++    for (int lane = 0; lane < 4; ++lane) {
++      const double exactProduct = double(lanesOfA[lane]) * double(lanesOfB[lane]);
++      if (std::fabs(products[lane]) == kSmallestNormal && std::fabs(exactProduct) < double(kSmallestNormal))
++        products[lane] = std::copysign(0.0f, products[lane]);
++    }
++    return simde_mm_loadu_ps(products);
++  }
++
++  static simde__m128 WithConsoleNan(simde__m128 result, simde__m128 a, simde__m128 b) noexcept {
++    const int nanLanes = simde_mm_movemask_ps(simde_mm_cmpunord_ps(result, result));
++    if (nanLanes == 0) [[likely]]
++      return result;
++    uint32_t resultLanes[4], lanesOfA[4], lanesOfB[4];
++    std::memcpy(resultLanes, &result, sizeof(resultLanes));
++    std::memcpy(lanesOfA, &a, sizeof(lanesOfA));
++    std::memcpy(lanesOfB, &b, sizeof(lanesOfB));
++    for (int lane = 0; lane < 4; ++lane)
++      if (nanLanes & (1 << lane))
++        resultLanes[lane] = PowerPcNan::VectorLaneResult(lanesOfA[lane], lanesOfB[lane]);
++    std::memcpy(&result, resultLanes, sizeof(resultLanes));
++    return result;
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h b/include/rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h
+new file mode 100644
+index 0000000..e39fbb8
+--- /dev/null
++++ b/include/rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h
+@@ -0,0 +1,75 @@
++// vrsqrtefp and vrsqrtefp128 as the Xbox 360 and PS3 processors compute them.
++//
++// The console does not compute 1/sqrt(x). It splits the inputs into 32 segments (the parity of the stored
++// exponent and the top 4 fraction bits), walks down a straight line inside the segment using the next 10
++// fraction bits, and rounds to the nearest single, ties to even. The lowest 9 fraction bits are ignored.
++// The line is kept in quarter units of the result fraction:
++//   quarters = kBase[segment] - kSlope[segment] * step
++// The result exponent is (380 - exponent) / 2, rounded down.
++// The tables were fitted to 31,359 distinct single answers of both consoles, which never disagree
++// (W/results/console-oracle/{x360,ps3}/results/09-estimates.jsonl, records/, feed/reservoir/).
++//
++// Evidence: reproduces the Xbox 360's hash over all 2^32 inputs (set x360-2p32-vrsqrtefp128) and the random
++// sets named in dev/agents/cpu-rounding/FINDINGS.md.
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#include <simde/x86/sse.h>
++
++#include "powerpc_nan.h"
++
++namespace rex::ppc {
++
++class VmxReciprocalSqrtEstimate {
++ public:
++  static uint32_t ComputeLane(uint32_t x) noexcept {
++    const uint32_t sign = x & kSignBit, exponent = (x >> 23) & 0xFF, fraction = x & kFractionMask;
++    if (exponent == 0xFF) {
++      if (fraction != 0)
++        return x | kQuietBit;
++      return sign != 0 ? PowerPcNan::kDefaultSingleBits : 0u;
++    }
++    if (exponent == 0)
++      return sign | kInfinity;  // a zero, or a denormal, which VMX reads as zero (VSCR[NJ])
++    if (sign != 0)
++      return PowerPcNan::kDefaultSingleBits;
++    const bool oddExponent = (exponent & 1) != 0;
++    const uint32_t segment = (oddExponent ? 16u : 0u) | (fraction >> 19);
++    const uint32_t step = (fraction >> 9) & 0x3FFu;
++    const uint32_t quarters = kBase[segment] - kSlope[segment] * step;
++    const uint32_t resultFraction = (quarters + 1u + ((quarters >> 2) & 1u)) >> 2;  // nearest, ties to even
++    const uint32_t resultExponent = ((oddExponent ? 379u : 380u) - exponent) >> 1;
++    return (resultExponent << 23) | resultFraction;
++  }
++
++  static simde__m128 Compute(simde__m128 x) noexcept {
++    uint32_t lanes[4];
++    std::memcpy(lanes, &x, sizeof(lanes));
++    for (uint32_t& lane : lanes)
++      lane = ComputeLane(lane);
++    std::memcpy(&x, lanes, sizeof(lanes));
++    return x;
++  }
++
++ private:
++  static constexpr uint32_t kSignBit = 0x80000000u;
++  static constexpr uint32_t kInfinity = 0x7F800000u;
++  static constexpr uint32_t kFractionMask = 0x007FFFFFu;
++  static constexpr uint32_t kQuietBit = 0x00400000u;
++
++  // Segments 0-15: even stored exponent. Segments 16-31: odd stored exponent.
++  static constexpr uint32_t kBase[32] = {
++      0x0D3F400, 0x0BE5C00, 0x0AA9400, 0x0986000, 0x0879000, 0x077F800, 0x0697000, 0x05BE000,
++      0x04F2800, 0x0433800, 0x037F800, 0x02D5C00, 0x0235000, 0x019CC00, 0x010C400, 0x0082C00,
++      0x1FFD000, 0x1E14800, 0x1C55000, 0x1AB9000, 0x193C800, 0x17DB800, 0x1693000, 0x1560000,
++      0x1440800, 0x1332800, 0x1234000, 0x1143800, 0x1060800, 0x0F89000, 0x0EBC800, 0x0DFA000,
++  };
++  static constexpr uint32_t kSlope[32] = {
++      1384, 1267, 1165, 1077, 999, 930, 869, 814, 764, 720, 680, 643, 609, 579, 550, 523,
++      1956, 1792, 1648, 1522, 1412, 1316, 1228, 1150, 1082, 1018, 962, 910, 862, 818, 778, 742,
++  };
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+index 31557d6..76d7577 100755
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -27,6 +27,12 @@
+ #endif
+ 
+ #include <rex/platform/fpscr.h>
++#include <rex/ppc/console_float/scalar_double.h>
++#include <rex/ppc/console_float/scalar_estimates.h>
++#include <rex/ppc/console_float/scalar_single.h>
++#include <rex/ppc/console_float/stored_single.h>
++#include <rex/ppc/console_float/vmx_float.h>
++#include <rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h>
+ #include <rex/types.h>
+ 
+ #include <bit>
+@@ -427,102 +433,13 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+ //=============================================================================
+ // Single-precision fused multiply-add (fmadds, fmsubs, fnmadds, fnmsubs)
+ //=============================================================================
+-// The PowerPC rounds the exact a*c+b once, to single precision. std::fma rounds it to double and the conversion
+-// rounds again; the two differ by one unit in the last place when the double lands exactly halfway between two
+-// singles while the exact value was off the halfway point (the double rounding then ties to even). Example:
+-// (1+2^-12)*(1+2^-12) + 2^-80 is 1+2^-11+2^-24+2^-80; the PS3 gives 1+2^-11+2^-23, fma-then-float 1+2^-11.
+-// Only such halfway doubles take the slow path; it finds which side of the halfway point the exact value is on with
+-// exact (error-free) sums. Directed rounding modes need no fix: rounding toward zero or an infinity twice is the
+-// same as once. [rexglue-native thread2 sdkcheck, patch 0358]
+-namespace fused_detail {
+-
+-inline void TwoSum(double a, double b, double& sum, double& err) noexcept {
+-  sum = a + b;
+-  const double bv = sum - a;
+-  err = (a - (sum - bv)) + (b - bv);
+-}
+-
+-// r lies exactly halfway between two neighboring singles (normal or subnormal).
+-inline bool IsSingleHalfway(double r) noexcept {
+-  if (!std::isfinite(r) || r == 0.0)
+-    return false;
+-  const int exponent = std::ilogb(r);
+-  if (exponent > 127)
+-    return false;
+-  const int single_ulp_exponent = (exponent < -126 ? -126 : exponent) - 23;
+-  const double half_ulps = std::ldexp(r, 1 - single_ulp_exponent);  // a power-of-two scale: exact
+-  return std::fabs(std::fmod(half_ulps, 2.0)) == 1.0;
+-}
+-
+-// Sign of the exact a*c + b - r: a*c = ph + pl exactly (fma), then Shewchuk's grow-expansion keeps the sum of the
+-// four parts exact as non-overlapping terms; the largest non-zero one has the sign. Needs round to nearest.
+-inline int ResidualSign(double a, double c, double b, double r) noexcept {
+-  const double ph = a * c;
+-  const double pl = std::fma(a, c, -ph);
+-  double s1, e1, s2, e2;
+-  TwoSum(ph, b, s1, e1);
+-  TwoSum(s1, -r, s2, e2);
+-  const double parts[4] = {pl, e1, e2, s2};
+-  double expansion[4];
+-  int size = 0;
+-  for (double q : parts) {
+-    for (int i = 0; i < size; ++i) {
+-      double sum, err;
+-      TwoSum(q, expansion[i], sum, err);
+-      expansion[i] = err;
+-      q = sum;
+-    }
+-    expansion[size++] = q;
+-  }
+-  for (int i = size - 1; i >= 0; --i)
+-    if (expansion[i] != 0.0)
+-      return expansion[i] > 0.0 ? 1 : -1;
+-  return 0;
+-}
+-
+-// The NaN the PPE's fused single ops give (PS3 oracle, W/native1201/F-hotspots/ORACLE.md): frA's NaN, else frB's,
+-// else frC's, quieted and rounded to single, with its sign as it came in: fmsubs, fnmadds and fnmsubs never negate a
+-// NaN. An invalid operation (inf*0, inf-inf) gives the default NaN, which is positive on PowerPC (x86's is
+-// negative). Only reached on the rare branch below, where the result is a NaN. [sdkcheck, patch 0358]
+-inline double FusedNaN(double a, double c, double b) noexcept {
+-  for (const double x : {a, b, c})
+-    if (x != x)
+-      return double(float(std::bit_cast<double>(std::bit_cast<uint64_t>(x) | 0x0008000000000000ull)));
+-  return std::bit_cast<double>(0x7FF8000000000000ull);
+-}
+-
+-}  // namespace fused_detail
+-
+-// a*c + b rounded once to single precision, returned as the double the FPR holds. NegateAddend gives fmsubs and
+-// fnmsubs (a*c - b), NegateResult fnmadds and fnmsubs; a NaN result is never negated (fused_detail::FusedNaN).
++// The method is ScalarSingle's (console_float/scalar_single.h). This name stays for the hand-written ports that call it.
+ template <bool NegateAddend = false, bool NegateResult = false>
+ inline double FusedMultiplyAddSingle(double a, double c, double b) noexcept {
+-  const auto out = [](double x) noexcept { return NegateResult ? -x : x; };
+-  const double r = std::fma(a, c, NegateAddend ? -b : b);
+-  const uint64_t bits = std::bit_cast<uint64_t>(r);
+-  const uint32_t exponent_field = uint32_t(bits >> 52) & 0x7FF;
+-  if (exponent_field >= 1023 - 126 && exponent_field <= 1023 + 127) {
+-    // single's normal range: halfway means exactly the top one of the 29 bits single drops
+-    if ((bits & 0x1FFFFFFFull) != 0x10000000ull)
+-      return out(double(float(r)));
+-  } else if (r != r) {
+-    return fused_detail::FusedNaN(a, c, b);
+-  } else if (!fused_detail::IsSingleHalfway(r)) {
+-    return out(double(float(r)));
+-  }
+-  using FP = rex::platform::FPSCRPlatform;
+-  if ((FP::getcsr() & FP::RoundMaskVal) != FP::GuestToHost[0])
+-    return out(double(float(r)));
+-  const double addend = NegateAddend ? -b : b;
+-  const int side = fused_detail::ResidualSign(a, c, addend, r);
+-  const float even = float(r);  // what the tie goes to
+-  if (side == 0)
+-    return out(double(even));
+-  const bool even_is_above = double(even) > r;
+-  const float other = std::nextafterf(even, even_is_above ? -INFINITY : INFINITY);
+-  const float above = even_is_above ? even : other;
+-  const float below = even_is_above ? other : even;
+-  return out(double(side > 0 ? above : below));
++  if constexpr (NegateResult)
++    return NegateAddend ? ScalarSingle::NegativeMultiplySubtract(a, c, b) : ScalarSingle::NegativeMultiplyAdd(a, c, b);
++  else
++    return NegateAddend ? ScalarSingle::MultiplySubtract(a, c, b) : ScalarSingle::MultiplyAdd(a, c, b);
+ }
+ 
+ //=============================================================================
+@@ -543,6 +460,13 @@ inline double FusedMultiplyAddSingle(double a, double c, double b) noexcept {
+ // [rexglue-native thread2 sdkcheck, patch 0359]
+ namespace fused_detail {
+ 
++// a + b as the rounded sum and its exact rounding error (Knuth).
++inline void TwoSum(double a, double b, double& sum, double& err) noexcept {
++  sum = a + b;
++  const double bv = sum - a;
++  err = (a - (sum - bv)) + (b - bv);
++}
++
+ inline uint32_t VectorFlushDenormal(uint32_t x) noexcept {
+   return (x & 0x7F800000u) == 0 ? (x & 0x80000000u) : x;
+ }
+@@ -675,18 +599,9 @@ inline void VectorNegativeMultiplySubtract(float* d, const float* a, const float
+ }
+ 
+ //=============================================================================
+-// vrsqrtefp, vrsqrtefp128: NaN for a negative input
++// VMX estimates
+ //=============================================================================
+-// A negative input (not -0, and not a denormal, which VSCR[NJ] reads as -0 and so gives -inf) gives the VMX default
+-// NaN, 0x7FC00000, on the PS3 (3332 of 3332 stored records). x86's sqrtps gives its own default NaN, 0xFFC00000,
+-// which the division keeps. A NaN input still comes back quieted, unchanged, as on the hardware. Under the VMX flush
+-// mode's DAZ a negative denormal compares equal to zero, so it isn't caught here. [rexglue-native thread2 sdkcheck,
+-// patch 0363]
+-inline simde__m128 VectorReciprocalSqrtEstimate(simde__m128 x) noexcept {
+-  const simde__m128 result = simde_mm_div_ps(simde_mm_set1_ps(1.0f), simde_mm_sqrt_ps(x));
+-  const simde__m128 negative = simde_mm_cmplt_ps(x, simde_mm_setzero_ps());  // false for -0 and NaN
+-  return simde_mm_blendv_ps(result, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7FC00000)), negative);
+-}
++// vrsqrtefp and vrsqrtefp128: VmxReciprocalSqrtEstimate (console_float/vmx_reciprocal_sqrt_estimate.h).
+ 
+ // vrefp (and vrefp128) as the PS3's VMX gives it, bit for bit: 32 segments on the top 5 mantissa bits, each a line in
+ // the next 9 bits (the low 9 bits don't matter): mantissa = base - slope * j, exponent 253 - e. A denormal input reads
+@@ -713,6 +628,8 @@ inline uint32_t ReciprocalEstimateLane(uint32_t x) noexcept {
+     return mantissa ? (x | 0x00400000u) : sign;
+   if (exponent == 0)
+     return sign | 0x7F800000u;
++  if (exponent == 253 && mantissa == 0)
++    return sign | 0x00800000u;  // 2^126 gives 2^-126, the smallest normal number (Xbox 360, all 2^32 inputs)
+   if (exponent >= 253)
+     return sign;
+   const uint32_t segment = mantissa >> 18, step = (mantissa >> 9) & 511;
+@@ -1012,7 +929,9 @@ inline uint32_t ExpEstimateLane(uint32_t x) noexcept {
+   const int64_t n = fixed >> 15;  // floor
+   if (n >= 128)
+     return 0x7F800000u;
+-  if (n < -126)
++  // The three numbers just below -126 come out as -126 in fixed point; the console gives zero from there down.
++  constexpr uint32_t kMinus126 = 0xC2FC0000u;
++  if (n < -126 || (sign && x > kMinus126))
+     return 0u;
+   const uint32_t index = uint32_t(fixed & 0x7FFF) >> 4;
+   return (uint32_t(n + 127) << 23) | (uint32_t(kExpFraction[index]) << 12);
+diff --git a/src/codegen/builders/floating_point.cpp b/src/codegen/builders/floating_point.cpp
+index 1d0ed8a..58f6038 100755
+--- a/src/codegen/builders/floating_point.cpp
++++ b/src/codegen/builders/floating_point.cpp
+@@ -124,21 +124,30 @@ bool build_fcmpo(BuilderContext& ctx) {
+   return build_fcmpu(ctx);
+ }
+ 
++//=============================================================================
++// Arithmetic
++//=============================================================================
++// Each instruction is one call into rex/ppc/console_float/: ScalarDouble and ScalarSingle round once and
++// give the console's NaN, the two estimates read the console's tables. The headers there say what the
++// Xbox 360 does and which of its answers prove it.
++
+ //=============================================================================
+ // Addition
+ //=============================================================================
+ 
+ bool build_fadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 + {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::Add({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 + {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::Add({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -148,15 +157,17 @@ bool build_fadds(BuilderContext& ctx) {
+ 
+ bool build_fsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 - {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::Subtract({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 - {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::Subtract({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -166,15 +177,17 @@ bool build_fsubs(BuilderContext& ctx) {
+ 
+ bool build_fmul(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 * {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::Multiply({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fmuls(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 * {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::Multiply({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -184,36 +197,36 @@ bool build_fmuls(BuilderContext& ctx) {
+ 
+ bool build_fdiv(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = {}.f64 / {}.f64;", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::Divide({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_fdivs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float({}.f64 / {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::Divide({}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]),
++              ctx.f(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ //=============================================================================
+ // Fused Multiply-Add
+ //=============================================================================
++// Operands in the order the disassembler gives them: frD, frA, frC, frB.
+ 
+ bool build_fmadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = std::fma({}.f64, {}.f64, {}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::MultiplyAdd({}.f64, {}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+-// fmadds/fmsubs/fnmadds/fnmsubs: one rounding of the exact a*c+b to single, as the hardware does
+-// (rex/ppc/intrinsics.h FusedMultiplyAddSingle; std::fma then float rounds twice). The helper negates b and the
+-// result itself, so a NaN keeps the PPE's operand order and sign. [sdkcheck, patch 0358]
+ bool build_fmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle({}.f64, {}.f64, {}.f64);",
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::MultiplyAdd({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -221,15 +234,15 @@ bool build_fmadds(BuilderContext& ctx) {
+ 
+ bool build_fmsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = std::fma({}.f64, {}.f64, -{}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::MultiplySubtract({}.f64, {}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<true, false>({}.f64, {}.f64, {}.f64);",
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::MultiplySubtract({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -237,15 +250,15 @@ bool build_fmsubs(BuilderContext& ctx) {
+ 
+ bool build_fnmadd(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, {}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::NegativeMultiplyAdd({}.f64, {}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fnmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<false, true>({}.f64, {}.f64, {}.f64);",
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::NegativeMultiplyAdd({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -253,15 +266,15 @@ bool build_fnmadds(BuilderContext& ctx) {
+ 
+ bool build_fnmsub(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, -{}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::NegativeMultiplySubtract({}.f64, {}.f64, {}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_fnmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<true, true>({}.f64, {}.f64, {}.f64);",
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::NegativeMultiplySubtract({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -273,30 +286,29 @@ bool build_fnmsubs(BuilderContext& ctx) {
+ 
+ bool build_fres(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(1.0 / {}.f64));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarReciprocalEstimate::Compute({}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_frsqrte(BuilderContext& ctx) {
+-  // frsqrte is a double-precision estimate (unlike fres): rounding it to single made tiny inputs infinity and huge
+-  // ones zero. A negative input gives the default NaN (positive; x86's sqrt gives a negative one); -0 gives -inf.
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{0}.f64 = ({1}.f64 < 0.0) ? double(NAN) : 1.0 / sqrt({1}.f64);", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarReciprocalSqrtEstimate::Compute({}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fsqrt(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = sqrt({}.f64);", ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarDouble::SquareRoot({}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fsqrts(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(sqrt({}.f64)));", ctx.f(ctx.insn.operands[0]),
+-              ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.f64 = rex::ppc::ScalarSingle::SquareRoot({}.f64);",
++              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+diff --git a/src/codegen/builders/helpers.h b/src/codegen/builders/helpers.h
+index dbc8d51..1627ce2 100755
+--- a/src/codegen/builders/helpers.h
++++ b/src/codegen/builders/helpers.h
+@@ -260,6 +260,23 @@ inline const char* getStoreMacro(BuilderContext& ctx, const char* normal_macro,
+   return ctx.mmio_check_d_form() ? mmio_macro : normal_macro;
+ }
+ 
++/**
++ * Emit the last step of a single-precision load: frD = the 32 bits in temp, in the register's format.
++ * The console moves bits here and never rounds (rex/ppc/console_float/stored_single.h).
++ */
++inline void emitSingleFromTemp(BuilderContext& ctx) {
++  ctx.println("\t{}.f64 = rex::ppc::StoredSingle::Load({}.u32);", ctx.f(ctx.insn.operands[0]),
++              ctx.temp());
++}
++
++/**
++ * Emit the first step of a single-precision store: temp = the 32 bits the console writes for frS.
++ */
++inline void emitSingleToTemp(BuilderContext& ctx) {
++  ctx.println("\t{}.u32 = rex::ppc::StoredSingle::Store({}.f64);", ctx.temp(),
++              ctx.f(ctx.insn.operands[0]));
++}
++
+ //=============================================================================
+ // Atomic Operation Helpers
+ //=============================================================================
+diff --git a/src/codegen/builders/memory.cpp b/src/codegen/builders/memory.cpp
+index 3dd7fa5..92a7d62 100755
+--- a/src/codegen/builders/memory.cpp
++++ b/src/codegen/builders/memory.cpp
+@@ -243,7 +243,7 @@ bool build_lfs(BuilderContext& ctx) {
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{});", static_cast<int32_t>(ctx.insn.operands[1]));
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  emitSingleFromTemp(ctx);
+   return true;
+ }
+ 
+@@ -253,7 +253,7 @@ bool build_lfsx(BuilderContext& ctx) {
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+   ctx.println("{}.u32);", ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  emitSingleFromTemp(ctx);
+   return true;
+ }
+ 
+@@ -283,7 +283,7 @@ bool build_lfsu(BuilderContext& ctx) {
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  emitSingleFromTemp(ctx);
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+@@ -294,7 +294,7 @@ bool build_lfsux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  emitSingleFromTemp(ctx);
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+@@ -486,7 +486,7 @@ bool build_stfiwx(BuilderContext& ctx) {
+ 
+ bool build_stfs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  emitSingleToTemp(ctx);
+   ctx.print("{}", ctx.mmio_check_d_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+@@ -496,7 +496,7 @@ bool build_stfs(BuilderContext& ctx) {
+ 
+ bool build_stfsx(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  emitSingleToTemp(ctx);
+   ctx.print("{}", ctx.mmio_check_x_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+@@ -519,7 +519,7 @@ bool build_stfsu(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  emitSingleToTemp(ctx);
+   ctx.println("\tREX_STORE_U32({}, {}.u32);", ctx.ea(), ctx.temp());
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+@@ -528,7 +528,7 @@ bool build_stfsu(BuilderContext& ctx) {
+ bool build_stfsux(BuilderContext& ctx) {
+   // Store Floating-point Single with Update Indexed
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  emitSingleToTemp(ctx);
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}({}, {}.u32);", ctx.mmio_check_x_form() ? "REX_MM_STORE_U32" : "REX_STORE_U32",
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index 8aa7983..781570a 100755
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -72,21 +72,30 @@ namespace rex::codegen {
+ // Vector Floating Point Arithmetic
+ //=============================================================================
+ 
++// vaddfp, vsubfp and vmulfp128 with the console's NaN and flush rules (rex/ppc/console_float/vmx_float.h).
++static void emitVectorFloat(BuilderContext& ctx, const char* operation) {
++  ctx.println(
++      "\tsimde_mm_store_ps({}.f32, rex::ppc::VmxFloat::{}(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32)));",
++      ctx.v(ctx.insn.operands[0]), operation, ctx.v(ctx.insn.operands[1]),
++      ctx.v(ctx.insn.operands[2]));
++}
++
+ bool build_vaddfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("add");
++  emitVectorFloat(ctx, "Add");
+   return true;
+ }
+ 
+ bool build_vsubfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("sub");
++  emitVectorFloat(ctx, "Subtract");
+   return true;
+ }
+ 
+ bool build_vmulfp128(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("mul");
++  emitVectorFloat(ctx, "Multiply");
+   return true;
+ }
+ 
+@@ -141,11 +150,11 @@ bool build_vrefp(BuilderContext& ctx) {
+ }
+ 
+ bool build_vrsqrtefp(BuilderContext& ctx) {
+-  // TODO: see if we can use rsqrt safely
+-  // Also builds vrsqrtefp128. A negative input gives 0x7FC00000 as on the hardware (rex::ppc::
+-  // VectorReciprocalSqrtEstimate). [rexglue-native thread2 sdkcheck, patch 0363]
++  // Also builds vrsqrtefp128. The hardware's estimate, bit for bit (rex/ppc/console_float/
++  // vmx_reciprocal_sqrt_estimate.h), not 1/sqrt(x).
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_unary_expr("rex::ppc::VectorReciprocalSqrtEstimate(simde_mm_load_ps({vA}.f32))");
++  ctx.emit_vec_fp_unary_expr(
++      "rex::ppc::VmxReciprocalSqrtEstimate::Compute(simde_mm_load_ps({vA}.f32))");
+   return true;
+ }
+ 

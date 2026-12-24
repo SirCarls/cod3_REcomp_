@@ -53,8 +53,14 @@ ImFont* Font();
 // nglListAddString (r3 font, r4 text, f1 x, f2 y, f4 x scale, f5 y scale, r8
 // color), before the game draws it. Game thread.
 void OnString(uint8_t* base, PPCContext& ctx);
+// [thread2 hudarea] 2026-12-01 The line OnString just noted on this thread was placed by the HUD area
+// (game/hud_area.h; ultrawide.cpp's string map): its place and y scale in the virtual screen's units across the
+// whole picture. Drawn over the picture, not the menus' 16:9 area. Game thread.
+void OnStringPlaced(float x, float y, float y_scale);
 
-// HudOverlay::OnDraw: the noted lines, over the HUD area (x, y, width, height in pixels).
-void Draw(float x, float y, float width, float height);
+// HudOverlay::OnDraw: the noted lines, over the menus' area (x, y, width, height in pixels: the game's 640x480 menu
+// space, 16:9 in the middle of a wider picture); [thread2 hudarea] lines the HUD area placed over the whole picture
+// (px, py, pw, ph).
+void Draw(float x, float y, float width, float height, float px, float py, float pw, float ph);
 
 }  // namespace cod3::text_overlay

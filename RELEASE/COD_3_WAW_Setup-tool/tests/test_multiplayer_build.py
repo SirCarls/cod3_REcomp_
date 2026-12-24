@@ -225,8 +225,14 @@ class CampaignInMultiplayerTests(unittest.TestCase):
 
 class AppRunTests(unittest.TestCase):
     def test_apprun_starts_the_program_asked_for(self):
+        # [pkg-1215] 2026-12-15 the AppRun is packaging.AppImageSpec's, with Call of Duty 3's COD3_PROGRAM
         src = (ROOT / "c3w" / "pipeline.py").read_text(encoding="utf-8")
-        self.assertIn('"$COD3_PROGRAM" = cod3mp', src)
+        self.assertIn('selector="COD3_PROGRAM"', src)
+        from c3w import packaging
+        apprun = packaging.AppImageSpec("CoD3-x86_64.AppImage", "cod3", "t", ["cod3", "cod3mp"],
+                                        selector="COD3_PROGRAM").apprun()
+        self.assertIn('prog="${COD3_PROGRAM:-}"', apprun)
+        self.assertIn("cod3|cod3mp) ;;", apprun)
         relaunch = (ROOT / "recomp" / "src" / "game" / "relaunch.cpp").read_text(encoding="utf-8")
         self.assertIn('"COD3_PROGRAM"', relaunch)
 

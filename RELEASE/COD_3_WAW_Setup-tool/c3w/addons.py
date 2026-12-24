@@ -1,5 +1,5 @@
 """[acct2-decomp] Add-ons for Call of Duty 3: the Xbox 360 map packs now, mods
-later. Set up's "Your disc" section has the button; this file does the work.
+later. Set up's "Your discs and map packs" has the buttons; this file does the work.
 
 A map pack is a marketplace download (an STFS "LIVE" package, title
 415607E1, content type 2). The game finds it the way the console did: as a
@@ -206,7 +206,7 @@ class Checked:
     bytes: int
 
 
-def _sha1(path: Path, cancel: threading.Event) -> str:
+def sha1_of(path: Path, cancel: threading.Event) -> str:
     h = hashlib.sha1()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -222,7 +222,7 @@ def check_package(path: Path, cancel: threading.Event, sha1: Optional[str] = Non
     size = path.stat().st_size
     if size > MAX_PACKAGE:
         raise SetupError(f"{path.name}: too big to be a map pack ({common.human(size)})")
-    sha1 = sha1 or _sha1(path, cancel)
+    sha1 = sha1 or sha1_of(path, cancel)
     known = KNOWN_PACKS.get(sha1)
     if known is None:
         raise SetupError(f"{path.name} is not a map pack this tool knows (SHA-1 {sha1}). Only the Xbox 360 "
@@ -345,7 +345,7 @@ def find_sources(paths: Iterable[Path], max_depth: int = 6) -> List[Path]:
 
 
 # ---------------------------------------------------------------- the content header
-def content_header(package_name: str, display_name: str) -> bytes:
+def content_header(package_name: str, display_name: str, title_id: int = TITLE_ID) -> bytes:
     """The 328-byte header the SDK reads for a package (XCONTENT_AGGREGATE_DATA,
     big-endian, as the console wrote it):
 
@@ -354,7 +354,7 @@ def content_header(package_name: str, display_name: str) -> bytes:
         0x108  file name: the package's folder name, 42 bytes, no end marker needed
         0x132  2 bytes of padding, then 4 more to line up the next field
         0x138  xuid (0: content every profile sees)
-        0x140  title id (415607E1), then 4 bytes of padding
+        0x140  title id (415607E1 unless another game is given), then 4 bytes of padding
     """
     if not PACKAGE_NAME.match(package_name):
         raise SetupError(f"odd package name {package_name!r}")
@@ -365,7 +365,7 @@ def content_header(package_name: str, display_name: str) -> bytes:
     header[0x008:0x008 + len(name)] = name
     header[0x108:0x108 + len(package_name)] = package_name.encode("ascii")
     header[0x138:0x140] = (0).to_bytes(8, "big")
-    header[0x140:0x144] = TITLE_ID.to_bytes(4, "big")
+    header[0x140:0x144] = title_id.to_bytes(4, "big")
     return bytes(header)
 
 

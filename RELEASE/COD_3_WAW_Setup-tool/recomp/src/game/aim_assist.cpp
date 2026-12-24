@@ -14,6 +14,7 @@
 
 #include "game/addresses.h"
 #include "game/aim_assist.h"
+#include "game/engine.h"  // [rexglue-native thread2] 2026-12-01 NoteSettingChangedByPerson
 #include "game/guest.h"
 #include "game/settings_sync.h"
 
@@ -69,6 +70,9 @@ REX_HOOK_RAW(OptionsGameplayMenu__Apply) {
   if (cod3::guest::ReadU8(base, c::kSettings + c::kStickyAim) != before &&
       REXCVAR_GET(cod3_aim_assist) != -1) {
     REXCVAR_SET(cod3_aim_assist, -1);
+    // [rexglue-native thread2] 2026-12-01 The player changed it in Options > Gameplay: a person's change, so SDK
+    // 0325's hold on a cod3.toml that couldn't be read at start ends (settings::RequestSave alone doesn't lift it).
+    cod3::Engine::NoteSettingChangedByPerson();
     cod3::settings::RequestSave();
   }
 }

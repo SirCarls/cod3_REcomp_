@@ -24,7 +24,6 @@ def windows(**extra):
     patches = [mock.patch.object(deps, "IS_WINDOWS", True), mock.patch.object(deps, "IS_LINUX", False),
                mock.patch.object(deps, "refresh_windows_path", lambda: None),
                mock.patch.object(deps, "_windows_extra_dirs", lambda: []),
-               mock.patch.object(deps, "find_vs", lambda runner, *a, **k: None),
                mock.patch.object(deps, "_which", lambda names, extra, env_path=None: None),
                mock.patch.object(deps, "find_cargo", lambda tools_dir=None: None),
                mock.patch.object(deps.shutil, "which", lambda *a, **k: None)]
@@ -49,11 +48,11 @@ class CheckThisPcTests(unittest.TestCase):
             rows = self.run_patched(windows(), tc.rows)
             problems = self.run_patched(windows(), lambda: tc.problems(recomp=True))
         names = [r[0] for r in rows]
-        self.assertIn("Visual Studio tools", names)
-        self.assertIn("Windows SDK", names)
+        self.assertIn("C++ compiler", names)
         self.assertNotIn("Development libraries", names)   # Linux only
         self.assertTrue(all(not found for name, found, _ in rows if "optional" not in name))
-        self.assertTrue(any("Visual Studio" in p for p in problems))
+        self.assertIn("llvm-mingw (the C++ compiler)", problems)
+        self.assertFalse(any("Visual Studio" in text for text in [*names, *problems]))
 
     def test_rows_on_linux(self):
         tc = deps.Toolchain(cargo=Path("/usr/bin/cargo"), rust_version=(1, 90))
@@ -64,21 +63,22 @@ class CheckThisPcTests(unittest.TestCase):
         self.assertIn("Development libraries", [r[0] for r in rows])
         self.assertIn("MISSING", summary)   # git etc. in the plain-text log version
 
-    def test_wine_row_and_no_visual_studio_installer(self):
-        tc = deps.Toolchain()
+    def test_wine_gets_the_same_downloads_as_windows(self):
+        """[portable-1221] 2026-12-22 Every tool is a folder to unpack, so nothing needs an installer that Wine lacks."""
+        for under_wine in (False, True):
+            with mock.patch.object(deps, "IS_WINDOWS", True), mock.patch.object(deps, "IS_LINUX", False), \
+                    mock.patch.object(common, "UNDER_WINE", under_wine), tempfile.TemporaryDirectory() as tmp:
+                keys = [i.key for i in deps.plan(deps.Toolchain(), Path(tmp), True)]
+            self.assertEqual(sorted(keys), ["7zip-win", "7zr-win", "cmake-win", "git-win", "innoextract-win",
+                                            "llvm-mingw-win", "ninja-win", "rust"])
+
+    def test_a_build_from_console_discs_alone_gets_no_unpackers(self):
+        """[portable-1221] 2026-12-22 7-Zip and innoextract open World at War's PC disc and map pack installers;
+        without those files, nothing is downloaded for them."""
         with mock.patch.object(deps, "IS_WINDOWS", True), mock.patch.object(deps, "IS_LINUX", False), \
-                mock.patch.object(common, "UNDER_WINE", True), \
-                mock.patch.object(common, "wine_version", lambda: "wine-9.0"):
-            self.assertIn("Wine (optional)", [r[0] for r in tc.rows()])
-            with mock.patch.object(deps, "detect", lambda *a: deps.Toolchain()), \
-                    mock.patch.object(deps, "fetch_windows_fallback"), \
-                    mock.patch.object(deps.shutil, "which", lambda *a, **k: None), \
-                    mock.patch.object(deps, "refresh_windows_path", lambda: None), \
-                    mock.patch.object(deps, "install_vs_build_tools") as vs:
-                with tempfile.TemporaryDirectory() as tmp:
-                    deps.install_windows(tc, Path(tmp), Runner(Log(sinks=[]), threading.Event()), Log(sinks=[]),
-                                         threading.Event())
-                vs.assert_not_called()   # Microsoft's installer doesn't run under Wine
+                tempfile.TemporaryDirectory() as tmp:
+            keys = [i.key for i in deps.plan(deps.Toolchain(), Path(tmp), True, archives=False)]
+        self.assertEqual(sorted(keys), ["cmake-win", "git-win", "llvm-mingw-win", "ninja-win", "rust"])
 
     def test_not_wine_on_linux(self):
         if not common.IS_WINDOWS:
@@ -169,7 +169,21 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(os.environ["RUSTUP_HOME"], str(deps.rust_dir(tools) / "rustup"))
 
     def test_settings_in_the_project_folder(self):
-        self.assertEqual(common.config_dir(), common.project_dir() / "config")
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            with mock.patch.object(common, "project_dir", lambda: project), \
+                    mock.patch.object(common, "legacy_config_dir", lambda: Path(tmp) / "profile"):
+                self.assertEqual(common.config_dir(), project / "config")
+            self.assertEqual(list((project / "config").iterdir()), [])     # trying to write there left nothing behind
+
+    def test_settings_stay_in_the_profile_when_the_project_cant_be_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, profile = Path(tmp) / "project", Path(tmp) / "profile"
+            project.write_text("", encoding="ascii")                       # a file, so no folder can be made in it
+            with mock.patch.object(common, "project_dir", lambda: project), \
+                    mock.patch.object(common, "legacy_config_dir", lambda: profile):
+                self.assertEqual(common.config_dir(), profile)
 
 
 if __name__ == "__main__":

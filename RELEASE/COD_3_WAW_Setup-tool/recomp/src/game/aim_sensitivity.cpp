@@ -20,6 +20,7 @@
 #include "game/addresses.h"
 #include "game/guest.h"
 #include "game/program.h"
+#include "game/turn_time.h"  // [acct2-main] 2026-11-28 the stick's turn by the frame's real time (EndStickTurn)
 #include "inputkit/weapon_sens.h"
 #include "ui/slider_box.h"
 #include "ui/theme.h"
@@ -38,6 +39,7 @@ REXCVAR_DEFINE_STRING(cod3_weapon_sensitivity_p4, "", "cod3/Aim",
 REXCVAR_DEFINE_BOOL(cod3_debug_weapon_sensitivity, false, "cod3",
                     "Log the weapon group in hand, how far it is up to the sights and the turn's "
                     "multiplier twice a second while the stick turns the view");
+REXCVAR_DECLARE(int32_t, cod3_debug_turn_trace);  // [acct2-main] 2026-11-28 game/mouse_look.cpp
 
 namespace cod3::aimsens {
 namespace {
@@ -258,18 +260,44 @@ StickTurn BeginStickTurn(uint8_t* base) {
   return t;
 }
 
+// [acct2-main] 2026-11-28 (owner 14:26 "you should be able to run any of these at any framerate without problems";
+// FRAMERATE-AUDIT-2026-11-28 item 5, C4): CL_MouseMove turns by the client frame's whole msec, read in the translated
+// code: this int x 0.001 is the time factor of the stick's rate and of its per-frame limit (campaign f30 = f27 x f26
+// at 0x82510190; cod3mp f28 at 0x8252B7A4). So the game's own turn is also multiplied by the frame's real time over
+// that msec (game/turn_time.h), when the two msec agree; the total turn over a stretch stays the game's.
+constexpr uint32_t kStickFrameMsec = COD3_ADDR(0x829C41E4, 0x82B40CBC);
+
 void EndStickTurn(uint8_t* base, const StickTurn& t) {
   if (!t.valid || ReadU32(base, addr::kActiveLocalClient) != t.client) return;
   const uint32_t angles = AnglesOf(t.client);
   const float dp = AngleDelta(ReadF32(base, angles + 0), t.pitch);
   const float dy = AngleDelta(ReadF32(base, angles + 4), t.yaw);
   if (dp == 0.0f && dy == 0.0f) return;  // the stick didn't turn the view
-  const double m = Multiplier(base, t.client);
+  const double weapon = Multiplier(base, t.client);
+  // [acct2-main] 2026-11-28 the frame's real time (see kStickFrameMsec)
+  const TurnTime tt = ClientTurnTime();
+  const int32_t stick_msec = static_cast<int32_t>(ReadU32(base, kStickFrameMsec));
+  const double time_scale = (tt.scale != 1.0 && stick_msec == tt.msec) ? tt.scale : 1.0;
+  const double m = weapon * time_scale;
   if (std::abs(m - 1.0) > 1e-6) {
     const float pitch = t.pitch + float(dp * m), yaw = t.yaw + float(dy * m);
     if (std::isfinite(pitch) && std::isfinite(yaw)) {
       WriteF32(base, angles + 0, pitch);
       WriteF32(base, angles + 4, yaw);
+    }
+  }
+  {  // [acct2-main] 2026-11-28 test only: cod3_debug_turn_trace (game/mouse_look.cpp), the stick's lines
+    static std::atomic<int> traced{0};
+    const int want = REXCVAR_GET(cod3_debug_turn_trace);
+    if (want > 0 && traced.load(std::memory_order_relaxed) < want) {
+      traced.fetch_add(1, std::memory_order_relaxed);
+      const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+      REXLOG_INFO("cod3: turn trace stick: at {} us local {} msec {} real {:.4f} scale {:.5f} yaw {:.6f} -> {:.6f} "
+                  "pitch {:.6f} -> {:.6f} (stick msec {}, weapon x{:.3f})",
+                  us, t.client, tt.msec, tt.real_ms, time_scale, dy * weapon, dy * m, dp * weapon, dp * m,
+                  stick_msec, weapon);
     }
   }
   if (!REXCVAR_GET(cod3_debug_weapon_sensitivity)) return;

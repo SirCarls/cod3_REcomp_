@@ -16,33 +16,35 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import deps, fonts, games, pc_games, profiles, theme, waw  # noqa: E402
+from c3w import deps, fonts, games, pc_games, profiles, theme, waw, x360_ports  # noqa: E402
 from c3w.common import Log, SetupError  # noqa: E402
+from c3w.menu_lettering import MenuLetterings  # noqa: E402
 
 PAGES = games.available_pages()
 ALL_IDS = list(theme.ALL_PALETTES)
 
 
 class GameTableTests(unittest.TestCase):
-    def test_six_tabs_in_order(self):
+    def test_the_tabs_in_order(self):
         # [acct2-bro] Big Red One's tab second, beside Call of Duty 3: both build a game from your disc.
         # [waw-decomp] Call of Duty 4 after Call of Duty 2.
         # [acct2-decomp] 2026-11-21 Finest Hour's after Big Red One's: both original Xbox games built from your disc.
-        self.assertEqual(games.GAME_ORDER, ["cod3", "bro", "fh", "waw", "cod2", "cod4", "coduo"])
+        # [portable-1221] 2026-12-22 Black Ops after Call of Duty 4.
+        self.assertEqual(games.GAME_ORDER, ["cod3", "bro", "fh", "waw", "cod2", "cod4", "bo1", "coduo"])
         self.assertEqual([g.tab for g in games.GAMES],
                          ["Call of Duty 3", "Big Red One", "Finest Hour", "World at War", "Call of Duty 2",
-                          "Call of Duty 4", "United Offensive"])
+                          "Call of Duty 4", "Black Ops", "United Offensive"])
         # [acct2-ocr] 2026-11-22 every tab ends as Call of Duty 3's: Tools, Log, About (gui_tabkit.py)
         # [setup-layout] 2026-11-24 Port status is a section of About now
         self.assertEqual(PAGES["fh"], ["fh_setup", "fh_play", "fh_tools", "log", "fh_about"])
         self.assertEqual(games.game("fh").actions, ("build", "play"))
         self.assertEqual(PAGES["bro"], ["bro_setup", "bro_play", "bro_tools", "log", "bro_about"])
         self.assertEqual(games.game("bro").actions, ("build", "play"))
-        self.assertEqual(theme.GAME_ORDER, tuple(games.GAME_ORDER))
 
     def test_xbox_360_ports_build_and_play(self):
-        # [waw-decomp] World at War, Call of Duty 2 and Call of Duty 4 on Call of Duty 3's SDK (c3w/x360_ports.py).
-        self.assertEqual(games.X360_PORTS, ("waw", "cod2", "cod4"))
+        # [waw-decomp] World at War, Call of Duty 2, 4 and Black Ops on Call of Duty 3's SDK (c3w/x360_ports.py).
+        self.assertEqual(games.X360_PORTS, ("waw", "cod2", "cod4", "bo1"))
+        self.assertEqual(sorted(games.X360_PORTS), sorted(x360_ports.PORT_ORDER))
         for gid in games.X360_PORTS:
             self.assertEqual(PAGES[gid][:2], [f"{gid}_setup", f"{gid}_play"])
             self.assertEqual(games.game(gid).actions[:2], ("build", "play"))
@@ -66,8 +68,8 @@ class GameTableTests(unittest.TestCase):
             for page in g.pages:
                 self.assertIn(page, games.PAGE_LABELS)
             self.assertIn("log", g.pages)
-        # Call of Duty 3's sidebar is the one the tool had before the tabs.
-        self.assertEqual(PAGES["cod3"], ["setup", "play", "textures", "tools", "log", "about"])
+        # Call of Duty 3's sidebar is the one the tool had before the tabs, and Camos & gloves.
+        self.assertEqual(PAGES["cod3"], ["setup", "play", "textures", "camos_gloves", "tools", "log", "about"])
 
     def test_mods_and_maps_only_when_switched_on(self):
         self.assertNotIn("maps", PAGES["waw"])
@@ -94,7 +96,8 @@ class GameTableTests(unittest.TestCase):
             self.assertEqual(states, sorted(states), gid)
 
     def test_port_status_rows(self):
-        for gid in ("bro", "fh", "waw", "cod2", "cod4", "coduo"):
+        self.assertEqual(sorted(games.PORT_STATUS), sorted(g for g in games.GAME_ORDER if g != "cod3"))
+        for gid in games.PORT_STATUS:
             rows = games.PORT_STATUS[gid]
             self.assertTrue(rows)
             for m in rows:
@@ -201,7 +204,6 @@ class GamePaletteTests(unittest.TestCase):
     def test_every_game_has_its_own_palette(self):
         for g in games.GAMES:
             self.assertIn(g.palette, theme.ALL_PALETTES)
-            self.assertIn(g.id, theme.DISPLAY_FONTS)
         self.assertEqual(len({theme.colors(g.palette)["accent"] for g in games.GAMES}), len(games.GAMES))   # [waw-decomp] 6
 
     def test_readable_in_every_palette_and_accent(self):
@@ -218,12 +220,6 @@ class GamePaletteTests(unittest.TestCase):
         self.assertEqual(theme.palettes_for("waw"), ["waw"] + theme.THEME_ORDER)
         self.assertEqual(theme.theme_id_for_label(theme.theme_label("coduo")), "coduo")
         self.assertEqual(theme.theme_label("cod2"), "Call of Duty 2")
-
-    def test_display_font_choice(self):
-        self.assertEqual(theme.pick_display_font("waw", ["Impact", "Arial"], "UI"), ("Impact", "normal"))
-        self.assertEqual(theme.pick_display_font("cod2", ["dejavu serif"], "UI"), ("dejavu serif", "bold"))
-        self.assertEqual(theme.pick_display_font("cod2", [], "UI"), ("UI", "bold"))
-        self.assertEqual(theme.pick_display_font("nope", ["Impact"], "UI"), ("UI", "bold"))
 
 
 class CheckTests(unittest.TestCase):
@@ -721,22 +717,6 @@ class LookTests(unittest.TestCase):
         r, g, b = theme.parse(theme.colors("waw")["border"])
         self.assertLess(r - min(g, b), 30)
 
-    def test_each_game_gets_its_own_title_type(self):
-        # [acct2-decomp] 2026-11-21 DejaVu Sans Mono for Finest Hour (7 tabs: 6 fonts and the UI font)
-        linux = ["DejaVu Sans", "DejaVu Serif", "Liberation Sans", "Liberation Serif", "Barlow Semi Condensed",
-                 "DejaVu Sans Mono"]
-        fonts = theme.assign_display_fonts(games.GAME_ORDER, linux, "UI")
-        self.assertEqual(len({f for f, _ in fonts.values()}), len(games.GAMES), fonts)   # [waw-decomp] 6
-        self.assertEqual(fonts["cod3"], ("Barlow Semi Condensed", "bold"))
-        windows = ["Impact", "Georgia", "Palatino Linotype", "Bahnschrift", "Arial"]
-        fonts = theme.assign_display_fonts(games.GAME_ORDER, windows, "UI")
-        # [waw-decomp] Call of Duty 4 (5th) finds none of its own among these five and shares Arial with Big Red One.
-        # [acct2-decomp] 2026-11-21 Finest Hour (3rd) has none of these five: the UI font.
-        self.assertEqual([fonts[g][0] for g in games.GAME_ORDER], ["Bahnschrift", "Arial", "UI", "Impact",
-                                                                   "Georgia", "Arial", "Palatino Linotype"])
-        bare = theme.assign_display_fonts(games.GAME_ORDER, ["DejaVu Serif"], "UI")
-        self.assertEqual(bare["cod3"], ("UI", "bold"))      # nothing of its own: the UI font
-
     def test_header_drawings_stay_dark_behind_the_title(self):
         for color in ("#ffd400", "#ffffff", "#c49854", "#101010"):
             for cap in (0.10, 0.14):
@@ -762,25 +742,68 @@ def _hue_sat(color):
     return h * 360, s
 
 
-class ProjectFontTests(unittest.TestCase):
-    SOURCE = Path(__file__).resolve().parent.parent / fonts.SOURCE
+class TitleFontTests(unittest.TestCase):
+    """2026-12-22 (owner: "the font for the titles are not ok. They are too casual.", then "use the fonts each game shows on
+    their main menu. Or find a royalty or open source one that's close."): fonts that come with the tool."""
 
-    @unittest.skipUnless(SOURCE.is_file(), "the game's font isn't in this copy")
-    def test_the_games_font_is_decoded(self):
-        data = fonts.font_from_inc(self.SOURCE.read_text(encoding="ascii"))
-        self.assertEqual(data[:4], b"\x00\x01\x00\x00")
-        self.assertIn("Barlow".encode("utf-16-be"), data)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = fonts.write_font(self.SOURCE.parents[4], Path(tmp))
-            self.assertEqual(path.read_bytes(), data)
-            self.assertTrue((path.parent / "OFL.txt").is_file())   # its licence goes with it
+    def setUp(self):
+        self.shared = MenuLetterings.SHARED.font
+        self.by_game = {game: lettering.font for game, lettering in MenuLetterings.BY_GAME.items()}
+        self.shipped = [self.shared, *self.by_game.values()]
 
-    def test_damaged_data_is_refused(self):
-        with self.assertRaises(ValueError):
-            fonts.stb_decompress(b"\x57\xbc\x00\x00" + bytes(14))
-        with self.assertRaises(ValueError):
-            fonts.stb_decompress(b"not compressed at all")
-        self.assertEqual(fonts.decode85("#####"), bytes(4))
+    def _window(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"no display: {error}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        theme.setup_fonts(root)
+        if self.shared.load(root) is None:
+            self.skipTest("this system takes no fonts from a program")
+        return root
+
+    def test_every_font_comes_with_its_licence(self):
+        for font in self.shipped:
+            with self.subTest(font=font.family):
+                self.assertEqual(font.path.read_bytes()[:4], b"\x00\x01\x00\x00")
+                licence = next(file for file in font.path.parent.iterdir() if file.suffix == ".txt")
+                self.assertRegex(licence.read_text(encoding="utf-8").upper(), "OPEN FONT LICENSE|BITSTREAM VERA FONTS")
+
+    def test_only_games_that_have_a_tab_have_a_font(self):
+        self.assertLessEqual(set(self.by_game), set(games.GAME_ORDER))
+
+    def test_the_system_lists_every_font_under_its_own_name(self):
+        root = self._window()
+        for font in self.shipped:
+            with self.subTest(font=font.family):
+                face = font.load(root)
+                self.assertEqual((face.family, face.weight), (font.family, font.weight))
+                self.assertTrue(0.5 < face.capital_height < 0.9, face.capital_height)
+
+    def test_a_font_that_isnt_there_gives_the_shared_one(self):
+        root = self._window()
+        gone = fonts.ShippedFont("gone.ttf", "Gone", "normal")
+        plain = fonts.FontFace("Plain", "bold")
+        self.assertIsNone(gone.load(root))
+        self.assertEqual(fonts.TitleFonts(root, [self.shared], {"cod2": [gone]}, plain).of_game("cod2").family,
+                         self.shared.family)
+        self.assertEqual(fonts.TitleFonts(root, [gone], {}, plain).of_game("cod2"), plain)
+
+    def test_titles_use_the_games_font_and_the_rest_keeps_the_systems(self):
+        import tkinter.font as tkfont
+        root = self._window()
+        titles = fonts.TitleFonts(root, [self.shared], {game: [font] for game, font in self.by_game.items()}, fonts.FontFace(theme.ui_family(root), "bold"))
+        theme.set_tab_font(root, titles.shared)
+        for game_id in games.GAME_ORDER:
+            with self.subTest(game=game_id):
+                face = titles.of_game(game_id)
+                theme.set_title_font(root, face)
+                for name in theme.TITLE_CAPITALS:
+                    self.assertEqual(tkfont.nametofont(name, root=root).actual("family"), face.family)
+                self.assertEqual(tkfont.nametofont("C3WTab", root=root).actual("family"), self.shared.family)
+                self.assertEqual(tkfont.nametofont("C3WBody", root=root).cget("family"), theme.ui_family(root))
 
 
 class DepsTests(unittest.TestCase):

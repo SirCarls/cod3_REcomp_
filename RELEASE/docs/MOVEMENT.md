@@ -13,8 +13,9 @@ addresses, but CoD3's multiplayer is peer to peer, so its transport
 What the owner asked for:
 
 - Sprint in the campaign, as a setting of its own (on/off), with **hold** or
-  **toggle** as the player's choice. A toggle ends when you stop moving
-  forward, aim, fire or press sprint again. No repeated fake presses.
+  **tap or hold** as the player's choice (it was "toggle" until 12-22; a held
+  button sprints with either). A tap's sprint ends when you stop moving
+  forward, aim, fire or tap sprint again. No repeated fake presses.
 - A **Call of Duty 4 movement style**, off by default (the game moves exactly
   as on the console), made of three parts, each on/off: *Sprint like CoD4*,
   *Speeds and feel*, *PC jump tricks*.
@@ -53,7 +54,7 @@ the ~ console by name (`cod3_sprint_toggle 1`).
 | Setting | Values (default) | Row (F2 / Options) | What it does |
 |---|---|---|---|
 | `cod3_sprint` | on / off (**on**) | Sprint / SPRINT | Sprint in the campaign. Off: the sprint keys do nothing, as on the console (Shift still holds your breath while aiming). On changes nothing until sprint is pressed. Multiplayer always has sprint. |
-| `cod3_sprint_toggle` | off = hold / on = toggle (**hold**) | Sprint button / SPRINT BUTTON | Hold: sprint while the button is held. Toggle: press once to sprint (section 3.3). |
+| `cod3_sprint_toggle` | off = hold / on = tap or hold (**hold**) | Sprint button / SPRINT BUTTON | Hold: sprint while the button is held. Tap or hold: a tap also keeps you sprinting (section 3.3). Multiplayer has it too, with one for each split-screen player (`_p2`..`_p4`): [HOLD_OR_PRESS.md](HOLD_OR_PRESS.md). |
 | `cod3_cod4_movement` | off / on (**off**) | Movement style / MOVEMENT STYLE: COD3 / COD4 | Your movement style. Off (COD3) is the console game, number for number. |
 | `cod3_cod4_sprint` | on / off (on) | CoD4 sprint / COD4 SPRINT | Part 1, only with the CoD4 style. |
 | `cod3_cod4_speeds` | on / off (on) | CoD4 speeds / COD4 SPEEDS | Part 2, only with the CoD4 style: CoD4's strafe and back speeds and CoD4 PC's movement at 125 fps (its air strafing and jump height) at any frame rate (4.2). |
@@ -194,15 +195,16 @@ The CoD3 column uses CoD3 multiplayer's own tuned numbers (read in
   test, so a sprint that can't start never cancels a toggled aim). With hold,
   sprint resumes when you stop aiming while still holding it, as in CoD4.
 
-### 3.3 Hold and toggle
+### 3.3 Hold, and tap or hold
 
-- **Hold**: the button is down while held.
-- **Toggle**: one press starts sprinting, only while moving forward (a press
-  while standing still is ignored, so a toggle never waits armed). It ends
-  when any of these happens:
+- **A held button always sprints**, with either choice, and sprints again after
+  aiming or firing if it is still held.
+- **Tap or hold**: a tap (under 250 ms) while moving forward also keeps
+  sprinting (a tap while standing still does nothing, so it never waits
+  armed). It ends when any of these happens:
   - you stop moving forward or start backing up;
   - you aim (the usercmd's aim bit) or fire;
-  - you press sprint again;
+  - you press sprint again (a tap ends it, a hold takes over);
   - you crouch or go prone;
   - the server stops sprinting for a quarter second although the button is
     held (out of breath, a mounted gun, a vehicle);
@@ -590,7 +592,7 @@ The text is plain, never run as a command.
 |---|---|
 | `src/game/protected_dvars.{h,cpp}` | the server_sided_protected category: the list, own and server values, the console forms, the guest-write refusal, the multiplayer glue, the test match |
 | `src/game/movement/rules.{h,cpp}` | the rules (no game addresses): effective rules, stamina, sprint conditions, the preference codec and table, info strings, the bounce projection |
-| `src/game/movement/sprint_input.{h,cpp}` | the sprint button: hold and toggle |
+| `src/game/movement/sprint_latch.{h,cpp}`, `sprint_choice.{h,cpp}`, `tap_sprint.{h,cpp}`, `sprint_input.{h,cpp}`, `sprint_sp.{h,cpp}`, `sprint_mp.{h,cpp}` | the sprint button: what a tap does, each player's choice, the tap carried out on the game's button, and the two programs' hooks |
 | `src/game/movement/settings.{h,cpp}` | the player's settings, the rows (shared by F2 and the menu), F2's Movement section |
 | `src/game/movement/menu_movement.{h,cpp}` | the rows' texts and steps for the game's Options menu |
 | `src/game/movement/program.h`, `program_sp.h`, `program_mp.h`, `program_current.h` | the per-program address tables |
@@ -637,7 +639,7 @@ from the game's own player state, four samples a second of game time;
 | Sprint time, CoD3 | 9.2 s (0.1085/s) | 0.1085/s; ran out after about 9.2 s |
 | Recovery, CoD3 | 1 s pause, then 6 s (0.165/s); none while held | the same |
 | Aim / fire while sprinting | stops it; held sprint resumes after | the same (aiming: 76-78 u/s) |
-| Toggle | on with one press while moving forward; off on stop, aim, fire, press again, out of breath | each, one press and one release, nothing repeated |
+| Tap or hold (the tap) | on with one tap while moving forward; off on stop, aim, fire, tap again, out of breath | each, one press and one release, nothing repeated |
 | Keyboard (Shift, the real window path) | sprint; hold breath while aiming | the same (key 239); toggle with Shift taps |
 | Controller L3 (scripted pad) | sprint with the stick forward, binoculars otherwise | the same (key 220) |
 | Sprint off | the sprint keys do nothing | nothing |

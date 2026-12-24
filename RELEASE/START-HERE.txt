@@ -20,9 +20,9 @@ in the output folder. It takes 30 to 120 minutes the first time.
 
 Everything it makes stays in this folder: input/ (your discs), output/
 (the game, saves, logs), work/ (build files; work/tools keeps the
-downloaded tools) and config/ (its settings). Only Linux system packages
-and, on Windows, Visual Studio's Build Tools go where their own installers
-put them. "Where things go" in the setup tool lists every folder.
+downloaded tools) and config/ (its settings). Only Linux system packages go
+where their own installer puts them; on Windows nothing is installed.
+"Where things go" in the setup tool lists every folder.
 
 Read README.md for the details, docs/ for how everything works, and
 LICENSE for the terms. Nothing in this folder comes from a game disc.

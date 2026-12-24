@@ -95,7 +95,9 @@ def stale_reasons(cache_text: str, source: Optional[PathLike] = None,
         if was and now and not same_path(was, now, windows):
             why.append(f"{var} was {was}, now {cmake_path(now)}")
     was = e.get("CMAKE_TOOLCHAIN_FILE")
-    if toolchain_file is not None and was and not same_path(was, toolchain_file, windows):
+    if toolchain_file is not None and home and not was:
+        why.append(f"configured without a toolchain file, now with {cmake_path(toolchain_file)}")
+    elif toolchain_file is not None and was and not same_path(was, toolchain_file, windows):
         why.append(f"CMAKE_TOOLCHAIN_FILE was {was}, now {cmake_path(toolchain_file)}")
     was = e.get("CMAKE_GENERATOR")
     if generator is not None and was and was != generator:

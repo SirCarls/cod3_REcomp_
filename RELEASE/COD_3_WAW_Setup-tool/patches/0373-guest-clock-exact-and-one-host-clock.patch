@@ -1,0 +1,89 @@
+diff --git a/src/core/clock.cpp b/src/core/clock.cpp
+--- a/src/core/clock.cpp
++++ b/src/core/clock.cpp
+@@ -24,10 +24,13 @@
+ 
+ // [acct2-cod3-fx] 2026-11-08 draft; [win-builds] 2026-11-30: off until a same-moment A/B passes (rule 23), then default
+ // true. See UpdateGuestClock.
+-REXCVAR_DEFINE_BOOL(clock_update_under_lock, false, "Clock",
++// [clock-effects-audit] 2026-12-22: on by default. The A/B (the same build, fix on and off, 5 fps to uncapped, Linux
++// and Wine) is in docs/CLOCK_EFFECTS_AUDIT.md, row S1. false is the old, wrong way and stays only for comparisons.
++REXCVAR_DEFINE_BOOL(clock_update_under_lock, true, "Clock",
+                     "Read the host tick count after taking the clock's lock and keep the remainder of each "
+                     "conversion (false: the old order, where a thread delayed between the read and the lock "
+-                    "moves the clock's host count back and the next update counts that time twice)");
++                    "moves the clock's host count back and the next update counts that time twice, and where "
++                    "every update drops up to one guest tick: the guest clock loses time with each read)");
+ 
+ namespace rex::chrono {
+ 
+@@ -75,11 +78,9 @@
+ // Update the guest timer for all threads.
+ // Return a copy of the value so locking is reduced.
+ uint64_t UpdateGuestClock() {
+-  uint64_t host_tick_count = Clock::QueryHostTickCount();
+-
+   if (REXCVAR_GET(clock_no_scaling)) {
+     // Nothing to update, calculate on the fly
+-    return host_tick_count * guest_tick_ratio_.first / guest_tick_ratio_.second;
++    return Clock::QueryHostTickCount() * guest_tick_ratio_.first / guest_tick_ratio_.second;
+   }
+ 
+   std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
+@@ -104,6 +105,11 @@
+     }
+     return last_guest_tick_count_;
+   }
++  // [clock-effects-audit] 2026-12-22: the old order, only reached with clock_update_under_lock false. The host count
++  // is read before the lock, and each conversion's remainder is dropped: with 1 ns host ticks (Linux) every update
++  // loses up to 19 ns, so the guest clock ran slow by the number of reads (measured in four minutes of Call of Duty 3:
++  // 142 parts per million at 5 fps, 367 at 160 fps, 1184 at 294 fps; under 1 with the order above).
++  const uint64_t host_tick_count = Clock::QueryHostTickCount();
+   if (lock.try_lock()) {
+     // Translate host tick count to guest tick count.
+     uint64_t host_tick_delta =
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -13,6 +13,7 @@
+ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+ 
+ #include <sys/time.h>
++#include <time.h>
+ 
+ #ifdef __APPLE__
+ #include <mach/mach_time.h>
+@@ -20,6 +21,15 @@
+ 
+ namespace rex::chrono {
+ 
++#ifndef __APPLE__
++// [clock-effects-audit] 2026-12-22: the host tick count is the clock std::chrono::steady_clock reads on Linux, so
++// the guest clock runs at the same rate as every wait, timer, frame limiter and game clock in the process. Before,
++// it counted CLOCK_MONOTONIC_RAW, which leaves out the system's rate correction: on the test PC the two clocks ran
++// 28 parts per million apart (100 ms an hour), so guest time and host time drifted however exact the conversion.
++// (Apple: mach_absolute_time already is the clock its steady_clock reads.)
++constexpr clockid_t kHostTickClock = CLOCK_MONOTONIC;
++#endif
++
+ uint64_t Clock::host_tick_frequency_platform() {
+ #ifdef __APPLE__
+   mach_timebase_info_data_t info;
+@@ -27,7 +37,7 @@
+   return (uint64_t)((1000000000ull * (uint64_t)info.denom) / (uint64_t)info.numer);
+ #else
+   timespec res;
+-  int error = clock_getres(CLOCK_MONOTONIC_RAW, &res);
++  int error = clock_getres(kHostTickClock, &res);
+   assert_zero(error);
+   assert_zero(res.tv_sec);  // Sub second resolution is required.
+ 
+@@ -45,7 +55,7 @@
+   return mach_absolute_time();
+ #else
+   timespec tp;
+-  int error = clock_gettime(CLOCK_MONOTONIC_RAW, &tp);
++  int error = clock_gettime(kHostTickClock, &tp);
+   assert_zero(error);
+ 
+   return tp.tv_nsec + tp.tv_sec * 1000000000ull;

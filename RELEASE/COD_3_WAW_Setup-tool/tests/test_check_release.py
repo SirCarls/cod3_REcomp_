@@ -69,6 +69,14 @@ class CheckReleaseTest(unittest.TestCase):
         self.write("ngl_vk/shaders/mesh.frag", "void main() {}\n")
         self.assertEqual(self.run_check().errors, [])
 
+    def test_the_sdks_own_cmake_packages_are_fine(self):
+        self.write("xplat/cmake/XplatSdl3.cmake",
+                   'if(NOT EXISTS "${package_dir}/SDL3Config.cmake")\n    return()\nendif()\n'
+                   'if(NOT EXISTS "${package_dir}/../rexglue/rexglueConfig.cmake")\n    return()\nendif()\n')
+        self.assertEqual(self.run_check().errors, [])
+        self.write("xplat/cmake/XplatSdl3.cmake", 'include("${package_dir}/OtherConfig.cmake")\n')
+        self.assertNamesMissing(self.run_check(), "OtherConfig.cmake")
+
     def test_setup_tool_import_of_a_missing_module(self):
         self.write("COD_3_WAW_Setup-tool/c3w/__init__.py", "")
         self.write("COD_3_WAW_Setup-tool/c3w/deps.py", "PINS = {}\n")

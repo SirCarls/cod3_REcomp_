@@ -1,11 +1,11 @@
-# Building the Windows game on Linux (llvm-mingw)
+# Building the Windows games (llvm-mingw)
 
-The setup tool can build the Windows version of the recompiled game (`cod3.exe` and its DLLs) on a Linux machine, with the open-source [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) toolchain. No Microsoft license is involved: llvm-mingw brings its own Windows headers and C/C++ runtime (mingw-w64, libc++).
+The setup tool makes the Windows version of every game (`cod3.exe` and its DLLs, and the others) with the open-source [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) toolchain, on a Linux PC and on a Windows PC alike: the same version of it, the same patches and the same steps. No Microsoft license is involved: llvm-mingw brings its own Windows headers and C/C++ runtime (mingw-w64, libc++).
 
 How it fits together (`c3w/cross.py`):
 
-1. The ReXGlue SDK is built twice: for Linux (its `rexglue` tool runs the codegen) and for Windows with llvm-mingw (`toolchain.cmake`, written into the work folder).
-2. The game is configured for Windows with `REXGLUE_CODEGEN` pointing at the Linux `rexglue`, since the Windows one can't run here. The generated C++ is the same either way.
+1. The ReXGlue SDK is built for Windows with llvm-mingw (`toolchain.cmake`, written into the work folder). On Linux it is built for Linux first, because its `rexglue` tool runs the codegen and has to run on the system the build is made on (`c3w/sdk_builds.py`).
+2. The game is configured for Windows with `REXGLUE_CODEGEN` pointing at the `rexglue` that runs here. The generated C++ is the same either way.
 3. Packaging reads every DLL the game imports and adds the ones built with it plus llvm-mingw's `libc++.dll` and `libunwind.dll`. The rest come with Windows 10 and 11.
 
 `include/` holds two headers llvm-mingw lacks, written for this project:

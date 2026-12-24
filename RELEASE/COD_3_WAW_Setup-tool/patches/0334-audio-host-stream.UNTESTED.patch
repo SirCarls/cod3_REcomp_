@@ -1,0 +1,310 @@
+[native1201] SDK 0334, 2026-12-01 UNTESTED (number claimed on the board by the native1201 coordinator).
+Was claude-9b-think's 0136 (2026-10-27, FINDINGS-NATIVE-MOVIES.md) in acct2-ocr's v3 (2026-11-14, 94e4a9df: host
+streams mixed into the driver's own output in its device callback), rebased by native1201 onto today's SDK (0180
+speaker layouts, 0316 "audio output comes back"). Two hunks were redone by hand: since 0316, Initialize returns true
+with or without an output (the watcher opens one later), so the driver is registered as the host-stream driver at
+its end either way (OpenHostStream asks has_output()); Shutdown unregisters first and clears the host streams after
+the device stream is closed. Everything else is v3 unchanged.
+What it does: rex::audio::OpenHostStream(channels, rate) (include/rex/audio/host_stream.h): a sound stream the PC
+decodes itself (a film's sound), mixed into the game's output by SDL, gain = its own x the output gain (0 under
+audio_mute), follows device and layout changes, clock = frames played. Used by 0336 (HostMovie).
+Bases (P/work/rexglue-sdk, 2026-12-01): include/rex/audio/sdl/sdl_audio_driver.h 23d2176a,
+src/audio/sdl/sdl_audio_driver.cpp 5eada8c2. Apply with `git apply` from the SDK's top folder, before 0335 and 0336.
+
+diff --git a/include/rex/audio/host_stream.h b/include/rex/audio/host_stream.h
+new file mode 100644
+index 0000000..3366f9a
+--- /dev/null
++++ b/include/rex/audio/host_stream.h
+@@ -0,0 +1,44 @@
++/**
++ * [claude-9b-think] 2026-10-27 0136 UNTESTED: a sound stream of the host's own (a film's sound
++ * decoded on the PC), mixed with the game's sound at the output device.
++ */
++#pragma once
++
++#include <cstdint>
++#include <memory>
++
++namespace rex::audio {
++
++class HostStream {
++ public:
++  virtual ~HostStream() = default;
++
++  /// Queues interleaved 32-bit float samples (the channel count and rate the
++  /// stream was opened with; SDL converts them to the device's). Any thread.
++  virtual bool Put(const float* interleaved, uint32_t frames) = 0;
++
++  /// Frames put so far, and frames put but not yet taken by the device: the
++  /// stream's clock is (FramesPut() - FramesQueued()) / rate (the device's own
++  /// buffer, a few milliseconds, comes on top). Any thread.
++  virtual uint64_t FramesPut() const = 0;
++  virtual uint64_t FramesQueued() const = 0;
++  virtual uint32_t rate() const = 0;
++
++  /// The source's own volume (1 = as decoded). What plays is this times the
++  /// output gain (rex/audio/downmix.h GetOutputGain), and nothing while
++  /// audio_mute is set; both are applied again at every Put.
++  virtual void SetGain(float gain) = 0;
++
++  /// Paused: the device takes nothing from the stream (its clock stops).
++  virtual void SetPaused(bool paused) = 0;
++
++  /// Drops everything queued (a seek or a stop).
++  virtual void Clear() = 0;
++};
++
++/// A new stream on the sound output the game's sound plays on, or nullptr
++/// when there is none (no sound device, the nop audio system). channels 1 or
++/// 2; any rate. It follows the output when that changes device.
++std::unique_ptr<HostStream> OpenHostStream(uint32_t channels, uint32_t rate);
++
++}  // namespace rex::audio
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index f27a4d5..d188d05 100755
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -20,6 +20,7 @@
+ #include <string>
+ #include <thread>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include <rex/audio/audio_driver.h>
+ #include <rex/audio/headphones.h>
+@@ -41,6 +42,17 @@ class SDLAudioDriver : public AudioDriver {
+   uint32_t device_burst_frames() const override { return burst_frames_.load(std::memory_order_relaxed); }
+   void Shutdown();
+ 
++  // [claude-9b-think] 0136, v3 [acct2-ocr] 2026-11-14: host streams (rex/audio/host_stream.h), mixed into this
++  // driver's own output in SDLCallback. (v1/v2 bound them to the game's logical device; SDL3 refuses that for a
++  // device opened with SDL_OpenAudioDeviceStream: "Cannot change stream bindings on device opened with
++  // SDL_OpenAudioDeviceStream", films2 run a1, 11-14.) A host stream's output side is set to what the device is
++  // fed (32-bit float, 48 kHz, the open stream's channels), so SDL converts its rate and channels; the mix follows
++  // the driver to another device or layout by itself. Any thread.
++  void AddHostStream(SDL_AudioStream* stream);
++  void RemoveHostStream(SDL_AudioStream* stream);
++  bool has_output() const { return have_stream_.load(std::memory_order_relaxed); }
++  SDL_AudioSpec HostStreamOutput() const;  // what a host stream must give the mix
++
+  protected:
+   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                           int total_amount);
+@@ -89,6 +101,14 @@ class SDLAudioDriver : public AudioDriver {
+ 
+   rex::thread::Semaphore* semaphore_ = nullptr;
+ 
++  // [acct2-ocr] 0136 v3: the host streams, and the callback's scratch for them. host_mutex_ is never held while
++  // calling into the device (lock order: stream_mutex_ before host_mutex_; the callback takes only host_mutex_).
++  mutable std::mutex host_mutex_;
++  std::vector<SDL_AudioStream*> host_streams_;
++  std::vector<float> host_mix_;
++  void MixHostStreams(float* data, int len);  // the device callback: adds each host stream's next len bytes
++  void RetargetHostStreams();                 // OpenStream: the output side to the new channels
++
+   SDL_AudioStream* sdl_stream_ = nullptr;
+   bool sdl_initialized_ = false;
+   uint8_t sdl_device_channels_ = 0;
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 0271cf8..e33d1cc 100755
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/audio/conversion.h>
+ #include <rex/audio/downmix.h>
+ #include <rex/audio/flags.h>
++#include <rex/audio/host_stream.h>  // [claude-9b-think] 0136
+ #include <rex/audio/output_device.h>
+ #include <rex/audio/sdl/sdl_audio_driver.h>
+ #include <rex/cvar.h>
+@@ -138,6 +139,85 @@ std::string CurrentOutputLayout() {
+   return g_current_layout;
+ }
+ 
++// [claude-9b-think] 2026-10-27 0136 UNTESTED; v3 [acct2-ocr] 2026-11-14: host streams (rex/audio/host_stream.h),
++// for a film's sound decoded on the PC, mixed into the driver's own output by its device callback.
++namespace {
++// The driver playing the game's sound (set by Initialize, cleared by Shutdown).
++std::atomic<sdl::SDLAudioDriver*> g_host_driver{nullptr};
++
++class SDLHostStream final : public HostStream {
++ public:
++  SDLHostStream(sdl::SDLAudioDriver* driver, SDL_AudioStream* stream, uint32_t channels, uint32_t rate)
++      : driver_(driver), stream_(stream), channels_(channels), rate_(rate) {
++    ApplyGain();
++  }
++  ~SDLHostStream() override {
++    if (sdl::SDLAudioDriver* driver = g_host_driver.load(); driver && driver == driver_) {
++      driver->RemoveHostStream(stream_);  // the callback no longer reads it
++    }
++    SDL_DestroyAudioStream(stream_);
++  }
++  bool Put(const float* interleaved, uint32_t frames) override {
++    ApplyGain();
++    if (!SDL_PutAudioStreamData(stream_, interleaved, int(frames * channels_ * sizeof(float)))) {
++      return false;
++    }
++    frames_put_.fetch_add(frames, std::memory_order_relaxed);
++    return true;
++  }
++  uint64_t FramesPut() const override { return frames_put_.load(std::memory_order_relaxed); }
++  uint64_t FramesQueued() const override {
++    const int bytes = SDL_GetAudioStreamQueued(stream_);  // input bytes not yet taken by the mix
++    return bytes > 0 ? uint64_t(bytes) / (channels_ * sizeof(float)) : 0;
++  }
++  uint32_t rate() const override { return rate_; }
++  void SetGain(float gain) override {
++    gain_.store(gain, std::memory_order_relaxed);
++    ApplyGain();
++  }
++  // Paused: out of the mix (its clock stops); playing: in it again.
++  void SetPaused(bool paused) override {
++    if (paused == paused_) return;
++    paused_ = paused;
++    sdl::SDLAudioDriver* driver = g_host_driver.load();
++    if (driver != driver_ || !driver) return;
++    if (paused) driver->RemoveHostStream(stream_);
++    else driver->AddHostStream(stream_);
++  }
++  void Clear() override { SDL_ClearAudioStream(stream_); }
++
++ private:
++  void ApplyGain() {
++    const float gain = REXCVAR_GET(audio_mute) ? 0.0f : gain_.load(std::memory_order_relaxed) * GetOutputGain();
++    SDL_SetAudioStreamGain(stream_, gain);
++  }
++  sdl::SDLAudioDriver* driver_;
++  SDL_AudioStream* stream_;
++  uint32_t channels_, rate_;
++  std::atomic<float> gain_{1.0f};
++  std::atomic<uint64_t> frames_put_{0};
++  bool paused_ = false;
++};
++}  // namespace
++
++std::unique_ptr<HostStream> OpenHostStream(uint32_t channels, uint32_t rate) {
++  sdl::SDLAudioDriver* driver = g_host_driver.load();
++  // No output (no device, every open failed): none, so the caller follows the wall clock.
++  if (!driver || !driver->has_output() || (channels != 1 && channels != 2) || !rate) return nullptr;
++  SDL_AudioSpec src = {};
++  src.format = SDL_AUDIO_F32;  // native-endian float, as the decoder gives it
++  src.channels = int(channels);
++  src.freq = int(rate);
++  const SDL_AudioSpec dst = driver->HostStreamOutput();
++  SDL_AudioStream* stream = SDL_CreateAudioStream(&src, &dst);
++  if (!stream) {
++    REXAPU_ERROR("OpenHostStream: SDL_CreateAudioStream() failed: {}", SDL_GetError());
++    return nullptr;
++  }
++  driver->AddHostStream(stream);
++  return std::make_unique<SDLHostStream>(driver, stream, channels, rate);
++}
++
+ }  // namespace rex::audio
+ 
+ namespace rex::audio::sdl {
+@@ -209,6 +289,10 @@ bool SDLAudioDriver::Initialize() {
+                   "output opens (tried again every {} s)", kRetryMs / 1000);
+     }
+   }
++  // [claude-9b-think] 0136, rebased [native1201] 2026-12-01 as 0334 onto 0316: host streams play where this driver
++  // plays. Since 0316 the driver starts with or without an output (the watcher opens one later), so it is
++  // registered either way; OpenHostStream asks has_output() and a stream made later follows RetargetHostStreams.
++  rex::audio::g_host_driver.store(this);
+   watcher_stop_ = false;
+   watcher_ = std::thread([this] { Watch(); });
+   return true;
+@@ -493,9 +577,54 @@ bool SDLAudioDriver::OpenStream(SDL_AudioDeviceID device) {
+   last_callback_ms_.store(stream_opened_ms_, std::memory_order_relaxed);
+   have_stream_ = true;
+   UpdateCurrentDevice();
++  RetargetHostStreams();  // [acct2-ocr] 0136 v3: the host streams' output to this stream's channels
+   return true;
+ }
+ 
++// [acct2-ocr] 2026-11-14 0136 v3
++SDL_AudioSpec SDLAudioDriver::HostStreamOutput() const {
++  SDL_AudioSpec spec = {};
++  spec.format = SDL_AUDIO_F32LE;  // as the callback feeds the device
++  spec.channels = std::max<int>(sdl_device_channels_, 1);
++  spec.freq = int(frame_frequency_);
++  return spec;
++}
++
++void SDLAudioDriver::RetargetHostStreams() {
++  const SDL_AudioSpec dst = HostStreamOutput();
++  std::lock_guard lock(host_mutex_);
++  for (SDL_AudioStream* stream : host_streams_) {
++    if (!SDL_SetAudioStreamFormat(stream, nullptr, &dst)) {
++      REXAPU_ERROR("SDL_SetAudioStreamFormat() failed for a host stream: {}", SDL_GetError());
++    }
++  }
++}
++
++void SDLAudioDriver::AddHostStream(SDL_AudioStream* stream) {
++  const SDL_AudioSpec dst = HostStreamOutput();
++  SDL_SetAudioStreamFormat(stream, nullptr, &dst);  // the layout may have changed while it was out of the mix
++  std::lock_guard lock(host_mutex_);
++  if (std::find(host_streams_.begin(), host_streams_.end(), stream) == host_streams_.end()) {
++    host_streams_.push_back(stream);
++  }
++}
++
++void SDLAudioDriver::RemoveHostStream(SDL_AudioStream* stream) {
++  std::lock_guard lock(host_mutex_);
++  host_streams_.erase(std::remove(host_streams_.begin(), host_streams_.end(), stream), host_streams_.end());
++}
++
++void SDLAudioDriver::MixHostStreams(float* data, int len) {
++  std::lock_guard lock(host_mutex_);
++  if (host_streams_.empty() || len <= 0) return;
++  const size_t n = size_t(len) / sizeof(float);
++  if (host_mix_.size() < n) host_mix_.resize(n);
++  for (SDL_AudioStream* stream : host_streams_) {
++    const int got = SDL_GetAudioStreamData(stream, host_mix_.data(), len);
++    for (int i = 0, k = got > 0 ? got / int(sizeof(float)) : 0; i < k; ++i) data[i] += host_mix_[size_t(i)];
++  }
++}
++
+ void SDLAudioDriver::CloseStream() {
+   have_stream_ = false;
+   if (sdl_stream_) {
+@@ -665,6 +794,10 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+ }
+ 
+ void SDLAudioDriver::Shutdown() {
++  // [claude-9b-think] 0136, rebased [native1201] 2026-12-01 as 0334: no new host streams; the ones still open leave
++  // the mix (their owners destroy them).
++  SDLAudioDriver* self = this;
++  rex::audio::g_host_driver.compare_exchange_strong(self, nullptr);
+   {  // [rexglue-native-audio] 2026-11-16 (0316) the watcher first: it opens and closes streams
+     std::lock_guard lock(watcher_mutex_);
+     watcher_stop_ = true;
+@@ -675,6 +808,10 @@ void SDLAudioDriver::Shutdown() {
+     std::lock_guard lock(stream_mutex_);
+     CloseStream();
+   }
++  {  // [native1201] 0334 (0136): after the device stream, so the callback no longer reads them
++    std::lock_guard lock(host_mutex_);
++    host_streams_.clear();
++  }
+   {
+     std::lock_guard lock(g_device_mutex);
+     g_current_device.clear();
+@@ -731,6 +868,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+         sdl_callback_count++;
+       }
+       std::memset(data, 0, len);
++      driver->MixHostStreams(data, len);  // [acct2-ocr] 0136 v3: a film's sound plays over the game's silence too
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+         break;
+@@ -770,6 +908,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+             break;
+         }
+       }
++      driver->MixHostStreams(data, len);  // [acct2-ocr] 0136 v3: the host streams (films' sound) over the game's mix
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+         driver->frames_unused_.push(buffer);

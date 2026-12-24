@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import bro, common, fh, pc_games, upscale, waw
+from .project_paths import ProjectPaths
 
 PROFILES_DIR = "profiles"
 FORMAT = "cod3-setup-profile"
@@ -51,9 +52,9 @@ SETTING_TYPES: Dict[str, type] = {
     "fh_skip_films": bool,
     "fh_hd_textures": bool, "fh_hd_build": bool,   # [setup-layout] 2026-11-24 the HD pack (c3w/disc_hd.py)
 }
-# [waw-decomp] World at War, Call of Duty 2 and Call of Duty 4 on Call of Duty 3's SDK (c3w/x360_ports.py): each
-# one's disc and its Play page's choices (x360_ports.PlayOptions.to_settings).
-PORT_IDS = ("cod2", "waw", "cod4")
+# [waw-decomp] World at War, Call of Duty 2, Call of Duty 4 and Black Ops on Call of Duty 3's SDK (c3w/x360_ports.py):
+# each one's disc and its Play page's choices (x360_ports.PlayOptions.to_settings).
+PORT_IDS = ("cod2", "waw", "cod4", "bo1")
 for _port in PORT_IDS:
     SETTING_TYPES.update({f"port_{_port}_source": str, f"port_{_port}_program": str,
                           f"port_{_port}_fullscreen": bool, f"port_{_port}_mute": bool,
@@ -213,7 +214,7 @@ def list_profiles(config_dir: Path) -> List[str]:
 def save_profile(config_dir: Path, name: str, settings: dict, *, notes: Optional[List[str]] = None) -> None:
     """Save settings under name (replaces a profile with that name)."""
     name = check_name(name)
-    clean = clean_settings(settings, notes)
+    clean = ProjectPaths().for_saving(clean_settings(settings, notes), PATH_KEYS)
     old = _find(config_dir, name)
     path = _file(config_dir, name)
     try:
@@ -256,7 +257,7 @@ def load_profile(config_dir: Path, name: str, *, notes: Optional[List[str]] = No
     path = _find(config_dir, name)
     if not path:
         raise common.SetupError(f'There is no profile called "{name}".')
-    return clean_settings(_settings_of(_read(path)), notes)
+    return ProjectPaths().after_loading(clean_settings(_settings_of(_read(path)), notes), PATH_KEYS)
 
 
 def delete_profile(config_dir: Path, name: str) -> None:
@@ -299,37 +300,6 @@ def rename_profile(config_dir: Path, old: str, new: str) -> None:
 # ---------------------------------------------------------------------------
 # Export and import
 # ---------------------------------------------------------------------------
-def _relative_to_project(value: str, project: Path) -> Optional[str]:
-    """A path inside the project folder as a relative path with forward
-    slashes; None for a path elsewhere."""
-    if not value.strip():
-        return ""
-    p = Path(value)
-    if not p.is_absolute():
-        return None
-    try:
-        rel = common.resolved(p).relative_to(common.resolved(project))
-    except ValueError:
-        return None
-    return rel.as_posix() or "."
-
-
-def _from_project(value: str, project: Path) -> Optional[str]:
-    """A relative path from an exported profile as a path inside the project
-    folder; an absolute one as it is. None for a relative path that would
-    lead out of the project folder."""
-    if not value.strip():
-        return ""
-    if common.foreign_path(value):
-        return None  # an absolute path from another kind of system means something else here
-    if Path(value).is_absolute() or PureWindowsPath(value).is_absolute() or PurePosixPath(value).is_absolute():
-        return value
-    parts = [x for x in re.split(r"[\\/]+", value) if x not in ("", ".")]
-    if any(x == ".." for x in parts) or re.match(r"^[A-Za-z]:", value):
-        return None
-    return str(project.joinpath(*parts)) if parts else str(project)
-
-
 def _map_paths(settings: dict, convert, notes: Optional[List[str]], why: str) -> dict:
     out = dict(settings)
     for key in PATH_KEYS:
@@ -355,8 +325,7 @@ def export_profile(config_dir: Path, name: str, dest: Path, *, notes: Optional[L
     paths outside the project folder. Returns notes on what was left out."""
     notes = [] if notes is None else notes
     settings = load_profile(config_dir, name, notes=notes)
-    project = common.project_dir()
-    settings = _map_paths(settings, lambda v: _relative_to_project(v, project), notes,
+    settings = _map_paths(settings, ProjectPaths().relative, notes,
                           "it is outside the project folder (paths there can name you or your PC).")
     try:
         common.write_json(Path(dest), {"format": FORMAT, "version": FORMAT_VERSION, "name": check_name(name),
@@ -375,8 +344,7 @@ def import_profile(config_dir: Path, src: Path, name: Optional[str] = None, *,
     src = Path(src)
     data = _read(src)
     settings = clean_settings(_settings_of(data), notes)
-    project = common.project_dir()
-    settings = _map_paths(settings, lambda v: _from_project(v, project), notes,
+    settings = _map_paths(settings, ProjectPaths().absolute, notes,
                           "a relative path must stay inside the project folder, and a path from "
                           "another kind of system (Linux or Windows) means nothing here.")
     if not settings:

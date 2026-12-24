@@ -43,6 +43,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace cod3::sticky_aim {
 
 // What applies now: 0 = Sticky Aim does nothing, 1 = the game's own pull
@@ -50,7 +52,10 @@ namespace cod3::sticky_aim {
 // whether the game runs it at all).
 double PullShare();
 
-#if !defined(COD3_MP)
+#if defined(COD3_MP)
+// Marks a finished usercmd of local player `player` with whether the keyboard and mouse aim it.
+void MarkCommand(uint8_t* base, uint32_t cmd, uint32_t player);
+#else
 // F2 > Game > Aim (ui/hud_overlay.cpp), under the player's own Sticky Aim
 // switch: one line with what applies now and where the rule is set. The
 // rule's rows are on F2 > Game > Server, shown only to the host

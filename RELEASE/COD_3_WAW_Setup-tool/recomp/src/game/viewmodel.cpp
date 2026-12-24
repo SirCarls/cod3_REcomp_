@@ -17,21 +17,19 @@
 #include "game/viewmodel_flip.h"  // [claude-9b] the weapon in the left hand
 
 REXCVAR_DEFINE_DOUBLE(cod3_viewmodel_offset_x, 0.0, "cod3/Game",
-                      "Weapon to the right, in game units (Counter-Strike 2's viewmodel_offset_x; 0 = the "
-                      "game's own place)")
+                      "Weapon to the right, in game units (0 = the game's own place)")
     .range(-2.5, 2.5)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(cod3_viewmodel_offset_y, 0.0, "cod3/Game",
-                      "Weapon away from you, in game units (Counter-Strike 2's viewmodel_offset_y)")
+                      "Weapon away from you, in game units")
     .range(-2.0, 2.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(cod3_viewmodel_offset_z, 0.0, "cod3/Game",
-                      "Weapon up, in game units (Counter-Strike 2's viewmodel_offset_z)")
+                      "Weapon up, in game units")
     .range(-2.0, 2.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(cod3_viewmodel_presetpos, 0, "cod3/Game",
-                     "Counter-Strike 2's viewmodel_presetpos: 0 the three offsets, 1 Desktop, 2 Couch, "
-                     "3 Classic")
+                     "Weapon position preset: 0 the three offsets, 1 Desktop, 2 Couch, 3 Classic")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_debug_viewmodel, false, "cod3",
@@ -118,7 +116,7 @@ void LogWhenChanged(const cod3::viewmodel::Offsets& o) {
   g_logged = o;
   g_logged_once = true;
   const int preset = REXCVAR_GET(cod3_viewmodel_presetpos);
-  REXLOG_INFO("cod3: weapon offset x {:g} y {:g} z {:g} (Counter-Strike 2 axes; {}), faded out at the sights",
+  REXLOG_INFO("cod3: weapon offset x {:g} y {:g} z {:g} (right / forward / up; {}), faded out at the sights",
               o.x, o.y, o.z, cod3::viewmodel::PresetName(preset));
 }
 

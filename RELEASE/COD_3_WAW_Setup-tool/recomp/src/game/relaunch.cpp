@@ -2,6 +2,7 @@
 
 #include "game/relaunch.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -19,6 +20,19 @@
 #include <rex/system/kernel_state.h>
 
 #include "util.h"
+
+// [acct2-bro] 2026-11-29 the sub-process system (owner 04:05: "a sub-process system so we don't have to re-load the
+// windows on level change"; 04:07: every title): when the program was started by its host (xplat/subhost: `subhost
+// -- cod3 ...`), its window goes inside the host's, and a relaunch (the end of a mission, quitting to the menu,
+// multiplayer and back) hands the next program's command line to the host, which starts it in the same window.
+// Started any other way nothing here acts (subhost_child_hosted() is 0). The header is ngl_vk/include/subhost_child.h,
+// on the include path with ngl_vk wherever this folder is built from (a relative path to the project's xplat/ isn't:
+// the setup tool and the land tests build a copy); a tree without it builds as before.
+#if __has_include(<subhost_child.h>)
+#define SUBHOST_CHILD_IMPLEMENTATION
+#include <subhost_child.h>
+#define COD3_SUBHOST 1
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -151,6 +165,30 @@ std::vector<std::string> WindowArgs() {
   return out;
 }
 
+// [rexglue-native thread2] 2026-11-30 src6: the game's launch data is its settings block 0x82A8E610, 664 bytes:
+// SV_Reboot_f (0x82514710) hands it to XamLoaderSetLaunchData (generated cod3_recomp.69.cpp:30630-30636, r3 = the
+// block, r4 = 664) and the next instance's start (0x823FCCA8) copies it back (cod3_recomp.65.cpp:24121-24129). Fields
+// read here (offsets into the block, big-endian like all guest memory):
+namespace launch_block {
+constexpr size_t kMissionsOpen = 0x14;  // s32 0x82A8E624: the last mission open in the menu (SV_Reboot_f raises it)
+constexpr size_t kMission = 0x18;       // s32 0x82A8E628: the mission 0x823FCCA8 starts with "+devmap <its map>"
+constexpr size_t kDifficulty = 0x20;    // s32 0x82A8E630: 0 easy, 1 medium, 2 hard; SV_SpawnServer applies it at
+                                        // every level start (difficultyEasy/Medium/Hard), Profile_LoadSettings
+                                        // (0x823FBC58) fills it from the profile
+// u8 0x82A8E778: "back to the menu". SV_Reboot_f sets it when the game reboots to the menu (quit, the credits; flag
+// 0x829EADBA); with it set the next instance's start loads no mission (0x823FCCA8: `lbz r11,360(r30)`, then it
+// skips the "+devmap" switch; cod3_recomp.65.cpp:24158), clears it and stays at the menu. Unset, it starts mission
+// kMission (the end of a mission: the next one).
+constexpr size_t kBackToMenu = 0x168;
+constexpr size_t kProfileXuid = 0x170;  // u64 0x82A8E780: the signed-in profile (SV_Reboot_f; 0 with none)
+constexpr size_t kSize = 0x298;
+
+int32_t ReadS32(const std::vector<uint8_t>& block, size_t offset) {
+  return int32_t(uint32_t(block[offset]) << 24 | uint32_t(block[offset + 1]) << 16 |
+                 uint32_t(block[offset + 2]) << 8 | uint32_t(block[offset + 3]));
+}
+}  // namespace launch_block
+
 // [claude-9b-think] 2026-10-28 v2 UNTESTED: SetStartupCommand's line, for the next instance only.
 std::mutex g_startup_mutex;
 std::string g_startup_command;
@@ -166,6 +204,61 @@ std::vector<std::string> StartupArgs() {
   out.push_back("--cod3_relaunch_by_level_guard=true");
   return out;
 }
+
+#if defined(COD3_SUBHOST)
+std::filesystem::path ProgramPath(Program program);  // below, per system
+
+// [acct2-bro] 2026-11-29 the relaunch when the host started this program: the same command line as Spawn's below
+// (without the old launch data, the one-off test arguments and the window's own: the host's window is the one
+// shown, so the next program opens windowed, in the background, and goes inside it), handed to the host.
+bool HostSpawn(Program program, const std::filesystem::path& data_file) {
+  std::vector<std::string> args;
+#if defined(_WIN32)
+  args.push_back(PathToUtf8(ProgramPath(program)));
+  int argc = 0;
+  wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  for (int i = 1; argv && i < argc; ++i) args.push_back(PathToUtf8(std::filesystem::path(argv[i])));
+  if (argv) LocalFree(argv);
+#else
+  std::string program_path = ProgramPath(program).string();
+  const char* appimage = std::getenv("APPIMAGE");
+  const char* appdir = std::getenv("APPDIR");
+  std::error_code ec;
+  const std::string self = std::filesystem::read_symlink("/proc/self/exe", ec).string();
+  if (appimage && *appimage && appdir && *appdir && !ec) {
+    std::string mount = appdir;
+    if (mount.back() != '/') mount += '/';
+    if (self.rfind(mount, 0) == 0) program_path = appimage;
+  }
+  args.push_back(program_path);
+  {
+    std::ifstream in("/proc/self/cmdline", std::ios::binary);
+    std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    size_t start = 0, index = 0;
+    while (start < all.size()) {
+      size_t end = all.find('\0', start);
+      if (end == std::string::npos) end = all.size();
+      if (index++ > 0) args.push_back(all.substr(start, end - start));
+      start = end + 1;
+    }
+  }
+#endif
+  std::vector<std::string> kept{args.front()};
+  for (size_t i = 1; i < args.size(); ++i)
+    if (!IsLaunchDataArg(args[i]) && !IsWindowArg(args[i]) && !IsOneOffArg(args[i])) kept.push_back(args[i]);
+  kept.push_back("--fullscreen=false");
+  if (rex::cvar::GetFlagInfo("start_in_background")) kept.push_back("--start_in_background=true");
+  for (std::string& arg : StartupArgs()) kept.push_back(std::move(arg));
+  kept.push_back(kLaunchDataArg + PathToUtf8(data_file));
+  std::vector<const char*> argv_out;
+  for (const auto& a : kept) argv_out.push_back(a.c_str());
+  const std::string program_env = std::string(kProgramEnv) + "=" + ProgramName(program);
+  const char* env_out[] = {program_env.c_str()};
+  if (subhost_child_spawn(int(argv_out.size()), argv_out.data(), 1, env_out) != 0) return false;
+  REXLOG_INFO("cod3: the next program ({}) goes to the window's host (the sub-process system)", ProgramName(program));
+  return true;
+}
+#endif
 
 #if defined(_WIN32)
 // Quotes one argument the way CommandLineToArgvW reads it back.
@@ -199,6 +292,9 @@ std::filesystem::path ProgramPath(Program program) {
 }
 
 bool Spawn(Program program, const std::filesystem::path& data_file) {
+#if defined(COD3_SUBHOST)
+  if (subhost_child_hosted()) return HostSpawn(program, data_file);  // [acct2-bro] 2026-11-29
+#endif
   const std::wstring exe = ProgramPath(program).wstring();
   if (exe.empty()) return false;
   int argc = 0;
@@ -245,6 +341,9 @@ std::filesystem::path ProgramPath(Program program) {
 }
 
 bool Spawn(Program program_id, const std::filesystem::path& data_file) {
+#if defined(COD3_SUBHOST)
+  if (subhost_child_hosted()) return HostSpawn(program_id, data_file);  // [acct2-bro] 2026-11-29
+#endif
   // The program: the AppImage file itself when running from one (its mount
   // goes away when this process ends; its AppRun starts the program named by
   // COD3_PROGRAM), else the program's executable next to this one.
@@ -344,6 +443,15 @@ void NoteWindowState(bool fullscreen, uint32_t logical_width, uint32_t logical_h
   g_has_focus.store(has_focus, std::memory_order_relaxed);
   g_window_width.store(logical_width, std::memory_order_relaxed);
   g_window_height.store(logical_height, std::memory_order_relaxed);
+#if defined(COD3_SUBHOST)
+  // [acct2-bro] 2026-11-29 (UI thread, every frame): started by the host, the window goes inside the host's once it
+  // is shown, and the host's close button becomes this window's own (the game saves and ends)
+  static bool embedded_said = false;
+  if (subhost_child_tick() && !embedded_said) {
+    embedded_said = true;
+    REXLOG_INFO("cod3: the window is inside the sub-process host's window");
+  }
+#endif
 }
 
 const char* ProgramName(Program program) {
@@ -373,6 +481,39 @@ bool RelaunchRequested() {
   return true;
 }
 
+namespace {
+
+// [rexglue-native thread2] 2026-11-30 src6: the relaunch's one log line of what goes to the new instance (block: the
+// launch data as written; startup: the console's command for it, or empty).
+std::string CarriedText(const std::vector<uint8_t>& block, const std::string& startup) {
+  std::string out;
+  if (block.size() >= launch_block::kSize) {
+    static constexpr const char* kSkill[] = {"easy", "medium", "hard"};
+    const int32_t skill = launch_block::ReadS32(block, launch_block::kDifficulty);
+    const bool profile = std::any_of(block.begin() + launch_block::kProfileXuid,
+                                     block.begin() + launch_block::kProfileXuid + 8, [](uint8_t b) { return b != 0; });
+    out += "the game's settings block (" + std::to_string(block.size()) + " bytes: controls and options, difficulty " +
+           (skill >= 0 && skill <= 2 ? kSkill[skill] : std::to_string(skill)) + ", missions open to " +
+           std::to_string(launch_block::ReadS32(block, launch_block::kMissionsOpen)) + ", " +
+           (block[launch_block::kBackToMenu]
+                ? std::string("no mission (back to the menu)")
+                : "mission " + std::to_string(launch_block::ReadS32(block, launch_block::kMission)) + " next") +
+           ", " + (profile ? "a signed-in profile" : "no profile") + ")";
+  } else {
+    out += block.empty() ? "no settings block (the new instance reads the profile's)"
+                         : "a settings block of " + std::to_string(block.size()) + " bytes";
+  }
+  out += "; the settings file and console config (saved just before); the command line without its one-off test "
+         "arguments";
+  const auto window = WindowArgs();
+  if (!window.empty()) out += ", the window as it is now";
+  out += "; first command: " + (startup.empty() ? std::string("none") : "'" + startup + "'");
+  out += ". Not carried: console values set without seta, sv_cheats from the console";
+  return out;
+}
+
+}  // namespace
+
 bool Relaunch(const std::filesystem::path& userdata_dir) {
   const auto* data = LoaderData();
   if (!data) return false;
@@ -393,16 +534,27 @@ bool Relaunch(const std::filesystem::path& userdata_dir) {
   // straight back into the level it names (a cold start, g2-1, loads none). For the guard's restart the carried command
   // is the level to load, so the new instance starts cold: no launch data (its control settings come from the profile,
   // as at any start). The game's own reboots (quitting to the menu) keep theirs.
+  // [rexglue-native thread2] 2026-11-30 src6 (coordinator, item 1b): left out, the new instance also lost what the
+  // block carries besides the mission: the difficulty (SV_SpawnServer applies the block's at every level start, so a
+  // cold start played the console's level at the profile's difficulty, or easy), the control options changed since
+  // the profile was last written, and the missions open. The game's own way to reboot without starting a mission is
+  // its "back to the menu" byte (launch_block::kBackToMenu: quitting to the menu sets it), so the guard's restart now
+  // carries the whole block with that byte set: the new instance starts as after the game's quit to the menu, with
+  // everything the console's reboot had, and its first command picks the level or save.
   bool guard_restart = false;
+  std::string startup;
   {
     std::lock_guard<std::mutex> lock(g_startup_mutex);
     guard_restart = !g_startup_command.empty();
+    startup = g_startup_command;
   }
+  std::vector<uint8_t> block;
+  if (data->launch_data_present) block = data->launch_data;
+  if (guard_restart && block.size() >= launch_block::kSize) block[launch_block::kBackToMenu] = 1;
+  if (guard_restart && !block.empty() && block.size() < launch_block::kSize) block.clear();  // not the game's block
   {
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    if (!guard_restart && data->launch_data_present && !data->launch_data.empty())
-      out.write(reinterpret_cast<const char*>(data->launch_data.data()),
-                std::streamsize(data->launch_data.size()));
+    if (!block.empty()) out.write(reinterpret_cast<const char*>(block.data()), std::streamsize(block.size()));
     if (!out) {
       REXLOG_ERROR("cod3: couldn't write {} for the relaunch", PathToUtf8(file));
       return false;
@@ -414,12 +566,12 @@ bool Relaunch(const std::filesystem::path& userdata_dir) {
     return false;
   }
   if (guard_restart)
-    REXLOG_INFO("cod3: the game launched {}; started {} for the level command, cold (its {} bytes of launch data "
-                "left out, so it doesn't load this level again first)",
-                LaunchName(data->launch_path), ProgramName(*program), data->launch_data.size());
+    REXLOG_INFO("cod3: the game launched {}; started {} for the console's level command, back to the menu first",
+                LaunchName(data->launch_path), ProgramName(*program));
   else
     REXLOG_INFO("cod3: the game launched {}; started {} ({} bytes of launch data)",
                 LaunchName(data->launch_path), ProgramName(*program), data->launch_data.size());
+  REXLOG_INFO("cod3: relaunch carries: {}", CarriedText(block, startup));  // src6: one line per relaunch
   return true;
 }
 

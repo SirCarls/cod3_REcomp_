@@ -1,0 +1,82 @@
+--- a/src/ui/rex_app.cpp	2026-12-01 03:47:15.719571826 -0800
++++ b/src/ui/rex_app.cpp	2026-12-01 03:48:35.708872340 -0800
+@@ -43,9 +43,15 @@
+ #include <imgui.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <filesystem>
+ #include <string_view>
+ 
++#include <SDL3/SDL.h>  // [native1201] 2026-12-01 SDL_ShowSimpleMessageBox: the SDK's Linux box is stderr only
++#if defined(_WIN32)
++#include <windows.h>  // TerminateProcess
++#endif
++
+ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
+                       "GPU emulation")
+@@ -53,6 +59,40 @@
+ 
+ namespace rex {
+ 
++namespace {
++
++// [native1201] 2026-12-01 (SDK patch 0337) A graphics start failure after the program's own checks passed: the
++// device, the presenter or the window couldn't be made. Before, this only logged "Graphics presentation setup
++// failed" and the program closed with no word on screen. Now it says what failed in a message box (on Linux too,
++// through SDL, which every port links; with no desktop to show it on, stderr and the log still have the text) and
++// ends with exit code 4, the code the ports' own "Vulkan can't start" check uses, so a launcher or test script tells
++// the two "graphics can't start" cases from other exits. It runs before any save file or settings save is open.
++// REX_TEST_FAIL_PRESENTATION=1 (environment) makes the presenter setup fail on purpose, to test this box.
++[[noreturn]] void StopGraphicsStart(std::string_view app_name, const std::string& what) {
++  const std::string text = fmt::format(
++      "{} can't start its graphics:\n\n{}\n\nUpdate the graphics driver and check that the graphics card "
++      "supports Vulkan. The log in the game's folder (userdata/logs) has the details.",
++      app_name, what);
++  REXLOG_ERROR("{}", text);
++  rex::FlushLogging();
++#if defined(_WIN32)
++  rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text);
++  TerminateProcess(GetCurrentProcess(), 4);  // no DLL detach code after this, as the ports' own stop does
++#else
++  std::fprintf(stderr, "[ERROR] %s\n", text.c_str());
++  std::fflush(stderr);
++  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, std::string(app_name).c_str(), text.c_str(), nullptr);
++#endif
++  std::_Exit(4);
++}
++
++bool TestFailPresentation() {
++  const char* v = std::getenv("REX_TEST_FAIL_PRESENTATION");
++  return v && v[0] == '1';
++}
++
++}  // namespace
++
+ // --- ReXApp ---
+ 
+ ReXApp::~ReXApp() = default;
+@@ -327,17 +367,18 @@
+ 
+   if (config_.graphics) {
+     X_STATUS status = config_.graphics->SetupPresentation(&app_context());
++    if (TestFailPresentation()) status = X_STATUS_UNSUCCESSFUL;  // [native1201] the 0337 box's test switch
+     if (XFAILED(status)) {
+-      REXLOG_ERROR("Graphics presentation setup failed: {:08X}", status);
+-      return false;
++      StopGraphicsStart(GetName(), fmt::format("the graphics device or its presenter could not be set up "
++                                               "(GPU plugin '{}', status {:08X}).",
++                                               config_.gpu_plugin, status));
+     }
+   }
+ 
+   // Create window
+   window_ = rex::ui::Window::Create(app_context(), GetName(), 1280, 720);
+   if (!window_) {
+-    REXLOG_ERROR("Failed to create window");
+-    return false;
++    StopGraphicsStart(GetName(), "the game window could not be created.");  // [native1201] 0337
+   }
+ 
+   // Set window title with SDK build stamp

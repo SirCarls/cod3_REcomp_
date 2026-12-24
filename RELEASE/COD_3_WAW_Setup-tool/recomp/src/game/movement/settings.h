@@ -2,7 +2,7 @@
 //
 // The player's own settings (cod3.toml, category cod3/Movement):
 //   cod3_sprint          on/off   sprint in the campaign (multiplayer always has it)
-//   cod3_sprint_toggle   hold/toggle  how the sprint button works
+//   cod3_sprint_toggle   hold / tap or hold  the sprint button (sprint_choice.h)
 //   cod3_cod4_movement   off/on   the player's movement style: Call of Duty 3 / Call of Duty 4
 //   cod3_cod4_sprint, cod3_cod4_speeds, cod3_cod4_jumps
 //                        on/off   the three parts of the CoD4 style (only with cod4)
@@ -19,13 +19,12 @@
 #include <string>
 
 #include "game/movement/rules.h"
-#include "game/movement/sprint_input.h"
+#include "game/movement/sprint_choice.h"
 
 namespace cod3::movement {
 
 // --- the player's own settings (any thread) --------------------------------------
 bool SprintSetting();        // cod3_sprint
-SprintMode SprintButtonMode();  // cod3_sprint_toggle
 Preference OwnPreference();  // cod3_cod4_movement + cod3_cod4_*
 bool DebugMovement();        // cod3_debug_movement
 int MoveStepHz();            // cod3_move_hz (0 = one move a frame) [acct2-main]
@@ -43,7 +42,7 @@ std::string DescribeSteps(const MoveRules& rules);
 // --- the rows (F2 and the game's menus) ------------------------------------------
 enum Row : int {
   kRowSprint,        // SPRINT                 ON / OFF
-  kRowSprintButton,  // SPRINT BUTTON          HOLD / TOGGLE
+  kRowSprintButton,  // SPRINT BUTTON          HOLD / TAP OR HOLD
   kRowStyle,         // MOVEMENT STYLE         COD3 / COD4
   kRowCod4Sprint,    // COD4 SPRINT            ON / OFF
   kRowCod4Speeds,    // COD4 SPEEDS            ON / OFF

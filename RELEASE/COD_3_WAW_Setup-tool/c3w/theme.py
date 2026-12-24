@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+from .fonts import FontFace
+
 RGB = Tuple[int, int, int]
 
 DEFAULT_THEME = "cod3"
@@ -103,6 +105,12 @@ GAME_PALETTES: Dict[str, Theme] = {t.id: t for t in (
         (46, 52, 46), (68, 77, 68), (70, 110, 60), (17, 20, 17), (32, 37, 32), (110, 118, 100), 0.7,
         (226, 220, 200), (156, 152, 134), (120, 196, 86), (160, 220, 128),
         (130, 196, 106), (224, 186, 92), (226, 98, 82))),
+    # [portable-1221] Black Ops: the colors of its F2 window (recomp_bo1/src/bo1_f2.cpp): black, gray and amber.
+    Theme("bo1", "Black Ops", "Black panels, white text and amber.", _game(
+        (8, 9, 10), (14, 15, 17), (28, 29, 32), (57, 61, 64), (80, 85, 89),
+        (40, 42, 45), (57, 61, 64), (102, 86, 52), (12, 13, 14), (24, 25, 28), (108, 110, 116), 0.7,
+        (240, 240, 240), (164, 166, 170), (255, 176, 64), (255, 204, 102),
+        (132, 200, 110), (255, 204, 102), (236, 100, 84))),
     Theme("coduo", "United Offensive", "Olive drab, khaki and field green.", _game(
         (17, 20, 13), (23, 27, 18), (42, 48, 32), (58, 66, 43), (74, 84, 54),
         (52, 59, 38), (74, 84, 54), (104, 112, 60), (21, 25, 16), (38, 44, 28), (112, 124, 74), 0.75,
@@ -140,70 +148,6 @@ def picker_description(theme_id: str, own: str) -> str:
 def picker_id(label: str, own: str) -> str:
     """The palette a label in that tab's list stands for (its own if unknown)."""
     return next((t for t in palettes_for(own) if picker_label(t, own) == label), own)
-
-
-# The type of the header's title and the page titles, per game: the first
-# of these the system has (Windows' own fonts first, then common Linux
-# ones), as (family, weight); else the UI font in bold. Barlow Semi
-# Condensed is the game's own F2 font, which the tool loads from the project
-# (c3w/fonts.py); the rest are system fonts. None comes from a game.
-DISPLAY_FONTS: Dict[str, Tuple[Tuple[str, str], ...]] = {
-    "cod3": (("Barlow Semi Condensed SemiBold", "normal"), ("Barlow Semi Condensed", "bold"),
-             ("Bahnschrift SemiBold Condensed", "normal"), ("Bahnschrift", "bold"), ("Roboto Condensed", "bold"),
-             ("Ubuntu Condensed", "normal"), ("DejaVu Sans", "bold"), ("Arial", "bold")),
-    "waw": (("Impact", "normal"), ("Haettenschweiler", "normal"), ("Anton", "normal"), ("Oswald", "bold"),
-            ("League Gothic", "normal"), ("Bebas Neue", "normal"), ("Nimbus Sans Narrow", "bold"),
-            ("Liberation Sans Narrow", "bold"), ("Arial Narrow", "bold"), ("Liberation Sans", "bold"),
-            ("Nimbus Sans", "bold"), ("FreeSans", "bold"), ("Arial", "bold")),
-    "cod2": (("Georgia", "bold"), ("Bitstream Charter", "bold"), ("Charter", "bold"), ("C059", "bold"),
-             ("TeX Gyre Schola", "bold"), ("Century Schoolbook L", "bold"), ("Noto Serif", "bold"),
-             ("DejaVu Serif", "bold"), ("Cambria", "bold")),
-    "coduo": (("Palatino Linotype", "bold"), ("Book Antiqua", "bold"), ("P052", "bold"),
-              ("TeX Gyre Pagella", "bold"), ("URW Palladio L", "bold"), ("Liberation Serif", "bold"),
-              ("Times New Roman", "bold"), ("FreeSerif", "bold"), ("Nimbus Roman", "bold"),
-              ("DejaVu Serif", "bold")),
-    # [waw-decomp] Call of Duty 4: a square, technical sans.
-    "cod4": (("Bahnschrift SemiBold", "normal"), ("Eurostile", "bold"), ("Michroma", "normal"),
-             ("Segoe UI Black", "normal"), ("Verdana", "bold"),
-             ("Saira Condensed", "bold"), ("Roboto Condensed", "bold"), ("Ubuntu Condensed", "normal"),
-             ("Liberation Sans Narrow", "bold"), ("DejaVu Sans Condensed", "bold"), ("Arial", "bold")),
-    # [acct2-decomp] 2026-11-21 Finest Hour: typewriter type, as on the dispatches and orders of its briefings.
-    "fh": (("Courier Prime", "bold"), ("Special Elite", "normal"), ("American Typewriter", "bold"),
-           ("Courier New", "bold"), ("Nimbus Mono PS", "bold"), ("Liberation Mono", "bold"),
-           ("DejaVu Sans Mono", "bold"), ("Noto Mono", "bold")),
-    # [acct2-bro] Stencil type where the system has it (stenciled crates and vehicles), else a heavy sans.
-    "bro": (("Stencil", "normal"), ("Stardos Stencil", "bold"), ("Allerta Stencil", "normal"),
-            ("Black Ops One", "normal"), ("Franklin Gothic Heavy", "normal"), ("Franklin Gothic Medium", "normal"),
-            ("Arial Black", "normal"), ("DejaVu Sans Condensed", "bold"), ("Liberation Sans Narrow", "bold"),
-            ("Nimbus Sans Narrow", "bold"), ("Arial", "bold"), ("DejaVu Sans", "bold")),
-}
-
-
-def pick_display_font(game_id: str, families: Iterable[str], fallback: str) -> Tuple[str, str]:
-    """(family, weight) for a game's titles: the first candidate the system
-    has (case doesn't matter), else `fallback` in bold."""
-    have = {f.lower(): f for f in families}
-    for family, weight in DISPLAY_FONTS.get(game_id, ()):
-        if family.lower() in have:
-            return have[family.lower()], weight
-    return fallback, "bold"
-
-
-def assign_display_fonts(game_ids: Iterable[str], families: Iterable[str],
-                         fallback: str) -> Dict[str, Tuple[str, str]]:
-    """Each game's title type, all different where the system allows: a
-    game whose first choice another game already has takes its next one.
-    (On Linux Impact or Georgia are rarely there, and two games falling back
-    to the same font would look alike.)"""
-    have = {f.lower(): f for f in families}
-    used: set = set()
-    out: Dict[str, Tuple[str, str]] = {}
-    for gid in game_ids:
-        there = [(have[f.lower()], w) for f, w in DISPLAY_FONTS.get(gid, ()) if f.lower() in have]
-        pick = next((fw for fw in there if fw[0].lower() not in used), there[0] if there else (fallback, "bold"))
-        used.add(pick[0].lower())
-        out[gid] = pick
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +344,7 @@ current: Dict[str, str] = colors()
 listeners: List[Callable[[Dict[str, str]], None]] = []
 FONTS = ("C3WBody", "C3WBold", "C3WSmall", "C3WHeading", "C3WTitle", "C3WLogo", "C3WNav", "C3WNavBold",
          "C3WMono", "C3WMonoBold", "C3WTab", "C3WAction")
-_ui_family: Dict[int, str] = {}   # the UI font's family, per Tk interpreter (set_game_fonts falls back to it)
+_ui_family: Dict[int, str] = {}   # the UI font's family, per Tk interpreter
 
 
 def setup_fonts(root, windows: bool = False) -> None:
@@ -408,7 +352,7 @@ def setup_fonts(root, windows: bool = False) -> None:
     when it's there; the Tk default sans elsewhere), and the sizes derived
     from it. Call once, after the desktop scaling is applied."""
     import tkinter.font as tkfont
-    default = tkfont.nametofont("TkDefaultFont", root=root)
+    default = tkfont.Font(root=root, name="TkDefaultFont", exists=True)
     family = default.actual("family")
     size = int(default.cget("size"))
     families = set(tkfont.families(root))
@@ -425,7 +369,7 @@ def setup_fonts(root, windows: bool = False) -> None:
         return int(round(size * f)) or size
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkTooltipFont", "TkIconFont"):
         try:
-            tkfont.nametofont(name, root=root).configure(family=family, size=size)
+            tkfont.Font(root=root, name=name, exists=True).configure(family=family, size=size)
         except Exception:  # noqa: BLE001 - a font Tk doesn't have here
             pass
     specs = {"C3WBody": (1.0, "normal"), "C3WBold": (1.0, "bold"), "C3WSmall": (0.92, "normal"),
@@ -435,52 +379,41 @@ def setup_fonts(root, windows: bool = False) -> None:
     for name, (f, weight) in specs.items():
         _named_font(root, name, family=family, size=scaled(f), weight=weight)
     _ui_family[id(root.tk)] = family
-    fixed = tkfont.nametofont("TkFixedFont", root=root)
+    fixed = tkfont.Font(root=root, name="TkFixedFont", exists=True)
     mono_family = fixed.actual("family")
     if windows and "Consolas" in families:
         mono_family = "Consolas"
     _named_font(root, "C3WMono", family=mono_family, size=size, weight="normal")
     _named_font(root, "C3WMonoBold", family=mono_family, size=size, weight="bold")
-    tkfont.nametofont("TkHeadingFont", root=root).configure(family=family, size=size, weight="bold")
+    tkfont.Font(root=root, name="TkHeadingFont", exists=True).configure(family=family, size=size, weight="bold")
 
 
-GAME_ORDER = ("cod3", "bro", "fh", "waw", "cod2", "cod4", "coduo")   # games.GAME_ORDER [waw-decomp] cod4 (which imports nothing from here)
-_assigned: Dict[int, Dict[str, Tuple[str, str]]] = {}   # per Tk interpreter
+# How tall the capitals of each kind of title are, beside the UI font's size. Set by the capitals and not by the font's
+# size, so titles are equally easy to read in every font: a size says little about how big a font's letters are.
+TITLE_CAPITALS = {"C3WTitle": 1.54, "C3WHeading": 1.05, "C3WAction": 1.02}
+TAB_CAPITALS = {"C3WTab": 0.91}
 
 
-def display_fonts(root) -> Dict[str, Tuple[str, str]]:
-    """Each game's title type on this system (assign_display_fonts), worked
-    out once per window."""
-    import tkinter.font as tkfont
-    key = id(root.tk)
-    if key not in _assigned:
-        fallback = _ui_family.get(key) or tkfont.nametofont("TkDefaultFont", root=root).actual("family")
-        try:
-            families = tkfont.families(root)
-        except Exception:  # noqa: BLE001
-            families = ()
-        _assigned[key] = assign_display_fonts(GAME_ORDER, families, fallback)
-    return _assigned[key]
+def set_title_font(root, face: FontFace) -> None:
+    """The titles and the main buttons of the game that is shown."""
+    _set_capitals(root, face, TITLE_CAPITALS)
 
 
-def set_game_fonts(root, game_id: str) -> Tuple[str, str]:
-    """Page titles in the game's display type (DISPLAY_FONTS); everything
-    else keeps the UI font. Returns the (family, weight) used."""
-    fonts = display_fonts(root)
-    family, weight = fonts.get(game_id) or fonts[GAME_ORDER[0]]
-    key = (id(root.tk), "C3WTitle")
-    if key in _made_fonts:
-        _made_fonts[key].configure(family=family, weight=weight)
-    return family, weight
+def set_tab_font(root, face: FontFace) -> None:
+    """The games' tabs, which belong to no game."""
+    _set_capitals(root, face, TAB_CAPITALS)
 
 
-def set_chrome_font(root, family: str, weight: str = "normal") -> None:
-    """The tabs and the bottom bar's buttons in the given type (the game's
-    F2 font when it could be loaded): condensed capitals, like a launcher's."""
-    for name in ("C3WTab", "C3WAction"):
-        key = (id(root.tk), name)
-        if key in _made_fonts:
-            _made_fonts[key].configure(family=family, weight=weight)
+def _set_capitals(root, face: FontFace, heights: Dict[str, float]) -> None:
+    size = int(_made_fonts[(id(root.tk), "C3WBody")].cget("size"))
+    for name, height in heights.items():
+        _made_fonts[(id(root.tk), name)].configure(family=face.family, weight=face.weight,
+                                                   size=round(size * height / face.capital_height))
+
+
+def ui_family(root) -> str:
+    """The family setup_fonts chose for everything that is no title."""
+    return _ui_family[id(root.tk)]
 
 
 _made_fonts: dict = {}   # Tk deletes a named font when its Python object goes away
@@ -495,7 +428,7 @@ def _named_font(root, name: str, **kw) -> None:
     try:
         _made_fonts[key] = tkfont.Font(root=root, name=name, exists=False, **kw)
     except Exception:  # noqa: BLE001 - already made in this interpreter
-        _made_fonts[key] = tkfont.nametofont(name, root=root)
+        _made_fonts[key] = tkfont.Font(root=root, name=name, exists=True)
         _made_fonts[key].configure(**kw)
 
 
@@ -556,7 +489,7 @@ def apply(root, theme_id: str = DEFAULT_THEME, accent: str = "",
           foreground=[("disabled", c["text_disabled"])])
     s.configure("Accent.TButton", background=c["accent"], foreground=c["accent_fg"], bordercolor=c["accent"],
                 lightcolor=c["accent"], darkcolor=c["accent"], focuscolor=c["accent_fg"], font="C3WBold",
-                padding=(px(18), px(6)))
+                padding=(px(18), pad[1]))
     s.map("Accent.TButton",
           background=[("disabled", c["button_disabled"]), ("pressed", c["accent_active"]),
                       ("active", c["accent_hover"])],
@@ -712,7 +645,7 @@ def apply(root, theme_id: str = DEFAULT_THEME, accent: str = "",
 def _linespace(root) -> int:
     import tkinter.font as tkfont
     try:
-        return int(tkfont.nametofont("TkDefaultFont", root=root).metrics("linespace"))
+        return int(tkfont.Font(root=root, name="TkDefaultFont", exists=True).metrics("linespace"))
     except Exception:  # noqa: BLE001
         return 16
 

@@ -1,0 +1,65 @@
+diff --git a/include/rex/ui/ui_event.h b/include/rex/ui/ui_event.h
+--- a/include/rex/ui/ui_event.h
++++ b/include/rex/ui/ui_event.h
+@@ -145,8 +145,12 @@
+   int32_t y() const { return y_; }
+   int32_t scroll_x() const { return scroll_x_; }
+   int32_t scroll_y() const { return scroll_y_; }
+-  // Platform-reported motion since the previous event, in physical pixels.
+-  // Still moves under Window::SetRelativeMouseMode, where x/y do not.
++  // Platform-reported motion since the previous event. Still moves under
++  // Window::SetRelativeMouseMode, where x/y do not.
++  // [cod3 0328] Units: under Window::SetRelativeMouseMode, the mouse's own
++  // counts (never scaled by the display: the same hand movement gives the same
++  // value at any desktop scale and on any monitor); otherwise the cursor's
++  // movement in physical pixels, the units of x/y.
+   // Fractional, so accumulate before rounding.
+   float dx() const { return dx_; }
+   float dy() const { return dy_; }
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -55,6 +55,15 @@
+                     "the desktop decides where a new window goes")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++// [cod3 0328] Relative mouse motion (the pointer held for mouse look) is the
++// mouse's own counts, not pixels, so it is handed over unscaled; see
++// HandleMouseEvent. False: the old behavior, counts times the window's pixel
++// density (for an A/B on a scaled display only).
++REXCVAR_DEFINE_BOOL(mouse_relative_motion_unscaled, true, "UI/Window",
++                    "Hand relative mouse motion (mouse look) over as the mouse's own counts. "
++                    "False: multiply it by the window's pixel density, which made the mouse "
++                    "1.25-2x faster on a scaled Wayland desktop");
++
+ namespace rex::ui {
+ 
+ namespace {
+@@ -1125,9 +1134,25 @@
+         SDL_ShowCursor();
+         RearmCursorAutoHideTimer();
+       }
++      // [cod3 0328] The position is in window coordinates, so it is scaled to
++      // physical pixels like every other position here. The motion depends on
++      // the mode:
++      // - Relative mode (SDL_SetWindowRelativeMouseMode, the pointer held for
++      //   mouse look): xrel/yrel are the mouse's own counts (Wayland: the
++      //   unaccelerated relative-pointer delta; Windows: raw input; X11: XI2
++      //   raw motion). They have nothing to do with the screen, so they are
++      //   never scaled. Was: times the pixel density, so on a Wayland desktop
++      //   at 125-200% the same hand movement turned the view 1.25-2x as far,
++      //   and the speed changed when the window moved to a monitor with
++      //   another scale (rexglue-native thread2, mousehz M4).
++      // - Otherwise xrel/yrel are the cursor's movement in window
++      //   coordinates and stay in the same units as x/y (physical pixels).
++      const bool relative_counts = REXCVAR_GET(mouse_relative_motion_unscaled) && sdl_window_ &&
++                                   SDL_GetWindowRelativeMouseMode(sdl_window_);
++      const float motion_scale = relative_counts ? 1.0f : density;
+       MouseEvent e(this, MouseEvent::Button::kNone, int32_t(event.motion.x * density),
+-                   int32_t(event.motion.y * density), 0, 0, event.motion.xrel * density,
+-                   event.motion.yrel * density);
++                   int32_t(event.motion.y * density), 0, 0, event.motion.xrel * motion_scale,
++                   event.motion.yrel * motion_scale);
+       OnMouseMove(e, destruction_receiver);
+       break;
+     }

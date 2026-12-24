@@ -48,6 +48,7 @@
 #include "game/fov.h"
 #include "game/guest.h"
 #include "game/menu_video.h"
+#include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 root: MenuBlurArmGuard
 #include "game/movement/menu_movement.h"  // [movement]
 #include "game/menu_aim.h"  // [claude-9b] the AIM page
 #include "game/menu_slider.h"  // [claude-9b] slider rows: the number box
@@ -762,7 +763,7 @@ constexpr int kAdvVideoFirst = adv::kItemCount + 3;    // 14..20: the rows of th
 constexpr int kGameplayPageRows = 1 + int(std::size(pr::kCampaignGameplay));
 constexpr int kControllerPageRows = cm::kRows + int(std::size(pr::kCampaignController));
 constexpr int kAdvSubRows =
-    std::max({int(vm::kRowCount), mm::kRows, am::kRows, kGameplayPageRows, kControllerPageRows});  // [acct2-ocr]
+    std::max({int(vm::kRowCount), mm::kRows + int(std::size(pr::kHoldRows)), am::kRows, kGameplayPageRows, kControllerPageRows});  // [acct2-ocr]
 constexpr int kAdvItemsMax = kAdvVideoFirst + kAdvSubRows;
 // [menus-brightness] BRIGHTNESS (the game's brightness, menu_video.h): the
 // last row of OPTIONS / VIDEO, under the video rows, with a gauge like
@@ -817,16 +818,27 @@ struct SubPage {
 };
 // [claude-9b-think] The VIDEO page's rows are the video rows but BATTLE ACTIONS (on GAMEPLAY now): its row i is
 // video row VideoRow(i).
-constexpr int kVideoPageRows = int(vm::kRowCount) - 1;
+// [thread2 hudarea] 2026-12-01 (coordinator decision 3) then HUD AREA (game/menu_port_rows.h kSplitHud, player 1's: the
+// campaign's one player), the page's last row: 8 video rows + HUD AREA + BRIGHTNESS under them = 10, the most a page
+// holds (kAdvSubRows: AIM's and GAMEPLAY's ten). GAMEPLAY and CONTROLLER are full (ten each); VIDEO had two free.
+constexpr int kVideoOwnRows = int(vm::kRowCount) - 1;  // the video rows shown (BATTLE ACTIONS left out)
+constexpr int kVideoPageRows = kVideoOwnRows + 1;      // and HUD AREA
+static_assert(kVideoPageRows + 1 <= 10, "VIDEO: its rows and BRIGHTNESS must fit the page's ten");
+bool VideoIsHudArea(int i) { return i == kVideoOwnRows; }
 int VideoRow(int i) { return i < vm::kBattleActions ? i : i + 1; }
-const char* VideoLabelKey(int i) { return vm::LabelKey(VideoRow(i)); }
-std::string VideoValue(int i) { return vm::Value(VideoRow(i)); }
-std::string VideoNote(int i) { return vm::Note(VideoRow(i)); }
-std::string VideoStep(PPCContext& ctx, uint8_t* base, int i, bool right) { return vm::Step(ctx, base, VideoRow(i), right); }
+const char* VideoLabelKey(int i) {
+  return VideoIsHudArea(i) ? pr::LabelKey(pr::kSplitHud) : vm::LabelKey(VideoRow(i));
+}
+std::string VideoValue(int i) { return VideoIsHudArea(i) ? pr::ValueFor(0, pr::kSplitHud) : vm::Value(VideoRow(i)); }
+std::string VideoNote(int i) { return VideoIsHudArea(i) ? pr::NoteFor(0, pr::kSplitHud) : vm::Note(VideoRow(i)); }
+std::string VideoStep(PPCContext& ctx, uint8_t* base, int i, bool right) {
+  if (VideoIsHudArea(i)) return pr::StepFor(0, pr::kSplitHud, right);
+  return vm::Step(ctx, base, VideoRow(i), right);
+}
 const SubPage kVideoPage = {kVideoPageRows, VideoLabelKey, VideoValue, VideoNote, VideoStep, vm::TitleKey};
 // [claude-9b-think] GAMEPLAY: BATTLE ACTIONS.
 // [acct2-ocr] 2026-11-07 then the port's rows (pr::kCampaignGameplay): SKIP CUTSCENES, HOLD TO SKIP, CUTSCENE BARS,
-// USE HOLD TIME, LEFT-HANDED WEAPON, VEHICLE FOV SCALE, TEXT LANGUAGE, VOICES, MASTER VOLUME. Row i > 0 is port row
+// LEFT-HANDED WEAPON, VEHICLE FOV SCALE, TEXT LANGUAGE, VOICES, MASTER VOLUME. Row i > 0 is port row
 // GameplayPort(i).
 int GameplayPort(int i) { return i >= 1 && i < kGameplayPageRows ? pr::kCampaignGameplay[i - 1] : -1; }
 const char* GameplayLabelKey(int i) {
@@ -855,7 +867,32 @@ std::string GameplaySetNumber(int i, double value) {
 }
 const SubPage kGameplayPage = {kGameplayPageRows, GameplayLabelKey,     GameplayValue,    GameplayNote,
                                GameplayStep,      vm::GameplayTitleKey, GameplayNumberOf, GameplaySetNumber};
-const SubPage kMovementPage = {mm::kRows, mm::LabelKey, mm::Value, mm::Note, mm::Step, mm::TitleKey};
+// MOVEMENT: SPRINT, then SPRINT BUTTON, USE ON CONTROLLER and USE ON KEYBOARD (pr::kHoldRows: the buttons that are held
+// or pressed), then game/movement's other rows. [sens-1222] 2026-12-22 Its own SPRINT BUTTON row is not shown: the
+// shared one says the same thing in every language, and multiplayer has it too.
+constexpr int kHoldRows = int(std::size(pr::kHoldRows));
+constexpr int kMovementPageRows = mm::kRows - 1 + kHoldRows;
+static_assert(kMovementPageRows <= 10, "MOVEMENT: the most a page holds");
+int MovementHold(int i) { return i >= 1 && i <= kHoldRows ? pr::kHoldRows[i - 1] : -1; }
+int MovementOwn(int i) { return i == 0 ? 0 : i - kHoldRows + 1; }  // game/movement's row
+const char* MovementLabelKey(int i) {
+  const int p = MovementHold(i);
+  return p >= 0 ? pr::LabelKey(p) : mm::LabelKey(MovementOwn(i));
+}
+std::string MovementValue(int i) {
+  const int p = MovementHold(i);
+  return p >= 0 ? pr::ValueFor(0, p) : mm::Value(MovementOwn(i));
+}
+std::string MovementNote(int i) {
+  const int p = MovementHold(i);
+  return p >= 0 ? pr::NoteFor(0, p) : mm::Note(MovementOwn(i));
+}
+std::string MovementStep(PPCContext& ctx, uint8_t* base, int i, bool right) {
+  const int p = MovementHold(i);
+  return p >= 0 ? pr::StepFor(0, p, right) : mm::Step(ctx, base, MovementOwn(i), right);
+}
+const SubPage kMovementPage = {kMovementPageRows, MovementLabelKey, MovementValue,
+                               MovementNote,      MovementStep,     mm::TitleKey};
 const SubPage kAimPage = {am::kRows,  am::LabelKey, am::Value,    am::Note,
                           am::Step,   am::TitleKey, am::NumberOf, am::SetNumber};  // [claude-9b]
 // [acct2-ocr] 2026-11-21 AIM with CROSSHAIR on the line: its second group only (MOUSE SENSITIVITY, SENSITIVITY FOR,
@@ -2318,7 +2355,15 @@ REX_HOOK_RAW(sub_824E6588) {
 REX_EXTERN(__imp__sub_824EE128);
 REX_HOOK_RAW(sub_824EE128) {
   const uint32_t self = ctx.r3.u32;
+#if !defined(COD3_MP)
+  {  // [rexglue-native thread2] 2026-12-01 P16 root: this update arms the menus' blur (0x82A2ABE4 = 4, G
+     // cod3_recomp.42.cpp:24954): the arm is held until its list is sent (post_effects.h MenuBlurArmGuard)
+    cod3::post_effects::MenuBlurArmGuard arm_guard(base, 0);
+    __imp__sub_824EE128(ctx, base);
+  }
+#else
   __imp__sub_824EE128(ctx, base);
+#endif
   AdvRows r;
   if (!GetAdv(base, self, r)) return;
   EnforceMoved(ctx, base, self, r);  // [menus-native]

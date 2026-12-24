@@ -164,7 +164,7 @@ def _check_packed(report: Report, key: str, fix: str, area: str, label: str) -> 
 # C++ runtimes); anything else it imports comes with the system. Only used
 # for records without a file list, when this PC can't tell by itself.
 _PACKED_HINTS = ("cod3", "rex", "fidelityfx", "sdl")
-_PACKED_PREFIXES = binaries.VC_RUNTIME_PREFIXES + ("libc++", "libunwind", "libwinpthread")
+_PACKED_PREFIXES = ("libc++", "libunwind", "libwinpthread", "msvcp140", "vcruntime140")
 
 
 def _looks_packed(name: str) -> bool:
@@ -211,10 +211,7 @@ def _check_linux(report: Report, exe: Path) -> None:
 
 
 def _windows_system_dll(name: str) -> bool:
-    if cross.is_windows_system_dll(name):
-        return True
-    # On Windows, System32 tells; elsewhere, by the name.
-    return binaries.windows_is_system_dll(name) if IS_WINDOWS else not _looks_packed(name)
+    return cross.is_windows_system_dll(name) or not _looks_packed(name)
 
 
 def _check_windows(report: Report, exe: Path) -> None:

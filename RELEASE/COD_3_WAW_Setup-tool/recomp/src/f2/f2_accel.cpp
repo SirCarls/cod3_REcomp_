@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>  // [f2-function] 2026-12-08 shared-sensscale: std::strtod
 #include <mutex>
 #include <random>
 #include <string>
@@ -145,7 +146,7 @@ REXCVAR_DEFINE_INT32(f2_sens_random_log, 0, "f2/Mouse",
 // its fixed base turn (0.00173623 x s + 0.00231498); Halo Infinite 0.0225; Escape from Tarkov 0.125; Rust 0.1125.
 REXCVAR_DEFINE_INT32(f2_sens_scale, 0, "f2/Mouse",
                      "Type the mouse sensitivity as another game counts it: 0 this game's own, 1 Quake / Source / "
-                     "Counter-Strike 2 / Apex / World at War, 2 Valorant, 3 Overwatch 2 / Destiny 2, 4 Rainbow Six "
+                     "Apex / World at War, 2 Valorant, 3 Overwatch 2 / Destiny 2, 4 Rainbow Six "
                      "Siege, 5 Fortnite, 6 Battlefield V / 2042, 7 Deadlock, 8 centimetres for a full turn (with "
                      "f2_sens_dpi), 9 modern Call of Duty (2019 and later), 10 PUBG, 11 Battlefield 6, 12 Halo "
                      "Infinite, 13 Escape from Tarkov, 14 Rust")
@@ -651,7 +652,9 @@ struct Scale {
 using IkScale = inputkit::sensscale::Scale;
 constexpr Scale kScales[] = {
     {"This game's own numbers", 0.0, 20.0, false, IkScale::kSource},
-    {"Quake / Source / Counter-Strike 2 / Apex / World at War", 0.022, 20.0, false, IkScale::kSource},
+    // [rexglue-native thread2] 2026-12-08: no CS2 name outside the crosshair menu (standing rule); the 0.022 yaw is
+    // unchanged and Source covers it.
+    {"Quake / Source / Apex / World at War", 0.022, 20.0, false, IkScale::kSource},
     {"Valorant", 0.07, 10.0, false, IkScale::kSource},
     {"Overwatch 2 / Destiny 2", 0.0066, 100.0, false, IkScale::kSource},
     {"Rainbow Six Siege", 0.00572957795, 100.0, false, IkScale::kSource},
@@ -661,11 +664,11 @@ constexpr Scale kScales[] = {
     {"Centimetres for a full turn", 0.0, 150.0, false, IkScale::kSource},
     // [input-port] 2026-11-24 appended (a saved number above keeps its meaning)
     {"Modern Call of Duty (2019 and later, Warzone, Black Ops 6)", 0.0, 100.0, true, IkScale::kCodModern},
-    {"PUBG: Battlegrounds", 0.0, 100.0, true, IkScale::kPubg},
+    {"PUBG: Battlegrounds (third person, 80 field of view)", 0.0, 100.0, true, IkScale::kPubg},
     {"Battlefield 6", 0.0, 200.0, true, IkScale::kBattlefield6},
     {"Halo Infinite", 0.0, 20.0, true, IkScale::kHaloInfinite},
     {"Escape from Tarkov", 0.0, 5.0, true, IkScale::kTarkov},
-    {"Rust", 0.0, 5.0, true, IkScale::kRust},
+    {"Rust (at its default 75 field of view)", 0.0, 5.0, true, IkScale::kRust},
 };
 constexpr int kScaleCount = int(sizeof(kScales) / sizeof(kScales[0]));
 constexpr int kScaleCentimetres = 8;  // [input-port] 2026-11-24 no longer the last: the scales after it came later
@@ -673,11 +676,17 @@ constexpr int kScaleCentimetres = 8;  // [input-port] 2026-11-24 no longer the l
 struct GameSensitivity {
   std::string setting, own_switch;
   double yaw = 0.022, low = 0.01, high = 100.0;
+  double shown = 1.0;  // [f2-function] 2026-12-08 shared-sensscale: the port's own row shows the setting times this
 };
 GameSensitivity g_game_sensitivity;
 std::string g_scale_note;
 int g_scale_applied = -1, g_scale_dpi_applied = -1;
 double g_scale_value_applied = -1.0;
+// [f2-function] 2026-12-08 shared-sensscale: the yaw the number was worked out for (E2), the number as the setting
+// read back after the scale wrote it (-1: the scale has written nothing), and whether the start was checked (E1).
+double g_scale_yaw_applied = -1.0;
+double g_scale_written = -1.0;
+bool g_scale_start_checked = false;
 
 // Degrees a count for `value` on `scale` (0 = this game's own, nothing to do).
 double WantedDegrees(int scale, double value, int dpi) {
@@ -687,26 +696,68 @@ double WantedDegrees(int scale, double value, int dpi) {
   return kScales[scale].yaw * value;
 }
 
+// [f2-function] 2026-12-08 shared-sensscale: the port's own sensitivity as it reads now, and whether two numbers are
+// the same one (a setting may read a number back in another form: "2" and "2.000000").
+double OwnNow(const GameSensitivity& g) { return std::strtod(rex::cvar::GetFlagByName(g.setting).c_str(), nullptr); }
+bool SameNumber(double a, double b) { return std::abs(a - b) <= 1e-6 * std::max(std::abs(a), std::abs(b)) + 1e-12; }
+
+// E1: the player set the game's own sensitivity by hand: the scale goes back to "This game's own numbers", so the
+// player's number stays, now and at the next start (the row's help promises it).
+void ScaleStepAside(const char* why) {
+  rex::cvar::SetFlagByName("f2_sens_scale", "0");
+  g_scale_applied = 0;
+  g_scale_written = -1.0;
+  g_scale_note.clear();
+  char line[200];
+  std::snprintf(line, sizeof(line), "f2: sensitivity scale: %s; set to this game's own numbers", why);
+  LogLine(line);
+}
+
 void ScaleTick() {
   const int scale = REXCVAR_GET(f2_sens_scale);
   const double value = REXCVAR_GET(f2_sens_value);
   const int dpi = REXCVAR_GET(f2_sens_dpi);
-  if (scale == g_scale_applied && value == g_scale_value_applied && dpi == g_scale_dpi_applied) return;
+  const GameSensitivity& g = g_game_sensitivity;
+  const bool usable = !g.setting.empty() && HasSetting(g.setting.c_str()) && g.yaw > 0.0;
+  if (usable && scale > 0 && g_scale_written > 0.0 && !SameNumber(OwnNow(g), g_scale_written)) {
+    ScaleStepAside("the game's own sensitivity was changed by hand");
+    return;
+  }
+  if (scale == g_scale_applied && value == g_scale_value_applied && dpi == g_scale_dpi_applied &&
+      g.yaw == g_scale_yaw_applied)
+    return;
+  // the first look with a usable setting is the start: what was saved last time is checked, not written again
+  const bool start = usable && !g_scale_start_checked;
+  if (usable) g_scale_start_checked = true;
   g_scale_applied = scale;
   g_scale_value_applied = value;
   g_scale_dpi_applied = dpi;
+  g_scale_yaw_applied = g.yaw;
   g_scale_note.clear();
-  const GameSensitivity& g = g_game_sensitivity;
   const double wanted = WantedDegrees(scale, value, dpi);
-  if (wanted <= 0.0 || g.setting.empty() || !HasSetting(g.setting.c_str()) || g.yaw <= 0.0) return;
+  if (wanted <= 0.0 || !usable) {
+    g_scale_written = -1.0;
+    return;
+  }
   const double own = std::clamp(wanted / g.yaw, g.low, g.high);
   char number[40];
   std::snprintf(number, sizeof(number), "%.6g", own);
-  rex::cvar::SetFlagByName(g.setting, number);
-  if (!g.own_switch.empty() && HasSetting(g.own_switch.c_str())) rex::cvar::SetFlagByName(g.own_switch, "true");
+  if (start) {
+    // E1: the scale's number differs from the saved sensitivity: the player set it by hand after choosing the scale
+    if (!SameNumber(OwnNow(g), std::strtod(number, nullptr))) {
+      ScaleStepAside("the saved sensitivity was set by hand after the scale");
+      return;
+    }
+  } else {
+    rex::cvar::SetFlagByName(g.setting, number);
+    if (!g.own_switch.empty() && HasSetting(g.own_switch.c_str())) rex::cvar::SetFlagByName(g.own_switch, "true");
+  }
+  g_scale_written = OwnNow(g);  // as the setting reads it back, for E1's comparison
+  char shown[40];
+  std::snprintf(shown, sizeof(shown), "%.6g", own * g.shown);
   char text[200];
   std::snprintf(text, sizeof(text), "= %s in this game's own numbers: %.5f degrees a count, %.1f cm for a full turn at %d DPI%s",
-                number, own * g.yaw, 360.0 * 2.54 / (double(dpi) * own * g.yaw), dpi,
+                shown, own * g.yaw, 360.0 * 2.54 / (double(dpi) * own * g.yaw), dpi,
                 own * g.yaw != wanted && std::abs(own * g.yaw - wanted) > 1e-9 ? " (at this game's limit)" : "");
   g_scale_note = text;
   char line[420];
@@ -745,6 +796,10 @@ void SetGameSensitivity(const char* setting, const char* own_switch, double yaw,
   g_game_sensitivity.high = high;
 }
 
+// [f2-function] 2026-12-08 shared-sensscale (Finest Hour)
+void SetGameSensitivityShown(double factor) { g_game_sensitivity.shown = factor > 0.0 ? factor : 1.0; }
+void TickScales() { ScaleTick(); }
+
 void Tick() {
   RandomizerTick();
   ScaleTick();
@@ -754,7 +809,17 @@ double Multiplier(double speed) { return Curve(speed, Read()); }
 
 void Apply(float* dx, float* dy, double ms) { ApplyAged(dx, dy, ms, 0.0); }
 
-void ApplyAged(float* dx, float* dy, double ms, double age_ms) {
+// [rexglue-native thread2 mousehz M2] 2026-12-01 ApplyAged and ApplyMeasured share this: `measured` null is ApplyAged
+// exactly as before (the speed from these counts over `ms`, with the burst rule); else the speed is the meter's.
+static void ApplyWith(float* dx, float* dy, double ms, double age_ms, const SpeedSample* measured);
+
+void ApplyAged(float* dx, float* dy, double ms, double age_ms) { ApplyWith(dx, dy, ms, age_ms, nullptr); }
+
+void ApplyMeasured(float* dx, float* dy, const SpeedSample& speed, double age_ms) {
+  ApplyWith(dx, dy, speed.ms, age_ms, &speed);
+}
+
+static void ApplyWith(float* dx, float* dy, double ms, double age_ms, const SpeedSample* measured) {
   if (!dx || !dy) return;
   const bool curve = REXCVAR_GET(f2_accel);
   // [f2-menus] 03:40 the randomizer's multiple of the counts' own moment (see AdvanceTo); 1 while it is off.
@@ -782,24 +847,52 @@ void ApplyAged(float* dx, float* dy, double ms, double age_ms) {
   // own events, never from the game's frames. When events that were held up arrive in a burst (the time since the
   // one before is far below the source's usual spacing), each counts as one usual spacing, so a hitch in delivery
   // can't make the curve see a huge speed. The usual spacing is the smallest seen lately, per calling thread.
-  thread_local double poll_ms = 0.0;
-  if (ms >= 0.1) poll_ms = poll_ms > 0.0 ? std::min(poll_ms * 1.01, ms) : ms;
-  double time = ms > 0.0 ? ms : 100.0;
-  if (ms > 0.0 && poll_ms > 0.0 && ms < 0.3 * poll_ms) time = poll_ms;
-  time = std::clamp(time, 0.0625, 100.0);
+  // [mousehz M2] With `measured` (device time in 1 ms buckets, SpeedMeter) none of this guessing is needed: its time
+  // is already the counts' own and clamped the same way; this burst rule is ApplyAged's only (other ports, the old way).
+  double time = 100.0, mx = x, my = y;
+  if (measured) {
+    time = std::clamp(measured->ms, 0.0625, 100.0);
+    mx = measured->x;
+    my = measured->y;
+  } else {
+    // [menus-native] 2026-12-01 (MOUSE-HZ M5; owner 10:42 "check for up to 16k hz"): the usual spacing is now the
+    // mean gap over the last 32 events of motion (a gap over 25 ms is a pause, not spacing), and any event closer than
+    // that counts as one usual gap. The smallest gap of 0.1 ms or more was never learned above 10 kHz, and a burst's
+    // short gaps taught it a spacing too short (the curve then saw up to 4x the speed at 4 to 16 kHz); the mean over
+    // events is the mouse's own rate whatever the delivery, 125 Hz to 32 kHz. The clamp's floor is 32 kHz's spacing.
+    thread_local double gaps[32] = {};
+    thread_local int gap_count = 0, gap_next = 0;
+    thread_local double gap_sum = 0.0;
+    if (ms > 0.0 && ms <= 25.0) {
+      if (gap_count == 32) gap_sum -= gaps[gap_next];
+      else ++gap_count;
+      gaps[gap_next] = ms;
+      gap_sum += ms;
+      gap_next = (gap_next + 1) % 32;
+      if (gap_next == 0) {  // summed again each round, so the running sum can't drift
+        gap_sum = 0.0;
+        for (int i = 0; i < gap_count; ++i) gap_sum += gaps[i];
+      }
+    }
+    const double poll_ms = gap_count >= 8 ? gap_sum / gap_count : 0.0;
+    time = ms > 0.0 ? ms : 100.0;
+    if (ms > 0.0 && poll_ms > 0.0 && ms < poll_ms) time = poll_ms;
+    time = std::clamp(time, 0.03, 100.0);
+  }
   Args a;
   if (curve) {
     a = Read();
     const int dpi = REXCVAR_GET(f2_accel_dpi);
     const double dpi_factor = dpi > 0 ? 1000.0 / dpi : 1.0;
     const double per_ms = dpi_factor / time;
+    // [mousehz M2] the speed from the measured counts (mx, my: these counts themselves for ApplyAged)
     if (REXCVAR_GET(f2_accel_whole)) {
-      speed = std::sqrt(x * x + y * y) * per_ms;
+      speed = std::sqrt(mx * mx + my * my) * per_ms;
       scale_x = scale_y = Curve(speed, a);
     } else {
-      speed = std::max(std::abs(x), std::abs(y)) * per_ms;
-      scale_x = Curve(std::abs(x) * per_ms, a);
-      scale_y = Curve(std::abs(y) * per_ms, a);
+      speed = std::max(std::abs(mx), std::abs(my)) * per_ms;
+      scale_x = Curve(std::abs(mx) * per_ms, a);
+      scale_y = Curve(std::abs(my) * per_ms, a);
     }
     sens = REXCVAR_GET(f2_accel_sens) * dpi_factor;
     yx = REXCVAR_GET(f2_accel_yx_ratio);
@@ -849,9 +942,13 @@ static bool DrawScaleRows(const Widgets& w, bool* restart) {
   if (!g_scale_note.empty()) ImGui::TextDisabled("%s", g_scale_note.c_str());
   w.help("Type your sensitivity from another game, or how far the mouse travels for a full turn, and this game turns "
        "exactly as far for the same hand motion (from the hip). It sets this game's own mouse sensitivity; moving "
-       "that row afterwards keeps your new value. Aiming down the sights keeps this game's own zoom scaling.");
+       "that row afterwards sets this back to this game's own numbers and keeps your new value. Aiming down the "
+       "sights keeps this game's own zoom scaling.");
   return dirty;
 }
+
+// [f2-function] 2026-12-08 shared-sensscale: the scale rows alone (Finest Hour: no Apply, so no curve or randomizer)
+bool DrawSensitivityScaleRows(const Widgets& w, bool* restart) { return DrawScaleRows(w, restart); }
 
 static bool DrawRandomizerRows(const Widgets& w, bool* restart) {
   bool dirty = false;

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/hook.h>  // PPCRegister, for the mid-asm hook below
@@ -30,6 +31,13 @@
 #include <timeapi.h>
 #endif
 
+REXCVAR_DECLARE(int32_t, cod3_max_fps);  // ui/hud_overlay.cpp
+
+REXCVAR_DEFINE_BOOL(cod3_debug_picture_rate, false, "cod3/Debug",
+                    "Test: every 2 seconds, log how many pictures were drawn outside the game's frames (films, "
+                    "loading screens) and the limit they were held to.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace cod3 {
 
 namespace {
@@ -47,14 +55,21 @@ bool g_timer_kept_hidden = false;  // Windows told to keep it while the window s
 
 // The limiter's high-resolution waitable timer (Windows 10 1803 and later):
 // it wakes within a fraction of a millisecond whatever the timer tick is.
-// Only the guest main thread waits on it. nullptr on older Windows.
+// One for each thread that waits (the game's main thread, the loading screen's).
+// nullptr on older Windows.
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002  // Windows 10 1803 SDK and later
 #endif
 HANDLE LimiterTimer() {
-  static const HANDLE timer = CreateWaitableTimerExW(
-      nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
-  return timer;
+  struct Timer {
+    const HANDLE handle = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~Timer() {
+      if (handle) CloseHandle(handle);
+    }
+  };
+  thread_local const Timer timer;
+  return timer.handle;
 }
 
 // The system timer's tick now and its finest, in milliseconds (0 if unknown).
@@ -89,6 +104,11 @@ void SleepFor(std::chrono::steady_clock::duration d) {
 #else
   std::this_thread::sleep_for(d);
 #endif
+}
+
+std::chrono::steady_clock::duration Period(int max_fps) {
+  return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(1.0 / std::clamp(max_fps, 1, 1000)));
 }
 
 std::string FormatHz(double hz) {
@@ -127,7 +147,6 @@ void SetUpHostTiming() {
     g_timer_kept_hidden =
         set_info(GetCurrentProcess(), kProcessPowerThrottling, &state, sizeof(state)) != FALSE;
   }
-  LimiterTimer();  // made here; the handle works on any thread
 #endif
 }
 
@@ -215,8 +234,7 @@ void FrameRate::BeginFrame(int max_fps) {
                             ? 0.0
                             : std::chrono::duration<double>(work_end - wait_end_).count();
   if (max_fps > 0) {
-    const auto period = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(1.0 / std::min(max_fps, 1000)));
+    const auto period = Period(max_fps);
     auto now = Clock::now();
     // Start over (no catch-up burst) on the first frame, after the limit
     // changed, and after a frame that ran more than one period late.
@@ -230,9 +248,54 @@ void FrameRate::BeginFrame(int max_fps) {
     next_frame_ = {};
   }
   wait_end_ = Clock::now();
+  {
+    std::lock_guard lock(picture_mutex_);
+    game_frame_began_ = true;
+  }
   if (last_frame_ != Clock::time_point{})
     diag::OnFrame(std::chrono::duration<double>(wait_end_ - last_frame_).count(), busy_s);
   Record(wait_end_, busy_s);
+}
+
+std::chrono::nanoseconds FrameRate::TimeLeft() const {
+  if (paced_fps_ <= 0) return {};
+  return std::max<std::chrono::nanoseconds>(next_frame_ - Clock::now(), std::chrono::nanoseconds::zero());
+}
+
+int FrameRate::PictureLimit() const {
+  const int limit = limit_.load(std::memory_order_relaxed);
+  return limit >= 0 ? limit : REXCVAR_GET(cod3_max_fps);  // the first films play before the first game frame ends
+}
+
+bool FrameRate::PictureIsDue() {
+  if (PictureLimit() <= 0) return true;
+  std::lock_guard lock(picture_mutex_);
+  return Clock::now() >= next_picture_;
+}
+
+void FrameRate::PictureSent() {
+  const int limit = PictureLimit();
+  Clock::time_point due;
+  {
+    std::lock_guard lock(picture_mutex_);
+    const auto now = Clock::now();
+    // The first picture of a game frame has had its wait; the others count from the one before.
+    due = std::exchange(game_frame_began_, false) || limit <= 0 ? now : std::max(now, next_picture_);
+    next_picture_ = limit > 0 ? due + Period(limit) : Clock::time_point{};
+    if (REXCVAR_GET(cod3_debug_picture_rate)) LogPictures(now);
+  }
+  WaitUntil(due);
+}
+
+void FrameRate::LogPictures(Clock::time_point now) {
+  ++pictures_;
+  const double seconds = std::chrono::duration<double>(now - pictures_since_).count();
+  if (seconds < 2.0) return;
+  if (seconds < 10.0)  // longer is a pause between two films or loads
+    REXLOG_INFO("cod3: picture rate: {} pictures in {:.2f} s, {:.1f} a second; limit {}", pictures_, seconds,
+                pictures_ / seconds, PictureLimit());
+  pictures_ = 0;
+  pictures_since_ = now;
 }
 
 void FrameRate::Record(Clock::time_point now, double busy_s) {

@@ -2,6 +2,8 @@
 
 #include "game/watchdog.h"
 
+#include "game/frame_rate.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,7 @@
 #include <rex/system/xthread.h>
 
 #include "game/guest.h"
+#include "game/mouse_look.h"  // [rexglue-native thread2 fixes1207] the mouse stall hold's loading-screen beat
 #include "game/program.h"
 #include "game/screenshot.h"
 #include "game/script_threads.h"
@@ -667,5 +670,17 @@ REX_EXTERN(__imp__sub_82525190);
 REX_HOOK_RAW(sub_82525190) {
   cod3::watchdog::SetGameContext(&ctx);
   cod3::watchdog::Mark("a screen update");
+  // [rexglue-native thread2 mousehitch] 2026-12-07 stall_hold (HITCH.md section 7), merged here by fixes1207: the
+  // loading screen's update is a game-thread beat, so a level load is not taken for a stall. One hook per function:
+  // the draft hooked 0x82525190 again in render_resolution.cpp, a second definition of the same hook.
+  cod3::MouseLook::Get().NoteGameThreadBeat();
+#ifndef COD3_MP
+  // The campaign's sends a picture of its own, under the render lock, when asked to: the frame rate limit's wait comes
+  // after the lock (game/picture_rate.cpp). Multiplayer's sends it through the function that is hooked there.
+  const bool sends_picture = (ctx.r3.u32 & 0xFF) != 0;
   __imp__sub_82525190(ctx, base);
+  if (sends_picture) cod3::FrameRate::Get().PictureSent();
+#else
+  __imp__sub_82525190(ctx, base);
+#endif
 }

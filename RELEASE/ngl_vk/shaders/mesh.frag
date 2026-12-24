@@ -83,6 +83,7 @@
 // the corners' colors with the texture's alpha alone (the glass, 5DD7AA099EE15C4F), or the same from one frame of a
 // strip of frames side by side (the flames, 1DF1E9465C1429B4); no fog, as for every unlit draw.
 #version 450
+#extension GL_GOOGLE_include_directive : require  // [frontband-nets] fb1: depth_band.glsl
 
 layout(set = 0, binding = 0) uniform sampler2D base_texture;
 layout(set = 1, binding = 0) uniform sampler2D lightmap_texture;    // or the second texture mixed in
@@ -110,12 +111,19 @@ layout(set = 3, binding = 1) uniform Shadow {
     vec4 bias_texel;
     // [acct2-bro] 2026-11-28 proven1128 (ngl_vk.h): x the share of the map faded at its edge
     // (ngl_vk_set_sun_shadow_fade), y the far plane's view depth and z 1 / the far fade's band (ngl_vk_set_far_fade);
+    // [rexglue-native thread2] 2026-12-08 drawdist: w the lit draws' far (ngl_vk_set_far_fade_models), 0: none;
     // all 0 until a port asks (the other games never do): then every pixel is as before
     vec4 fades;
+    // [rexglue-native thread2] 2026-12-08 drawdist part 2 (ngl_vk_set_far_fade_models_quarters): the lit draws' far by
+    // quarter of the target (x top left, y top right, z bottom left, w bottom right; 0: fades.w's), and the target's
+    // middle in pixels (xy; 0: no quarters). All 0 until a port asks: then every pixel is as before
+    vec4 model_far_quarters;
+    vec4 middle;
 } shadow;
 
 layout(location = 0) in vec3 object_position;
-layout(location = 1) flat in uint tint;
+// [rexglue-native thread2] 2026-12-01 drawcut v4: mesh.vert's x the draw's tint word, y its slot number (1 up)
+layout(location = 1) flat in uvec2 tint_slot;
 layout(location = 2) in vec2 texture_uv;
 layout(location = 3) in vec2 lightmap_texture_uv;
 layout(location = 4) in vec4 vertex_color;
@@ -137,6 +145,7 @@ layout(location = 0) out vec4 color;
 // twins get it beside MSAA_SAMPLES, msaa_twin): the depths run 1 near to 0 far, so what lies behind is smaller and
 // a soft draw's gap is its own depth less the opaque one's; 0 (the default): the opaque one's less its own, as before
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+#include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
 #ifdef NGL_VK_MSAA_COVERAGE
 // [acct2-bro] 2026-11-22 rn113b: built a second time with NGL_VK_MSAA_COVERAGE for the mesh pipelines' MSAA twins
 // (ngl_vk.c msaa_twin): the samples a pixel (a specialization constant the twins set to MSAA's count), by which a
@@ -192,9 +201,8 @@ const uint SOFT = 64u;                      // PUSH_SOFT: faded near the opaque 
                                             // negative: its own depth in the lightmap v, rn42j)
 const uint CORNER_ALPHA = 128u;             // PUSH_CORNER_ALPHA: the alpha is the corners' alone (the world's layer B)
 const uint MODE_SHIFT = 8u;                 // PUSH_MODE_SHIFT
-const uint CORNER_TIMES_MAP = 0x20000000u;  // [waw-decomp] 2026-11-24 (proposal): PUSH_CORNER_TIMES_MAP
-const uint SLOT_MASK = 0x1FFFu;             // [waw-decomp] 2026-11-24 (proposal): the slot's 13 bits after >> 16
-const uint FAR_FADE = 0x40000000u;          // [acct2-bro] 2026-11-28 proven1128 (2): PUSH_FAR_FADE
+// [rexglue-native thread2] 2026-12-01 drawcut v4: the draw's slot is its first instance (mesh.vert's tint_slot.y), no
+// longer the flags' bits 16-28; corner_alpha 2's and the far fade's bits moved into the slot (DRAW_MARK_*, draw_tests)
 // [acct2-bro] 2026-11-28 proven1128 (2): the far fade's steps, a 4 x 4 ordered (Bayer) pattern by the pixel's place
 // in the target: 16 steps, each step's pixels spread evenly, no frame or time in it
 const uint FAR_STEPS[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
@@ -243,7 +251,7 @@ vec3 tint_color(uint t)
     return vec3(0.35) + 0.45 * vec3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0;
 }
 
-const uint DRAW_LIGHT_VEC4S = 20u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4
+const uint DRAW_LIGHT_VEC4S = 30u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4 (drawcut: was 20; f1-wind: was 23)
 const uint IRRADIANCE_AT = 4u;              // the irradiance rows' first vec4 in a slot
 // [acct2-bro] 2026-11-21 rn101: row 8's w 1 (with row 0's w 1): the game's own normal map frame (ngl_vk.h
 // game_bump_frame)
@@ -256,6 +264,99 @@ const uint IRRADIANCE_AT = 4u;              // the irradiance rows' first vec4 i
 // matrix's three columns (ngl_vk.c's METAL_FLOATS_AT)
 const uint FABRIC_AT = 13u;
 const uint METAL_AT = 16u;
+// [rexglue-native thread2] 2026-12-01 drawcut: the draw's two alpha tests and its marks in its slot (ngl_vk.c
+// CUT_FLOATS_AT, TEST_FLOATS_AT), small numbers as floats; a slot of zeros or none: neither test, no marks.
+//   vec4 20: the kill (on the texture's alpha): ref, compare (NGL_VK_CUT_*), flags; the marks (DRAW_MARK_*)
+//   vec4 21: the fixed-function test (on the final alpha): ref, compare, flags; the shadow pass's alpha
+//            (SHADOW_ALPHA_*)
+const uint CUT_AT = 20u;
+const uint TEST_AT = 21u;
+const uint TINT_AT = 22u;                   // ngl_vk.c's TINT_FLOATS_AT / 4 (useglow: its w, the added color)
+const uint CUT_NONE = 0u, CUT_NEVER = 1u, CUT_LESS = 2u, CUT_EQUAL = 3u, CUT_LEQUAL = 4u, CUT_GREATER = 5u,
+           CUT_NOTEQUAL = 6u, CUT_GEQUAL = 7u, CUT_ALWAYS = 8u;     // ngl_vk.h NGL_VK_CUT_* (Direct3D's D3DCMP_*)
+const uint PAIR_SUM = 0x00020000u;    // BRO B3: ngl_vk.c's PUSH_PAIR_SUM (ngl_vk.h pair_sum)
+const uint WORLD_BLEND = 0x00040000u; // oldclasses batch 4: ngl_vk.c's PUSH_WORLD_BLEND (ngl_vk.h world_blend)
+const uint WHEEL_MARK = 0x00080000u;  // oldclasses batch 5: ngl_vk.c's PUSH_WHEEL_MARK (ngl_vk.h wheel_mark)
+const uint DROP_CW = 0x00100000u;     // oldclasses batch 7: ngl_vk.c's PUSH_DROP_CW (ngl_vk.h blended_cull)
+const uint COLOR_TWICE = 0x00400000u;  // oldclasses batch 9: ngl_vk.c's PUSH_COLOR_TWICE (ngl_vk.h color_twice)
+const uint METAL_SUM = 0x00800000u;    // oldclasses batch 9: ngl_vk.c's PUSH_METAL_SUM (ngl_vk.h metal_sum)
+const uint SIMPLE_FOG = 0x01000000u;   // oldclasses batch 10: ngl_vk.c's PUSH_SIMPLE_FOG (ngl_vk.h simple_fog)
+const uint DROP_CCW = 0x00200000u;    // oldclasses batch 7: ngl_vk.c's PUSH_DROP_CCW
+const uint CUT_ANY_MODE = 2u, CUT_ROUND_8BIT = 4u;                  // ngl_vk.h's cut_flags, alpha_test_flags
+const uint MARK_CORNER_TIMES_MAP = 1u;      // [waw-decomp] 2026-11-24 (proposal): ngl_vk.c DRAW_MARK_CORNER_TIMES_MAP
+const uint MARK_FAR_FADE = 2u;              // [acct2-bro] 2026-11-28 proven1128 (2): ngl_vk.c DRAW_MARK_FAR_FADE
+// [rexglue-native thread2 vmalign] 2026-12-07 part B (1): the level-of-detail dither (ngl_vk.h lod_dither) in the
+// marks (ngl_vk.c DRAW_MARK_LOD_*): 16 a dithered draw, 32 the outgoing level, bits 6-13 the salt, 14-23 the alpha x
+// 1023. The pixel's key is render_fade.h's DitherKey (the same hash, checked there on the CPU): the incoming level
+// keeps key < alpha, the outgoing key >= alpha, so each pixel shows exactly one of the two.
+const uint MARK_LOD_DITHER = 16u, MARK_LOD_OUTGOING = 32u;
+float lod_dither_key(uvec2 at, uint salt)
+{
+    uint h = (at.x * 0x8DA6B343u) ^ (at.y * 0xD8163841u) ^ (salt * 0xCB1AB31Fu);
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+bool lod_dither_keeps(uint marks)
+{
+    if ((marks & MARK_LOD_DITHER) == 0u)
+        return true;
+    float alpha = float((marks >> 14) & 1023u) / 1023.0;
+    bool below = lod_dither_key(uvec2(gl_FragCoord.xy), (marks >> 6) & 255u) < alpha;
+    return (marks & MARK_LOD_OUTGOING) == 0u ? below : !below;
+}
+
+// One test: x its ref, y its compare (0: none), z its flags
+struct DrawTests {
+    vec3 kill;          // the shader's kill, on the texture's alpha
+    vec3 fixed_test;    // the fixed-function alpha test, on the final alpha
+    uint marks;
+    uint shadow_alpha;
+};
+
+// The draw's tests. An alpha-tested draw with neither has the default kill: the texture's alpha above 128 / 255, as
+// before (the oak's hardware test).
+DrawTests draw_tests(uint slot)
+{
+    vec4 kill = slot != 0u ? draw_lights[DRAW_LIGHT_VEC4S * (slot - 1u) + CUT_AT] : vec4(0.0);
+    vec4 fixed_test = slot != 0u ? draw_lights[DRAW_LIGHT_VEC4S * (slot - 1u) + TEST_AT] : vec4(0.0);
+    uint kill_func = uint(kill.y + 0.5), test_func = uint(fixed_test.y + 0.5);
+    DrawTests t;
+
+    t.kill = vec3(kill.x, float(kill_func <= CUT_ALWAYS ? kill_func : CUT_NONE), kill.z);
+    t.fixed_test = vec3(fixed_test.x, float(test_func <= CUT_ALWAYS ? test_func : CUT_NONE), fixed_test.z);
+    t.marks = uint(kill.w + 0.5);
+    t.shadow_alpha = uint(fixed_test.w + 0.5);
+    if (t.kill.y < 0.5 && t.fixed_test.y < 0.5)
+        t.kill = vec3(128.0 / 255.0, float(CUT_GREATER), 0.0);
+    return t;
+}
+
+// Whether a pixel of alpha `alpha` is kept by the test (ref, func, flags): the compare itself, exact on fp32 (no
+// tolerance: the game's kill and Xenos' alpha test compare fp32, ngl_vk.h). GLSL's != is unordered (true for NaN)
+// and the others ordered, as Direct3D and the SDK's translator have them. With CUT_ROUND_8BIT the alpha is first
+// rounded to 8 bits (the NV2A's), precise so no fused multiply-add moves a half step. No test (0) keeps everything.
+bool cut_keeps(float alpha, vec3 cut)
+{
+    uint func = uint(cut.y + 0.5), flags = uint(cut.z + 0.5);
+    precise float a = alpha;
+
+    if ((flags & CUT_ROUND_8BIT) != 0u)
+        a = floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    switch (func) {
+    case CUT_NEVER: return false;
+    case CUT_LESS: return a < cut.x;
+    case CUT_EQUAL: return a == cut.x;
+    case CUT_LEQUAL: return a <= cut.x;
+    case CUT_GREATER: return a > cut.x;
+    case CUT_NOTEQUAL: return a != cut.x;
+    case CUT_GEQUAL: return a >= cut.x;
+    default: return true;   // CUT_ALWAYS, and none
+    }
+}
 
 // The draw's nearby point lights, as the game's shaders add them: LIGHT_COLOR x saturate(1 - |L| / range) x N.L each
 // [rexglue-native] 2026-11-10 rn40y: 2340DF59702A9AD4's soft terminator (its instructions 45-60, 98-101; ngl_vk.h
@@ -353,6 +454,15 @@ vec4 base_addressed(vec2 uv)
 {
     return (light_toward[0] >> 30) >= 2u ? textureGrad(base_texture, uv, dFdx(uv), dFdy(uv))
                                           : wrapped(base_texture, uv);
+}
+
+// [rexglue-native thread2 helper oldclasses] 2026-12-08 blendclamp (ngl_vk.h NGL_VK_ADDRESS_BLEND_CLAMP): set 1 as the
+// draw's second-texture code says (the second light word's top two bits, set by ngl_vk.c for a mixed draw's CLAMP
+// only): CLAMP read unwrapped, so its edge-clamping sampler decides past the edge; anything else wrapped, as before
+vec4 blend_addressed(vec2 uv)
+{
+    return (light_toward[1] >> 30) == 2u ? textureGrad(lightmap_texture, uv, dFdx(uv), dFdy(uv))
+                                          : wrapped(lightmap_texture, uv);
 }
 
 // [rexglue-native] rn41q: frame `shown` of a strip of `frames` side by side, as 1DF1E9465C1429B4 reads its flames:
@@ -467,8 +577,45 @@ vec3 grid_light(uint slot, vec3 n)
 }
 #endif
 
+// [rexglue-native thread2] 2026-12-01 weapon-p1: the one-pixel depth probe (debug; helpers/weapon/WEAPON.md 1.3;
+// ngl_vk.h ngl_vk_debug_zprobe). Only in the NGL_VK_ZPROBE build, which ngl_vk uses only while the probe is on: a
+// shader that stores to a buffer needs the device's fragmentStoresAndAtomics, and ngl_vk's own device doesn't turn
+// it on, so the store can't sit in the everyday module behind a specialization constant. Every fragment that lands
+// on the probed pixel is noted before anything can discard it; with stores and no early_fragment_tests the depth
+// test runs after this shader, so the fragments that lose it are noted too. gl_SampleMaskIn, not gl_SampleID:
+// reading the sample's number would run the shader once per sample and change the picture being measured.
+#ifdef NGL_VK_ZPROBE
+layout(set = 3, binding = 4, std430) buffer ZProbe {
+    uvec4 pixel_count;      // x, y: the probed pixel (target pixels); z: fragments noted so far; w: room for them
+    uvec4 records[];        // two for each fragment (ngl_vk.c zprobe_publish reads them)
+} zprobe;
+
+void zprobe_note(uint kind, uint draw_word, uint tint_word, vec3 where)
+{
+    if (any(notEqual(uvec2(gl_FragCoord.xy), zprobe.pixel_count.xy)))
+        return;
+    uint at = atomicAdd(zprobe.pixel_count.z, 1u);
+    if (at >= zprobe.pixel_count.w)
+        return;
+    zprobe.records[2u * at] = uvec4(kind | (uint(gl_SampleMaskIn[0]) & 255u) << 8, draw_word,
+                                    floatBitsToUint(gl_FragCoord.z), floatBitsToUint(gl_FragCoord.w));
+    zprobe.records[2u * at + 1u] = uvec4(tint_word, floatBitsToUint(where));
+}
+#endif
+
 void main()
 {
+    // [rexglue-native thread2] 2026-12-01 drawcut v4: the draw's tint word (it rode in as the first instance) and its
+    // slot (the first instance now), from mesh.vert (tr8: before weapon-p1's depth probe, which reads the tint)
+    const uint tint = tint_slot.x;
+    const uint draw_slot = tint_slot.y;
+#ifdef NGL_VK_ZPROBE
+#ifdef NGL_VK_MSAA_COVERAGE
+    zprobe_note(1u, flags, tint, object_position);  // kind 1: a multisampled pipeline (the twins, the second layers)
+#else
+    zprobe_note(0u, flags, tint, object_position);  // kind 0: a one-sample mesh pipeline
+#endif
+#endif
 #ifdef NGL_VK_MSAA_COVERAGE
     gl_SampleMask[0] = -1;  // [acct2-bro] rn113b: every sample unless a cut-out's edge takes fewer (on every path)
 #endif
@@ -482,7 +629,13 @@ void main()
               : strip_frames > 1u      ? strip_frame(base_texture, texture_uv, strip_frames, (tint >> 4) & 15u)
                                        : base_addressed(texture_uv);   // [acct2-bro] 2026-11-29 C11
     // everything that takes derivatives comes before the alpha test's discard
-    vec4 second = wrapped(lightmap_texture, lightmap_texture_uv);     // the lightmap, or the second texture mixed
+    vec4 second = blend_addressed(lightmap_texture_uv);  // the lightmap, or the second texture mixed (blendclamp)
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 2: PAIR_SUM's two fetches as the draw's samplers give them (the base
+    // texture as base_addressed read it, before any mode below changes it; the second as blend_addressed read it:
+    // clamped where the draw sets CLAMP at NGL_VK_ADDRESS_AT_BLEND_TEXTURE, as the game's clamped dynamic-light
+    // stages, else wrapped as before)
+    vec4 pair_first = base;
+    vec4 pair_second = (flags & PAIR_SUM) != 0u ? second : vec4(0.0);
     vec3 third = wrapped(third_texture, vertex_normal.xy).rgb;
     vec3 face_normal = ((flags & MIRRORED) != 0u ? -1.0 : 1.0) *
                        normalize(cross(dFdx(object_position), dFdy(object_position)));
@@ -493,14 +646,17 @@ void main()
 #ifdef NGL_VK_MSAA_COVERAGE
     float alpha_width = fwidth(base.a);  // [acct2-bro] rn113b: the alpha's change across the pixel (before any discard)
 #endif
-    // [acct2-bro] 2026-11-22 rn115a: the alpha test's edge: the draw's own cut where it has one (ngl_vk.h alpha_cut,
-    // in the fourth light's color while the draw has fewer than four lights), its texels of k / 255 and up kept;
-    // else one half, as before (above 128 / 255)
-    bool own_cut = ((flags >> MORE_LIGHTS_SHIFT) & 3u) < 3u && light_colors[3] != 0u;
-    float cut_edge = own_cut ? uintBitsToFloat(light_colors[3]) - 0.5 / 255.0 : 128.0 / 255.0;
+    // [rexglue-native thread2] 2026-12-01 drawcut: the draw's two alpha tests (ngl_vk.h cut_func and alpha_test_func;
+    // alpha_cut and final_cut come as them), from its slot whatever its lights (the cut rode in the fourth light's
+    // color and a fourth light took it): the kill on the texture's alpha below, on an alpha-tested draw or any draw
+    // with CUT_ANY_MODE; the fixed-function test on the final alpha at the end, on any draw.
+    DrawTests tests = draw_tests(draw_slot);
+    vec3 cut = tests.kill;
+    uint cut_flags = uint(cut.z + 0.5);
+    bool cut_on_texture = cut.y > 0.5 && ((tint & ALPHA_TEST) != 0u || (cut_flags & CUT_ANY_MODE) != 0u);
     // [rexglue-native] 2026-11-09: the uniforms' fabric (ngl_vk.h fabric_mask): its numbers ride in the draw's slot
 #ifndef NGL_VK_FOUR_SETS
-    uint fabric_slot = (mode & MODE_BUMPED) != 0u && (mode & MODE_SPECULAR) != 0u ? ((flags >> 16) & SLOT_MASK) : 0u;
+    uint fabric_slot = (mode & MODE_BUMPED) != 0u && (mode & MODE_SPECULAR) != 0u ? draw_slot : 0u;
     bool fabric = fabric_slot != 0u && draw_lights[DRAW_LIGHT_VEC4S * (fabric_slot - 1u) + FABRIC_AT].w > 0.0;
     vec4 fabric_numbers = fabric ? draw_lights[DRAW_LIGHT_VEC4S * (fabric_slot - 1u) + FABRIC_AT] : vec4(0.0);
     vec3 fabric_sheen = fabric ? draw_lights[DRAW_LIGHT_VEC4S * (fabric_slot - 1u) + FABRIC_AT + 1u].rgb : vec3(1.0);
@@ -532,12 +688,12 @@ void main()
                   draw_lights[DRAW_LIGHT_VEC4S * (fabric_slot - 1u) + FABRIC_AT + 2u].y > 0.0;
     // rn40: the glass (FC767C09DBD34C2A with a cube): not bumped, mixed or shiny, its slot's third vec4's z 1 (only the
     // fabric's kinds write there otherwise, and they are bumped)
-    uint lens_slot = (mode & (MODE_BUMPED | MODE_MIX | MODE_SHINY)) == 0u ? ((flags >> 16) & SLOT_MASK) : 0u;
+    uint lens_slot = (mode & (MODE_BUMPED | MODE_MIX | MODE_SHINY)) == 0u ? draw_slot : 0u;
     // [acct2-bro] 2026-11-22 rn111: a shiny draw's own strength and tint (ngl_vk.h env_strength): shiny with the
     // mix's by-alpha bit (ngl_vk.c sets the pair on these draws alone; shiny is never mixed), its slot's last vec4
     // the tint in rgb and the strength in w (0: as before)
     uint shiny_slot = (mode & (MODE_SHINY | MODE_BY_ALPHA | MODE_BUMPED | MODE_MIX)) == (MODE_SHINY | MODE_BY_ALPHA)
-                          ? ((flags >> 16) & SLOT_MASK) : 0u;
+                          ? draw_slot : 0u;
     vec4 shiny_numbers = shiny_slot != 0u ? draw_lights[DRAW_LIGHT_VEC4S * (shiny_slot - 1u) + METAL_AT + 3u]
                                           : vec4(0.0);
     bool lens = lens_slot != 0u && draw_lights[DRAW_LIGHT_VEC4S * (lens_slot - 1u) + FABRIC_AT + 2u].z > 0.0;
@@ -556,7 +712,7 @@ void main()
         normal = cod3_bent;
     // [waw-decomp] 2026-11-10: Call of Duty 2's detail map (ngl_vk.h detail_add_map; its "_dtl" pixel shaders): any
     // slot that is not the fabric's, the metal's, the glass's or the water's, its third fabric vec4's w 2
-    uint detail_slot = ((flags >> 16) & SLOT_MASK);
+    uint detail_slot = draw_slot;
     bool detail_add = detail_slot != 0u && !fabric && !metal && !lens && !water &&
                       draw_lights[DRAW_LIGHT_VEC4S * (detail_slot - 1u) + FABRIC_AT + 2u].w > 1.5;
     // [waw-decomp] 2026-11-10: Call of Duty 2's world surfaces with a highlights' lookup (ngl_vk.h specular_lookup,
@@ -688,7 +844,7 @@ void main()
         // way): T along dP/du (the slopes' determinant's sign keeps it along rising u), square to the normal, and
         // B = T x N. The cotangent pair above has B along rising v: the other way round where the coordinates
         // aren't mirrored (the Garand's stamped letters and the hands' streaks came out raised)
-        uint frame_slot = ((flags >> 16) & SLOT_MASK);
+        uint frame_slot = draw_slot;
         uint frame_at = DRAW_LIGHT_VEC4S * (max(frame_slot, 1u) - 1u) + IRRADIANCE_AT;
         if (!lookup && frame_slot != 0u && draw_lights[frame_at].w > 0.0 && draw_lights[frame_at + 8u].w > 0.0) {
             float slopes = uv_x.x * uv_y.y - uv_y.x * uv_x.y;
@@ -846,8 +1002,15 @@ void main()
     // to coverage, sharpened to the test's edge), turned by the pixel's place so a half-covered run doesn't take the
     // same samples throughout; the resolve then blends the edge with what is behind it, steady as the view moves.
     // A pixel with any share passes the test below; the alpha written is the cut-out's own (at least the test's).
-    if ((tint & ALPHA_TEST) != 0u && MSAA_SAMPLES > 1) {
-        float cover = clamp((alpha - cut_edge) / max(alpha_width, 1.0 / 255.0) + 0.5, 0.0, 1.0);  // rn115a
+    // [rexglue-native thread2] 2026-12-01 drawcut: the share by how far the alpha is past ref on the side the test
+    // keeps (GREATER and GEQUAL above it, LESS and LEQUAL below it); the other compares keep all or none, below.
+    uint cut_func = uint(cut.y + 0.5);
+    bool cut_above = cut_func == CUT_GREATER || cut_func == CUT_GEQUAL;
+    bool cut_below = cut_func == CUT_LESS || cut_func == CUT_LEQUAL;
+    if ((tint & ALPHA_TEST) != 0u && cut_on_texture && (cut_above || cut_below) && MSAA_SAMPLES > 1 &&
+        (cut_flags & CUT_ROUND_8BIT) == 0u) {
+        float past = cut_above ? alpha - cut.x : cut.x - alpha;
+        float cover = clamp(past / max(alpha_width, 1.0 / 255.0) + 0.5, 0.0, 1.0);  // rn115a
         int count = int(cover * float(MSAA_SAMPLES) + 0.5);
         int turn = (int(gl_FragCoord.x) + 3 * int(gl_FragCoord.y)) & (MSAA_SAMPLES - 1);
         int taken = ((1 << count) - 1) << turn;
@@ -855,14 +1018,21 @@ void main()
         if (count <= 0)
             discard;
         gl_SampleMask[0] = (taken | (taken >> MSAA_SAMPLES)) & ((1 << MSAA_SAMPLES) - 1);
-        alpha = max(alpha, own_cut ? cut_edge + 1.0 / 255.0 : 129.0 / 255.0);  // rn115a: past the edge
+        // rn115a: past the edge (the alpha written as before; the exact test below then keeps it)
+        alpha = cut_above ? max(alpha, cut.x + 1.0 / 255.0) : min(alpha, max(cut.x - 1.0 / 255.0, 0.0));
+        cut_on_texture = false;     // the samples' share decided it
     }
 #endif
-    if ((tint & ALPHA_TEST) != 0u && alpha <= cut_edge)    // rn115a: the edge above
+    if (cut_on_texture && !cut_keeps(alpha, cut))     // drawcut (was rn115a's alpha <= the edge)
         discard;
     // [acct2-bro] 2026-11-13 rn67a: seen from one side only (TINT_ONE_SIDED, see there)
     if ((tint & TEXTURED) != 0u && shading == SHADE_LIGHT && (tint & TINT_ONE_SIDED) != 0u &&
         gl_FrontFacing == ((tint & TINT_OTHER_SIDE) == 0u))
+        discard;
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 7: a blended draw's own cull (ngl_vk.h
+    // blended_cull), the same rule as the one-sided test above: the pipeline's front faces wind clockwise on the
+    // screen, so D3DCULL_CW drops the front-facing pixels and D3DCULL_CCW the others. The flags are the draw's own.
+    if (((flags & DROP_CW) != 0u && gl_FrontFacing) || ((flags & DROP_CCW) != 0u && !gl_FrontFacing))
         discard;
 
     float doubled = (tint & LIGHT_ONCE) != 0u ? 1.0 : 2.0;
@@ -877,7 +1047,7 @@ void main()
             float facing_up = dot(up, up) > 0.0 ? dot(normal, normalize(up)) : 1.0;
             float facing_sun = dot(toward, toward) > 0.0 ? max(dot(normal, normalize(toward)), 0.0) : 0.0;
 
-            vec3 nearby = nearby_light(((flags >> 16) & SLOT_MASK), normal, normal, vec2(0.0));
+            vec3 nearby = nearby_light(draw_slot, normal, normal, vec2(0.0));
 
             light = ambient.r * (second.rgb * (1.0 + ambient.g * facing_up) +
                                  unpacked_color(light_colors[0]) * second.a * facing_sun * sun_reaching() + nearby);
@@ -885,7 +1055,7 @@ void main()
             if (world_lookup) {     // [waw-decomp] 6C7F0E21C61DF68F's instructions 14, 17, 29 to 31 and 39: the
                                     // specular map's color x the highlights' color x the lookup at (the map's alpha,
                                     // N.H) x mix(the shadowed share, 1, the sun's share x the sun's reach)
-                uint at = DRAW_LIGHT_VEC4S * ((((flags >> 16) & SLOT_MASK)) - 1u);
+                uint at = DRAW_LIGHT_VEC4S * (draw_slot - 1u);
                 vec3 to_eye = vec3(eye_x.w, eye_y.w, eye_w.w) - object_position;
 
                 if (dot(toward, toward) > 0.0 && dot(to_eye, to_eye) > 0.0) {
@@ -922,7 +1092,7 @@ void main()
         bool self_shadowed = (tint & TEXTURED) != 0u && (tint & TINT_LIGHT_MAPPED) != 0u;
         vec3 self_shadow = self_shadowed ? texture(lightmap_texture, lightmap_texture_uv).rgb : vec3(1.0);
         float sun = dimmed || self_shadowed ? 1.0 : sun_reaching();  // the first light is the sun
-        uint slot = ((flags >> 16) & SLOT_MASK);
+        uint slot = draw_slot;
         vec3 first_light = unpacked_color(light_colors[0]) * sun;
 
         // rn30: the third-person uniforms (21168F53BCF9D156, its instructions 152-157): the shadowed sun eased toward 1
@@ -1101,7 +1271,7 @@ void main()
         light *= third;
     if ((flags & CORNER_ALPHA) != 0u)       // the world's second layer: mixed in by its corners' weight
         alpha = vertex_color.a;
-    if ((flags & CORNER_TIMES_MAP) != 0u)   // [waw-decomp] 2026-11-24 (proposal): and by its own map's alpha
+    if ((tests.marks & MARK_CORNER_TIMES_MAP) != 0u)   // [waw-decomp] 2026-11-24 (proposal): and by its own map's alpha
         alpha *= base.a;
     if ((flags & SOFT) != 0u) {     // the game's soft particles: by how far the opaque meshes behind are, in depth
         float behind = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
@@ -1112,12 +1282,12 @@ void main()
             scale = -scale;
             own = lightmap_texture_uv.y;
         }
-        alpha *= clamp((REVERSED_DEPTH != 0 ? own - behind : behind - own) * scale, 0.0, 1.0);
+        alpha *= clamp(depth_in_front(own, behind) * scale, 0.0, 1.0);  // fb1: depth_band.glsl's
     }
 #ifndef NGL_VK_FOUR_SETS
     if (detail_add) {   // [waw-decomp] 6C7F0E21C61DF68F's instructions 19, 27 and 33: the color map + the detail map
                         // at the coordinates x its repeat + its offset (-0.5), before the light multiplies it
-        vec4 numbers = draw_lights[DRAW_LIGHT_VEC4S * ((((flags >> 16) & SLOT_MASK)) - 1u) + FABRIC_AT + 1u];
+        vec4 numbers = draw_lights[DRAW_LIGHT_VEC4S * (draw_slot - 1u) + FABRIC_AT + 1u];
 
         base.rgb = max(base.rgb + wrapped(normal_swatch, texture_uv * numbers.yz).rgb + numbers.w, vec3(0.0));
     }
@@ -1151,6 +1321,110 @@ void main()
         shine *= k98_numbers.w;
     }
     color = vec4(min(base.rgb * light + shine, vec3(1.0)), alpha);
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 (BRO effects B3): ngl_vk.c's PUSH_PAIR_SUM (ngl_vk.h pair_sum): two weighted
+    // textures summed, the base texture at the texture coordinates and the second one (pair_second, the mixed texture
+    // at the lightmap coordinates, as blend_addressed read it) with the weights in the corners' normal x and y, saturated; the alpha
+    // tested below is that sum's
+    if ((flags & PAIR_SUM) != 0u) {     // oldclasses batch 2: the pixel shaders' max_sat on the sum
+        vec4 sum = clamp(pair_first * vertex_normal.x + pair_second * vertex_normal.y, 0.0, 1.0);
+        alpha = sum.a;
+        color = sum;
+    }
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 4: ngl_vk.c's PUSH_WORLD_BLEND (ngl_vk.h
+    // world_blend), CoD3's cdWorldBlend pixel shaders 0x8200FC08 (three textures) and 0x8200F9A0 (two), in their
+    // order: add r1.xyz, -r0, r1; mad r0.xyz, r1, rC.w, r0; mul rC.xyz, r0, rC; (mul rC.xyz, r2, rC;) max_sat oC0,
+    // with rC the corners' color (the COLOR0 interpolant: r3 in the first, r2 in the second, as Direct3D links the
+    // vertex shader's o3 to it) and the alpha the base texture's (maxs r4.w / r3.w, r0.w). `precise`: no fused steps,
+    // as the SDK's own translation of these instructions (a multiply, then an add). The flag and MODE_THIRD are the
+    // draw's own (push constants), so the derivatives below are taken in uniform control flow.
+    if ((flags & WORLD_BLEND) != 0u) {
+        precise vec3 apart = second.rgb - pair_first.rgb;
+        precise vec3 weighted = apart * vertex_color.a;
+        precise vec3 mixed = weighted + pair_first.rgb;
+        precise vec3 lit = mixed * vertex_color.rgb;
+        if ((mode & MODE_THIRD) != 0u) {
+            vec2 at = vertex_normal.xy;
+            precise vec3 third_map = textureGrad(third_texture, at, dFdx(at), dFdy(at)).rgb;
+            lit = third_map * lit;
+        }
+        alpha = clamp(pair_first.a, 0.0, 1.0);
+        color = vec4(clamp(lit, 0.0, 1.0), alpha);
+    }
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 5: ngl_vk.c's PUSH_WHEEL_MARK (ngl_vk.h
+    // wheel_mark), CoD3's cdWheelMark pixel shader (container 0x82004870, the SDK disassembler on its microcode at
+    // +0x144), instruction by instruction, with f = r0.z (the corners' normal x: the vertex shader's o0.z, the only
+    // export, TEXCOORD0 in both lists) and c255.x its literal 1:
+    //   2 tfetch2D r1.xyz, r0.xy, tf0;  3 add r0.w, -r0.z, 1;  4 mul r1.xyz, r1, r0.z;
+    //   5 add r0.xy, r1.yz, -r0.z (+ maxs r0.w, r0.w: the scalar result, 1 - f);
+    //   6 add oC0.yz, r0.xy, 1, oC0.w = 1 (+ adds_prev oC0.x, r1.x: r1.x + the scalar result)
+    // `precise`: no fused steps. Arithmetic only (no derivatives), after the fetches above. The UNORM target clamps
+    // the result as the game's 8-bit target does.
+    if ((flags & WHEEL_MARK) != 0u) {
+        float fade = vertex_normal.x;
+        precise float keep = -fade + 1.0;
+        precise vec3 shaded = pair_first.rgb * fade;
+        precise vec2 lowered = shaded.gb - fade;
+        precise float red = shaded.r + keep;
+        precise vec2 green_blue = lowered + 1.0;
+        alpha = 1.0;
+        color = vec4(red, green_blue, 1.0);
+    }
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 9: ngl_vk.c's PUSH_COLOR_TWICE (ngl_vk.h
+    // color_twice), CoD3's cdSimpleAlpha pixel shader 0x82004DC8 (the SDK disassembler on its microcode), with t =
+    // r0 (tfetch3D of tf0 at TEXCOORD0, z 0) and r1 the COLOR0 interpolant (the corners' floats: lightmap u, v and
+    // normal x, y):  3 mul r1, r0, r1;  4 mul r1, r1, c255.xxxx (its literal 2.0);  5 max_sat oC0, r1, r1.
+    // `precise`: no fused steps. Arithmetic only (no derivatives), after the fetches above.
+    if ((flags & COLOR_TWICE) != 0u) {
+        vec4 lit_color = vec4(lightmap_texture_uv, vertex_normal.xy);
+        precise vec4 product = pair_first * lit_color;
+        precise vec4 doubled_product = product * 2.0;
+        color = clamp(doubled_product, 0.0, 1.0);
+        alpha = color.a;
+    }
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 9: ngl_vk.c's PUSH_METAL_SUM (ngl_vk.h
+    // metal_sum), CoD3's cdAirplaneMetal pixel shader 0x82009DF0 (the SDK disassembler on its microcode; inputs
+    // r0 TEXCOORD0, r1 TEXCOORD1, r2 COLOR0, r3 COLOR1):  2 tfetch3D r0.xyz, r0, tf0;  3 tfetch3D r1.xyz, r1, tf1;
+    // 4 mul r3.xyz, r1, r3 (+ maxs r1.w, r2.ww);  5 mad r3.xyz, r0, r2, r3;  6 max r1.xyz, r3, r3;  7 max_sat oC0, r1.
+    // t0 = the base texture (pair_first), t1 = the second at the lightmap coordinates (`second`, as blend_addressed
+    // read it), COLOR0 = the corners' normal (o2's red, green, blue; its alpha 1), COLOR1 = the corners' color (o3).
+    // `precise`: the mad a multiply then an add. Arithmetic only (no derivatives), after the fetches above.
+    if ((flags & METAL_SUM) != 0u) {
+        precise vec3 shine_part = second.rgb * vertex_color.rgb;
+        precise vec3 base_part = pair_first.rgb * vertex_normal;
+        precise vec3 summed = base_part + shine_part;
+        alpha = 1.0;
+        color = vec4(clamp(summed, 0.0, 1.0), 1.0);
+    }
+    // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 10: ngl_vk.c's PUSH_SIMPLE_FOG (ngl_vk.h
+    // simple_fog), CoD3's cdSimple pixel shader 0x8200B000 (the SDK disassembler on its microcode; inputs r0
+    // TEXCOORD0, r1 COLOR0 = the vertex shader's o1, r2 COLOR1 = o2: saturate(c16) and the fog weight):
+    //   2 tfetch3D r0, r0.xyz, tf0;  3 mul r1, r0, r1;  4 max_sat r1, r1, r1;  5 add r0.xyz, r1, -r2;
+    //   6 mad r1.xyz, r0, r2.wwww, r2;  7 max_sat oC0, r1, r1.
+    // t = pair_first, o1 = the corners' floats (lightmap u, v, normal x; its alpha 1), the weight the normal's y, the
+    // color f the draw's slot's vec4 0 (ngl_vk.c writes it for a simple_fog draw; no slot: nothing drawn, never another
+    // color). `precise`: the mad a multiply then an add. Arithmetic only (no derivatives), after the fetches above.
+    if ((flags & SIMPLE_FOG) != 0u) {
+        if (draw_slot == 0u)
+            discard;
+        vec3 fog_color = draw_lights[DRAW_LIGHT_VEC4S * (draw_slot - 1u)].rgb;
+        vec4 lit_color = vec4(lightmap_texture_uv, vertex_normal.x, 1.0);
+        precise vec4 product = pair_first * lit_color;
+        vec4 lit_part = clamp(product, 0.0, 1.0);
+        precise vec3 toward = lit_part.rgb - fog_color;
+        precise vec3 weighted = toward * vertex_normal.y;
+        precise vec3 fogged = weighted + fog_color;
+        alpha = lit_part.a;
+        color = vec4(clamp(fogged, 0.0, 1.0), alpha);
+    }
+    // [rexglue-native thread2 useglow] 2026-12-07: the draw's added color (ngl_vk.h add_color, vec4 22's w: 8 bits
+    // each of red, green, blue), Call of Duty 3's p_objective pulse: its pixel shaders end with oC0.rgb = lit + Tint x
+    // (1 - TEMP2) x pulse (612A022894C08817's instruction 75). 0: nothing added.
+    if (draw_slot != 0u) {
+        uint added = uint(draw_lights[DRAW_LIGHT_VEC4S * (draw_slot - 1u) + TINT_AT].w + 0.5);
+        if (added != 0u)
+            color.rgb = min(color.rgb + vec3(float(added & 255u), float((added >> 8) & 255u),
+                                             float((added >> 16) & 255u)) / 255.0, vec3(1.0));
+    }
     if (shading != SHADE_UNLIT)             // the sky and the background aren't fogged
         color.rgb = mix(color.rgb, fog_rgb, clamp(fog_amount, 0.0, 1.0));
     // [acct2-bro] 2026-11-28 proven1128 (2): dissolved before the far plane (ngl_vk_set_far_fade): a pixel is kept
@@ -1158,16 +1432,32 @@ void main()
     // a draw thins out evenly over the band and nothing of it is left at the far plane, as the plane's cut leaves
     // nothing past it. The view depth is the pixel's clip w (1 / gl_FragCoord.w, what the far plane cuts by). Last,
     // after everything that takes derivatives.
-    if ((flags & FAR_FADE) != 0u && shadow.fades.y > 0.0) {
+    // [rexglue-native thread2] 2026-12-08 drawdist: a lit draw (a model, not the lightmapped world) ends at the second
+    // far (w, ngl_vk_set_far_fade_models) when one is set beyond the first; the band is the same. w 0: as before.
+    // [rexglue-native thread2] 2026-12-08 drawdist part 2: in a split screen, the lit draws' far of the quarter the
+    // pixel is in (its view's player's), when one is set there; middle 0: fades.w, as before.
+    if ((tests.marks & MARK_FAR_FADE) != 0u && shadow.fades.y > 0.0) {
         uvec2 at = uvec2(gl_FragCoord.xy) & 3u;
-        float left = clamp((shadow.fades.y - 1.0 / gl_FragCoord.w) * shadow.fades.z, 0.0, 1.0);
+        float model_far = shadow.fades.w;
+        if (shadow.middle.x > 0.0) {
+            uint quarter = (gl_FragCoord.x >= shadow.middle.x ? 1u : 0u) +
+                           (gl_FragCoord.y >= shadow.middle.y ? 2u : 0u);
+            float own = shadow.model_far_quarters[quarter];
+            if (own > 0.0)
+                model_far = own;
+        }
+        float fade_far = shading == SHADE_LIGHT && model_far > shadow.fades.y ? model_far : shadow.fades.y;
+        float left = clamp((fade_far - 1.0 / gl_FragCoord.w) * shadow.fades.z, 0.0, 1.0);
 
         if (left <= (float(FAR_STEPS[at.y * 4u + at.x]) + 0.5) / 16.0)
             discard;
     }
-    // [acct2-bro] 2026-11-28 bro1128 F3: a blended draw's test on its final alpha (ngl_vk.h final_cut, minus the cut
-    // where alpha_cut rides; no positive alpha_cut is negative, so nothing else takes this), after every derivative
-    if (((flags >> MORE_LIGHTS_SHIFT) & 3u) < 3u && uintBitsToFloat(light_colors[3]) < 0.0 &&
-        alpha <= -uintBitsToFloat(light_colors[3]) - 0.5 / 255.0)
+    // [rexglue-native thread2 vmalign] 2026-12-07 part B (1): one of two levels of detail being crossfaded keeps only
+    // its own pixels (lod_dither_keeps), last with the far fade, after everything that takes derivatives
+    if (!lod_dither_keeps(tests.marks))
+        discard;
+    // [acct2-bro] 2026-11-28 bro1128 F3: the test on the final alpha (ngl_vk.h final_cut; [rexglue-native thread2]
+    // 2026-12-01 drawcut: the fixed-function test, alpha_test_func, from the draw's slot), after every derivative
+    if (tests.fixed_test.y > 0.5 && !cut_keeps(alpha, tests.fixed_test))
         discard;
 }

@@ -37,20 +37,13 @@
 // so the camera is smoothed between the last two (CG_CalcViewValues hook below; one step behind
 // at most, the view angles are never delayed). 0: one move a frame, as the game.
 //
-// Client side (the player's input):
-//   IN_SprintDown/Up, IN_SprintbreathDown/Up (empty in the retail campaign):
-//     the game's own sprint button, kbutton 15 -> usercmd bit 2
-//   IN_BinocularsDown/Up: the pad's L3 sprints while pushing forward
-//     (the keyboard's own keys call +sprintbreath, +sprint and +binoculars
-//     directly: game/keybinds/binds.h)
-//   CL_FinishMove: the toggle's end conditions, once per usercmd
+// The client side (the player's sprint button) is in sprint_sp.cpp.
 //
 // Function names: the codegen names unnamed functions sub_<address>; the
 // hooks below call __imp__sub_<address>, so a later rename in
 // config/names.toml makes the build fail here instead of unhooking silently.
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -63,7 +56,7 @@
 #include "game/movement/program_current.h"
 #include "game/movement/rules.h"
 #include "game/movement/settings.h"
-#include "game/movement/sprint_input.h"
+#include "game/movement/sprint_sp.h"
 #include "game/protected_dvars.h"
 #include "game/server_step.h"  // [acct2-main] the camera on a vehicle
 #include "game/movement/step_view.h"  // [claude-9b] EndDrawnStepValues
@@ -176,11 +169,6 @@ int ClientIndex(uint8_t* base, uint32_t ps) {
 
 mv::SprintRestart& RestartFor(uint8_t* base, uint32_t ps) { return g_restart[ClientIndex(base, ps)]; }
 
-// --- what the client side knows about the local player ---------------------------
-// The campaign's player is client 0 on this machine; the last movement step
-// leaves its state here for the sprint button (game thread only).
-mv::PlayerView g_view;
-mv::SprintInput g_input;
 int g_last_log_time = -1000000;
 
 constexpr uint32_t kScaleOffsets[7] = {P.ps.scale_ads,    P.ps.scale_run,    P.ps.scale_sprint, P.ps.scale_prone,
@@ -196,16 +184,6 @@ int8_t ReadS8(uint8_t* base, uint32_t a) { return static_cast<int8_t>(g::ReadU8(
 mv::MoveRules RulesFor(int client) {
   (void)client;
   return mv::LocalRules();
-}
-
-// (The campaign's only player-movement caller is the player's ClientThink:
-// every Pmove here is this machine's player; cod3mp keeps one per client.)
-void RecordView(uint8_t* base, uint32_t ps) {
-  g_view.valid = true;
-  g_view.pm_flags = g::ReadU32(base, ps + P.ps.pm_flags);
-  g_view.pm_type = g::ReadS32(base, ps + P.ps.pm_type);
-  g_view.flags2 = g::ReadU32(base, ps + P.ps.flags2);
-  g_view.in_binoculars = g::ReadF32(base, ps + P.ps.binoculars_frac) >= 1.0f;
 }
 
 void DebugLog(uint8_t* base, uint32_t pm, uint32_t ps, const mv::MoveRules& rules) {
@@ -224,7 +202,7 @@ void DebugLog(uint8_t* base, uint32_t pm, uint32_t ps, const mv::MoveRules& rule
       g::ReadF32(base, ps + P.ps.stamina), g::ReadU32(base, ps + P.ps.pm_flags), g::ReadS32(base, ps + P.ps.pm_type),
       static_cast<int>(ReadS8(base, cmd + P.cmd.forwardmove)), static_cast<int>(ReadS8(base, cmd + P.cmd.rightmove)),
       static_cast<int>(ReadS8(base, cmd + P.cmd.upmove)), g::ReadU32(base, cmd + P.cmd.buttons),
-      g_input.latched() ? 1 : 0, mv::Describe(rules));
+      mv::TapKeepsSprinting() ? 1 : 0, mv::Describe(rules));
 }
 
 // The gun while sprinting. The client game's gun-move code (CG_WeaponMove
@@ -258,41 +236,6 @@ void SprintPose(uint8_t* base) {
   for (int i = 0; i < 3; ++i) stand[i] = g::ReadF32(base, move + P.weapon_stand_move_from_sprint + 4 * i);
   REXLOG_INFO("cod3: sprint pose of weapon def {:#x}: sprintMove {:.2f} {:.2f} {:.2f}{} (standMove {:.2f} {:.2f} {:.2f})",
               def, v[0], v[1], v[2], none ? " -> the port's lowered pose" : "", stand[0], stand[1], stand[2]);
-}
-
-// --- the sprint button (client side, game thread) ---------------------------------
-void Carry(PPCContext& ctx, uint8_t* base, const mv::KeyAction& a) {
-  if (a.kind == mv::KeyAction::kNone) return;
-  const uint32_t kb = P.kbuttons + mv::kKbuttonSize * mv::kSprintKbutton;
-  g::Call c(ctx, base);
-  switch (a.kind) {
-    case mv::KeyAction::kPress:
-      c.Invoke(P.in_key_down, {kb, static_cast<uint64_t>(static_cast<uint32_t>(a.key)), static_cast<uint32_t>(a.time)});
-      break;
-    case mv::KeyAction::kRelease:
-      c.Invoke(P.in_key_up, {kb, static_cast<uint64_t>(static_cast<uint32_t>(a.key)), static_cast<uint32_t>(a.time)});
-      break;
-    case mv::KeyAction::kHoldBreathPress:
-      if (P.in_holdbreath_down) c.Invoke(P.in_holdbreath_down, {static_cast<uint32_t>(a.key), static_cast<uint32_t>(a.time)});
-      break;
-    case mv::KeyAction::kHoldBreathRelease:
-      if (P.in_holdbreath_up) c.Invoke(P.in_holdbreath_up, {static_cast<uint32_t>(a.key), static_cast<uint32_t>(a.time)});
-      break;
-    default:
-      break;
-  }
-  if (mv::DebugMovement() && (a.kind == mv::KeyAction::kPress || a.kind == mv::KeyAction::kRelease))
-    REXLOG_INFO("cod3: sprint button {} (key {})", a.kind == mv::KeyAction::kPress ? "down" : "up", a.key);
-}
-
-bool Aiming() {
-  // The last usercmd's aim bit (CL_KeyMove sets it from CL_IsAiming).
-  return g_view.valid && (g_view.pm_flags & mv::pmf::kAds) != 0;
-}
-
-int64_t NowMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-      .count();
 }
 
 // PM_UpdateViewAngles for a usercmd that runs no CoD4 step (shorter than
@@ -892,7 +835,7 @@ REX_HOOK_RAW(sub_82496978) {
     }
     if (buttons & mv::button::kSprint) g::WriteU32(base, Cmd(pm) + P.cmd.buttons, buttons);
     g_steps[ClientIndex(base, ps)].on = false;
-    RecordView(base, ps);
+    mv::NotePlayerForSprint(base, ps);
     DebugLog(base, pm, ps, rules);
     return;
   }
@@ -928,7 +871,7 @@ REX_HOOK_RAW(sub_82496978) {
   for (int i = 0; i < 7; ++i) g::WriteF32(base, ps + kScaleOffsets[i], m.scales[i]);
   g::WriteU8(base, Cmd(pm) + P.cmd.rightmove, static_cast<uint8_t>(m.rightmove));
   m.active = false;
-  RecordView(base, ps);
+  mv::NotePlayerForSprint(base, ps);
   DebugLog(base, pm, ps, rules);
 }
 
@@ -1310,93 +1253,4 @@ REX_HOOK_RAW(sub_824345D8) {
     const float speed = h->vals_to.speed - (h->vals_to.speed - h->vals_from.speed) * back;
     if (std::isfinite(speed) && speed >= 0.0f) g::WriteF32(base, cg + kCgBobSpeed, speed);
   }
-}
-
-// ===========================================================================
-// Client side: the sprint button
-// ===========================================================================
-
-// +sprint (key, time) / -sprint: empty in the retail campaign.
-REX_EXTERN(__imp__IN_SprintDown);
-REX_HOOK_RAW(IN_SprintDown) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  Carry(ctx, base, g_input.OnSprintDown(key, time, mv::SprintButtonMode(), mv::SprintSetting()));
-}
-
-REX_EXTERN(__imp__IN_SprintUp);
-REX_HOOK_RAW(IN_SprintUp) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  Carry(ctx, base, g_input.OnSprintUp(key, time, mv::SprintButtonMode(), mv::SprintSetting()));
-}
-
-// +sprintbreath / -sprintbreath (World at War's Shift): hold breath while
-// aiming, sprint otherwise; empty in the retail campaign. [keybinds] Looking
-// through the binoculars counts as aiming: hold breath steadies them (as the
-// pad's L3 does once they are up).
-REX_EXTERN(__imp__IN_SprintbreathDown);
-REX_HOOK_RAW(IN_SprintbreathDown) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  const bool steady = Aiming() || (g_view.valid && g_view.in_binoculars);
-  Carry(ctx, base, g_input.OnSprintBreathDown(key, time, mv::SprintButtonMode(), mv::SprintSetting(), steady));
-}
-
-REX_EXTERN(__imp__IN_SprintbreathUp);
-REX_HOOK_RAW(IN_SprintbreathUp) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  Carry(ctx, base, g_input.OnSprintBreathUp(key, time, mv::SprintButtonMode(), mv::SprintSetting()));
-}
-
-// +binoculars / -binoculars: the pad's L3 in layouts A, B and D.
-REX_EXTERN(__imp__IN_BinocularsDown);
-REX_HOOK_RAW(IN_BinocularsDown) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  // [claude-9b-think] 2026-11-02 UNTESTED CoD4 sprint starts only at 105 of 127 forward (rules.cpp SprintAllowed); the
-  // pad's L3 meant sprint from 64 (sprint_input.h kPadSprintForward), so between the two it took the binoculars and
-  // didn't sprint. There it stays the binoculars.
-  if (mv::LocalRules().Cod4Sprint() && g_input.last_forwardmove() < mv::cod4::kSprintForwardMinimum) {
-    __imp__IN_BinocularsDown(ctx, base);
-    return;
-  }
-  bool handled = false;
-  const mv::KeyAction a =
-      g_input.OnBinocularsDown(key, time, mv::SprintButtonMode(), mv::SprintSetting(), g_view, &handled);
-  if (!handled) {
-    __imp__IN_BinocularsDown(ctx, base);
-    return;
-  }
-  Carry(ctx, base, a);
-}
-
-REX_EXTERN(__imp__IN_BinocularsUp);
-REX_HOOK_RAW(IN_BinocularsUp) {
-  const int key = static_cast<int32_t>(ctx.r3.u32), time = static_cast<int32_t>(ctx.r4.u32);
-  bool handled = false;
-  const mv::KeyAction a = g_input.OnBinocularsUp(key, time, mv::SprintButtonMode(), mv::SprintSetting(), &handled);
-  if (!handled) {
-    __imp__IN_BinocularsUp(ctx, base);
-    return;
-  }
-  Carry(ctx, base, a);
-}
-
-// CL_FinishMove(usercmd_t* cmd): the last step of making a usercmd.
-REX_EXTERN(__imp__CL_FinishMove);
-REX_HOOK_RAW(CL_FinishMove) {
-  const uint32_t cmd = ctx.r3.u32;
-  __imp__CL_FinishMove(ctx, base);
-  if (!ValidGuest(cmd)) return;
-  mv::CommandView view;
-  view.forwardmove = ReadS8(base, cmd + P.cmd.forwardmove);
-  view.buttons = g::ReadU32(base, cmd + P.cmd.buttons);
-  view.server_time = g::ReadS32(base, cmd + P.cmd.server_time);
-  // A new level restarts the clock: let go of the latch.
-  static int last_time = 0;
-  if (view.server_time < last_time) {
-    Carry(ctx, base, g_input.Reset(0));
-    g_view = mv::PlayerView{};
-  }
-  last_time = view.server_time;
-  bool clear = false;
-  Carry(ctx, base, g_input.OnCommand(view, g_view, mv::SprintButtonMode(), mv::SprintSetting(), NowMs(), &clear));
-  if (clear) g::WriteU32(base, cmd + P.cmd.buttons, view.buttons & ~mv::button::kSprint);
 }

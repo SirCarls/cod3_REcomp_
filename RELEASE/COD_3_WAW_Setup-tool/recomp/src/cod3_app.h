@@ -12,6 +12,7 @@
 #include <rex/ui/window_listener.h>
 
 #include "game/cutscene_skip.h"
+#include "game/native_movies.h"  // [claude-9b-think] UNTESTED
 #include "ui/game_console.h"
 #include "ui/hud_overlay.h"
 
@@ -21,8 +22,16 @@ class ConsoleKeyListener : public rex::ui::WindowInputListener {
   std::function<void(bool shift)> on_toggle;
   std::function<void()> on_close;
   std::function<void()> on_settings;
+  std::function<void()> on_fullscreen;  // [win-builds] 2026-12-01 res-fix rev 3.2: Alt+Enter
 
   void OnKeyDown(rex::ui::KeyEvent& e) override {
+    // [win-builds] 2026-12-01 res-fix rev 3.2: Alt+Enter toggles fullscreen (once a press), and is neither a movie
+    // skip nor an Enter for the game
+    if (e.virtual_key() == rex::ui::VirtualKey::kReturn && e.is_alt_pressed()) {
+      if (on_fullscreen && !e.prev_state()) on_fullscreen();
+      e.set_handled(true);
+      return;
+    }
     // Space, Enter and Escape skip a movie (game/cutscene_skip.h); the key
     // still reaches its binds.
     // [claude-9b-think] 2026-10-27 UNTESTED held to skip (cod3_skip_hold_ms; a press with 0), and any key shows the
@@ -46,6 +55,7 @@ class ConsoleKeyListener : public rex::ui::WindowInputListener {
   }
   // [claude-9b-think] A skip key let go: a hold ends (also with the console open, so a hold can't stick).
   void OnKeyUp(rex::ui::KeyEvent& e) override {
+    if (e.virtual_key() == rex::ui::VirtualKey::kReturn && e.is_alt_pressed()) return;  // [win-builds] rev 3.2
     if (const uint32_t key = SkipKey(e)) cod3::CutsceneSkip::Get().SkipKeyUp(key);
   }
   static uint32_t SkipKey(const rex::ui::KeyEvent& e) {
@@ -122,6 +132,7 @@ class Cod3App : public rex::ReXApp {
   MouseLookListener mouse_listener_;
   std::unique_ptr<cod3::ui::GameConsoleDialog> console_;
   std::unique_ptr<cod3::ui::HudOverlay> hud_;
+  std::unique_ptr<cod3::movies::FilmLayer> film_;  // [claude-9b-think] the PC's film picture (game/native_movies.h)
   std::unique_ptr<cod3::ui::SettingsWindow> settings_;
   std::filesystem::path config_path_;
   std::filesystem::path root_dir_;      // the game folder: assets/, data/, userdata/ (OnConfigurePaths)

@@ -205,7 +205,11 @@ player's client uses. The field of view is per player the same way: `cod3_fov_p2
 `cod3_fov_scale_p2` .. `_p4` (-1 = player 1's `cg_fov` / `cg_fovScale`), on that player's view only (F2 > Game >
 View, or the player's own Pause > OPTIONS > GAMEPLAY). So is the vehicle FOV scale: `cod3_vehicle_fov_scale_p2` ..
 `_p4` (-1 = player 1's `cod3_vehicle_fov_scale`), and the Use hold: `cod3_use_hold_ms_p2` .. `_p4` (-1 = player 1's
-`cod3_use_hold_ms`, -2 = the game's own hold, else milliseconds; each console runs its own players' Use). Every F2
+`cod3_use_hold_ms`, -2 = the game's own hold, else milliseconds; each console runs its own players' Use). So is the
+native renderer's draw distance: `cod3_native_draw_distance_p2` .. `_p4` (empty = player 1's
+`cod3_native_draw_distance`, else 100, 150, 200, 300 or 400 percent of the level's far plane), on that player's view
+only (F2 > Video > Quality > Distance, the tree under "Draw distance"); it draws farther models only, never changing
+`r_zfar` or anything the game reads. Every F2
 row and its setting: docs/F2_MENU.md. The port's settings
 that are rows of the game's own Options pages too (GAMEPLAY, CONTROLLER, AIM, AUDIO, INTERFACE):
 docs/GAMEPLAY_PATCHES.md 7.11.
@@ -228,6 +232,24 @@ docs/GAMEPLAY_PATCHES.md 7.11.
 World at War's `aim_turnrate_yaw` / `aim_turnrate_pitch` (degrees a second) have no match in Call of Duty 3,
 whose stick has no such speed: the console says so.
 
+## Camos and gloves
+
+The port's settings for gun camos and first-person arms from other Call of Duty games
+([CONVERTERS.md](CONVERTERS.md)). F2 > Game > Camos has a row for the first seven. All take effect at once.
+
+| setting | values (default) | what it does |
+|---|---|---|
+| `cod3_camo` | 0 / 1 (1) | Camos on the first-person guns. |
+| `cod3_camo_choices` | text | The camo of each player's guns, for example `p1 *=camo_0123456789ab; p1 springfield=none; p2 *=camo_ba9876543210`. `*` is every gun that isn't named; `none` is no camo. |
+| `cod3_camo_strength` | 0 to 100 (100) | How strongly the camo covers the gun, in percent. |
+| `cod3_gloves_on` | 0 / 1 (1) | Other games' arms and gloves in place of the game's own. |
+| `cod3_glove_choices` | text | The arms each player wears with each gun, written the same way: `p1 *=viewmodel_usa_marine_arms_0123abcd`. |
+| `cod3_camo_crawl` | 0 to 400 (100) | How fast moving camos and gloves move, in percent. |
+| `cod3_camo_largest_side` | 0 to 8192 (0) | The largest side a picture of a camo or of gloves is used at, in pixels; 0 is its full size. |
+| `cod3_camo_cache_mb`, `cod3_glove_cache_mb` | 0 to 4096 (128, 64) | Megabytes of video memory that may hold pictures nobody on screen wears, so that switching back to them is instant. |
+| `cod3_camo_cpu_blocks` | 0 / 1 (0) | Unpacks compressed pictures on the processor instead of the graphics card, so they are the same on every card. Takes more memory. |
+| `cod3_debug_camo_motion` | 0 / 1 (0) | Logs how far moving camos and gloves have moved, to check their pace. |
+
 ## Hidden switches
 
 Some dvars aren't made by the game at start:
@@ -249,6 +271,16 @@ Some dvars aren't made by the game at start:
   `com_statmon`, `cg_drawPosition` ...): the game still has them; most are
   cheat protected, and some do nothing in the retail build. Each row below
   says what it does.
+- **The native renderer's comparison switches** (the port's own, not the
+  game's; `cod3/Display`, take effect at once, one setting for the whole
+  screen: every player's view follows it). Each is on by default and is
+  turned off only to compare with how a class was drawn before:
+
+  | setting | values (default) | what it does |
+  |---|---|---|
+  | `cod3_native_water_tail` | 0 / 1 (1) | With `cod3_native_water`, draws what the game draws after the water (in its own order) after the water too, so the water hides what lies under it as on the console. Off: as before, everything opaque first. |
+  | `cod3_native_simple_exact` | 0 / 1 (1) | Lights and fogs the simple models (cdSimple) exactly as the game's shaders do, including the vertex-colored and fullbright ones. A model whose data can't be read is left out and counted in the census, never drawn another way. Off: the earlier approximate lighting. |
+  | `cod3_native_flags` | 0 / 1 (1) | Draws the flags (cdFlag) waving as the game's own vertex shader bends them, alpha-tested as the game does. Campaign only for now: cod3mp's flags are left out and counted. Off: flags left out. |
 
 ## How this list was made
 

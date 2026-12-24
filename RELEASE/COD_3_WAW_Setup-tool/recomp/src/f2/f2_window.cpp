@@ -14,6 +14,7 @@
 #include <rex/ui/window.h>
 
 #include "f2/f2_common.h"
+#include "f2/f2_input.h"  // [acct2-bro] 2026-11-29 Ctrl shortcuts and the system clipboard in Dear ImGui
 #include "f2/f2_rows.h"
 #include "f2/f2_theme.h"
 
@@ -28,8 +29,25 @@ SettingsWindow::SettingsWindow(rex::ui::ImGuiDrawer* drawer, WindowSpec spec, Pa
     : ImGuiDialog(drawer), spec_(std::move(spec)), pad_(pad), on_close_(std::move(on_close)) {}
 
 void SettingsWindow::Save() {
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+  // [rexglue-native thread2] 2026-12-01 Save runs for the Save button, or at close when a setting was changed here:
+  // a person's change, so SDK 0325's hold on a settings file that couldn't be read at start ends (it stays as .bad).
+  rex::cvar::NoteSettingChangedByPerson();
+#endif
   try {
     rex::cvar::SaveConfig(spec_.config_path);
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+    // [rexglue-native thread2] 2026-12-01 "Saved to" only when it was; a failed save says why and stays dirty, so
+    // closing the window tries again. The problem line starts with the file's name (one for another file is not
+    // this one's).
+    const auto file_utf8 = spec_.config_path.filename().u8string();
+    const std::string file_name(file_utf8.begin(), file_utf8.end());
+    if (const auto problem = rex::cvar::ConfigSaveProblem(); problem && problem->rfind(file_name, 0) == 0) {
+      status_ = "Not saved: " + *problem;
+      REXLOG_WARN("f2: {}", *problem);
+      return;
+    }
+#endif
     status_ = "Saved to " + spec_.config_path.filename().string();
     context_.dirty = false;
     REXLOG_INFO("f2: settings saved to {}", spec_.config_path.filename().string());
@@ -78,6 +96,19 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
   const bool shown = ImGui::Begin(title.c_str(), &open_, ImGuiWindowFlags_NoCollapse);
   ImGui::PopFont();
   if (shown) {
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+    // [rexglue-native thread2] 2026-12-01 The settings file's notes above the tabs, as in Call of Duty 3's window: from
+    // the start (a file that couldn't be read, kept as .bad; a .tmp an earlier run left), until the window is closed
+    // once; and a save that is failing (SDK 0325), until one works.
+    const auto start_note = rex::cvar::BrokenConfigNote();
+    const auto save_problem = rex::cvar::ConfigSaveProblem();
+    for (const auto* line : {&start_note, &save_problem}) {
+      if (!*line) continue;
+      ImGui::PushStyleColor(ImGuiCol_Text, CurrentColors().warn);
+      ImGui::TextWrapped("%s", (*line)->c_str());
+      ImGui::PopStyleColor();
+    }
+#endif
     // Tab labels in the bold font; their pages in the regular one.
     ImGui::PushFont(BoldFont(), 0.0f);
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
@@ -110,8 +141,7 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
       ImGui::SameLine();
       ImGui::TextDisabled("%s", status_.c_str());
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("  F2 or Back + Start (held) to close");
+    // [menus-native] 2026-12-07 portlayout: no closing line (Call of Duty 3's window shows none)
   }
   ImGui::End();
   if (context_.save_now) {
@@ -120,6 +150,9 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
   }
   if (!open_) {
     SaveIfDirty();
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+    rex::cvar::ClearBrokenConfigNote();  // [rexglue-native thread2] 2026-12-01 seen once: enough
+#endif
     if (on_close_) on_close_();
   }
 }
@@ -195,6 +228,7 @@ void Overlay::OnKeyDown(rex::ui::KeyEvent& e) {
 }
 
 void Overlay::OnDraw(ImGuiIO& io) {
+  KeepImGuiInput(io);  // [acct2-bro] 2026-11-29 owner 01:13: paste into F2's boxes (Ctrl+V, the clipboard; f2_input.h)
   if (options_.on_frame) options_.on_frame(*this);
   frame_cost::Tick();  // [f2-menus] 2026-11-11 the frame cost lines and log (f2_common.h), window open or not
   accel::Tick();       // [f2-menus] 2026-11-11 the sensitivity randomizer (after the frame cost lines: its line is under them)
@@ -206,27 +240,12 @@ void Overlay::OnDraw(ImGuiIO& io) {
       REXLOG_WARN("f2: saving the settings failed: {}", e.what());
     }
   }
-  const char* setting = options_.pad_shortcut_setting;
-  const bool enabled = !setting || !*setting || GetBool(setting);
-  if (pad_.Poll(enabled)) Toggle("controller: Back + Start held");
+  // [menus-native] 2026-12-07 portlayout: no controller hold opens or closes it (Call of Duty 3 has none; owner 12-07
+  // 15:03 PT). Poll still keeps the controller list for the navigation while the window is open.
+  pad_.Poll(false);
   pad_.FeedNavigation(io, window_ != nullptr);
 
-  // While Back + Start fill (past a quick press, which only pauses the game), a small hint at the top of the window.
-  const float progress = pad_.Progress();
-  if (progress > 0.2f) {
-    ApplyThemeIfChanged();
-    const ThemeColors& c = CurrentColors();
-    const char* text = window_ ? "Keep holding to close the settings" : "Keep holding to open the settings";
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    const ImVec2 pad(12.0f, 8.0f);
-    const ImVec2 p0((io.DisplaySize.x - size.x) * 0.5f - pad.x, 24.0f);
-    const ImVec2 p1(p0.x + size.x + pad.x * 2.0f, p0.y + size.y + pad.y * 2.0f + 4.0f);
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    dl->AddRectFilled(p0, p1, ImGui::GetColorU32(ImVec4(c.window.x, c.window.y, c.window.z, 0.9f)), 3.0f);
-    dl->AddText(ImVec2(p0.x + pad.x, p0.y + pad.y), ImGui::GetColorU32(c.text), text);
-    dl->AddRectFilled(ImVec2(p0.x, p1.y - 4.0f), ImVec2(p0.x + (p1.x - p0.x) * progress, p1.y),
-                      ImGui::GetColorU32(c.accent));
-  }
+  // [menus-native] 2026-12-07 portlayout: no hold, so no hold hint
 }
 
 }  // namespace f2

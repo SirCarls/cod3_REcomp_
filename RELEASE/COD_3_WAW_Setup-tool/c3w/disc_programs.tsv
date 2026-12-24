@@ -1,0 +1,38 @@
+# The program on every edition of a game's disc that this project has read, by its SHA-1. [portable-1221] 2026-12-22
+# Read by c3w/disc_programs.py. Names and checksums only, no game data. Tabs between the columns:
+#   program   the port's program that is translated from it (xplat/game_title.h)
+#   file      the program's name on the disc and in the game's folder
+#   code      editions with the same letter hold the same code (only dates, signatures or build paths differ), so a
+#             build from one runs with the files of the other (found by comparing the programs section by section);
+#             a letter counts within one program
+#   builds    yes: the setup tool builds the port from this edition
+#   sha1      the file's SHA-1
+#   edition   the disc's name
+program	file	code	builds	sha1	edition
+cod3	default.xex	a	yes	681724c40e250e584e6585dd903e05afa00a8634	Call of Duty 3 (USA, Europe)
+cod3	default.xex	a	yes	52447cb4189bc4168e71324255e9e7acf5495eb8	Call of Duty 3 (Germany)
+cod3	default.xex	a	yes	6f9247bb74c4006632a8556dcd1d41332139ff83	Call of Duty 3 (Europe: French, Spanish, Italian)
+cod3	default.xex	b	no	44cbd1e1d4e6d2e6b3ca1fdb525713cca144a888	Call of Duty 3 (Japan)
+cod3mp	codmp_xenonf.xex	a	yes	907985e2f1bdea255b52226ef39acf627c2d7ffc	Call of Duty 3 (USA, Europe)
+cod3mp	codmp_xenonf.xex	b	no	3bf53b8853650b214954358ee54b3ea9b4470053	Call of Duty 3 (Germany)
+cod3mp	codmp_xenonf.xex	c	no	758c31d57488502bdef19b5c016a97adfd81c28a	Call of Duty 3 (Europe: French, Spanish, Italian)
+cod3mp	codmp_xenonf.xex	d	no	d4ee5ba811b43bf89753d6a7f381f0650242d972	Call of Duty 3 (Japan)
+cod2	default.xex	a	yes	16da73ad198bea9f8203063ddb51172508064fb0	Call of Duty 2 (USA, Europe)
+cod2mp	default_mp.xex	a	yes	5c9672b2f3a9178192a6fab533ecd0d513ec3280	Call of Duty 2 (USA, Europe)
+cod4	default.xex	a	yes	2f3148ca7e4c17140e0d44714e204f570197af51	Call of Duty 4: Modern Warfare (World)
+cod4mp	default_mp.xex	a	yes	9d2f0236a318f36e31930d01cbe15df641af2f54	Call of Duty 4: Modern Warfare (World)
+waw	default.xex	a	yes	9972cdb7c1bf2f54c6ef7d58c9eb3b6d4a724708	Call of Duty: World at War (USA, Europe)
+bo1	default.xex	a	yes	177af142c223a49b126c47b59555dd0a87a45541	Call of Duty: Black Ops (USA, Europe)
+bo1mp	default_mp.xex	a	no	d69428cc9e0d56c33bc48f4302fa23dc7d92188e	Call of Duty: Black Ops (USA, Europe)
+codclassic	default.xex	a	yes	4b01c0e8968f86d68bfce1a699f23da2a0025c84	Call of Duty Classic (World, Xbox Live Arcade)
+codclassicmp	cod_mp.xex	a	yes	a8b6fa93d72f46159caf34e9575830a609383026	Call of Duty Classic (World, Xbox Live Arcade)
+bro	default.xbe	a	yes	5a84a08720483e93add552cfdbf7fbf924658553	Call of Duty 2: Big Red One, Collector's Edition (World)
+bro	default.xbe	a	yes	bb33fd9d2fd2d667df9e669dcb6b47a347bdccbb	Call of Duty 2: Big Red One (World)
+bro	default.xbe	a	yes	0461fa58b9d9ab52940926ad17a799e759045a14	Call of Duty 2: Big Red One (Germany)
+bro	default.xbe	b	yes	dda4cfecff47fd07db2200b11902ba7da0435936	Call of Duty 2: Big Red One (Europe: French, Spanish, Italian)
+bromp	codmp_xboxf.xbe	a	yes	6b8f7b03d00822c46df512f90cd4a9095c93df26	Call of Duty 2: Big Red One, Collector's Edition (World)
+bromp	codmp_xboxf.xbe	b	yes	087c7f2f3362e11a9b168419994a81e6cda2aa6e	Call of Duty 2: Big Red One (World)
+bromp	codmp_xboxf.xbe	c	yes	50c0cd8ee1cdd2efbbb1f7d1115af11da5889565	Call of Duty 2: Big Red One (Europe: French, Spanish, Italian)
+bromp	codmp_xboxf.xbe	c	yes	c821b08a54f18563e0da88d9b6a59ab92a84b9c0	Call of Duty 2: Big Red One (Germany)
+fh	default.xbe	a	yes	938a7b1e17928de49cb3c5834d61abcd3d9081c8	Call of Duty: Finest Hour (Europe: English, French, Spanish, Italian)
+fh	default.xbe	b	no	6080356e03ff73417fb3a9468a65814a146a4057	Call of Duty: Finest Hour (USA, Europe)

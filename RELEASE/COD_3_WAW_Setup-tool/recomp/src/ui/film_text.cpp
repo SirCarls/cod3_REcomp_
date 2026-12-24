@@ -257,6 +257,7 @@ void Draw(float ax, float ay, float aw, float ah) {
 }  // namespace cod3::film_text
 
 #if !defined(COD3_MP)
+#include "game/native_movies.h"  // [acct2-ocr] 2026-11-14 NoteFilmName
 // Game_PlayCinematic (r3 the film's name; returns whether it opened). Its callers:
 // the level loader (the briefing) and the blocking film loop (legal screens,
 // logos, attract, bonus films, finale).
@@ -264,6 +265,7 @@ REX_EXTERN(__imp__sub_824EED20);
 REX_HOOK_RAW(sub_824EED20) {
   const uint32_t name_at = ctx.r3.u32;
   const std::string name = name_at ? cod3::guest::ReadString(base, name_at, 64) : std::string();
+  cod3::movies::NoteFilmName(name);  // [acct2-ocr] 2026-11-14: the PC's film player's (game/native_movies.h)
   __imp__sub_824EED20(ctx, base);
   cod3::film_text::OnFilmStart(base, name, (ctx.r3.u32 & 0xFF) != 0);
 }

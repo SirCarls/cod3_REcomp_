@@ -1,0 +1,14 @@
+# The compiler switches the renderer's own source (ngl_vk.cpp) is always compiled with, one per line.
+# ngl_vk/CMakeLists.txt reads this file, and so does any tool that compiles the renderer outside CMake
+# (Call of Duty 3's build_cod3.py). Lines that start with # are notes. The language level, C++17 with the GNU
+# extensions (-std=gnu++17), is set in CMakeLists.txt.
+
+# No exceptions and no run-time type information: the renderer uses neither, and without them it needs nothing
+# from the C++ run-time library, so a C program (Big Red One, Finest Hour) links it as before.
+-fno-exceptions
+-fno-rtti
+
+# Float maths is done as written: a multiply and an add stay two operations with two roundings, never one fused
+# multiply-add, whatever CPU level or compiler a build asks for (the project's rounding rule). Left to their
+# defaults, clang and gcc fuse as soon as the CPU level has the instruction (x86-64-v3, every ARM64).
+-ffp-contract=off

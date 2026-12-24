@@ -1,7 +1,7 @@
 // cod3 - [acct2-ocr] 2026-11-07 The port's own settings as rows of the game's in-game Options pages (owner 23:17:
 // "keep going. Option menus need more options. We can edit a lot"), in both programs:
-//  * the campaign's Pause > Options pages (game/menu_fov.cpp): GAMEPLAY has nine of these rows after BATTLE
-//    ACTIONS, CONTROLLER seven after its own three (kCampaignGameplay and kCampaignController below; ten rows fill
+//  * the campaign's Pause > Options pages (game/menu_fov.cpp): GAMEPLAY has eight of these rows after BATTLE
+//    ACTIONS, MOVEMENT three, CONTROLLER seven after its own three (kCampaignGameplay and kCampaignController below; ten rows fill
 //    a page, as AIM's ten do);
 //  * cod3mp's Pause > OPTIONS categories (game/options_pages.cpp, game/mp/options_mp.cpp): more rows on GAMEPLAY
 //    and AIM, and two more categories, AUDIO and INTERFACE.
@@ -11,12 +11,14 @@
 // Split screen (owner 22:24 "Make sure these controller options account for split-screen", 22:48 "This per player
 // thing needs to be for all the other decomps too"): a row that is a player's own follows the menu's player in
 // cod3mp: LEFT-HANDED WEAPON (cod3_viewmodel_flip, _2 .. _4), VEHICLE FOV SCALE (cod3_vehicle_fov_scale and
-// cod3mp's cod3_vehicle_fov_scale_p2 .. _p4, game/fov.h) and USE HOLD TIME (cod3_use_hold_ms and cod3mp's
-// cod3_use_hold_ms_p2 .. _p4, game/use_hold.h; owner 23:40 "it's per person"). The mouse rows are the keyboard and
+// cod3mp's cod3_vehicle_fov_scale_p2 .. _p4, game/fov.h), SPRINT BUTTON (game/movement/sprint_choice.h) and USE ON
+// CONTROLLER (cod3_use_hold_ms and cod3mp's cod3_use_hold_ms_p2 .. _p4, game/use_hold.h; owner 23:40 "it's per
+// person"). The mouse rows are the keyboard and
 // mouse player's (the local client on controller 0): the other players' menus show them but don't change them. The
 // rest is the machine's (one sound, one text language, the prompts' pictures: "auto" is each player's own
-// controller). A row a program doesn't have (the campaign's cutscene rows, cod3mp's split-screen HUD) isn't on the
-// other's pages.
+// controller). A row a program doesn't have (the campaign's cutscene rows) isn't on the other's pages. [thread2 hudarea]
+// 2026-12-01 HUD AREA (cod3_hud_area, cod3mp's _p2 .. _p4) is a player's own; cod3mp's GAMEPLAY page has it, the
+// campaign's VIDEO page (game/menu_fov.cpp).
 //
 // The rows' texts: labels by key (COD3_PORT_*), answered by the Localize hooks (a pack's "@port" row in the chosen
 // language first, game/text_language.h PortText; else the English here); values and notes in English.
@@ -42,7 +44,9 @@ enum Row : int {
   kSkipCutscenes,     // SKIP CUTSCENES        cod3_skip_movies (campaign)
   kSkipHold,          // HOLD TO SKIP          cod3_skip_hold_ms (campaign)
   kCutsceneBars,      // CUTSCENE BARS         cod3_letterbox (campaign)
-  kUseHold,           // USE HOLD TIME         cod3_use_hold_ms (cod3mp: _p2 .. _p4, the player's own)
+  kSprintButton,      // SPRINT BUTTON         cod3_sprint_toggle (cod3mp: _p2 .. _p4, the player's own)
+  kUseController,     // USE ON CONTROLLER     cod3_use_hold_ms (cod3mp: _p2 .. _p4, the player's own)
+  kUseKeyboard,       // USE ON KEYBOARD       cod3_use_hold_kbm_ms (the keyboard and mouse player's)
   kLeftHanded,        // LEFT-HANDED WEAPON    cod3_viewmodel_flip, _2 .. _4 (the player's own)
   kVehicleFov,        // VEHICLE FOV SCALE     cod3_vehicle_fov_scale (cod3mp: _p2 .. _p4, the player's own)
   kTextLanguage,      // TEXT LANGUAGE         cod3_text_language (game/text_language.h)
@@ -59,7 +63,8 @@ enum Row : int {
   kMouseSmoothing,    // EVEN MOUSE TURNING    cod3_mouse_resample (the keyboard and mouse player's)
   kColorCodes,        // COLORS IN NAMES       cod3_color_codes_in_text
   kShowVersion,       // SHOW VERSION          cod3_show_version
-  kSplitHud,          // SPLIT-SCREEN HUD      cod3_hud_safe_area (cod3mp)
+  kSplitHud,          // HUD AREA              cod3_hud_area (cod3mp: _p2 .. _p4, the player's own; [thread2 hudarea]
+                      //                       2026-12-01, was SPLIT-SCREEN HUD, cod3_hud_safe_area, cod3mp only)
   // [acct2-ocr] 2026-11-21 the CROSSHAIR page: the menu's player's crosshair (cod3_crosshair_p1 .. _p4)
   kXhairStyle,        // STYLE
   kXhairDot,          // CENTER DOT
@@ -75,8 +80,13 @@ enum Row : int {
 
 // The campaign's pages (game/menu_fov.cpp): GAMEPLAY's rows after BATTLE ACTIONS, CONTROLLER's after
 // game/menu_controller.h's three.
-inline constexpr int kCampaignGameplay[] = {kSkipCutscenes, kSkipHold,    kCutsceneBars, kUseHold, kLeftHanded,
-                                            kVehicleFov,    kTextLanguage, kVoices,      kVolume};
+// [thread2 hudarea] 2026-12-01 HUD AREA is not on this page (BATTLE ACTIONS and these nine make ten, the most a page
+// holds): the campaign has it on Pause > Options > VIDEO, after the video rows (menu_fov.cpp kVideoPage).
+inline constexpr int kCampaignGameplay[] = {kSkipCutscenes, kSkipHold,     kCutsceneBars, kLeftHanded,
+                                            kVehicleFov,    kTextLanguage, kVoices,       kVolume};
+// [sens-1222] 2026-12-22 The buttons that are held or pressed, together: on MOVEMENT in the campaign (game/menu_fov.cpp),
+// where SPRINT BUTTON was, and on GAMEPLAY in cod3mp, which has no MOVEMENT page.
+inline constexpr int kHoldRows[] = {kSprintButton, kUseController, kUseKeyboard};
 inline constexpr int kCampaignController[] = {kKeyPrompts, kKeyCaps,  kButtonStyle,   kRawMouse,
                                               kInvertMouse, kMouseAds, kMouseSmoothing};
 

@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,19 @@ class Engine {
   void DropArchived(const std::string& cvar);
   std::map<std::string, std::string> ArchivedCvars();
   void SaveConfig();
+  // [rexglue-native thread2] 2026-12-01 True once when a watched cvar changed cod3_max_fps and the settings file
+  // (cod3.toml) hasn't been written since (SyncWatchedCvars waits about a second after the last change). Any thread;
+  // the app's exit save calls it and writes the file when it says so.
+  bool TakePendingSettingsSave();
+  // [rexglue-native thread2] 2026-12-01 A person changed a setting (F2, the game's Options menus, a console line):
+  // SDK 0325 then saves over a cod3.toml that couldn't be read at start (kept as .bad). Code changing settings on its
+  // own must not call it. Nothing with an SDK without 0325. Any thread.
+  static void NoteSettingChangedByPerson();
+  // What F2 shows about the settings files (cod3.toml / cod3mp.toml and cod3_config.cfg): with
+  // include_start_notes, the notes from the start (an unreadable file kept as .bad, a .tmp left by an earlier run
+  // kept as .unsaved), then any save that is failing. ClearSettingsStartNotes once they have been shown. Any thread.
+  std::vector<std::string> SettingsFileLines(bool include_start_notes);
+  void ClearSettingsStartNotes();
 
   // The player's own cg_fov / cg_fovScale, kept on the host so the UI never
   // touches guest memory, and always within the effective range (game/fov.h;
@@ -128,6 +142,10 @@ class Engine {
   std::filesystem::path config_path_;
   std::map<std::string, std::string> archived_;
   bool config_loaded_ = false;
+  // [rexglue-native thread2] 2026-12-01 cod3_config.cfg's notes for F2 (SettingsFileLines), under mutex_.
+  std::optional<std::string> config_start_note_;    // a .tmp left by an earlier run, moved aside (LoadConfig)
+  std::optional<std::string> config_save_problem_;  // the last save failed (SaveConfig); cleared when one works
+  bool config_save_failed_ = false;                 // SyncWatchedCvars tries again about once a second
 
   uint32_t fov_scale_cvar_ = 0;
   uint32_t developer_cvar_ = 0;
@@ -140,6 +158,12 @@ class Engine {
     bool seen = false;     // the first value seen is the starting value, not a change
   };
   WatchedCvar watched_[2] = {{"com_maxfps"}, {"cg_drawFPS"}};
+  // [rexglue-native thread2] 2026-12-01 SyncWatchedCvars by time, not frames (guest main thread, except the atomic).
+  std::chrono::steady_clock::time_point watched_next_lookup_{};  // next look for a watched cvar not registered yet
+  std::chrono::steady_clock::time_point watched_save_due_{};     // when the waiting save is written
+  bool watched_save_pending_ = false;                           // a watched change waits to be written
+  std::chrono::steady_clock::time_point save_retry_due_{};       // next look for a failed save to try again
+  std::atomic<bool> settings_save_pending_{false};              // ... and it changed cod3_max_fps (cod3.toml)
   std::atomic<int> draw_fps_{0};
 };
 

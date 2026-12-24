@@ -15,17 +15,28 @@
 
 #include "game/addresses.h"
 #include "game/guest.h"
+#include "game/keybinds/binds.h"  // MsSinceWaitingUseRelease
 #include "game/program.h"
+#include "game/use_hold_check.h"
 
 REXCVAR_DEFINE_INT32(cod3_use_hold_ms, -1, "cod3/Game",
-                     "How long Use is held to pick up a weapon or ammo, man a gun or get into a vehicle, in "
-                     "milliseconds. -1: the game's own (g_useholdtime: 250 with every controller layout); 0: a "
-                     "press uses at once, and the hints say \"Press\" instead of \"Press and hold\". The "
-                     "controller's Use button also reloads: a press shorter than this reloads, so at 0 it uses "
-                     "what is in reach instead of reloading (the keyboard's Use and Reload keys are separate). "
-                     "Scripted holds (planting a charge, opening a gate) keep their own time. Multiplayer: player "
-                     "1's; split-screen players 2 to 4 have cod3_use_hold_ms_p2 .. _p4")  // [acct2-ocr] 2026-11-07
+                     "The controller's Use button: how long it is held to pick up a weapon or ammo, man a gun or get "
+                     "into a vehicle, in milliseconds. -1: the game's own (g_useholdtime: 250 with every controller "
+                     "layout); 0: a press uses at once, and the hints say \"Press\" instead of \"Press and hold\". "
+                     "The same button reloads: a press shorter than this reloads, so at 0 it uses what is in reach "
+                     "instead of reloading. It has nothing to do with sprint. Scripted holds (planting a charge, "
+                     "opening a gate) keep their own time. Multiplayer: player 1's; split-screen players 2 to 4 have "
+                     "cod3_use_hold_ms_p2 .. _p4. The keyboard's Use key has cod3_use_hold_kbm_ms")
     .range(-1, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [sens-1222] 2026-12-22 The keyboard's Use key by itself. The game registers g_useholdtime as 0, a press; only the
+// controller layouts' cfgs set 250, because there one button uses and reloads. So a key starts as a press, unless the
+// player had already picked a time for Use (then that stays theirs until they pick one for the key).
+REXCVAR_DEFINE_INT32(cod3_use_hold_kbm_ms, -2, "cod3/Game",
+                     "The keyboard's Use key: how long it is held, in milliseconds, for the player on the keyboard and "
+                     "mouse (any split-screen player). 0: a press; -1: the game's own; -2: not picked yet, which is "
+                     "cod3_use_hold_ms if that is 0 or more, else a press")
+    .range(-2, 1000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #if defined(COD3_MP)
 // [acct2-ocr] 2026-11-07 per player (owner 23:40: "it's per person"; use_hold.h SettingMsFor).
@@ -109,7 +120,13 @@ int OwnSettingMs(int player) {
   }
 }
 
-int SettingMsFor(int player) {
+int KeyboardSettingMs() {
+  const int own = std::clamp<int>(REXCVAR_GET(cod3_use_hold_kbm_ms), kNotPicked, 1000);
+  return own == kNotPicked ? std::max(SettingMs(), 0) : own;
+}
+
+int SettingMsFor(int player, Device device) {
+  if (device == Device::kKeyboard) return KeyboardSettingMs();
   if (player <= 0 || player >= kPlayers || !cod3::kMultiplayer) return SettingMs();
   const int own = OwnSettingMs(player);
   return own == -1 ? SettingMs() : own == -2 ? -1 : own;
@@ -122,30 +139,48 @@ const char* SettingName(int player) {
   return cod3::kMultiplayer && player > 0 && player < kPlayers ? kNames[player] : nullptr;
 }
 
+bool PickMs(int player, Device device, int ms) {
+  const char* name = device == Device::kKeyboard ? kKeyboardSettingName : SettingName(player);
+  if (!name) return false;
+  // A key without a pick of its own shows and does player 1's: from now on it keeps what it did, so changing the
+  // controller's never changes the key.
+  if (device == Device::kController && player == 0 && REXCVAR_GET(cod3_use_hold_kbm_ms) == kNotPicked)
+    rex::cvar::SetFlagByName(kKeyboardSettingName, std::to_string(KeyboardSettingMs()));
+  return rex::cvar::SetFlagByName(name, std::to_string(ms));
+}
+
+void LastPress::Note(int player, int key) {
+  if (player < 0 || player >= kPlayers) return;
+  const bool keyboard = key == kKeyboardKey1 || key == kKeyboardKey2;
+  by_[size_t(player)].store(keyboard ? Device::kKeyboard : Device::kController, std::memory_order_relaxed);
+}
+
+Device LastPress::Of(int player) const {
+  if (player < 0 || player >= kPlayers) return Device::kController;
+  return by_[size_t(player)].load(std::memory_order_relaxed);
+}
+
+LastPress& Presses() {
+  static LastPress presses;
+  return presses;
+}
+
 // [acct2-main] 2026-11-13 the player's own setting on every console (was: only where the server runs, else the
 // game's). cod3mp's ClientThink_real (0x82592CD0) calls the Use check (0x8256E678 -> 0x8256B478) for this console's
 // own players only, a joined console's included (MP_MOVEMENT_PLAN.md T2: the host never runs it for the joiner), and
 // the check's hook below takes that player's setting there; so a joined player at 0 read "Press and hold" for a Use
 // that a press already did.
-int CurrentMsFor(uint8_t* base, int player) {
-  const int ms = SettingMsFor(player);
+int CurrentMsFor(uint8_t* base, int player, Device device) {
+  const int ms = SettingMsFor(player, device);
   if (!base) return std::max(ms, 0);
   if (ms >= 0) return ms;
   return GameMs(base);
 }
 
-int CurrentMs(uint8_t* base) {
-  int player = 0;
-  if (cod3::kMultiplayer && base) {
-    const uint32_t active = ReadU32(base, addr::kActiveLocalClient);
-    if (active < uint32_t(kPlayers)) player = int(active);
-  }
-  return CurrentMsFor(base, player);
-}
-
 std::string SettingsKey() {
   std::string key;
   for (int p = 0; p < (cod3::kMultiplayer ? kPlayers : 1); ++p) key += std::to_string(OwnSettingMs(p)) + ',';
+  key += "key " + std::to_string(KeyboardSettingMs());
   return key;
 }
 
@@ -190,13 +225,84 @@ std::string Pressed(const std::string& text, const std::string& press_and_hold, 
 // midasm hook on `cmpw cr6,r10,r11` right after the game loads g_useholdtime's
 // integer into r11 (campaign 0x8254A4F8, cod3mp 0x8256B57C: the server's hold
 // check, for each client): the hold cod3_use_hold_ms asks for, when it is 0
-// or more. The game's own value stays in its dvar.
+// or more, else the game's own; both in real time (use_hold_check.h). The
+// game's own value stays in its dvar.
 // ---------------------------------------------------------------------------
-#if defined(COD3_MP)
-// [acct2-ocr] 2026-11-07 Whose check runs now (use_hold.h): the local client whose entity 0x8256B478 was called
-// with (its r3), -1 an entity of none of this console's players, -2 outside that call. The server's thread only.
 namespace {
-thread_local int t_use_player = -2;
+
+// What the check gives `player`: the time of the device they last pressed Use on.
+int HoldFor(int player) {
+  return cod3::use_hold::SettingMsFor(player, cod3::use_hold::Presses().Of(player));
+}
+const char* DeviceName(int player) {
+  return cod3::use_hold::Presses().Of(player) == cod3::use_hold::Device::kKeyboard ? "keyboard" : "controller";
+}
+cod3::use_hold::UseHoldCheck& Check() {
+  static cod3::use_hold::UseHoldCheck check;
+  return check;
+}
+// Whose check runs now: the entity it was called with, and the local player that is (-1: none of this console's).
+struct RunningCheck {
+  uint8_t* base = nullptr;
+  uint32_t entity = 0;
+  int player = -1;
+  int32_t now = 0;  // the game's clock when it was called
+};
+thread_local RunningCheck t_running;
+// The player whose button is being pressed now: the campaign's one, cod3mp's active local client.
+int PressingPlayer(uint8_t* base) {
+  return cod3::kMultiplayer ? static_cast<int>(cod3::guest::ReadU32(base, cod3::addr::kActiveLocalClient)) : 0;
+}
+
+// The game's clock, which its button functions are given their times on.
+int32_t ClockMs(PPCContext& ctx, uint8_t* base) {
+  return static_cast<int32_t>(cod3::guest::Call(ctx, base).Invoke(cod3::addr::keybinds::kSysMilliseconds));
+}
+
+// The game's button functions get the key in r3 and the time it moved in r4.
+void NoteUseDown(PPCContext& ctx, uint8_t* base) {
+  const int player = PressingPlayer(base), key = static_cast<int32_t>(ctx.r3.u32);
+  cod3::use_hold::Presses().Note(player, key);
+  Check().clock().ButtonDown(player, key, static_cast<int32_t>(ctx.r4.u32), ClockMs(ctx, base));
+}
+void NoteUseUp(PPCContext& ctx, uint8_t* base) {
+  cod3::use_hold::NoteKeyUp(base, static_cast<int32_t>(ctx.r3.u32), static_cast<int32_t>(ctx.r4.u32));
+}
+
+}  // namespace
+
+void cod3::use_hold::NoteKeyUp(uint8_t* base, int key, int32_t time) {
+  Check().clock().ButtonUp(PressingPlayer(base), key, time);
+}
+
+// The game's two Use buttons: +activate (the keyboard's Use) and +activatereload (the controller's X, and the
+// keyboard's Use or reload). r3 is the key that pressed it. Noted before the game's own code runs, so the check
+// that this press starts already knows.
+REX_EXTERN(__imp__IN_ActivateDown);
+REX_HOOK_RAW(IN_ActivateDown) {
+  NoteUseDown(ctx, base);
+  __imp__IN_ActivateDown(ctx, base);
+}
+REX_EXTERN(__imp__IN_ActivatereloadDown);
+REX_HOOK_RAW(IN_ActivatereloadDown) {
+  NoteUseDown(ctx, base);
+  __imp__IN_ActivatereloadDown(ctx, base);
+}
+REX_EXTERN(__imp__IN_ActivateUp);
+REX_HOOK_RAW(IN_ActivateUp) {
+  NoteUseUp(ctx, base);
+  __imp__IN_ActivateUp(ctx, base);
+}
+REX_EXTERN(__imp__IN_ActivatereloadUp);
+REX_HOOK_RAW(IN_ActivatereloadUp) {
+  NoteUseUp(ctx, base);
+  __imp__IN_ActivatereloadUp(ctx, base);
+}
+
+#if defined(COD3_MP)
+// [acct2-ocr] 2026-11-07 The local client whose entity 0x8256B478 was called with (its r3), -1 an entity of none of
+// this console's players. The server's thread only.
+namespace {
 constexpr uint32_t kLocalEntities = 0x82BCC7FC;  // game/movement/program_mp.h mp_fn::kLocalEntities
 bool Valid(uint32_t p) { return p >= 0x10000 && p < 0xC0000000u && (p & 3) == 0; }
 int LocalPlayerOfEntity(uint8_t* base, uint32_t ent) {
@@ -210,40 +316,57 @@ int LocalPlayerOfEntity(uint8_t* base, uint32_t ent) {
 
 REX_EXTERN(__imp__sub_8256B478);
 REX_HOOK_RAW(sub_8256B478) {
-  const int outer = t_use_player;
-  t_use_player = LocalPlayerOfEntity(base, ctx.r3.u32);
+  const RunningCheck outer = t_running;
+  const int player = LocalPlayerOfEntity(base, ctx.r3.u32);
+  t_running = {base, ctx.r3.u32, player, ClockMs(ctx, base)};
   if (REXCVAR_GET(cod3_debug_use_hold)) {
     static std::atomic<uint64_t> last[8] = {};
     const uint32_t ent = ctx.r3.u32;
-    const int ms = t_use_player >= 0 ? cod3::use_hold::SettingMsFor(t_use_player) : -1;
-    const uint64_t key = (uint64_t(ent) << 32) | uint32_t(ms + 3) << 8 | uint32_t(t_use_player + 2);
+    const int ms = player >= 0 ? HoldFor(player) : -1;
+    const uint64_t key = (uint64_t(ent) << 32) | uint32_t(ms + 3) << 8 | uint32_t(player + 2);
     if (last[(ent >> 4) & 7].exchange(key, std::memory_order_relaxed) != key)
       REXLOG_INFO("cod3: Use hold check: entity {:08X} = {} -> {}", ent,
-                  t_use_player >= 0 ? "local player " + std::to_string(t_use_player + 1)
-                                    : std::string("none of this console's players"),
+                  player >= 0 ? "local player " + std::to_string(player + 1)
+                              : std::string("none of this console's players"),
                   ms >= 0 ? std::to_string(ms) + " ms" : std::string("the game's own"));
   }
   __imp__sub_8256B478(ctx, base);
-  t_use_player = outer;
+  t_running = outer;
+}
+#else
+// The campaign's check, player 1's.
+REX_EXTERN(__imp__sub_8254A460);
+REX_HOOK_RAW(sub_8254A460) {
+  const RunningCheck outer = t_running;
+  t_running = {base, ctx.r3.u32, 0, ClockMs(ctx, base)};
+  __imp__sub_8254A460(ctx, base);
+  t_running = outer;
 }
 #endif
 
+// Keys are handed to the game once a frame, so a key can be up again while the game still has it down. The hold ends
+// with the finger, so it is told before the check answers.
+static void EndHoldOfReleasedKey(int player, int32_t now) {
+  const auto key = Check().clock().KeyHeld(player);
+  if (!key) return;
+  if (const auto ago_ms = cod3::binds::MsSinceWaitingUseRelease(*key))
+    Check().clock().ButtonUp(player, *key, now - static_cast<int32_t>(*ago_ms));
+}
+
 void Cod3UseHoldTime(PPCRegister& r11) {
-  // [acct2-ocr] 2026-11-07 the checked player's own (cod3mp; the campaign's player 1)
-  int player = 0;
-#if defined(COD3_MP)
-  player = t_use_player == -2 ? 0 : t_use_player;  // outside the call: player 1's, as before
-#endif
-  const int ms = player >= 0 ? cod3::use_hold::SettingMsFor(player) : -1;
+  const int player = t_running.player;
+  if (player < 0) return;  // another console's player: that console times them
+  EndHoldOfReleasedKey(player, t_running.now);
+  const int ms = HoldFor(player), game = static_cast<int>(r11.u32);
   static std::atomic<int> logged[cod3::use_hold::kPlayers] = {};  // ms + 3 last logged; 0: not yet
-  const int slot = player >= 0 ? player : 0;
-  if (player >= 0 && logged[slot].exchange(ms + 3, std::memory_order_relaxed) != ms + 3) {
-    const int game = static_cast<int>(r11.u32);
+  if (logged[player].exchange(ms + 3, std::memory_order_relaxed) != ms + 3) {
     if (ms >= 0)
-      REXLOG_INFO("cod3: Use is held {} ms (player {}: {}; the game's g_useholdtime is {})", ms, player + 1,
-                  cod3::use_hold::SettingName(player) ? cod3::use_hold::SettingName(player) : "?", game);
+      REXLOG_INFO("cod3: Use is held {} ms (player {}, {}; the game's g_useholdtime is {})", ms, player + 1,
+                  DeviceName(player), game);
     else
-      REXLOG_INFO("cod3: Use is held the game's {} ms (g_useholdtime; player {})", game, player + 1);
+      REXLOG_INFO("cod3: Use is held the game's {} ms (g_useholdtime; player {}, {})", game, player + 1,
+                  DeviceName(player));
   }
-  if (ms >= 0) r11.u64 = static_cast<uint32_t>(ms);
+  r11.u64 = Check().HoldTimeForGame(t_running.base, t_running.entity, player, ms >= 0 ? ms : game, DeviceName(player),
+                                    t_running.now);
 }

@@ -50,4 +50,9 @@ namespace cod3 {
 // setting's change callback).
 void ApplyShadowQuality();
 
+// [rexglue-native thread2] 2026-12-07 lowspec: true while cod3_shadow_quality is "off" (any thread; an atomic read,
+// no allocation, so the native renderer reads it every frame). The native renderer then draws no sun shadow map
+// (game/ngl_side.cpp ShadowFor), as the game draws its own maps empty: nothing is in shadow, the sunlight stays.
+bool DynamicShadowsOff();
+
 }  // namespace cod3

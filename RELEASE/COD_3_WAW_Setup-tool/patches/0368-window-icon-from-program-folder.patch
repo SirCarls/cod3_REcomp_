@@ -1,0 +1,45 @@
+SDK patch 0368 (portable-1221): the game's window icon on Linux.
+The setup tool writes the player's own disc picture as window-icon.bmp beside the programs (c3w/packaging.py,
+write_window_icon); the SDL window loads it when it opens. Without the file nothing changes. Windows and macOS windows
+take their icon from the .exe or the .app. Big Red One and Finest Hour do the same with xplat/window_icon.h.
+
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -111,6 +111,26 @@
+   return text.empty() ? std::string("none listed") : text;
+ }
+ 
++#if REX_PLATFORM_LINUX
++// [cod3 0368] The window's icon: window-icon.bmp beside the program, the
++// picture from the player's own disc that the setup tool writes there. Without
++// the file the window keeps the desktop's plain icon. (A Windows program's
++// window takes the icon inside its .exe.)
++void SetWindowIconFromProgramFolder(SDL_Window* window) {
++  const char* program_folder = SDL_GetBasePath();
++  if (!program_folder) {
++    return;
++  }
++  const std::string icon_path = std::string(program_folder) + "window-icon.bmp";
++  if (SDL_Surface* icon = SDL_LoadBMP(icon_path.c_str())) {
++    if (!SDL_SetWindowIcon(window, icon)) {
++      REXLOG_INFO("The window keeps the desktop's plain icon: {}", SDL_GetError());
++    }
++    SDL_DestroySurface(icon);
++  }
++}
++#endif
++
+ #if REX_PLATFORM_WIN32
+ // start_in_background: puts the (still hidden) window at the bottom of the
+ // stacking order; SDL then shows it there without activating it.
+@@ -400,6 +420,9 @@
+   }
+   sdl_window_id_ = SDL_GetWindowID(sdl_window_);
+   sdl_app_context().RegisterWindow(sdl_window_id_, this);
++#if REX_PLATFORM_LINUX
++  SetWindowIconFromProgramFolder(sdl_window_);  // [cod3 0368]
++#endif
+ 
+   fullscreen_waits_for_focus_ = background;
+   if (fullscreen_at_once) {

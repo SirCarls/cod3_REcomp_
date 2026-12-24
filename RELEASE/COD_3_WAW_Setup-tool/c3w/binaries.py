@@ -178,62 +178,6 @@ def linux_system_libraries() -> Set[str]:
     return names
 
 
-# The Visual C++ runtime. The build PC has it in System32 (Visual Studio
-# installs it), but a PC without the "Visual C++ Redistributable" doesn't, so
-# it's packed next to the game (Microsoft allows that "app-local" copy).
-VC_RUNTIME_PREFIXES = ("msvcp140", "vcruntime140", "concrt140", "vccorlib140", "vcomp140")
-
-
-def windows_is_system_dll(name: str) -> bool:
-    low = name.lower()
-    if low.startswith(VC_RUNTIME_PREFIXES):
-        return False
-    if low.startswith(("api-ms-win-", "ext-ms-")):
-        return True   # API sets, resolved by Windows itself
-    root = os.environ.get("SystemRoot") or os.environ.get("windir")
-    if not root:
-        return False
-    return any((Path(root) / sub / name).exists() for sub in ("System32", "SysWOW64"))
-
-
-def windows_runtime_from_system(missing: List[Tuple[str, str]]) -> Tuple[List[Path], List[Tuple[str, str]]]:
-    """The Visual C++ runtime DLLs among `missing` ((file, library) pairs
-    from gather), taken from Windows' System32 folder: the copies of the
-    Visual C++ Redistributable, which Visual Studio's installer puts there.
-    For a Visual Studio without its own redistributable folder. Returns the
-    files found and what is still missing."""
-    root = os.environ.get("SystemRoot") or os.environ.get("windir")
-    system32 = Path(root) / "System32" if root else None
-    try:
-        # By lower-case name: import tables say VCRUNTIME140.dll.
-        listing = {name.lower(): system32 / name for name in os.listdir(system32)} if system32 else {}
-    except OSError:
-        listing = {}
-    found: List[Path] = []
-    still: List[Tuple[str, str]] = []
-    for by, lib in missing:
-        system_copy = listing.get(lib.lower())
-        if lib.lower().startswith(VC_RUNTIME_PREFIXES) and system_copy and system_copy.is_file():
-            if system_copy not in found:
-                found.append(system_copy)
-        else:
-            still.append((by, lib))
-    return found, still
-
-
-def vc_runtime_dirs(vs_path: Optional[Path]) -> List[Path]:
-    """Visual Studio's redistributable copies of the C++ runtime (x64),
-    newest first: VC/Redist/MSVC/<version>/x64/Microsoft.VC14x.CRT."""
-    if not vs_path:
-        return []
-    redist = Path(vs_path) / "VC" / "Redist" / "MSVC"
-    if not redist.is_dir():
-        return []
-    dirs = [d for d in redist.glob("*/x64/Microsoft.VC14*.CRT") if d.is_dir()]
-    return sorted(dirs, key=lambda d: [int(x) if x.isdigit() else 0 for x in d.parts[-3].split(".")],
-                  reverse=True)
-
-
 # ---------------------------------------------------------------------------
 # Gathering
 # ---------------------------------------------------------------------------
@@ -244,10 +188,10 @@ GPU_PLUGIN = "xenos"
 
 
 def gpu_plugin_names(name: str, windows: bool) -> List[str]:
-    """The file names the SDK's GPU plugin can have: Visual Studio builds
-    `rexgpu-<name>.dll`, MinGW (the Windows game built on Linux) adds CMake's
-    `lib` prefix, and Linux has `librexgpu-<name>.so`. The game's loader
-    accepts both Windows names (SDK patch 0023)."""
+    """The file names the SDK's GPU plugin can have: llvm-mingw's build adds
+    CMake's `lib` prefix on Windows as on Linux (`librexgpu-<name>`), and one
+    built with Visual Studio has none. The game's loader accepts both Windows
+    names (SDK patch 0023)."""
     if windows:
         return [f"rexgpu-{name}.dll", f"librexgpu-{name}.dll"]
     return [f"librexgpu-{name}.so"]
@@ -312,5 +256,5 @@ def gather(binaries: Iterable[Path], search: Iterable[Path], is_system: Callable
 
 
 __all__ = ["elf_needed", "pe_imports", "needed", "elf_section_end", "linux_system_libraries",
-           "windows_is_system_dll", "windows_runtime_from_system", "GPU_PLUGIN", "gpu_plugin_names",
+           "GPU_PLUGIN", "gpu_plugin_names",
            "find_gpu_plugin", "gather"]

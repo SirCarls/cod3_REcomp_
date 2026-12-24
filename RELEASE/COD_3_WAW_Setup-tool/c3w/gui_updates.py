@@ -126,8 +126,7 @@ class Updates:
                            "Each file is checked against the release's signed list before it's used; the files it "
                            "replaces are kept, so About > Undo the last update goes back. Your discs, games, "
                            "settings and work folder aren't touched.",
-                           [("Download the update", self._download_update), ("Cancel", None)],
-                           shares=(0.44, 0.22, 0.34))
+                           [("Download the update", self._download_update), ("Cancel", None)])
 
     def _download_update(self) -> None:
         plan = self._update_plan

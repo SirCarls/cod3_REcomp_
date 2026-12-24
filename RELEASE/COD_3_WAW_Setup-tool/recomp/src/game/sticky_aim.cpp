@@ -18,9 +18,11 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 
-#include "game/addresses.h"       // [claude-9b-think] kActiveLocalClient
 #include "game/button_prompts.h"  // [claude-9b] KeyboardMouseInUse (both programs: [claude-9b-think] cod3mp too)
 #include "game/guest.h"
+#if defined(COD3_MP)
+#include "game/keybinds/binds.h"  // KeyboardClient: whose the keyboard and mouse are
+#endif
 #include "game/program.h"
 #if !defined(COD3_MP)
 #include <optional>
@@ -485,20 +487,12 @@ REX_HOOK_RAW(sub_8248D138) {
 }
 
 #if defined(COD3_MP)
-// [claude-9b-think] 2026-10-27 UNTESTED CL_FinishMove(usercmd_t* cmd) (cod3mp 0x82522B10): the last step of making
-// the active local client's usercmd. Marks it as this port's and, for the local player the keyboard and mouse play
-// as (local client 0: player 1, as the mouse look and the prompts have it) while they are in use
-// (prompts::KeyboardMouseInUse: mnk_mode on and a key or mouse press since that player's last controller button),
-// as aimed with them. The other local players' usercmds carry the port flag only, so their pads keep the pull.
-REX_EXTERN(__imp__CL_FinishMove);
-REX_HOOK_RAW(CL_FinishMove) {
-  using namespace cod3::sticky_aim;
-  const uint32_t cmd = ctx.r3.u32;
-  __imp__CL_FinishMove(ctx, base);
-  if (!cmd) return;
-  const uint32_t local = cod3::guest::ReadU32(base, cod3::addr::kActiveLocalClient);
+// The marks go on when the game has finished the command (game/movement/finished_commands_mp.cpp). The keyboard and
+// mouse belong to the player cod3_kbm_player names, so in split screen that player's commands say so and the players
+// on controllers keep their aim assist.
+void cod3::sticky_aim::MarkCommand(uint8_t* base, uint32_t cmd, uint32_t player) {
   uint8_t flags = kCmdFlagPort;
-  if (local == 0 && cod3::prompts::KeyboardMouseInUse()) flags |= kCmdFlagKbm;
+  if (player == cod3::binds::KeyboardClient(base) && cod3::prompts::KeyboardMouseInUse()) flags |= kCmdFlagKbm;
   cod3::guest::WriteU8(base, cmd + kCmdPortFlags, flags);
 }
 #endif

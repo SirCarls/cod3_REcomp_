@@ -7,7 +7,8 @@ recompiled everything that includes those files, its install copied the headers 
 game was rebuilt from scratch (one of those headers is in the generated code's precompiled header). The Linux and
 the Windows (llvm-mingw) SDK share one checkout, so each one's checkout also re-dated what the other had built from.
 
-What this module does, for each SDK flavor (the native one, named after its CMake preset, and "mingw"):
+What this module does, for each SDK flavor (the Linux one, named after its CMake preset, and "mingw", the Windows
+one on both systems; c3w/sdk_builds.py):
 
 - remember(), after that flavor's SDK build succeeded, writes a record (work/sdk-src-<flavor>.json): for every file a
   patch names (the main and the Windows patch lists), every resolve shader header and every file an earlier record
@@ -118,7 +119,7 @@ def _read_record(path: Path) -> dict:
 class SdkDates:
     """The dates of one SDK flavor's source files around a checkout (see the module's description).
 
-    sdk_src: the checkout; work: the work folder the records go in; flavor: "linux-amd64", "win-amd64" or "mingw";
+    sdk_src: the checkout; work: the work folder the records go in; flavor: "linux-amd64" or "mingw";
     build_dir: that flavor's SDK build folder; patches: every patch file (both lists, whichever flavor this is, so
     each record also holds the files only the other flavor patches); more: a function giving other files the
     checkout writes anew (the resolve shader headers), absolute paths inside sdk_src."""

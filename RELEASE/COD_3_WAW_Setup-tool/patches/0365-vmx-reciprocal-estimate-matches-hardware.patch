@@ -1,0 +1,66 @@
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -688,6 +688,46 @@
+   return simde_mm_blendv_ps(result, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7FC00000)), negative);
+ }
+ 
++// vrefp (and vrefp128) as the PS3's VMX gives it, bit for bit: 32 segments on the top 5 mantissa bits, each a line in
++// the next 9 bits (the low 9 bits don't matter): mantissa = base - slope * j, exponent 253 - e. A denormal input reads
++// as zero (VSCR[NJ]) and gives an infinity of its sign; an infinity gives a zero of its sign; a result below 2^-126
++// is flushed to a zero of its sign; a NaN comes back quieted. Measured on the PS3: 6,291,456 swept lanes (x = 1.m,
++// segments 0-23) and 11,000 stored lanes of every exponent (all segments), all matching. The SDK computed 1/x, which
++// matched 5 of 8,918 stored lanes. [rexglue-native thread2 sdkcheck, patch 0365]
++namespace estimate_detail {
++inline constexpr uint32_t kReciprocalBase[32] = {
++    0x7FF800u, 0x783800u, 0x70EA00u, 0x6A0800u, 0x638800u, 0x5D6200u, 0x579000u, 0x520800u,
++    0x4CC800u, 0x47CA00u, 0x430800u, 0x3E8000u, 0x3A2C00u, 0x360800u, 0x321400u, 0x2E4A00u,
++    0x2AA800u, 0x272C00u, 0x23D600u, 0x209E00u, 0x1D8800u, 0x1A9000u, 0x17AE00u, 0x14F800u,
++    0x124400u, 0x0FBE00u, 0x0D3800u, 0x0ADE00u, 0x088400u, 0x065000u, 0x041C00u, 0x020C00u,
++};
++inline constexpr uint32_t kReciprocalSlope[32] = {
++    993u, 935u, 881u, 832u, 787u, 746u, 708u, 672u,
++    639u, 609u, 581u, 554u, 530u, 507u, 485u, 465u,
++    446u, 428u, 411u, 395u, 380u, 366u, 347u, 347u,
++    323u, 323u, 301u, 301u, 282u, 282u, 264u, 262u,
++};
++inline uint32_t ReciprocalEstimateLane(uint32_t x) noexcept {
++  const uint32_t sign = x & 0x80000000u, exponent = (x >> 23) & 0xFF, mantissa = x & 0x7FFFFFu;
++  if (exponent == 0xFF)
++    return mantissa ? (x | 0x00400000u) : sign;
++  if (exponent == 0)
++    return sign | 0x7F800000u;
++  if (exponent >= 253)
++    return sign;
++  const uint32_t segment = mantissa >> 18, step = (mantissa >> 9) & 511;
++  return sign | ((253 - exponent) << 23) | (kReciprocalBase[segment] - kReciprocalSlope[segment] * step);
++}
++}  // namespace estimate_detail
++
++inline simde__m128 VectorReciprocalEstimate(simde__m128 x) noexcept {
++  alignas(16) uint32_t lanes[4];
++  simde_mm_store_ps(reinterpret_cast<float*>(lanes), x);
++  for (uint32_t& lane : lanes)
++    lane = estimate_detail::ReciprocalEstimateLane(lane);
++  return simde_mm_load_ps(reinterpret_cast<const float*>(lanes));
++}
++
+ }  // namespace rex::ppc
+ 
+ //=============================================================================
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -133,9 +133,10 @@
+ }
+ 
+ bool build_vrefp(BuilderContext& ctx) {
+-  // TODO: see if we can use rcp safely
++  // Also builds vrefp128. The hardware's estimate, bit for bit (rex::ppc::VectorReciprocalEstimate), not 1/x.
++  // [rexglue-native thread2 sdkcheck, patch 0365]
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_unary_expr("simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_load_ps({vA}.f32))");
++  ctx.emit_vec_fp_unary_expr("rex::ppc::VectorReciprocalEstimate(simde_mm_load_ps({vA}.f32))");
+   return true;
+ }
+ 

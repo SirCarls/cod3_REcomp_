@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>  // strtod, atoi ([acct2-main] 2026-11-28)
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 #include <rex/logging.h>
 
 #include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the pages' names from before (CurrentPage)
+#include "game/engine.h"     // [acct2-main] 2026-11-28 cod3_test_settings: com_maxfps (Engine::SetMaxFps)
 
 REXCVAR_DEFINE_STRING(cod3_debug_f2_tour, "", "cod3/Debug",
                       "Test only: the F2 window opens by itself and shows its pages in turn, with one log line a view, "
@@ -39,6 +41,16 @@ REXCVAR_DEFINE_INT32(cod3_debug_f2_tour_start_s, 30, "cod3/Debug",
                      "starts");
 REXCVAR_DEFINE_INT32(cod3_debug_f2_tour_ms, 1500, "cod3/Debug",
                      "Test only: with cod3_debug_f2_tour, how long each view stays on screen (milliseconds)");
+// [acct2-main] 2026-11-28 (owner 14:31: "You can change FPS within the same test. This way you can cut down the
+// re-booting."): a test run changes settings at set times, as the ports' <game>_f2_test_script "set" steps do
+// (f2::TestScript), so one run covers several frame rates, or a setting off and on. Each step is applied as the
+// console's set would (rex::cvar::SetFlagByName: a setting that applies only at a restart doesn't change the run;
+// cod3_max_fps also sets the game's com_maxfps, as F2's Frame rate row does, once the game is ready) and is logged
+// with the steady clock's microseconds, to line it up with the other timed lines (the rn92a present trace).
+REXCVAR_DEFINE_STRING(cod3_test_settings, "", "cod3/Debug",
+                      "Test only: settings changed at seconds after the game's window appears, "
+                      "\"SECONDS:SETTING=VALUE|...\" (e.g. \"60:cod3_max_fps=144|90:cod3_max_fps=0\"; "
+                      "cod3_max_fps changes the game's com_maxfps too, as F2's row does); empty: none");
 
 namespace cod3::ui::f2tour {
 namespace {
@@ -236,9 +248,66 @@ std::vector<std::string> ParsePages(const std::string& text) {
   return pages;
 }
 
+// [acct2-main] 2026-11-28 cod3_test_settings: its steps in time order as written, and the first UI frame's time
+struct SettingStep {
+  double seconds;
+  std::string name, value;
+};
+std::vector<SettingStep>* g_setting_steps = nullptr;  // null: none (lives until the program ends, a test setting)
+size_t g_setting_next = 0;
+Clock::time_point g_setting_first{};
+bool g_settings_checked = false;
+
+void TickSettings() {
+  if (!g_settings_checked) {
+    g_settings_checked = true;
+    const std::string text = REXCVAR_GET(cod3_test_settings);
+    if (text.empty()) return;  // none: never anything more
+    auto* steps = new std::vector<SettingStep>();
+    size_t start = 0;
+    while (start < text.size()) {
+      size_t end = text.find('|', start);
+      if (end == std::string::npos) end = text.size();
+      const std::string entry = text.substr(start, end - start);
+      start = end + 1;
+      const size_t colon = entry.find(':');
+      const size_t equals = entry.find('=', colon == std::string::npos ? 0 : colon);
+      if (colon == std::string::npos || colon == 0 || equals == std::string::npos || equals <= colon + 1) {
+        REXLOG_WARN("cod3: test settings: step '{}' isn't SECONDS:SETTING=VALUE, left out", entry);
+        continue;
+      }
+      steps->push_back({std::strtod(entry.c_str(), nullptr), entry.substr(colon + 1, equals - colon - 1),
+                        entry.substr(equals + 1)});
+    }
+    g_setting_steps = steps;
+    g_setting_first = Clock::now();
+    REXLOG_INFO("cod3: test settings: {} steps", steps->size());
+  }
+  if (!g_setting_steps) return;
+  const Clock::time_point now = Clock::now();
+  const double since = std::chrono::duration<double>(now - g_setting_first).count();
+  while (g_setting_next < g_setting_steps->size() && since >= (*g_setting_steps)[g_setting_next].seconds) {
+    const SettingStep& step = (*g_setting_steps)[g_setting_next];
+    if (step.name == "cod3_max_fps") {
+      // As F2's Frame rate row (ui/hud_overlay.cpp): the setting is what the game starts with, the game's own
+      // com_maxfps is what it runs at, so both change. Before the game is ready the step waits.
+      auto& engine = cod3::Engine::Get();
+      if (!engine.GameReady()) break;
+      engine.SetMaxFps(std::atoi(step.value.c_str()));
+    }
+    ++g_setting_next;
+    const bool ok = rex::cvar::SetFlagByName(step.name, step.value);
+    const long long us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+    REXLOG_INFO("cod3: test setting at {:.1f} s (steady {} us): {} = {} ({})", since, us, step.name,
+                rex::cvar::GetFlagByName(step.name), ok ? "set" : "refused");
+  }
+}
+
 }  // namespace
 
 void Tick(const std::function<void()>& toggle, bool open) {
+  TickSettings();  // [acct2-main] 2026-11-28 cod3_test_settings, whether or not a tour runs
   if (!g_checked) {
     g_checked = true;
     const std::string text = REXCVAR_GET(cod3_debug_f2_tour);

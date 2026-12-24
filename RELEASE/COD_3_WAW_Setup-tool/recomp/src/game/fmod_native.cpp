@@ -22,8 +22,8 @@
 //     - every index steps back by one, wrapping to its line's end.
 //
 // A native call does exactly what the translated code does: the same floating
-// point operations in the same order (fmadds as a double fma rounded to float,
-// as the generated code computes it; single adds, subtracts and multiplies as
+// point operations in the same order (fmadds rounded once, as the generated
+// code computes it; single adds, subtracts and multiplies as
 // float operations, which round the same as the generated double-then-float
 // ones), the same bytes written everywhere (the state, the lines, the buffers,
 // the two argument words in the caller's frame), and the guest's own memory
@@ -44,8 +44,8 @@
 // cod3_native_fmod (on) switches it off at any time.
 //
 // Where the CPU has FMA (and the OS saves AVX state), the same code is built a
-// second time with FMA enabled, so the fmas are single instructions instead of
-// calls into the C library; both round exactly the same (fma is exact).
+// second time with FMA enabled, which lets the compiler use AVX's three-operand
+// instructions; both do the same roundings (Fma below).
 //
 // The reverb unit's read callback around the kernel (DSPSfxReverb_read: the
 // input split into one plane per channel, the kernel, the planes mixed back
@@ -60,6 +60,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -85,6 +86,7 @@
 #include <rex/system/kernel_state.h>
 
 #include "game/program.h"
+#include "game/translated_math.h"
 
 // No contraction of a * b + c into an fma anywhere here: the separate roundings
 // are part of what the game's code computes.
@@ -231,13 +233,25 @@ constexpr int32_t kMaxLength = 1 << 22;
 #define COD3_FMOD_INLINE inline
 #endif
 
-// The generated code's fmadds and fnmsubs: a double fma of the three float
-// values, then rounded to float.
+// The generated code's fmadds and fnmsubs, rounded once. The product of two floats is exact in a double, so the double
+// sum is the fused step's exact value rounded to a double. Rounding that to a float gives the same as rounding once,
+// except when it lies exactly halfway between two floats or outside the range of normal floats: the generated code's own
+// step (translated_math.h) decides those.
+COD3_FMOD_INLINE bool RoundsLikeOnce(double sum) {
+  const uint64_t bits = std::bit_cast<uint64_t>(sum);
+  const uint32_t exponent = uint32_t(bits >> 52) & 0x7FF;
+  const bool normal_float = exponent >= 1023 - 126 && exponent <= 1023 + 127;
+  return (normal_float && (bits & 0x1FFFFFFF) != 0x10000000) || sum == 0.0;
+}
 COD3_FMOD_INLINE float Fma(float a, float b, float c) {  // a * b + c
-  return float(std::fma(double(a), double(b), double(c)));
+  const double sum = double(a) * double(b) + double(c);
+  if (RoundsLikeOnce(sum)) [[likely]] return float(sum);
+  return float(cod3::translated::MultiplyAddSingle(a, b, c));
 }
 COD3_FMOD_INLINE float Fnms(float a, float b, float c) {  // -(a * b - c)
-  return float(-std::fma(double(a), double(b), -double(c)));
+  const double difference = double(a) * double(b) - double(c);
+  if (RoundsLikeOnce(difference)) [[likely]] return float(-difference);
+  return float(cod3::translated::NegativeMultiplySubtractSingle(a, b, c));
 }
 
 // ---------------------------------------------------------------------------

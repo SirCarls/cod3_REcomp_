@@ -250,8 +250,7 @@ class StepTests(unittest.TestCase):
         self.assertEqual(cfg[cfg.index("-S") + 1], str(self.repo / "bro"))
         self.assertNotIn("-G", bro.configure_command(self.lay, bro.Tools(cmake=Path("cmake"))))
         self.assertEqual(bro.build_command(self.lay, tools, 0)[-2:], ["-j", "1"])
-        # SDL3: Call of Duty 3's SDK's when it is in the work folder, else the system's (no flag)
-        self.assertFalse([a for a in cfg if a.startswith("-DSDL3_DIR=")])
+        # SDL3: the ReXGlue SDK's, which the build's first step makes in the work folder (borrowed_sdk.py)
         tools.sdl3 = self.lay.sdk_sdl3
         self.assertIn(f"-DSDL3_DIR={self.lay.sdk_sdl3}", bro.configure_command(self.lay, tools))
         self.assertEqual(self.lay.sdk_sdl3.parts[-7:-4], ("rexglue-sdk", "out", "install"))
@@ -259,11 +258,7 @@ class StepTests(unittest.TestCase):
 
     def test_what_is_missing(self):
         t = bro.Tools(git=Path("git"), cmake=Path("cmake"), cmake_version=(3, 28, 3), cc=Path("cc"),
-                      glslc=Path("glslc"), pkgconfig=Path("pkg-config"), system_sdl3=True)
-        self.assertEqual(t.problems(), [])
-        t.system_sdl3 = False
-        self.assertIn("SDL3", " ".join(t.problems()))
-        t.sdl3 = Path("sdk/lib/cmake/SDL3")
+                      glslc=Path("glslc"), pkgconfig=Path("pkg-config"))
         self.assertEqual(t.problems(), [])
         t.cmake_version = (3, 16)
         t.missing_modules = ["sdl2"]
@@ -287,16 +282,19 @@ class StepTests(unittest.TestCase):
             def capture(cmd, **kw):
                 return 1, ""   # nothing installed: no git answer, no Python with capstone
         ready = bro.Tools(git=Path("git"), cmake=Path("cmake"), cmake_version=(3, 28), cc=Path("cc"),
-                          glslc=Path("glslc"), pkgconfig=Path("pkg-config"), system_sdl3=True)
+                          glslc=Path("glslc"), pkgconfig=Path("pkg-config"))
+        asks = mock.patch.object(bro.Layout, "steps", bro.BuildSteps((), multiplayer=True))   # a port with bromp
+        asks.start()
+        self.addCleanup(asks.stop)
         items = bro.downloads(self.lay, ready, Quiet(), True)
-        self.assertEqual([i.key for i in items], ["xboxrecomp", "bro-capstone"])
+        self.assertEqual([i.key for i in items], ["xboxrecomp", "bro-capstone", "bro-libsodium"])
         missing = bro.Tools()
         with mock.patch.object(bro.deps, "_linux_package_manager", return_value="apt"), \
                 mock.patch.object(bro, "IS_LINUX", True):
             keys = [i.key for i in bro.downloads(self.lay, missing, Quiet(), True)]
-            self.assertEqual(keys, ["bro-system-packages", "xboxrecomp", "bro-capstone"])
+            self.assertEqual(keys, ["bro-system-packages", "xboxrecomp", "bro-capstone", "bro-libsodium"])
             keys = [i.key for i in bro.downloads(self.lay, missing, Quiet(), False)]
-            self.assertEqual(keys, ["xboxrecomp", "bro-capstone"])   # installing off: no packages
+            self.assertEqual(keys, ["xboxrecomp", "bro-capstone", "bro-libsodium"])   # installing off: no packages
 
     def test_downloads_say_where_they_go(self):
         x, c = bro.xboxrecomp_install(self.lay), bro.capstone_install(self.lay)
@@ -304,6 +302,32 @@ class StepTests(unittest.TestCase):
         self.assertEqual((c.source, c.where), ("pypi.org", str(self.lay.python_env)))
         self.assertRegex(bro.XBOXRECOMP_COMMIT, r"^[0-9a-f]{40}$")
         self.assertRegex(bro.CAPSTONE, r"^capstone==\d+\.\d+\.\d+$")
+
+    def test_capstone_is_installed_only_with_a_known_hash(self):
+        """[portable-1221] 2026-12-22 The version alone isn't a check of what arrives."""
+        ran = []
+
+        class Pip:
+            @staticmethod
+            def capture(cmd, **kw):
+                return 1, ""
+
+            @staticmethod
+            def run(cmd):
+                ran.append([str(part) for part in cmd])
+                if "venv" in ran[-1]:
+                    Path(ran[-1][-1]).mkdir(parents=True)
+
+        with mock.patch.object(bro.APPROVAL, "require"), self.assertRaises(bro.SetupError):
+            bro.ensure_python(self.lay, Pip(), None)   # nothing was really installed: it says so
+        pip = ran[-1]
+        self.assertIn("--require-hashes", pip)
+        self.assertNotIn(bro.CAPSTONE, pip)
+        words = Path(pip[pip.index("-r") + 1]).read_bytes().replace(b"\\\n", b" ").decode().split()
+        self.assertEqual(words[0], bro.CAPSTONE)
+        self.assertEqual(len(words) - 1, len(bro.CAPSTONE_WHEELS))
+        for word in words[1:]:
+            self.assertRegex(word, r"^--hash=sha256:[0-9a-f]{64}$")
 
 
 class InstallTests(unittest.TestCase):

@@ -54,10 +54,16 @@
 // playerState says the player rides (flags +0xD0, 0x100000) or works a tank's gun (0x6000 with
 // vehicle type 2 at +0x4F8, the game's own test), on top of cg_fovScale; the mouse follows it the
 // same way (MouseLook::SetViewFov).
+// [thread2 V10] 2026-12-01 Changed only at a seat change, the game's own kind of cut (vehicle_view::ScaleApplies).
 REXCVAR_DEFINE_DOUBLE(cod3_vehicle_fov_scale, 1.0, "cod3/View",
                       "Multiplies the field of view while you ride a vehicle or work a tank's gun (tanks, "
                       "jeeps, bikes, their guns), on top of the FOV scale: 1 = the game's own view")
     .range(0.5, 2.0);
+// [thread2 V10] 2026-12-01 Proof switch, removed at landing: the old rule, the scale read from the riding test on
+// every call, without the per-view seat-change state (vehicle_view::ScaleApplies below).
+REXCVAR_DEFINE_BOOL(cod3_debug_vehicle_fov_step, false, "cod3",
+                    "Test: the vehicle FOV scale follows the riding test on every call (the old way), instead of "
+                    "being decided per view at each seat change");
 
 REXCVAR_DEFINE_BOOL(cod3_debug_fov, false, "cod3",
                     "Log the FOV state (the player's values, the dvars, cgame's copy, the view) every 5 s");
@@ -659,34 +665,103 @@ void Engine::ApplyFovFromGuest(PPCContext& ctx, uint8_t* base, float value) {
 // ---------------------------------------------------------------------------
 namespace {
 // [claude-9b] 2026-10-27 The player's playerState says a vehicle view (cod3_vehicle_fov_scale above).
+//
+// [thread2 V9] 2026-12-01 Where "riding" comes from, checked (no behavior change): it is the same playerState
+// CG_GetViewFov itself just read for this view. The game's own function takes
+// *(*(table) + 4 * (active local client + 1)) + ps offset at its top and decides the seat's FOV from that ps's flags
+// and vehicle type (campaign 0x8243A198: decomp 82430000.c, CG_GetViewFov's first lines; cod3mp 0x82453810:
+// mp/decomp/82450000.c:2172-2244). cod3mp's cgame reads its own player this way throughout (about 40 reads of
+// [active local client + 1] in mp/decomp, e.g. the mounted-gun draw at 82460000.c:5460), because every console runs
+// its own server for its own players, host or not (docs/MP_PROTOCOL.md 1, docs/MULTIPLAYER.md section 1). cgame's
+// snapshots (cg + 0x4B0 / + 0x4B4 per local client, CG_TransitionSnapshot 0x8246C498) are not what the game's FOV
+// uses, so reading them would let our scale and the game's seat FOV disagree. The client is now passed in, so each
+// view's state below uses its own.
 namespace vehicle_view {
 #if defined(COD3_MP)  // [mp] codmp_xenonf.xex (claude-9b-think, FINDINGS-2026-10-27 section 4)
 constexpr uint32_t kEntityTable = 0x82BCC7FC;  // *(it) + 4 * (client + 1): the player's entity
 constexpr uint32_t kEntPs = 0x200;             // its playerState
 constexpr uint32_t kPsFlags = 0xF0;
 constexpr uint32_t kPsVehicleType = 0x518;
+constexpr uint32_t kPsSeat = 0x514;  // [thread2 V10] the seat index, as 0x82453810 reads it (82450000.c:2196, 2252)
+constexpr uint32_t kAltTankCam = 0x82B9E23C;  // [thread2 V10] cg_altTankCam's integer, as 0x82453810 reads it
 #else
 constexpr uint32_t kEntityTable = 0x82A2AB40;
 constexpr uint32_t kEntPs = 0x210;
 constexpr uint32_t kPsFlags = 0xD0;
 constexpr uint32_t kPsVehicleType = 0x4F8;
+constexpr uint32_t kPsSeat = 0x4F4;  // the campaign's seat index (0x8243A198's end; camera chooser 0x82447D48)
+constexpr uint32_t kAltTankCam = 0x82A0D03C;  // vmCvar 0x82A0D030 (symbols.toml) + 0xC, as 0x8243A198 reads it
 #endif
 constexpr uint32_t kRiding = 0x100000;   // in a vehicle, any seat, any camera
 constexpr uint32_t kOnAGun = 0x6000;     // working a turret
 constexpr uint32_t kTankType = 2;
 bool Valid(uint32_t p) { return p >= 0x10000 && (p & 3) == 0; }
-bool Active(uint8_t* base) {
-  const uint32_t client = cod3::guest::ReadU32(base, cod3::addr::kActiveLocalClient);
-  if (client >= 4) return false;
+
+struct Seat {
+  bool vehicle_view = false;  // riding, or on a tank's gun (the old test)
+  bool tank_camera = false;   // CG_GetViewFov's own tank-camera test: cg_altTankCam, type 2, flags & 0x106000
+  uint32_t seat_bits = 0;     // flags & 0x106000: riding, on a gun
+  uint32_t seat = 0, type = 0;
+  bool operator==(const Seat& o) const {
+    return vehicle_view == o.vehicle_view && tank_camera == o.tank_camera && seat_bits == o.seat_bits &&
+           seat == o.seat && type == o.type;
+  }
+};
+Seat Read(uint8_t* base, uint32_t client) {
+  Seat s;
+  if (client >= 4) return s;
   const uint32_t table = cod3::guest::ReadU32(base, kEntityTable);
-  if (!Valid(table)) return false;
+  if (!Valid(table)) return s;
   const uint32_t ent = cod3::guest::ReadU32(base, table + 4 * (client + 1));
-  if (!Valid(ent)) return false;
+  if (!Valid(ent)) return s;
   const uint32_t ps = cod3::guest::ReadU32(base, ent + kEntPs);
-  if (!Valid(ps)) return false;
+  if (!Valid(ps)) return s;
   const uint32_t flags = cod3::guest::ReadU32(base, ps + kPsFlags);
-  if (flags & kRiding) return true;
-  return (flags & kOnAGun) && cod3::guest::ReadU32(base, ps + kPsVehicleType) == kTankType;
+  s.seat_bits = flags & (kRiding | kOnAGun);
+  s.seat = cod3::guest::ReadU32(base, ps + kPsSeat);
+  s.type = cod3::guest::ReadU32(base, ps + kPsVehicleType);
+  const bool tank = s.type == kTankType;
+  s.vehicle_view = (flags & kRiding) || ((flags & kOnAGun) && tank);
+  s.tank_camera = tank && s.seat_bits && cod3::guest::ReadU32(base, kAltTankCam) != 0;
+  return s;
+}
+
+// [thread2 V10] 2026-12-01 The scale changes only at a seat change, never on its own and never eased.
+// What the console does (CG_GetViewFov 0x8243A198 / 0x82453810): a seat's view never blends in or out. Entering a gun
+// seat, its turretFov replaces cg_fov in one call; the tank crew's camera (cg_altTankCam) is its own camera, entered
+// behind a cut to black and a 700 ms fade (0x82431B60). Our picture math follows the game's FOV in every seat (shape
+// from the screen only, ultrawide.cpp Cod3SceneAspectHook; fov_y from CG_CalcFov; view_cull.cpp from both), so this
+// scale is the only port-made change, and entering or leaving any seat is the same kind of one-call change the
+// console makes for turrets. So the scale applies in every vehicle view (drivers and gunless passengers included),
+// and is decided per view only at a seat change, read from the same playerState the game's call used:
+//   - the riding / on-a-gun bits turning on or off (flags & 0x106000, the game's own seat test in CG_GetViewFov);
+//   - the seat index or the vehicle type changing (ps +0x514 / +0x518 MP, +0x4F4 / +0x4F8 SP: the values
+//     CG_GetViewFov and the camera chooser 0x82447D48 / 0x82462C68 pick the seat's view from);
+//   - the tank camera turning on or off.
+// Between seat changes the decision stands; the slider's value applies at once (the player's own change). No time
+// in it, so the same at every frame rate. Main thread only (CG_GetViewFov).
+struct ViewState {
+  bool started = false, scaled = false;
+  Seat seat;
+};
+std::array<ViewState, 4> g_views;
+
+// Returns true when this view's vehicle scale applies now.
+bool ScaleApplies(uint8_t* base, uint32_t client) {
+  const Seat seat = Read(base, client);
+  if (REXCVAR_GET(cod3_debug_vehicle_fov_step)) return seat.vehicle_view;  // the old way
+  if (client >= g_views.size()) return false;
+  ViewState& v = g_views[client];
+  if (!v.started || !(seat == v.seat)) {  // a seat change: the moment the game's own seat view changes
+    if (v.started && seat.vehicle_view != v.scaled && REXCVAR_GET(cod3_debug_fov))
+      REXLOG_INFO("cod3: FOV: view {} vehicle scale {} at a seat change (seat {} type {} flags {:X}{})", client,
+                  seat.vehicle_view ? "on" : "off", seat.seat, seat.type, seat.seat_bits,
+                  seat.tank_camera ? ", tank camera" : "");
+    v.scaled = seat.vehicle_view;
+  }
+  v.started = true;
+  v.seat = seat;
+  return v.scaled;
 }
 }  // namespace vehicle_view
 }  // namespace
@@ -720,8 +795,10 @@ REX_HOOK_RAW(CG_GetViewFov) {
   if (own_view) scale = own.scale;  // [acct2-ocr] the player's own FOV scale
   // [claude-9b] cod3_vehicle_fov_scale, in a vehicle's view only
   // [acct2-ocr] 2026-11-07 cod3mp split screen: the view's player's own (fov.h VehicleScale)
+  // [thread2 V9/V10] 2026-12-01 this view's own client (the one the game's call just used); decided at seat changes.
+  const uint32_t ride_client = cod3::guest::ReadU32(base, cod3::addr::kActiveLocalClient);
   const double vehicle = cod3::fov::VehicleScale(other_player ? int(view_client) : 0);
-  if (vehicle != 1.0 && std::isfinite(vehicle) && vehicle_view::Active(base))
+  if (vehicle_view::ScaleApplies(base, ride_client) && std::isfinite(vehicle) && vehicle != 1.0)
     scale *= static_cast<float>(std::clamp(vehicle, 0.5, 2.0));
   if (scale != 1.0f) ctx.f1.f64 = std::clamp(ctx.f1.f64 * scale, 1.0, 170.0);
 

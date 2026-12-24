@@ -1,6 +1,7 @@
 // cod3 - "CHEATS USED" watermark (see cheat_watch.h).
 
 #include "game/cheat_watch.h"
+#include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 root: MenuBlurArmGuard
 
 #include <cstring>
 #include <string_view>
@@ -19,8 +20,10 @@
 #include "game/fov.h"
 #include "game/frame_rate.h"  // [rexglue-native thread 3] the frame rate limit (the level-start hold)
 #include "game/game_api.h"
+#include "game/game_time.h"
 #include "game/settings_sync.h"
 #include "game/guest.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 stuck0fix: OnLevelExit (AUDIT32 S1)
 #include "game/protected_dvars.h"  // [acct2-ocr] 2026-11-22 both programs (it was the campaign's only)
 #include "game/watchdog.h"
 #include "ui/game_console.h"
@@ -331,15 +334,50 @@ uint32_t LevelStartSlowMs() {
 
 // Level start: SV_SpawnServer(mapname, ...), map_restart, map_restart_internal.
 // (SV_SpawnServer also times the load for the log: game/diagnostics.h.)
+// [rexglue-native thread2] 2026-12-01 addmesh-wire: the native hot code's one-time self-tests, in the build chain's
+// order (grass, then addmesh). Each function stays translated until its test has passed; off x86-64 both entries are
+// no-ops (game/grass_native.cpp, game/addmesh_native.cpp).
+extern "C" void cod3_grass_self_test(PPCContext& ctx, uint8_t* base);
+extern "C" void cod3_addmesh_self_test(PPCContext& ctx, uint8_t* base);
+extern "C" void cod3_blend_self_test(PPCContext&, uint8_t*);  // [native1201] blend_native.cpp (no-op off x86-64)
+
 REX_EXTERN(__imp__SV_SpawnServer);
 REX_HOOK_RAW(SV_SpawnServer) {
   cod3::watchdog::SetGameContext(&ctx);
   cod3::watchdog::Mark("SV_SpawnServer (a level load starts)");
+  // [rexglue-native thread2] 2026-12-01 stuck0fix (AUDIT32 S1): before the game frees the level before (inside the
+  // original), the native worker is done with it and the native side forgets it (game/ngl_side.h OnLevelExit)
+  cod3::ngl_side::OnLevelExit("level load");
+  // [rexglue-native thread2] 2026-12-01 addmesh-wire: the native grass cull's and nglListAddMesh's one-time
+  // self-tests, here: on the game's main thread, with this hook's live context (their translated runs build frames
+  // below its r1), before the original loads the level, when no view is being culled and no list is being built.
+  // They point the current scene/camera (0x8290E9A4 [0x82A8C12C]), the frame top, the grass slots and heap at scratch
+  // memory for their cases and put them back, so nothing else may read or write those meanwhile:
+  //  - the native worker has no frame (OnLevelExit waited; again here for its debug switch, at once when idle), and
+  //    only this thread posts the next one;
+  //  - the game's render job has drawn the last list (the wait the game's nglListSend makes before it queues the
+  //    next job; game/ngl_census.cpp makes the same one);
+  //  - the main thread is here, not in a frame.
+  // Once per session each (later loads only wait, as the game's next list send would). Both programs: cod3mp's
+  // SV_SpawnServer comes through this hook too (mp_aliases.h), its SV_Map_f map changes included.
+  cod3::ngl_side::WaitForWorkerIdle();
+  if (const uint32_t render_job_group = cod3::guest::ReadU32(base, cod3::addr::live_video::kRenderJobGroup))
+    cod3::game::WaitJobGroup(ctx, base, render_job_group);
+  cod3_grass_self_test(ctx, base);    // grass first: the first link of the build chain
+  cod3_addmesh_self_test(ctx, base);
+  cod3_blend_self_test(ctx, base);
   cod3::CheatWatch::Get().LevelStart();
   cod3::fov::OnLevelStart(ctx, base);  // the player's cg_fov / cg_fovScale again (game/fov.h)
   cod3::diag::LevelLoadBegin(cod3::guest::ReadString(base, ctx.r3.u32, 64));
-  __imp__SV_SpawnServer(ctx, base);
+  cod3::GameTime().BeginLoad();  // the load takes no game time
+  {  // [rexglue-native thread2] 2026-12-01 P16 root: cod3mp's SV_SpawnServer arms the menus' blur (state 4 at
+     // 0x82BCC8C0 + 4 x player, GM cod3mp_recomp.37.cpp:29458): held until its list is sent, like the menus' own arms
+     // (post_effects.h; any word it changes to the arm; the campaign's writes none)
+    cod3::post_effects::MenuBlurArmGuard arm_guard(base);
+    __imp__SV_SpawnServer(ctx, base);
+  }
   cod3::diag::LevelLoadEnd();
+  cod3::GameTime().EndLoad();
 #if defined(REX_GRAPHICS_STATS_VERSION) && REX_GRAPHICS_STATS_VERSION >= 10
   // [claude-9b] SDK 0149: the level's first frames, if slow, aren't shown (the
   // SDK logs each one held). "Slow": over 50 ms and over 1.5 frames of the frame rate limit
@@ -350,15 +388,28 @@ REX_HOOK_RAW(SV_SpawnServer) {
   cod3::settings::NoteLevelStart();  // the player's settings over the profile's (game/settings_sync.h)
   cod3::watchdog::Mark("SV_SpawnServer returned (the level is loaded)");
 }
+// [rexglue-native thread2] 2026-12-01 stuck0fix (AUDIT32 S1): the `reboot` command (campaign 0x82514710, cod3mp
+// 0x82531E20; game/relaunch.h): the game leaves its level and its program for the main menu or the next program, and
+// may free the level while the native worker still reads its last frame. The level-exit fence first, then the game's
+// own reboot, unchanged.
+REX_EXTERN(__imp__SV_Reboot_f);
+REX_HOOK_RAW(SV_Reboot_f) {
+  cod3::ngl_side::OnLevelExit("reboot");
+  __imp__SV_Reboot_f(ctx, base);
+}
 REX_EXTERN(__imp__SV_MapRestart_f);
 REX_HOOK_RAW(SV_MapRestart_f) {
   cod3::CheatWatch::Get().LevelStart();
   cod3::fov::OnLevelStart(ctx, base);
+  cod3::GameTime().BeginLoad();
   __imp__SV_MapRestart_f(ctx, base);
+  cod3::GameTime().EndLoad();
 }
 REX_EXTERN(__imp__SV_MapRestartInternal_f);
 REX_HOOK_RAW(SV_MapRestartInternal_f) {
   cod3::CheatWatch::Get().LevelStart();
   cod3::fov::OnLevelStart(ctx, base);
+  cod3::GameTime().BeginLoad();
   __imp__SV_MapRestartInternal_f(ctx, base);
+  cod3::GameTime().EndLoad();
 }

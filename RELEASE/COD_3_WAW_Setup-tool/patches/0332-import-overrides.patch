@@ -1,0 +1,452 @@
+diff --git a/include/rex/hook.h b/include/rex/hook.h
+index 4ce4f9b..b391899 100644
+--- a/include/rex/hook.h
++++ b/include/rex/hook.h
+@@ -17,6 +17,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <rex/import_override.h>
+ #include <rex/logging.h>
+ #include <rex/ppc/context.h>
+ #include <rex/ppc/function.h>
+@@ -68,18 +69,43 @@
+     ctx.r3.u64 = (value);                                                                 \
+   }
+ 
+-// Export: hook + register in global registry for kernel ordinal lookup.
+-#define REX_EXPORT(name, function) \
+-  REX_HOOK(name, function)         \
+-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
++// Export: the SDK's body plus a dispatcher named after the export, registered in the
++// global registry for kernel ordinal lookup.
++// [native1201] 2026-12-01 (patch 0332): the export symbol (__imp__X) is now the dispatcher of
++// rex/import_override.h. A title can install a native replacement for the import (REX_IMPORT_OVERRIDE)
++// and mark it removed (REX_IMPORT_REMOVED); the SDK's body becomes the internal _rex_sdk___imp__X and
++// stays callable through REX_IMPORT_ORIGINAL. With nothing installed it behaves exactly as before.
++#ifdef REXGLUE_ENABLE_PROFILING
++#define REX_EXPORT_SDK_BODY_(name, function)                 \
++  static REX_FUNC(_rex_sdk_##name) {                         \
++    ZoneNamedN(___tracy_hook_zone, #name, TracyIsStarted);   \
++    rex::ppc::HostToGuestFunction<function>(ctx, base);      \
++  }
++#else
++#define REX_EXPORT_SDK_BODY_(name, function)            \
++  static REX_FUNC(_rex_sdk_##name) {                    \
++    rex::ppc::HostToGuestFunction<function>(ctx, base); \
++  }
++#endif
+ 
+-#define REX_EXPORT_STUB(name) \
+-  REX_STUB(name)              \
+-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
++#define REX_EXPORT(name, function)        \
++  REX_EXPORT_SDK_BODY_(name, function)    \
++  REX_EXPORT_DISPATCH_(name)
+ 
+-#define REX_EXPORT_STUB_RETURN(name, retval) \
+-  REX_STUB_RETURN(name, retval)              \
+-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
++#define REX_EXPORT_STUB(name)             \
++  static REX_FUNC(_rex_sdk_##name) {      \
++    (void)base;                           \
++    REXKRNL_WARN("{} STUB", #name);       \
++  }                                       \
++  REX_EXPORT_DISPATCH_(name)
++
++#define REX_EXPORT_STUB_RETURN(name, retval)                                          \
++  static REX_FUNC(_rex_sdk_##name) {                                                  \
++    (void)base;                                                                       \
++    REXKRNL_WARN("{} STUB - returning {:#x}", #name, static_cast<uint32_t>(retval));  \
++    ctx.r3.u64 = (retval);                                                            \
++  }                                                                                   \
++  REX_EXPORT_DISPATCH_(name)
+ 
+ namespace rex {
+ 
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 984b97d..a2b382c 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -1,5 +1,7 @@
+ set(REXKERNEL_SOURCES
+     kernel_init.cpp
++    # [native1201] 2026-12-01 (patch 0332): native replacements for imports, removed-imports guard
++    import_override.cpp
+ 
+     # XAM subsystem - provides __imp__Xam* symbols
+     xam/xam_module.cpp
+diff --git a/include/rex/import_override.h b/include/rex/import_override.h
+new file mode 100644
+index 0000000..7232ec7
+--- /dev/null
++++ b/include/rex/import_override.h
+@@ -0,0 +1,150 @@
++/**
++ * @file        import_override.h
++ * @brief       Native replacements for kernel/XAM imports, and the removed-imports guard (patch 0332)
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ *
++ * @remarks     [native1201] 2026-12-01 (patch 0332). Every SDK export (REX_EXPORT, REX_EXPORT_STUB...) is now a small
++ *              dispatcher with a slot: when a title has installed a native replacement for the import, the
++ *              dispatcher calls it; otherwise it calls the SDK's own body, as before. Generated code, the import
++ *              table (PPCFuncMappings) and XexGetProcedureAddress thunks all reach the dispatcher by the same name
++ *              (__imp__X), so one override covers the main program and every level module, with no codegen change.
++ *
++ *              Only functions cross the rexruntime DLL boundary; the slots stay inside rexruntime (data imported
++ *              from a DLL needs __declspec(dllimport) under the MSVC ABI, see patch 0317).
++ *
++ *              The replacement runs synchronously on the calling guest thread with the caller's own PPCContext:
++ *              r13 (the PCR, a lock-owner identity) and r1 are the caller's; nothing here touches them.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <string_view>
++
++#include <rex/ppc/func.h>
++
++namespace rex::ppc {
++
++//=============================================================================
++// ImportSlot - one per SDK export, defined by REX_EXPORT* inside rexruntime
++//=============================================================================
++
++struct ImportSlot {
++  const char* name;  // the export's symbol, "__imp__RtlEnterCriticalSection"
++  PPCFunc* sdk;      // the SDK's own body behind the removed-imports guard
++  std::atomic<PPCFunc*> native{nullptr};  // the title's replacement; nullptr = the SDK's body
++  std::atomic<uint32_t> removed{0};       // nonzero: the title says nothing may reach the SDK's body
++  std::atomic<uint32_t> removed_hits{0};  // calls that reached the SDK's body while removed
++
++  constexpr ImportSlot(const char* export_name, PPCFunc* sdk_body) : name(export_name), sdk(sdk_body) {}
++  ImportSlot(const ImportSlot&) = delete;
++  ImportSlot& operator=(const ImportSlot&) = delete;
++};
++
++//=============================================================================
++// rexruntime API (src/kernel/import_override.cpp). Import names are given with or without "__imp__".
++// Install and remove marks before the title's first guest thread starts: an object must never be half SDK,
++// half native (D-system PLAN, section 10).
++//=============================================================================
++
++// Called by REX_EXPORT* at rexruntime's static initialization.
++void RegisterImportSlot(ImportSlot* slot);
++// Logs `critical: removed import X called` once per import and counts every hit.
++void ReportRemovedImport(ImportSlot& slot, uint32_t guest_return_address);
++
++// native = nullptr puts the SDK's body back. False if no SDK export has that name (logged).
++// An unknown name is kept pending and applied if that export registers later (static-library builds).
++bool SetImportOverride(std::string_view import_name, PPCFunc* native);
++// module is "xboxkrnl.exe", "xam.xex" or "xbdm.xex" (the ".exe"/".xex" may be left out).
++bool SetImportOverrideByOrdinal(std::string_view module, uint16_t ordinal, PPCFunc* native);
++bool MarkImportRemoved(std::string_view import_name);
++// The SDK's body behind the guard, for A/B proof; never null (an unknown name gives a body that logs critical).
++PPCFunc* GetImportOriginal(std::string_view import_name);
++// The export's name for a module ordinal ("" if none), from the SDK's own export tables.
++std::string_view ImportNameByOrdinal(std::string_view module, uint16_t ordinal);
++// Totals for tests and proof runs.
++uint32_t RemovedImportHitCount();
++uint32_t PendingImportOverrideCount();
++
++namespace detail {
++struct ImportSlotRegistrar {
++  explicit ImportSlotRegistrar(ImportSlot* slot) { RegisterImportSlot(slot); }
++};
++struct ImportOverrideRegistrar {
++  ImportOverrideRegistrar(const char* import_name, PPCFunc* native) { SetImportOverride(import_name, native); }
++};
++struct ImportRemovedRegistrar {
++  explicit ImportRemovedRegistrar(const char* import_name) { MarkImportRemoved(import_name); }
++};
++}  // namespace detail
++
++}  // namespace rex::ppc
++
++//=============================================================================
++// SDK side: the dispatcher every REX_EXPORT* defines (used by hook.h only)
++//=============================================================================
++// name is the export symbol (__imp__X); _rex_sdk_##name, the SDK's body, is defined just before.
++
++#define REX_EXPORT_DISPATCH_(name)                                                                \
++  static REX_FUNC(_rex_guarded_##name);                                                           \
++  constinit static ::rex::ppc::ImportSlot _rex_slot_##name{#name, &_rex_guarded_##name};          \
++  static REX_FUNC(_rex_guarded_##name) {                                                          \
++    if (_rex_slot_##name.removed.load(std::memory_order_relaxed) != 0) [[unlikely]]               \
++      ::rex::ppc::ReportRemovedImport(_rex_slot_##name, static_cast<uint32_t>(ctx.lr));           \
++    _rex_sdk_##name(ctx, base);                                                                   \
++  }                                                                                               \
++  extern "C" REX_FUNC(name) {                                                                     \
++    PPCFunc* native = _rex_slot_##name.native.load(std::memory_order_acquire);                    \
++    if (native != nullptr) [[unlikely]] {                                                         \
++      native(ctx, base);                                                                          \
++      return;                                                                                     \
++    }                                                                                             \
++    _rex_guarded_##name(ctx, base);                                                               \
++  }                                                                                               \
++  static ::rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);                      \
++  static ::rex::ppc::detail::ImportSlotRegistrar _rex_slot_reg_##name(&_rex_slot_##name);
++
++//=============================================================================
++// Title side: Import is the bare import name (RtlEnterCriticalSection). Each macro refers to __imp__Import,
++// so a misspelt or missing import fails at link time.
++//=============================================================================
++
++// The native function, marshaled like REX_HOOK, as __rex_native_<Import>; not installed (see REX_IMPORT_INSTALL).
++#define REX_IMPORT_NATIVE(Import, function)                                                       \
++  REX_EXTERN(__imp__##Import);                                                                    \
++  [[maybe_unused]] static PPCFunc* const _rex_link_check_##Import = &__imp__##Import;             \
++  extern "C" REX_FUNC(__rex_native_##Import) {                                                    \
++    ::rex::ppc::HostToGuestFunction<function>(ctx, base);                                         \
++  }
++
++// Always installed, at the program's static initialization.
++#define REX_IMPORT_OVERRIDE(Import, function)                                                     \
++  REX_IMPORT_NATIVE(Import, function)                                                             \
++  static ::rex::ppc::detail::ImportOverrideRegistrar _rex_override_reg_##Import(                  \
++      #Import, &__rex_native_##Import);
++
++// Raw form with ctx and base, like REX_HOOK_RAW; the function body follows the macro.
++#define REX_IMPORT_OVERRIDE_RAW(Import)                                                           \
++  REX_EXTERN(__imp__##Import);                                                                    \
++  REX_EXTERN(__rex_native_##Import);                                                              \
++  [[maybe_unused]] static PPCFunc* const _rex_link_check_##Import = &__imp__##Import;             \
++  static ::rex::ppc::detail::ImportOverrideRegistrar _rex_override_reg_##Import(                  \
++      #Import, &__rex_native_##Import);                                                           \
++  extern "C" REX_FUNC(__rex_native_##Import)
++
++// Install / uninstall a REX_IMPORT_NATIVE at run time (an A/B switch read before the title starts).
++#define REX_IMPORT_INSTALL(Import) ::rex::ppc::SetImportOverride(#Import, &__rex_native_##Import)
++#define REX_IMPORT_UNINSTALL(Import) ::rex::ppc::SetImportOverride(#Import, nullptr)
++
++// The SDK's own body as a typed callable (rex::ppc::ImportFunction), for A/B proof. Guarded like the import.
++#define REX_IMPORT_ORIGINAL(Import, sig) \
++  (::rex::ppc::ImportFunction<sig>{*::rex::ppc::GetImportOriginal(#Import)})
++
++// The removed-imports guard: anything that still reaches the SDK's body logs critical once and is counted.
++#define REX_IMPORT_REMOVED(Import)                                                                \
++  REX_EXTERN(__imp__##Import);                                                                    \
++  [[maybe_unused]] static PPCFunc* const _rex_removed_check_##Import = &__imp__##Import;          \
++  static ::rex::ppc::detail::ImportRemovedRegistrar _rex_removed_reg_##Import(#Import);
+diff --git a/src/kernel/import_override.cpp b/src/kernel/import_override.cpp
+new file mode 100644
+index 0000000..8498bb2
+--- /dev/null
++++ b/src/kernel/import_override.cpp
+@@ -0,0 +1,212 @@
++/**
++ * @file        import_override.cpp
++ * @brief       Registry of the SDK exports' dispatch slots: native replacements and the removed-imports guard
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ *
++ * @remarks     [native1201] 2026-12-01 (patch 0332). See rex/import_override.h. Lookups by name are linear over
++ *              the ~2,900 exports; they run only while a title sets itself up, never per call.
++ */
++
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <rex/import_override.h>
++#include <rex/logging.h>
++#include <rex/ppc/context.h>
++
++namespace rex::ppc {
++namespace {
++
++constexpr std::string_view kExportPrefix = "__imp__";
++
++std::string_view BareName(std::string_view name) {
++  if (name.substr(0, kExportPrefix.size()) == kExportPrefix)
++    name.remove_prefix(kExportPrefix.size());
++  return name;
++}
++
++// A request made before its export registered (only possible when rexruntime is linked statically and the
++// title's static initializers run first). Applied by RegisterImportSlot.
++struct PendingRequest {
++  std::string bare_name;
++  PPCFunc* native = nullptr;
++  bool set_native = false;
++  bool mark_removed = false;
++};
++
++struct Registry {
++  std::mutex lock;
++  std::vector<ImportSlot*> slots;
++  std::vector<PendingRequest> pending;
++  std::atomic<uint32_t> removed_hits_total{0};
++};
++
++Registry& GetRegistry() {
++  static Registry registry;
++  return registry;
++}
++
++ImportSlot* FindSlotLocked(Registry& registry, std::string_view bare_name) {
++  for (ImportSlot* slot : registry.slots) {
++    if (BareName(slot->name) == bare_name)
++      return slot;
++  }
++  return nullptr;
++}
++
++PendingRequest& PendingFor(Registry& registry, std::string_view bare_name) {
++  for (auto& request : registry.pending) {
++    if (request.bare_name == bare_name)
++      return request;
++  }
++  registry.pending.push_back(PendingRequest{std::string(bare_name)});
++  return registry.pending.back();
++}
++
++// What GetImportOriginal gives for a name no export has: the call is a title bug, so it is loud.
++REX_FUNC(UnknownImportOriginal) {
++  (void)base;
++  REXKRNL_CRITICAL("import override: original of an unknown import called (guest lr {:08X})",
++                   static_cast<uint32_t>(ctx.lr));
++}
++
++// The SDK's export tables, for ordinal -> name. Same data the runtime's ExportResolver is built from.
++struct OrdinalName {
++  uint16_t ordinal;
++  const char* name;
++};
++#define XE_EXPORT(module, ordinal, name, type) OrdinalName{ordinal, #name}
++const OrdinalName kXboxkrnlExports[] = {
++#include "xboxkrnl/export_table.inc"
++};
++const OrdinalName kXamExports[] = {
++#include "xam/export_table.inc"
++};
++const OrdinalName kXbdmExports[] = {
++#include "xbdm/export_table.inc"
++};
++#undef XE_EXPORT
++
++template <size_t N>
++std::string_view FindOrdinal(const OrdinalName (&table)[N], uint16_t ordinal) {
++  for (const auto& entry : table) {
++    if (entry.ordinal == ordinal)
++      return entry.name;
++  }
++  return {};
++}
++
++bool ModuleIs(std::string_view module, std::string_view stem) {
++  if (module.size() < stem.size())
++    return false;
++  for (size_t i = 0; i < stem.size(); ++i) {
++    char c = module[i];
++    if (c >= 'A' && c <= 'Z')
++      c = static_cast<char>(c - 'A' + 'a');
++    if (c != stem[i])
++      return false;
++  }
++  std::string_view rest = module.substr(stem.size());
++  return rest.empty() || rest == ".exe" || rest == ".xex" || rest == ".EXE" || rest == ".XEX";
++}
++
++}  // namespace
++
++void RegisterImportSlot(ImportSlot* slot) {
++  Registry& registry = GetRegistry();
++  std::lock_guard<std::mutex> guard(registry.lock);
++  registry.slots.push_back(slot);
++  std::string_view bare = BareName(slot->name);
++  for (auto it = registry.pending.begin(); it != registry.pending.end(); ++it) {
++    if (it->bare_name != bare)
++      continue;
++    if (it->set_native)
++      slot->native.store(it->native, std::memory_order_release);
++    if (it->mark_removed)
++      slot->removed.store(1, std::memory_order_relaxed);
++    registry.pending.erase(it);
++    break;
++  }
++}
++
++void ReportRemovedImport(ImportSlot& slot, uint32_t guest_return_address) {
++  GetRegistry().removed_hits_total.fetch_add(1, std::memory_order_relaxed);
++  if (slot.removed_hits.fetch_add(1, std::memory_order_relaxed) == 0) {
++    REXKRNL_CRITICAL("removed import {} called (guest lr {:08X}); the SDK's body runs",
++                     BareName(slot.name), guest_return_address);
++  }
++}
++
++bool SetImportOverride(std::string_view import_name, PPCFunc* native) {
++  Registry& registry = GetRegistry();
++  std::lock_guard<std::mutex> guard(registry.lock);
++  std::string_view bare = BareName(import_name);
++  if (ImportSlot* slot = FindSlotLocked(registry, bare)) {
++    slot->native.store(native, std::memory_order_release);
++    REXKRNL_INFO("import override: {} -> {}", bare, native ? "native" : "SDK");
++    return true;
++  }
++  PendingRequest& request = PendingFor(registry, bare);
++  request.native = native;
++  request.set_native = true;
++  REXKRNL_WARN("import override: no SDK export named {} yet; kept pending", bare);
++  return false;
++}
++
++bool SetImportOverrideByOrdinal(std::string_view module, uint16_t ordinal, PPCFunc* native) {
++  std::string_view name = ImportNameByOrdinal(module, ordinal);
++  if (name.empty()) {
++    REXKRNL_ERROR("import override: no export {:04X} in {}", ordinal, module);
++    return false;
++  }
++  return SetImportOverride(name, native);
++}
++
++bool MarkImportRemoved(std::string_view import_name) {
++  Registry& registry = GetRegistry();
++  std::lock_guard<std::mutex> guard(registry.lock);
++  std::string_view bare = BareName(import_name);
++  if (ImportSlot* slot = FindSlotLocked(registry, bare)) {
++    slot->removed.store(1, std::memory_order_relaxed);
++    return true;
++  }
++  PendingFor(registry, bare).mark_removed = true;
++  return false;
++}
++
++PPCFunc* GetImportOriginal(std::string_view import_name) {
++  Registry& registry = GetRegistry();
++  std::lock_guard<std::mutex> guard(registry.lock);
++  std::string_view bare = BareName(import_name);
++  if (ImportSlot* slot = FindSlotLocked(registry, bare))
++    return slot->sdk;
++  REXKRNL_CRITICAL("import override: no SDK export named {}", bare);
++  return &UnknownImportOriginal;
++}
++
++std::string_view ImportNameByOrdinal(std::string_view module, uint16_t ordinal) {
++  if (ModuleIs(module, "xboxkrnl"))
++    return FindOrdinal(kXboxkrnlExports, ordinal);
++  if (ModuleIs(module, "xam"))
++    return FindOrdinal(kXamExports, ordinal);
++  if (ModuleIs(module, "xbdm"))
++    return FindOrdinal(kXbdmExports, ordinal);
++  return {};
++}
++
++uint32_t RemovedImportHitCount() {
++  return GetRegistry().removed_hits_total.load(std::memory_order_relaxed);
++}
++
++uint32_t PendingImportOverrideCount() {
++  Registry& registry = GetRegistry();
++  std::lock_guard<std::mutex> guard(registry.lock);
++  return static_cast<uint32_t>(registry.pending.size());
++}
++
++}  // namespace rex::ppc

@@ -56,6 +56,17 @@ enum class HdTextures {
   kCommandLine,  // texture_replacement_path given on the command line or in the environment
 };
 
+// [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the setup tool's German
+// censored campaign (c3w/censored.py), from what waits in assets/censored/: it keeps there the version of the
+// campaign's archives that isn't in use (german/ or uncut/).
+enum class CensoredCampaign {
+  kUnknown,    // not read yet
+  kNotSetUp,   // no assets/censored/ (never used: the disc's own version is in use)
+  kOn,         // only the uncut files wait: the German release's textures are in use
+  kOff,        // only the German files wait: the uncut textures are in use
+  kBoth,       // files of both wait (a switch that stopped half way, or a rebuild put files aside)
+};
+
 // Decides once (later calls do nothing) and logs one "cod3: HD textures" line.
 // `root` is the game folder (the one holding assets/, data/ and userdata/);
 // `gpu` says whether a GPU plugin is loaded.
@@ -71,6 +82,14 @@ namespace hd {
 // The user texture pack (decided by ApplyHdTextures, with the same states as
 // the HD pack's: kOn, kOff = cod3_user_textures off, kNoPack ...).
 HdTextures GetUserTextures();
+
+// [acct2-main] 2026-11-28 What the setup tool had chosen when the game started (read by ApplyHdTextures, for F2):
+// whether its insignia censor chooses a design (data/cod3/censor_builtin.json), whether that choice is newer than the
+// user pack's last build (so the game shows the older pictures until the setup tool's Play builds it again), and the
+// German censored campaign.
+bool CensorChosenAtStart();
+bool CensorNewerThanPackAtStart();
+CensoredCampaign CensoredCampaignAtStart();
 
 // The keys (hd_keys.tsv) of the world insignia textures a user pack may
 // still replace during a multiplayer match.

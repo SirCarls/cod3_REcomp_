@@ -135,6 +135,22 @@ void Engine::LoadConfig() {
   std::lock_guard lock(mutex_);
   config_loaded_ = true;
   std::error_code ec;
+  {
+    // [rexglue-native thread2] 2026-12-01 A cod3_config.cfg.tmp from an earlier run (its replace kept failing until
+    // the end, or the run ended while writing it) would be overwritten unseen by the next save: moved aside to
+    // .unsaved and named in F2 once. Not read, since one cut while writing can still look like a config.
+    std::filesystem::path temp = config_path_, unsaved = config_path_;
+    temp += ".tmp";
+    unsaved += ".unsaved";
+    if (std::filesystem::is_regular_file(temp, ec)) {
+      std::filesystem::rename(temp, unsaved, ec);
+      config_start_note_ = cod3::PathToUtf8(temp.filename()) + " was left by an earlier save that didn't finish; " +
+                           (ec ? "it couldn't be moved aside (" + ec.message() + ")."
+                               : "it is kept as " + cod3::PathToUtf8(unsaved.filename()) + " and wasn't loaded.");
+      REXLOG_WARN("cod3: {}", *config_start_note_);
+    }
+    ec.clear();
+  }
   const uintmax_t bytes = std::filesystem::file_size(config_path_, ec);
   if (!ec && bytes > kMaxConfigBytes) {
     REXLOG_WARN("cod3: {} is {} bytes, more than the {} KB a console config can be; not read",
@@ -212,12 +228,44 @@ void Engine::SaveConfig() {
   if (config_path_.empty()) return;
   std::error_code ec;
   std::filesystem::create_directories(config_path_.parent_path(), ec);
+  std::string text = "// Call of Duty 3 static recomp - archived cvars (seta). Edit freely.\n";
+  for (auto& [k, v] : archived_) text += "seta " + k + " " + QuoteValue(v) + "\n";
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+  // [rexglue-native thread2] 2026-12-01 The same safe save as cod3.toml (SDK 0325, rex::cvar::ReplaceFileContents):
+  // written to cod3_config.cfg.tmp, flushed to the disk (fsync / FlushFileBuffers), then renamed over the file
+  // (rename + folder fsync / MoveFileExW REPLACE_EXISTING | WRITE_THROUGH, retried while an antivirus holds it).
+  // Before, the .new file wasn't flushed (a power cut could leave an empty file under the old name), and on Windows
+  // a refused replace wrote the file in place, which a crash could cut. Now a failed save leaves the old file, keeps
+  // the new settings in the .tmp when only the replace failed, is shown in F2 (SettingsFileLines) and is tried
+  // again about once a second (SyncWatchedCvars) and at the exit.
+#ifdef _WIN32
+  // The stream wrote in text mode (CR LF on Windows); same bytes as before. LoadConfig drops a CR either way.
+  std::string crlf_text;
+  crlf_text.reserve(text.size() + text.size() / 16);
+  for (char c : text) {
+    if (c == '\n') crlf_text += '\r';
+    crlf_text += c;
+  }
+  text = std::move(crlf_text);
+#endif
+  std::string error;
+  if (rex::cvar::ReplaceFileContents(config_path_, text, &error) == rex::cvar::ReplaceResult::kReplaced) {
+    if (config_save_problem_) {
+      REXLOG_INFO("cod3: {} saved again", cod3::PathToUtf8(config_path_));
+      config_save_problem_.reset();
+      config_save_failed_ = false;
+    }
+    return;
+  }
+  if (!config_save_problem_) REXLOG_WARN("cod3: {} kept as it was: {}", cod3::PathToUtf8(config_path_), error);
+  config_save_problem_ =
+      cod3::PathToUtf8(config_path_.filename()) + " wasn't saved: " + error + ". Saving is tried again.";
+  config_save_failed_ = true;
+#else
   // [rexglue-native-io] 2026-11-16: written whole into a new file, then put in the old one's place. Truncating the
   // file first and writing it after lost every archived setting when the game ended (crash, killed, power) between
   // the two, or when the disk was full (the stream's error went unchecked: an empty or cut file, read as "loaded 0
   // archived cvars" at the next start). Text mode as before (CR LF on Windows; LoadConfig drops a CR).
-  std::string text = "// Call of Duty 3 static recomp - archived cvars (seta). Edit freely.\n";
-  for (auto& [k, v] : archived_) text += "seta " + k + " " + QuoteValue(v) + "\n";
   std::filesystem::path temp = config_path_;
   temp += ".new";
   bool written = false;
@@ -242,6 +290,38 @@ void Engine::SaveConfig() {
     out.close();
   }
   if (!out) REXLOG_WARN("cod3: could not write {} (read-only, or the disk is full?)", cod3::PathToUtf8(config_path_));
+#endif
+}
+
+void Engine::NoteSettingChangedByPerson() {
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+  rex::cvar::NoteSettingChangedByPerson();
+#endif
+}
+
+std::vector<std::string> Engine::SettingsFileLines(bool include_start_notes) {
+  // [rexglue-native thread2] 2026-12-01 For F2 (ui/hud_overlay.cpp, SettingsWindow::OnDraw): what a person should
+  // know about the two settings files. The start notes (an unreadable file kept as .bad, a .tmp left by an earlier
+  // run kept as .unsaved) are shown once; a failed save is shown until a save works.
+  std::vector<std::string> lines;
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+  if (include_start_notes) {
+    if (auto note = rex::cvar::BrokenConfigNote()) lines.push_back(*note);
+  }
+  if (auto problem = rex::cvar::ConfigSaveProblem()) lines.push_back(*problem);
+#endif
+  std::lock_guard lock(mutex_);
+  if (include_start_notes && config_start_note_) lines.push_back(*config_start_note_);
+  if (config_save_problem_) lines.push_back(*config_save_problem_);
+  return lines;
+}
+
+void Engine::ClearSettingsStartNotes() {
+#ifdef REX_CVAR_BROKEN_CONFIG_NOTE
+  rex::cvar::ClearBrokenConfigNote();
+#endif
+  std::lock_guard lock(mutex_);
+  config_start_note_.reset();
 }
 
 // FOV: Engine::fov() / SetFov() / SetFovScale() ... are in game/fov.cpp.
@@ -306,19 +386,31 @@ static int ParseDrawFps(const std::string& value) {
   return std::clamp(std::atoi(v.c_str()), 0, 3);
 }
 
-// Runs every frame: mirrors cg_drawFPS for the HUD and, a few times a
-// second, saves a console change of a watched cvar to the config.
+// Runs every frame: mirrors cg_drawFPS for the HUD and saves a console change of a watched cvar to the config.
+// [rexglue-native thread2] 2026-12-01 By time, never by frame count (owner rule: every game works the same at any
+// frame rate). Before, the cvars were looked at every 30 frames: a change dragged in a menu at 1000 fps wrote the
+// files up to 33 times a second, and at 5 fps a change was seen up to 6 s late. Now a change is taken into memory at
+// the frame it happens (archived_ and cod3_max_fps, which the exit save writes) and the files are written once,
+// about kWatchedSaveDelay after the last change, however many frames that is.
+namespace {
+constexpr auto kWatchedSaveDelay = std::chrono::seconds(1);
+// A watched cvar not registered yet is looked up twice a second (a guest call, so not every frame).
+constexpr auto kWatchedLookupInterval = std::chrono::milliseconds(500);
+}  // namespace
+
 void Engine::SyncWatchedCvars(PPCContext& ctx, uint8_t* base) {
-  const bool check = (frame_ % 30) == 0;
+  const auto now = std::chrono::steady_clock::now();
+  const bool look_up = now >= watched_next_lookup_;
+  if (look_up) watched_next_lookup_ = now + kWatchedLookupInterval;
   for (auto& w : watched_) {
     if (!w.cvar) {
-      if (!check) continue;
+      if (!look_up) continue;
       w.cvar = CvarFind(ctx, base, w.name);
       if (!w.cvar) continue;
     }
     std::string value = game::CvarString(base, w.cvar, 64);
     if (&w == &watched_[1]) draw_fps_ = ParseDrawFps(value);
-    if (!check || value == w.value) continue;
+    if (value == w.value) continue;
     w.value = value;
     if (!w.seen) {
       w.seen = true;
@@ -333,18 +425,47 @@ void Engine::SyncWatchedCvars(PPCContext& ctx, uint8_t* base) {
         changed = true;
       }
     }
-    if (changed) SaveConfig();
+    if (!changed) continue;
+    // The wait starts again at every change, so a value being dragged is written once, when it settles.
+    watched_save_due_ = now + kWatchedSaveDelay;
+    watched_save_pending_ = true;
     // The console's com_maxfps is the frame rate limit too: cod3_max_fps,
     // its one home (FirstFrame), follows, so the next start keeps it.
-    if (changed && &w == &watched_[0]) {
+    if (&w == &watched_[0]) {
       char* end = nullptr;
       const long fps = std::strtol(value.c_str(), &end, 10);
       const std::string limit = std::to_string(std::clamp(fps, 0L, 1000L));
       if (end != value.c_str() && limit != rex::cvar::GetFlagByName("cod3_max_fps") &&
           rex::cvar::SetFlagByName("cod3_max_fps", limit))
-        settings::RequestSave();
+        settings_save_pending_ = true;  // written with the console config below, or by the exit save
     }
   }
+  if (watched_save_pending_ && now >= watched_save_due_) {
+    watched_save_pending_ = false;
+    SaveConfig();
+    if (settings_save_pending_.exchange(false)) settings::RequestSave();
+  }
+  // [rexglue-native thread2] 2026-12-01 A save that failed (cod3.toml / cod3mp.toml or cod3_config.cfg: an antivirus
+  // holding the file past the SDK's retries, a full disk) is tried again about once a second, by time, until it
+  // works; the settings stay in memory meanwhile, and F2 shows the problem (SettingsFileLines).
+  if (now >= save_retry_due_) {
+    save_retry_due_ = now + kWatchedSaveDelay;
+    bool console_config_failed = false;
+    {
+      std::lock_guard lock(mutex_);
+      console_config_failed = config_save_failed_;
+    }
+    if (console_config_failed) SaveConfig();
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+    if (rex::cvar::HasConfigSaveProblem()) settings::RequestSave();
+#endif
+  }
+}
+
+bool Engine::TakePendingSettingsSave() {
+  // [rexglue-native thread2] 2026-12-01 The exit save (Cod3App / Cod3MpApp SaveAll) writes the settings file itself
+  // when a cod3_max_fps change is still inside its wait: a save asked of the UI thread then may never run.
+  return settings_save_pending_.exchange(false);
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 
+#include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 MenuFit, VirtualScreen
 #include "game/addresses.h"
 #include "game/engine.h"
 #include "game/fov.h"
@@ -31,6 +32,7 @@
 #include "game/options_pages.h"
 #include "game/pc_menu.h"
 #include "game/program.h"
+#include "game/ultrawide.h"  // [acct2-bro] 2026-11-29 the picture's shape, for the pointer (TakePointer)
 #if !defined(COD3_MP)
 #include "game/menu_aim.h"                // the campaign's AIM page (cod3mp doesn't build it)
 #include "game/movement/menu_movement.h"  // the campaign's MOVEMENT page
@@ -51,6 +53,10 @@ REXCVAR_DEFINE_STRING(cod3_menu_style, "modern", "cod3",
                       "left) or original (the game's own layout, one page at a time, X / Y for the next page)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DECLARE(bool, cod3_menu_trace);
+REXCVAR_DECLARE(bool, cod3_ultrawide_hud);  // [acct2-bro] 2026-11-29 pc_menu.cpp ToMenuSpace's pointer squeeze
+#if defined(COD3_MP)
+REXCVAR_DECLARE(int32_t, cod3_kbm_player);  // [acct2-bro] 2026-11-29 game/keybinds/binds.cpp (owner 02:18)
+#endif
 
 namespace cod3::nativemenus {
 namespace {
@@ -131,7 +137,9 @@ std::string Words(const char* key, const char* english) {
 namespace pr = cod3::portrows;
 constexpr Named kPortNames[] = {
     {"skip_cutscenes", pr::kSkipCutscenes},   {"hold_to_skip", pr::kSkipHold},
-    {"cutscene_bars", pr::kCutsceneBars},     {"use_hold_time", pr::kUseHold},
+    {"cutscene_bars", pr::kCutsceneBars},     {"use_hold_time", pr::kUseController},  // the row's name in older files
+    {"sprint_button", pr::kSprintButton},     {"use_on_controller", pr::kUseController},
+    {"use_on_keyboard", pr::kUseKeyboard},
     {"left_handed_weapon", pr::kLeftHanded},  {"vehicle_fov_scale", pr::kVehicleFov},
     {"text_language", pr::kTextLanguage},     {"voices", pr::kVoices},
     {"master_volume", pr::kVolume},           {"keys_in_prompts", pr::kKeyPrompts},
@@ -283,6 +291,41 @@ class FovRows final : public menukit::RowProvider {
   }
 };
 
+#if defined(COD3_MP)
+// --- kbm: [acct2-bro] 2026-11-29 the player the keyboard and mouse play as (owner 02:18: "mouse and keyboard should
+// be able to be switched to alternate players"; cod3_kbm_player, game/keybinds/binds.h KbmSlots, the same setting as
+// F2's "Keyboard & mouse plays as"). One value for the whole screen: any player's page may change it, and it applies
+// at once (binds.cpp moves the keys, the pointer and the keyboard player's rows to that player).
+class KbmRows final : public menukit::RowProvider {
+ public:
+  std::string_view Prefix() const override { return "kbm"; }
+  bool View(std::string_view name, const menukit::Context&, menukit::RowView* out) const override {
+    if (name != "kbm_player") return false;
+    out->kind = menukit::Kind::kChoice;
+    out->label = Words("COD3_NATIVE_KBM_PLAYER", "Keyboard & Mouse Plays As");
+    out->value = PlayerWords(std::clamp(REXCVAR_GET(cod3_kbm_player), 1, 4));
+    out->note = Words("COD3_NATIVE_KBM_PLAYER_HELP",
+                      "The split-screen player the keyboard and mouse control. Pick another player to play split "
+                      "screen with one controller and the keyboard and mouse.");
+    return true;
+  }
+  bool Step(std::string_view name, const menukit::Context&, int direction) override {
+    if (name != "kbm_player" || direction == 0) return false;
+    const int now = std::clamp(REXCVAR_GET(cod3_kbm_player), 1, 4);
+    const int next = (now - 1 + (direction > 0 ? 1 : 3)) % 4 + 1;  // 1..4, wrapping as the page's other choices
+    return rex::cvar::SetFlagByName("cod3_kbm_player", std::to_string(next));
+  }
+
+ private:
+  static std::string PlayerWords(int player) {
+    static constexpr const char* kKeys[] = {"COD3_NATIVE_PLAYER_1", "COD3_NATIVE_PLAYER_2", "COD3_NATIVE_PLAYER_3",
+                                            "COD3_NATIVE_PLAYER_4"};
+    static constexpr const char* kPlayerEnglish[] = {"Player 1", "Player 2", "Player 3", "Player 4"};
+    return Words(kKeys[player - 1], kPlayerEnglish[player - 1]);
+  }
+};
+#endif  // COD3_MP
+
 #if !defined(COD3_MP)
 // --- aim: game/menu_aim.h (the campaign's) -----------------------------------------------------------------------
 namespace am = cod3::aimmenu;
@@ -426,8 +469,12 @@ constexpr English kEnglish[] = {
     {"FEMENU_OPTIONS", "OPTIONS"},
     {"COD3_OPTIONS_CONTROLLER", "CONTROLLER"},
     {"COD3_OPTIONS_CONTROLLER_TITLE", "OPTIONS / CONTROLLER"},
-    {"COD3_OPTIONS_MOUSE", "MOUSE"},
-    {"COD3_OPTIONS_MOUSE_TITLE", "OPTIONS / MOUSE"},
+    // [acct2-bro] 2026-11-29 the pages' names of acct2-fh's MENU-STYLE-GUIDE.md (one set for every game): MOUSE &
+    // KEYBOARD, and GRAPHICS (VIDEO's picture-quality half)
+    {"COD3_OPTIONS_MOUSE", "MOUSE & KEYBOARD"},
+    {"COD3_OPTIONS_MOUSE_TITLE", "OPTIONS / MOUSE & KEYBOARD"},
+    {"COD3_OPTIONS_GRAPHICS", "GRAPHICS"},
+    {"COD3_OPTIONS_GRAPHICS_TITLE", "OPTIONS / GRAPHICS"},
     {"COD3_OPTIONS_MOVEMENT", "MOVEMENT"},
     {"COD3_OPTIONS_MOVEMENT_TITLE", "OPTIONS / MOVEMENT"},
 };
@@ -471,7 +518,8 @@ class Cod3Adapter final : public menukit::Adapter {
   std::vector<menukit::RowProvider*> providers_ = {&port_,   &video_,    &controller_, &fov_,
                                                    &aim_,    &movement_, &game_};
 #else
-  std::vector<menukit::RowProvider*> providers_ = {&port_, &video_, &controller_, &fov_};
+  KbmRows kbm_;  // [acct2-bro] 2026-11-29
+  std::vector<menukit::RowProvider*> providers_ = {&port_, &video_, &controller_, &fov_, &kbm_};
 #endif
 };
 
@@ -642,17 +690,28 @@ void Cod3Adapter::Play(menukit::Sound sound, const menukit::Context& c) {
 #endif
 }
 
-void Trace(const char* what, uint32_t code, const Open& o) {
+// The value a row shows now; "" when its provider has none.
+std::string ShownValue(const std::string& row, const menukit::Context& context) {
+  menukit::RowProvider* provider = nullptr;
+  std::string_view name;
+  menukit::RowView view;
+  if (!menukit::FindRow(TheAdapter(), row, &provider, &name) || !provider->View(name, context, &view)) return {};
+  return view.value;
+}
+
+// cod3_menu_trace: one line for each press, with the row it left the page on and that row's value.
+void Trace(const char* what, uint32_t code, const Open& o, const menukit::Context& context) {
   if (!REXCVAR_GET(cod3_menu_trace)) return;
   const menukit::Menu* menu = o.navigator.menu();
-  std::string row = "-";
-  if (menu && o.navigator.page() < static_cast<int>(menu->pages.size())) {
-    const menukit::Page& page = menu->pages[size_t(o.navigator.page())];
-    if (o.navigator.row() >= 0 && o.navigator.row() < static_cast<int>(page.rows.size()))
-      row = page.rows[size_t(o.navigator.row())].id;
-    REXLOG_INFO("cod3: native menus: {} {} -> page {} ({}), row {}{} (player {})", what, code,
-                o.navigator.page() + 1, page.id, row, o.navigator.in_list() ? " (page list)" : "", o.player + 1);
+  if (!menu || o.navigator.page() >= static_cast<int>(menu->pages.size())) return;
+  const menukit::Page& page = menu->pages[size_t(o.navigator.page())];
+  std::string row = "-", value;
+  if (o.navigator.row() >= 0 && o.navigator.row() < static_cast<int>(page.rows.size())) {
+    row = page.rows[size_t(o.navigator.row())].id;
+    value = ShownValue(row, context);
   }
+  REXLOG_INFO("cod3: native menus: {} {} -> page {} ({}), row {} = {}{} (player {})", what, code,
+              o.navigator.page() + 1, page.id, row, value, o.navigator.in_list() ? " (page list)" : "", o.player + 1);
 }
 
 int64_t NowNs() {
@@ -691,14 +750,15 @@ bool TakeButton(PPCContext& ctx, uint8_t* base, uint32_t system, uint32_t code, 
   if (!InputOf(code, &input)) return false;  // Start and anything else: the game's (Start closes the pause menu)
   GameRef ref{&ctx, base, o->page};
   g_sound_page = o->page;
-  const menukit::Outcome outcome = o->navigator.Press(input, TheAdapter(), menukit::Context{o->player, &ref});
+  const menukit::Context context{o->player, &ref};
+  const menukit::Outcome outcome = o->navigator.Press(input, TheAdapter(), context);
   g_sound_page = 0;
   if (outcome == menukit::Outcome::kLeave) {
-    Trace("leaves on", code, *o);
+    Trace("leaves on", code, *o, context);
     Opens().erase(system);  // the game's own Back takes the page away
     return false;
   }
-  Trace("button", code, *o);
+  Trace("button", code, *o, context);
   if (IsDirection(code) && cod3::pcmenu::FromPcInput(code)) {  // an arrow key held: repeated in DrawSystem
     o->held_code = code;
     o->held_since = o->held_last = NowNs();
@@ -715,9 +775,20 @@ bool TakePointer(PPCContext& ctx, uint8_t* base, uint32_t system, float x, float
   Open* o = Owned(ctx, base, system);
   if (!o) return false;
   if (!over || (!moved && !click)) return true;
-  // The whole picture's 640x480 to the player's view's own.
-  const float w = std::max(o->part[2], 0.01f), h = std::max(o->part[3], 0.01f);
-  const float vx = (x / 640.0f - o->part[0]) / w * 640.0f, vy = (y / 480.0f - o->part[1]) / h * 480.0f;
+  // [acct2-bro] 2026-11-29 The whole picture's 640x480 to this player's menu box, as drawn (MenuBoxInView). (x, y)
+  // come from pc_menu.cpp ToMenuSpace: the picture's share (u, v) through the menus' fit's inverse (hud_area.h
+  // MenuFit). Undone here to u, v.
+  const float shape = std::max(cod3::DisplayAspect(), 0.1f);
+  // [thread2 hudarea] 2026-12-01 round 3: ToMenuSpace's fit undone in x and y (hud_area.h MenuFit), in the game's
+  // virtual screen's units (read, not typed); was x only, on a wider picture only.
+  const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
+  float fit_x = 1.0f, fit_y = 1.0f;
+  cod3::hud_area::MenuFit(shape, &fit_x, &fit_y);
+  const float u = 0.5f + (x / screen.w - 0.5f) * fit_x;
+  const float v = 0.5f + (y / screen.h - 0.5f) * fit_y;
+  const MenuBox box = MenuBoxInView(o->part, shape);
+  const float vx = (u - box.x) / std::max(box.w, 0.001f) * 640.0f;  // the menu kit's own 640x480 (its items)
+  const float vy = (v - box.y) / std::max(box.h, 0.001f) * 480.0f;
   const menukit::DrawItem* hit = menukit::HitTest(o->items, vx, vy);
   if (!hit) return true;
   GameRef ref{&ctx, base, o->page};
@@ -732,7 +803,7 @@ bool TakePointer(PPCContext& ctx, uint8_t* base, uint32_t system, float x, float
     else if (hit->what == menukit::What::kValue || hit->what == menukit::What::kArrows)
       side = vx < mid ? -1 : 1;
     o->navigator.Click(hit->index, hit->category, side, fraction, TheAdapter(), c);
-    Trace("click on", static_cast<uint32_t>(hit->index), *o);
+    Trace("click on", static_cast<uint32_t>(hit->index), *o, c);
   } else {
     o->navigator.Hover(hit->index, hit->category, TheAdapter(), c);
   }
@@ -753,9 +824,10 @@ bool DrawSystem(PPCContext& ctx, uint8_t* base, uint32_t system) {
     } else if (now - o->held_since >= kRepeatAfterNs && now - o->held_last >= kRepeatEveryNs) {
       o->held_last = now;
       g_sound_page = o->page;
-      o->navigator.Press(input, TheAdapter(), menukit::Context{o->player, &ref});
+      const menukit::Context context{o->player, &ref};
+      o->navigator.Press(input, TheAdapter(), context);
       g_sound_page = 0;
-      Trace("repeat", o->held_code, *o);
+      Trace("repeat", o->held_code, *o, context);
     }
   }
   o->items = menukit::LayOut(o->navigator, TheAdapter(), menukit::Context{o->player, &ref}, menukit::Box{});

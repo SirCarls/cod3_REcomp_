@@ -1,0 +1,259 @@
+Subject: [PATCH] audio: a host frame source for the output device's main stream (0333) [native1201]
+
+Applies after 0332, 0334, 0335, 0336 (order 0332, 0334, 0335, 0336, 0333, 0337). Untested; syntax-checked on
+Linux (clang 20). A host mixer's 6-channel frames take the place of the guest's on the main stream, through the
+same speaker-layout conversions (0180), mute and gain; 0334's host streams (films) are still mixed on top after
+the conversion. See include/rex/audio/host_source.h.
+
+diff --git a/include/rex/audio/host_source.h b/include/rex/audio/host_source.h
+new file mode 100644
+index 0000000..b772aad
+--- /dev/null
++++ b/include/rex/audio/host_source.h
+@@ -0,0 +1,46 @@
++/**
++ * @file        rex/audio/host_source.h
++ *
++ * @brief       Sound made by host code, played on the output device's main stream.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++// [native1201] 2026-12-01 (patch 0333, to claim) A game whose sound mixer runs as host code hands its frames to
++// the output device here, without the guest's audio callback (XAudioRegisterRenderDriverClient) and its frames.
++// The frames go through the same device choice, speaker layouts, mute and gain as the guest's (patches 0032,
++// 0051, 0180, 0316). While a guest client is registered too, its frames are added to the host frame (a film's
++// sound, for instance), and its callbacks keep their pace.
++#pragma once
++
++#include <cstdint>
++
++namespace rex::audio {
++
++/// One frame: 256 samples of 6 channels (front left, front right, center, LFE, rear left, rear right), planar
++/// (all 256 of a channel, then the next channel), host-endian float, 48 kHz. Returns false when it has no frame
++/// ready (the device then gets the guest's frame, or silence). Called on the output device's own thread, once per
++/// frame the device takes; it must not block.
++using HostFrameSource = bool (*)(float* frame, void* user);
++
++/// Called with each frame the device is given, before the speaker layout's mix and before mute (the same layout
++/// as above, host-endian). On the device's thread; it must not block. For recording what the game sent.
++using HostFrameObserver = void (*)(const float* frame, void* user);
++
++constexpr uint32_t kHostFrameSamples = 256;  ///< samples per channel in one frame (5.33 ms at 48 kHz)
++constexpr uint32_t kHostFrameChannels = 6;
++
++/// Sets (or, with nullptr, removes) the source. Safe from any thread.
++void SetHostFrameSource(HostFrameSource source, void* user);
++
++/// Sets (or, with nullptr, removes) the observer. Safe from any thread.
++void SetHostFrameObserver(HostFrameObserver observer, void* user);
++
++/// The open device's period in frames of 256 samples at 48 kHz, rounded up (0 while no stream is open or the
++/// device doesn't say). A source that keeps two periods ready never runs dry between two device callbacks.
++uint32_t HostOutputPeriodFrames();
++
++/// Whether an output stream is open now (false with no device, or while one is lost and retried).
++bool HostOutputHasStream();
++
++}  // namespace rex::audio
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index e33d1cc..cb92ac5 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/audio/conversion.h>
+ #include <rex/audio/downmix.h>
+ #include <rex/audio/flags.h>
++#include <rex/audio/host_source.h>  // [native1201] 2026-12-01 0333
+ #include <rex/audio/host_stream.h>  // [claude-9b-think] 0136
+ #include <rex/audio/output_device.h>
+ #include <rex/audio/sdl/sdl_audio_driver.h>
+@@ -220,6 +221,62 @@ std::unique_ptr<HostStream> OpenHostStream(uint32_t channels, uint32_t rate) {
+ 
+ }  // namespace rex::audio
+ 
++// [native1201] 2026-12-01 (0333, to claim) the host frame source and observer (rex/audio/host_source.h).
++namespace rex::audio {
++namespace {
++std::mutex g_host_mutex;  // guards the four below; held only to copy them
++HostFrameSource g_host_source = nullptr;
++void* g_host_source_user = nullptr;
++HostFrameObserver g_host_observer = nullptr;
++void* g_host_observer_user = nullptr;
++std::atomic<uint32_t> g_host_period_frames{0};
++std::atomic<bool> g_host_has_stream{false};
++
++// The source's frame, outside frames_mutex_ (a source may take its own lock). False: none.
++bool PullHostFrame(float* frame) {
++  HostFrameSource source;
++  void* user;
++  {
++    std::lock_guard<std::mutex> lock(g_host_mutex);
++    source = g_host_source;
++    user = g_host_source_user;
++  }
++  return source && source(frame, user);
++}
++
++bool HaveHostObserver() {
++  std::lock_guard<std::mutex> lock(g_host_mutex);
++  return g_host_observer != nullptr;
++}
++
++void NotifyHostObserver(const float* frame) {
++  HostFrameObserver observer;
++  void* user;
++  {
++    std::lock_guard<std::mutex> lock(g_host_mutex);
++    observer = g_host_observer;
++    user = g_host_observer_user;
++  }
++  if (observer) observer(frame, user);
++}
++}  // namespace
++
++void SetHostFrameSource(HostFrameSource source, void* user) {
++  std::lock_guard<std::mutex> lock(g_host_mutex);
++  g_host_source = source;
++  g_host_source_user = user;
++}
++
++void SetHostFrameObserver(HostFrameObserver observer, void* user) {
++  std::lock_guard<std::mutex> lock(g_host_mutex);
++  g_host_observer = observer;
++  g_host_observer_user = user;
++}
++
++uint32_t HostOutputPeriodFrames() { return g_host_period_frames.load(std::memory_order_relaxed); }
++bool HostOutputHasStream() { return g_host_has_stream.load(std::memory_order_relaxed); }
++}  // namespace rex::audio
++
+ namespace rex::audio::sdl {
+ 
+ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
+@@ -530,9 +587,11 @@ bool SDLAudioDriver::OpenStream(SDL_AudioDeviceID device) {
+   SDL_AudioDeviceID sdl_device = open(channels_for(layout));
+   if (!sdl_device) return false;
+ 
+-  if (!SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, NULL)) {
++  int period_samples = 0;  // [native1201] 2026-12-01 (0333) the device's period, for HostOutputPeriodFrames
++  if (!SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, &period_samples)) {
+     REXAPU_WARN("SDL_GetAudioDeviceFormat() failed: {}", SDL_GetError());
+     obtained_spec = desired_spec;
++    period_samples = 0;
+   }
+   if (wanted == OutputLayout::kAuto) {
+     const OutputLayout opened_as = layout_for(obtained_spec.channels);
+@@ -576,6 +635,15 @@ bool SDLAudioDriver::OpenStream(SDL_AudioDeviceID device) {
+   stream_opened_ms_ = SDL_GetTicks();
+   last_callback_ms_.store(stream_opened_ms_, std::memory_order_relaxed);
+   have_stream_ = true;
++  // [native1201] 2026-12-01 (0333) the period in 256-sample frames at 48 kHz, rounded up (0: not known)
++  const uint64_t period_48k = obtained_spec.freq > 0 && period_samples > 0
++                                  ? uint64_t(period_samples) * frame_frequency_ / uint64_t(obtained_spec.freq)
++                                  : 0;
++  g_host_period_frames.store(uint32_t((period_48k + channel_samples_ - 1) / channel_samples_),
++                             std::memory_order_relaxed);
++  g_host_has_stream.store(true, std::memory_order_relaxed);
++  REXAPU_INFO("audio: the device's period is {} samples at {} Hz ({} frames of 256 at 48 kHz) [native1201]",
++              period_samples, obtained_spec.freq, g_host_period_frames.load(std::memory_order_relaxed));
+   UpdateCurrentDevice();
+   RetargetHostStreams();  // [acct2-ocr] 0136 v3: the host streams' output to this stream's channels
+   return true;
+@@ -627,6 +695,8 @@ void SDLAudioDriver::MixHostStreams(float* data, int len) {
+ 
+ void SDLAudioDriver::CloseStream() {
+   have_stream_ = false;
++  g_host_has_stream.store(false, std::memory_order_relaxed);  // [native1201] 2026-12-01 (0333)
++  g_host_period_frames.store(0, std::memory_order_relaxed);
+   if (sdl_stream_) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+@@ -859,14 +929,22 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   const bool headphones =
+       driver->mixing_for_.load(std::memory_order_relaxed) == OutputLayout::kHeadphones;
+   uint32_t taken = 0;  // frames taken in this callback (the device's period)
++  // [native1201] 2026-12-01 (0333) the host source's frame and the frame handed on (host-endian), and its
++  // big-endian copy for the conversions below (they read the guest's byte order). Per thread: SDL's device thread.
++  static thread_local std::array<float, frame_samples_> host_frame, mixed_frame, swapped_frame;
+   while (additional_amount > 0) {
+     static uint32_t sdl_callback_count = 0;
++    const bool have_host = PullHostFrame(host_frame.data());  // outside frames_mutex_
+     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+-    if (driver->frames_queued_.empty()) {
++    if (driver->frames_queued_.empty() && !have_host) {
+       if (sdl_callback_count < 10) {
+         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
+         sdl_callback_count++;
+       }
++      if (HaveHostObserver()) {  // [native1201] 2026-12-01 (0333) a silence fill is recorded too (time stays whole)
++        mixed_frame.fill(0.0f);
++        NotifyHostObserver(mixed_frame.data());
++      }
+       std::memset(data, 0, len);
+       driver->MixHostStreams(data, len);  // [acct2-ocr] 0136 v3: a film's sound plays over the game's silence too
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+@@ -875,12 +953,36 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+       }
+       additional_amount -= len;
+     } else {
+-      auto buffer = driver->frames_queued_.front();
+-      driver->frames_queued_.pop();
+-      driver->queued_count_.store(static_cast<uint32_t>(driver->frames_queued_.size()),
+-                                  std::memory_order_relaxed);
+-      if (++taken > driver->burst_frames_.load(std::memory_order_relaxed)) {
+-        driver->burst_frames_.store(taken, std::memory_order_relaxed);
++      // [native1201] 2026-12-01 (0333) the guest's frame when it has one (its pace is its own semaphore's)
++      float* guest = nullptr;
++      if (!driver->frames_queued_.empty()) {
++        guest = driver->frames_queued_.front();
++        driver->frames_queued_.pop();
++        driver->queued_count_.store(static_cast<uint32_t>(driver->frames_queued_.size()),
++                                    std::memory_order_relaxed);
++        if (++taken > driver->burst_frames_.load(std::memory_order_relaxed)) {
++          driver->burst_frames_.store(taken, std::memory_order_relaxed);
++        }
++      }
++      const float* buffer = guest;  // big-endian planar, what the conversions read
++      if (have_host || HaveHostObserver()) {
++        // The host frame plus the guest's (a zero guest sample adds nothing, so -0.0 stays -0.0 and a host frame
++        // alone reaches the device bit for bit); with no host frame, the guest's frame as it is.
++        for (uint32_t i = 0; i < frame_samples_; ++i) {
++          float v = have_host ? host_frame[i] : 0.0f;
++          if (guest) {
++            const float g = rex::byte_swap(guest[i]);
++            uint32_t bits;
++            std::memcpy(&bits, &g, sizeof(bits));
++            v = !have_host ? g : (bits ? v + g : v);
++          }
++          mixed_frame[i] = v;
++        }
++        NotifyHostObserver(mixed_frame.data());
++        if (have_host) {
++          for (uint32_t i = 0; i < frame_samples_; ++i) swapped_frame[i] = rex::byte_swap(mixed_frame[i]);
++          buffer = swapped_frame.data();
++        }
+       }
+       if (REXCVAR_GET(audio_mute)) {
+         std::memset(data, 0, len);
+@@ -911,13 +1013,14 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+       driver->MixHostStreams(data, len);  // [acct2-ocr] 0136 v3: the host streams (films' sound) over the game's mix
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+-        driver->frames_unused_.push(buffer);
++        if (guest) driver->frames_unused_.push(guest);
+         break;
+       }
+-      driver->frames_unused_.push(buffer);
+-
+-      auto ret = driver->semaphore_->Release(1, nullptr);
+-      assert_true(ret);
++      if (guest) {  // [native1201] 2026-12-01 (0333) a permit back only for a guest frame taken
++        driver->frames_unused_.push(guest);
++        auto ret = driver->semaphore_->Release(1, nullptr);
++        assert_true(ret);
++      }
+       additional_amount -= len;
+     }
+   }

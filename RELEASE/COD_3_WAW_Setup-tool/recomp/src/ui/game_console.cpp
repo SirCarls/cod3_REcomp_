@@ -104,20 +104,97 @@ constexpr auto kGuardQuiet = std::chrono::seconds(60);
 bool g_level_command_passed = false;
 bool g_restart_pending = false;
 
-bool IsLevelCommand(const std::vector<std::string>& args) {
+bool IsMapCommand(const std::vector<std::string>& args) {
   return args.size() >= 2 && (EqualsNoCase(args[0], "spmap") || EqualsNoCase(args[0], "map") ||
                               EqualsNoCase(args[0], "devmap"));
 }
 
-// The level command alone for the next instance ("spmap blkbrn"): its name and a map name of letters, digits and _
-// only, so nothing else (another command, a '|' or ';' the new instance's autoexec would split) goes along. Empty
-// when the map name isn't one.
+// [rexglue-native thread2] 2026-11-30 src6 (coordinator, item 1a): loadgame and loadgame_restart load a level too.
+// A save of the running map loads in place (G_LoadNextMap 0x82517840 compares the save's map with `mapname` and
+// restarts the level, 0x82517558(1), no SV_SpawnServer); a save of another map becomes `spmap <save>` in the game's
+// own buffer (0x820694D4 "spmap %s"), a second SV_SpawnServer that the console's guard never saw. A bare `loadgame`
+// goes to the game, which says it needs a name.
+bool IsLoadGameCommand(const std::vector<std::string>& args) {
+  return (args.size() >= 2 && EqualsNoCase(args[0], "loadgame")) ||
+         (!args.empty() && EqualsNoCase(args[0], "loadgame_restart"));
+}
+
+bool IsLevelCommand(const std::vector<std::string>& args) { return IsMapCommand(args) || IsLoadGameCommand(args); }
+
+// The level command alone for the next instance ("spmap blkbrn", "loadgame mysave"): its name and one argument of
+// letters, digits and _ only (a save name may also hold - . and /, as the game's own save paths do, see
+// SV_LoadGameRestart_f 0x82515038's check; no "..", no leading /, no backslash), so nothing else (another command, a
+// '|' or ';' the new instance's autoexec would split, a quote) goes along. loadgame_restart has no argument (its save
+// is the running map's autosave). Empty when the argument can't be carried.
 std::string StartupLine(const std::vector<std::string>& args) {
-  const std::string& map = args[1];
-  if (map.empty() || map.size() > 64) return {};
-  for (const char c : map)
-    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return {};
-  return ToLower(args[0]) + " " + map;
+  if (EqualsNoCase(args[0], "loadgame_restart")) return "loadgame_restart";
+  const bool save = EqualsNoCase(args[0], "loadgame");
+  const std::string& name = args[1];
+  if (name.empty() || name.size() > 64) return {};
+  if (save && (name.find("..") != std::string::npos || name.front() == '/')) return {};
+  for (const char c : name) {
+    const bool extra = save && (c == '-' || c == '.' || c == '/');
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && !extra) return {};
+  }
+  return ToLower(args[0]) + " " + name;
+}
+
+// [rexglue-native thread2] 2026-11-30 src6: what the game needs to tell a save's map before loading it. Not in
+// game/addresses.h yet; each was read in the generated campaign code (tr5 generated/default).
+// FS_ReadFile(path, out): the file's length or -1; with out, also a new buffer of the whole file (G_LoadNextMap calls
+// it twice, then frees the buffer with operator_delete: cod3_recomp.18.cpp:30687, 30698 and the operator_delete call
+// after them).
+constexpr uint32_t kFsReadFile = 0x82532350;
+constexpr uint32_t kOperatorDelete = 0x820CC468;
+// cvar_t* mapname (G_LoadNextMap: `lwz r11,14888(r11)` with r11 = 0x829C0000, then ->string; cod3_recomp.18.cpp:30742).
+constexpr uint32_t kMapnamePtr = 0x829C3A28;
+// A save file starts with 4 bytes, the length of its map's name (u8) and the name (G_LoadNextMap copies `buf[4]`
+// bytes from buf + 5: cod3_recomp.18.cpp:30703-30705).
+constexpr uint32_t kSaveMapLength = 4;
+constexpr uint32_t kSaveMapName = 5;
+
+// The save path the game will read for this command, built as the game builds it. SV_Loadgame_f (0x82518580): the
+// name, with "save/" in front unless it starts with "save/" or "save" and a backslash, ".svg" added unless the text
+// after its first '.' is "svg", then every backslash made '/'. SV_LoadGameRestart_f (0x82515038):
+// "save/autosave/<mapname>.svg" with '/' in the map name made '-' (empty when the map name has a character the game
+// refuses there).
+std::string SavePath(const std::vector<std::string>& args, const std::string& mapname) {
+  if (EqualsNoCase(args[0], "loadgame_restart")) {
+    std::string name = mapname;
+    for (char& c : name) {
+      if (c == '/') c = '-';
+      else if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != '\\') return {};
+    }
+    return "save/autosave/" + name + ".svg";
+  }
+  std::string path = args[1].substr(0, 127);
+  if (path.rfind("save/", 0) != 0 && path.rfind("save\\", 0) != 0) path = "save/" + path;
+  const size_t dot = path.find('.');
+  if (dot == std::string::npos || path.compare(dot + 1, std::string::npos, "svg") != 0) path += ".svg";
+  std::replace(path.begin(), path.end(), '\\', '/');
+  return path.substr(0, 127);
+}
+
+// The map a save belongs to, read the way G_LoadNextMap reads it (the game's file system: its save device). Empty
+// when the save can't be read.
+std::string SaveMap(PPCContext& ctx, uint8_t* base, const std::string& path) {
+  guest::Call call(ctx, base);
+  const uint32_t path_addr = call.PushString(path);
+  // As G_LoadNextMap: is it there (no buffer asked), then read it.
+  if (static_cast<int32_t>(call.Invoke(kFsReadFile, {path_addr, 0})) < 0) return {};
+  const uint32_t zero = 0;
+  const uint32_t out_addr = rex::ppc::stack_push(call.ctx(), base, &zero, sizeof(zero));  // FS_ReadFile's out
+  call.ctx().r1.u32 &= ~0xFu;
+  const int32_t length = static_cast<int32_t>(call.Invoke(kFsReadFile, {path_addr, out_addr}));
+  const uint32_t buffer = guest::ReadU32(base, out_addr);
+  std::string map;
+  if (length > int32_t(kSaveMapName) && buffer) {
+    const uint32_t name_length = guest::ReadU8(base, buffer + kSaveMapLength);
+    if (kSaveMapName + name_length <= uint32_t(length) && name_length < 128)
+      map.assign(reinterpret_cast<const char*>(base + buffer + kSaveMapName), name_length);
+  }
+  if (buffer) call.Invoke(kOperatorDelete, {buffer});
+  return map;
 }
 
 // The game's server flag: sv_running (its cvar_t* at kSvRunningPtr, ->integer). Only SV_SpawnServer sets it and
@@ -143,6 +220,23 @@ void QueueLevelCommand(const std::vector<std::string>& args, const std::string& 
                   running);
       Engine::CbufAddText(ctx, base, cmd + "\n");
       return;
+    }
+    // src6: a save of the running map loads in place, as the game does; a save that can't be read goes to the game
+    // too (G_LoadNextMap reads nothing and loads nothing, as before).
+    if (IsLoadGameCommand(args) && running > 0) {
+      const uint32_t mapname_var = guest::ReadU32(base, kMapnamePtr);
+      const std::string mapname =
+          mapname_var ? guest::ReadString(base, guest::ReadU32(base, mapname_var + addr::cvar::kString), 128) : "";
+      const std::string path = SavePath(args, mapname);
+      const std::string save_map = path.empty() ? std::string() : SaveMap(ctx, base, path);
+      if (save_map.empty() || EqualsNoCase(save_map, mapname)) {
+        REXLOG_INFO("cod3: level command '{}' to the game (sv_running {}): {} ({}), the running map is {}", cmd,
+                    running, save_map.empty() ? "no save it can read" : "a save of " + save_map, path, mapname);
+        Engine::CbufAddText(ctx, base, cmd + "\n");
+        return;
+      }
+      REXLOG_INFO("cod3: level command '{}' (sv_running {}): {} is a save of {}, not of the running map {}", cmd,
+                  running, path, save_map, mapname);
     }
     const std::string line = StartupLine(args);
     const bool quiet =
@@ -484,7 +578,8 @@ void GameConsole::Submit(std::string_view line, cheats::Source source) {
     }
 #if !defined(COD3_MP)
     // [claude-9b-think] v2 UNTESTED: a level command once a campaign level has run in this process restarts the
-    // program into it (QueueLevelCommand above); decided on the game's thread.
+    // program into it (QueueLevelCommand above); decided on the game's thread. [rexglue-native thread2] src6: so does
+    // a loadgame / loadgame_restart of a save of another map (a save of the running map loads in place).
     if (IsLevelCommand(args)) {
       QueueLevelCommand(args, cmd);
       continue;

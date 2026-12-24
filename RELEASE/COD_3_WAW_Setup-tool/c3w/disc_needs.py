@@ -12,7 +12,7 @@ The campaign program is the same on the USA/Europe, German and Europe (Fr, Es, I
   Voices (Play)                  English: the USA/Europe disc; German: the German disc; French,
                                  Spanish, Italian: the Europe (Fr, Es, It) disc. A language the game
                                  doesn't have plays the game's own voices.
-  Censored campaign (Textures)   the German disc, once (a game built from the German disc: the
+  German release's pictures      (Textures & censoring) the German disc, once (a game built from the German disc: the
                                  USA/Europe or Fr/Es/It disc, to switch it off)
   Voices > console language      (set with Voices) the soldiers' language and the text only on the
                                  Fr/Es/It disc; the films' sound on every disc
@@ -64,8 +64,8 @@ TABLE: Tuple[Tuple[str, str, str], ...] = (
     ("Voices: German", "Play", "the German disc"),
     ("Voices: French, Spanish, Italian", "Play", "the Europe (Fr, Es, It) disc (campaign; its multiplayer "
                                                        "always plays its own voices)"),
-    ("Censored campaign", "Textures", "the German disc, once (switching a German game off: the USA/Europe or "
-                                  "Fr/Es/It disc)"),
+    ("German release's pictures", "Textures & censoring", "the German disc, once (switching a German game off: "
+                                                          "the USA/Europe or Fr/Es/It disc)"),
     ("Console language (set by Voices)", "Play", "soldiers' language and text: only the Europe (Fr, Es, It) disc; "
                                                 "films' sound: every disc"),
     ("Built-in censor, your own textures, HD textures, game settings", "Textures, Play", "no other disc"),
@@ -73,7 +73,7 @@ TABLE: Tuple[Tuple[str, str, str], ...] = (
 
 
 # What a disc gives when it is the one the game is built from (Set up), and what another disc in the
-# input folder is good for (the Play page's options).
+# input folder is good for (and on which page).
 GIVES = {
     USA: "Builds the campaign and multiplayer; English voices.",
     GERMANY: "Builds the campaign only (multiplayer needs the USA/Europe disc); German text and voices, the "
@@ -83,21 +83,15 @@ GIVES = {
     JAPAN: "A build of its own, which can't be built: use the USA/Europe, German or Europe (Fr, Es, It) disc.",
 }
 GOOD_FOR = {
-    USA: "English voices",
-    GERMANY: "the censored campaign and German voices",
-    FR_ES_IT: "French, Spanish and Italian voices",
+    USA: "English voices, Play page",
+    GERMANY: "the German release's pictures, Textures & censoring page, and German voices, Play page",
+    FR_ES_IT: "French, Spanish and Italian voices, Play page",
     JAPAN: "nothing here",
 }
 
 
 def release(disc: Optional[disc_files.Disc]) -> Optional[Release]:
     return RELEASES.get(disc.key) if disc is not None else None
-
-
-def unknown_name(sha: Optional[str], default: str) -> str:
-    """A disc the build doesn't take: its name when this tool knows it (the Japanese disc), else `default`."""
-    disc = disc_files.disc_by_xex(sha or "")
-    return disc.name if disc is not None else default
 
 
 def setup_note(sha: Optional[str], others: Dict[str, Path]) -> str:
@@ -110,7 +104,7 @@ def setup_note(sha: Optional[str], others: Dict[str, Path]) -> str:
     for other_sha, path in others.items():
         d = disc_files.disc_by_xex(other_sha)
         if d is not None and (disc is None or d.key != disc.key):
-            more.append(f"{RELEASES[d.key].short} ({path.name}: {GOOD_FOR[d.key]}, Play page)")
+            more.append(f"{RELEASES[d.key].short} ({path.name}: {GOOD_FOR[d.key]})")
     if more:
         parts.append("Also in the input folder: " + "; ".join(more) + ".")
     return ("\n" + " ".join(parts)) if parts else ""
@@ -236,25 +230,28 @@ def voice_lines(out: Path, disc: disc_files.Disc, found: Dict[str, Path]) -> Lin
     return Line("Voices", text, not missing)
 
 
+PICTURES = "German release's pictures"
+
+
 def censored_line(out: Path, disc: disc_files.Disc, found: Dict[str, Path]) -> Line:
     from . import censored
     try:
         st = censored.status(out)
     except (SetupError, OSError) as e:
-        return Line("Censored campaign", f"not with this game: {e}", None)
+        return Line(PICTURES, f"not with this game: {e}", None)
     state = ("on" if st.censored else "off" if st.in_use.get(censored.UNCUT, 0) == st.total else
              "partly on (switch it again to finish)")
     if st.own == censored.UNCUT:
         if st.ready(censored.GERMAN):
-            return Line("Censored campaign", f"{state}; the German disc's files are in: it switches at once.", True)
+            return Line(PICTURES, f"{state}; the German disc's files are in: it switches at once.", True)
         where = f"; {found[GERMANY].name} is in the input folder" if GERMANY in found else ""
-        return Line("Censored campaign", f"{state}; needs the German disc once (about 1.2 GB is copied{where}).",
+        return Line(PICTURES, f"{state}; needs the German disc once (about 1.2 GB is copied{where}).",
                     False)
     # a game built from the German disc is censored as it is; off needs an uncut disc
     if st.ready(censored.UNCUT):
-        return Line("Censored campaign", f"{state}; both versions are in: it switches at once.", True)
+        return Line(PICTURES, f"{state}; both versions are in: it switches at once.", True)
     near = next((k for k in (USA, FR_ES_IT) if k in found), None)
-    return Line("Censored campaign", f"{state} (your game is the German release); switching it off needs the "
+    return Line(PICTURES, f"{state} (your game is the German release); switching it off needs the "
                 "USA/Europe or Europe (Fr, Es, It) disc once" + (_in_input(near, found) if near else "") + ".", False)
 
 

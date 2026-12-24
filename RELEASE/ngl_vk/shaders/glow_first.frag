@@ -4,6 +4,7 @@
 // four depth fetches (at that place and half a small pixel to the right, down, and both) that hold nothing drawn.
 // Everything else comes out black. Then glow_blur.frag four times and glow_add.frag over the picture.
 #version 450
+#extension GL_GOOGLE_include_directive : require  // [frontband-nets] fb1: depth_band.glsl
 
 layout(location = 0) in vec2 picture_uv;
 layout(location = 0) out vec4 color;
@@ -18,6 +19,7 @@ layout(push_constant) uniform Push {
 // [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders): the
 // depth runs 1 near to 0 far (the far end, nothing drawn, is 0); 0 (the default): 0 near to 1 far, as before
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+#include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
 
 // 1 where nothing is drawn (the game's depth 0: ngl_vk's 1, the far end), 0 where something is
 float sky(vec2 uv)
@@ -28,7 +30,7 @@ float sky(vec2 uv)
     float depth = texelFetch(scene_depth, at, 0).r;
 
     // [rexglue-native thread2] 2026-11-24 rz: reversed, the far end is 0 and something drawn is above it
-    return (REVERSED_DEPTH != 0 ? depth > 0.0 : 1.0 - depth > 0.0) ? 0.0 : 1.0;
+    return depth_drawn(depth) ? 0.0 : 1.0;  // fb1: depth_band.glsl
 }
 
 void main()

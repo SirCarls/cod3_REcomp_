@@ -1,0 +1,806 @@
+diff --git a/include/rex/ppc/console_float/d3d_vertex_formats.h b/include/rex/ppc/console_float/d3d_vertex_formats.h
+new file mode 100644
+index 0000000..4f3efa4
+--- /dev/null
++++ b/include/rex/ppc/console_float/d3d_vertex_formats.h
+@@ -0,0 +1,275 @@
++// The Xbox 360's vertex pack and unpack instructions (vpkd3d128 and vupkd3d128), as the console answers.
++//
++// Evidence: 1,568 single console answers in results/console-oracle/x360/results/07-d3d.jsonl (every
++// type, mode and shift) and the saved 360 sweep hashes named in FINDINGS.md. Integer only, so the
++// result cannot depend on the PC's CPU, rounding mode or flush-to-zero setting.
++//
++// Vertex code keeps small whole numbers inside floats. The float 3.0 has 22 zero bits at the bottom of
++// its bit pattern, so "the bits of 3.0 plus k" is a float that carries the whole number k. Packing
++// clamps such a float to the target field and keeps its low bits; unpacking builds the float again.
++// Unsigned fields come back as "the bits of 1.0 plus k".
++//
++// Register words are passed the way rex::PPCVRegister stores them: index 3 is the first lane (x),
++// index 0 is the last lane (w).
++#pragma once
++
++#include <cstdint>
++
++namespace rex::ppc {
++
++// Half-precision floats as the console's vertex instructions convert them.
++class ConsoleHalfFloat {
++ public:
++  // Single to half. Extra fraction bits are cut off, never rounded. A value too small for a normal
++  // half becomes zero (the console makes no half denormals). The console uses exponent field 31 for
++  // ordinary numbers, so values up to just under 2^17 fit. A value of 2^17 or more, an infinity or
++  // a NaN becomes 0x7FFF. The sign is always kept.
++  static constexpr uint16_t FromSingleBits(uint32_t single) noexcept {
++    const uint32_t sign = (single >> 16) & 0x8000u;
++    const uint32_t exponent = (single >> 23) & 0xFFu;
++    if (exponent >= kFirstExponentTooLarge) return uint16_t(sign | 0x7FFFu);
++    if (exponent < kSmallestNormalExponent) return uint16_t(sign);
++    return uint16_t(sign | ((exponent - kExponentOffset) << 10) | ((single & 0x007FFFFFu) >> 13));
++  }
++
++  // Half to single, exact. Exponent field 0 (zero or a half denormal) gives zero. Exponent field 31
++  // is an ordinary number on the console (2^16 times 1.fraction), not an infinity or a NaN.
++  static constexpr uint32_t ToSingleBits(uint32_t half) noexcept {
++    const uint32_t sign = (half & 0x8000u) << 16;
++    const uint32_t exponent = (half >> 10) & 0x1Fu;
++    if (exponent == 0) return sign;
++    return sign | ((exponent + kExponentOffset) << 23) | ((half & 0x03FFu) << 13);
++  }
++
++ private:
++  static constexpr uint32_t kExponentOffset = 127 - 15;         // single bias minus half bias
++  static constexpr uint32_t kSmallestNormalExponent = 127 - 14;  // 2^-14 is the smallest normal half
++  static constexpr uint32_t kFirstExponentTooLarge = 127 + 17;
++};
++
++// A whole number carried in a float, and the packed field it becomes.
++class WholeNumberInFloat {
++ public:
++  struct Field {
++    uint32_t bits;
++    bool saturated;  // the console sets VSCR[SAT] when a number was outside the field's range
++  };
++
++  // Signed field of `width` bits: clamped to plus or minus (2^(width-1) - 1). A NaN gives the lowest
++  // pattern (only the top bit set), which no number packs to, and does not count as saturated.
++  static constexpr Field ToSignedField(uint32_t floatBits, int width) noexcept {
++    const int32_t largest = (int32_t(1) << (width - 1)) - 1;
++    const uint32_t fieldMask = (uint32_t(1) << width) - 1u;
++    if (IsNan(floatBits)) return {uint32_t(1) << (width - 1), false};
++    const int32_t steps = StepsFromThree(floatBits);
++    if (steps < -largest) return {uint32_t(-largest) & fieldMask, true};
++    if (steps > largest) return {uint32_t(largest), true};
++    return {uint32_t(steps) & fieldMask, false};
++  }
++
++  // Unsigned field of `width` bits: clamped to 0 .. 2^width - 1. A NaN gives 0 and does not count as
++  // saturated.
++  static constexpr Field ToUnsignedField(uint32_t floatBits, int width) noexcept {
++    const int32_t largest = (int32_t(1) << width) - 1;
++    if (IsNan(floatBits)) return {0u, false};
++    const int32_t steps = StepsFromThree(floatBits);
++    if (steps < 0) return {0u, true};
++    if (steps > largest) return {uint32_t(largest), true};
++    return {uint32_t(steps), false};
++  }
++
++  // The float for a signed field. The lowest pattern (only the top bit set) comes back as a NaN.
++  static constexpr uint32_t FromSignedField(uint32_t field, int width) noexcept {
++    const uint32_t topBit = uint32_t(1) << (width - 1);
++    if (field == topBit) return kQuietNanBits;
++    const uint32_t signExtended = (field ^ topBit) - topBit;
++    return kThreeBits + signExtended;
++  }
++
++  // The float for an unsigned field: the bits of 1.0 plus the field.
++  static constexpr uint32_t FromUnsignedField(uint32_t field) noexcept { return kOneBits | field; }
++
++ private:
++  static constexpr uint32_t kThreeBits = 0x40400000u;
++  static constexpr uint32_t kOneBits = 0x3F800000u;
++  static constexpr uint32_t kQuietNanBits = 0x7FC00000u;
++
++  static constexpr bool IsNan(uint32_t floatBits) noexcept { return (floatBits & 0x7FFFFFFFu) > 0x7F800000u; }
++
++  // How many float steps the value is above 3.0. Every negative float is far below any field's range.
++  static constexpr int32_t StepsFromThree(uint32_t floatBits) noexcept {
++    if (floatBits & 0x80000000u) return INT32_MIN;
++    return int32_t(floatBits) - int32_t(kThreeBits);
++  }
++};
++
++// vpkd3d128: packs the float lanes of vB into one of the seven vertex formats and writes the result
++// into part of vD.
++class D3dVertexPack {
++ public:
++  struct Packed {
++    uint64_t bits;
++    bool saturated;  // what the console puts in VSCR[SAT]; generated code has no VSCR and drops it
++  };
++
++  // Type 0, D3DCOLOR: alpha, red, green, blue bytes from lanes w, x, y, z.
++  static constexpr Packed Color(const uint32_t source[4]) noexcept {
++    const auto red = Unsigned(source, kX, 8), green = Unsigned(source, kY, 8);
++    const auto blue = Unsigned(source, kZ, 8), alpha = Unsigned(source, kW, 8);
++    return {uint64_t(alpha.bits << 24 | red.bits << 16 | green.bits << 8 | blue.bits),
++            red.saturated || green.saturated || blue.saturated || alpha.saturated};
++  }
++
++  // Type 1, NORMSHORT2: two signed 16-bit fields from lanes x and y.
++  static constexpr Packed NormShort2(const uint32_t source[4]) noexcept {
++    const auto x = Signed(source, kX, 16), y = Signed(source, kY, 16);
++    return {uint64_t(x.bits << 16 | y.bits), x.saturated || y.saturated};
++  }
++
++  // Type 2, NORMPACKED32: signed 10-bit x, y, z and unsigned 2-bit w, with w in the top bits.
++  static constexpr Packed NormPacked32(const uint32_t source[4]) noexcept {
++    const auto x = Signed(source, kX, 10), y = Signed(source, kY, 10), z = Signed(source, kZ, 10);
++    const auto w = Unsigned(source, kW, 2);
++    return {uint64_t(w.bits << 30 | z.bits << 20 | y.bits << 10 | x.bits),
++            x.saturated || y.saturated || z.saturated || w.saturated};
++  }
++
++  // Type 3, FLOAT16_2: two half floats from lanes x and y. Never saturates.
++  static constexpr Packed Float16Pair(const uint32_t source[4]) noexcept {
++    return {uint64_t(Half(source, kX)) << 16 | Half(source, kY), false};
++  }
++
++  // Type 4, NORMSHORT4: four signed 16-bit fields.
++  static constexpr Packed NormShort4(const uint32_t source[4]) noexcept {
++    const auto x = Signed(source, kX, 16), y = Signed(source, kY, 16);
++    const auto z = Signed(source, kZ, 16), w = Signed(source, kW, 16);
++    return {uint64_t(x.bits) << 48 | uint64_t(y.bits) << 32 | uint64_t(z.bits) << 16 | w.bits,
++            x.saturated || y.saturated || z.saturated || w.saturated};
++  }
++
++  // Type 5, FLOAT16_4: four half floats. Never saturates.
++  static constexpr Packed Float16Quad(const uint32_t source[4]) noexcept {
++    return {uint64_t(Half(source, kX)) << 48 | uint64_t(Half(source, kY)) << 32 |
++                uint64_t(Half(source, kZ)) << 16 | Half(source, kW),
++            false};
++  }
++
++  // Type 6, NORMPACKED64: signed 20-bit x, y, z and unsigned 4-bit w, with w in the top bits.
++  static constexpr Packed NormPacked64(const uint32_t source[4]) noexcept {
++    const auto x = Signed(source, kX, 20), y = Signed(source, kY, 20), z = Signed(source, kZ, 20);
++    const auto w = Unsigned(source, kW, 4);
++    return {uint64_t(w.bits) << 60 | uint64_t(z.bits) << 40 | uint64_t(y.bits) << 20 | x.bits,
++            x.saturated || y.saturated || z.saturated || w.saturated};
++  }
++
++  // Writes the packed value into vD as the instruction's mode and shift fields select. Words the
++  // instruction does not write keep their old contents.
++  //   mode 0 or 1: the low 32 bits go to word (3 - shift), counting words from the first lane.
++  //   mode 2 or 3: all 64 bits go to words (2 - shift) and (3 - shift). With shift 3 only half fits:
++  //                mode 2 puts the low half in the first word, mode 3 puts the high half in the last.
++  static constexpr void Store(uint32_t destination[4], uint64_t packedBits, int mode, int shift) noexcept {
++    const uint32_t lowHalf = uint32_t(packedBits), highHalf = uint32_t(packedBits >> 32);
++    if (mode < 2) {
++      Word(destination, 3 - shift) = lowHalf;
++    } else if (shift < 3) {
++      Word(destination, 2 - shift) = highHalf;
++      Word(destination, 3 - shift) = lowHalf;
++    } else if (mode == 2) {
++      Word(destination, 0) = lowHalf;
++    } else {
++      Word(destination, 3) = highHalf;
++    }
++  }
++
++ private:
++  enum Lane { kX = 0, kY = 1, kZ = 2, kW = 3 };
++
++  // Word `index` counted from the first lane, in a register stored last lane first.
++  static constexpr uint32_t& Word(uint32_t registerWords[4], int index) noexcept { return registerWords[3 - index]; }
++  static constexpr uint32_t Word(const uint32_t registerWords[4], int index) noexcept { return registerWords[3 - index]; }
++
++  static constexpr WholeNumberInFloat::Field Signed(const uint32_t source[4], Lane lane, int width) noexcept {
++    return WholeNumberInFloat::ToSignedField(Word(source, lane), width);
++  }
++  static constexpr WholeNumberInFloat::Field Unsigned(const uint32_t source[4], Lane lane, int width) noexcept {
++    return WholeNumberInFloat::ToUnsignedField(Word(source, lane), width);
++  }
++  static constexpr uint32_t Half(const uint32_t source[4], Lane lane) noexcept {
++    return ConsoleHalfFloat::FromSingleBits(Word(source, lane));
++  }
++};
++
++// vupkd3d128: unpacks one of the seven vertex formats from the last one or two words of vB into four
++// float lanes. Lanes a format does not hold are 0.0 (z) and 1.0 (w). Each function reads all of its
++// input before writing, so the source and the destination may be the same register.
++class D3dVertexUnpack {
++ public:
++  // Type 0, D3DCOLOR: red, green, blue, alpha as 1.0 plus the byte.
++  static constexpr void Color(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint32_t packed = LastWord(source);
++    Write(destination, Unsigned(packed >> 16 & 0xFFu), Unsigned(packed >> 8 & 0xFFu), Unsigned(packed & 0xFFu),
++          Unsigned(packed >> 24));
++  }
++
++  // Type 1, NORMSHORT2.
++  static constexpr void NormShort2(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint32_t packed = LastWord(source);
++    Write(destination, Signed(packed >> 16, 16), Signed(packed & 0xFFFFu, 16), kZeroBits, kOneBits);
++  }
++
++  // Type 2, NORMPACKED32.
++  static constexpr void NormPacked32(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint32_t packed = LastWord(source);
++    Write(destination, Signed(packed & 0x3FFu, 10), Signed(packed >> 10 & 0x3FFu, 10),
++          Signed(packed >> 20 & 0x3FFu, 10), Unsigned(packed >> 30));
++  }
++
++  // Type 3, FLOAT16_2.
++  static constexpr void Float16Pair(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint32_t packed = LastWord(source);
++    Write(destination, Half(packed >> 16), Half(packed & 0xFFFFu), kZeroBits, kOneBits);
++  }
++
++  // Type 4, NORMSHORT4.
++  static constexpr void NormShort4(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint64_t packed = LastTwoWords(source);
++    Write(destination, Signed(uint32_t(packed >> 48), 16), Signed(uint32_t(packed >> 32) & 0xFFFFu, 16),
++          Signed(uint32_t(packed >> 16) & 0xFFFFu, 16), Signed(uint32_t(packed) & 0xFFFFu, 16));
++  }
++
++  // Type 5, FLOAT16_4.
++  static constexpr void Float16Quad(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint64_t packed = LastTwoWords(source);
++    Write(destination, Half(uint32_t(packed >> 48)), Half(uint32_t(packed >> 32) & 0xFFFFu),
++          Half(uint32_t(packed >> 16) & 0xFFFFu), Half(uint32_t(packed) & 0xFFFFu));
++  }
++
++  // Type 6, NORMPACKED64.
++  static constexpr void NormPacked64(const uint32_t source[4], uint32_t destination[4]) noexcept {
++    const uint64_t packed = LastTwoWords(source);
++    Write(destination, Signed(uint32_t(packed) & 0xFFFFFu, 20), Signed(uint32_t(packed >> 20) & 0xFFFFFu, 20),
++          Signed(uint32_t(packed >> 40) & 0xFFFFFu, 20), Unsigned(uint32_t(packed >> 60)));
++  }
++
++ private:
++  static constexpr uint32_t kZeroBits = 0x00000000u;
++  static constexpr uint32_t kOneBits = 0x3F800000u;
++
++  static constexpr uint32_t LastWord(const uint32_t source[4]) noexcept { return source[0]; }
++  static constexpr uint64_t LastTwoWords(const uint32_t source[4]) noexcept {
++    return uint64_t(source[1]) << 32 | source[0];
++  }
++  static constexpr uint32_t Signed(uint32_t field, int width) noexcept {
++    return WholeNumberInFloat::FromSignedField(field, width);
++  }
++  static constexpr uint32_t Unsigned(uint32_t field) noexcept { return WholeNumberInFloat::FromUnsignedField(field); }
++  static constexpr uint32_t Half(uint32_t half) noexcept { return ConsoleHalfFloat::ToSingleBits(half); }
++  static constexpr void Write(uint32_t destination[4], uint32_t x, uint32_t y, uint32_t z, uint32_t w) noexcept {
++    destination[3] = x;
++    destination[2] = y;
++    destination[1] = z;
++    destination[0] = w;
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/console_float/vmx_pack.h b/include/rex/ppc/console_float/vmx_pack.h
+new file mode 100644
+index 0000000..9091af1
+--- /dev/null
++++ b/include/rex/ppc/console_float/vmx_pack.h
+@@ -0,0 +1,33 @@
++// vpkuhus and vpkuwus: two registers of unsigned numbers packed into one of half the width. A number that does not fit
++// becomes the largest one that does.
++//
++// The converter's lines for these two write the result number by number into the destination register and go on reading
++// the operands in between. When the destination is also an operand (vpkuhus v0,v0,v13), the first numbers written
++// overwrite operands that are still needed. Here both operands are read before anything is written.
++//
++// Evidence: reproduces the Xbox 360's hash for vpkuhus128, vpkuwus and vpkuwus128 (1,048,576 random cases each, set
++// x360/instruction-questions-1222), and CoD3's functions that use vpkuhus with one register for two jobs give the
++// console's answers (x360/function-replay/cod3-math: sub_82252450, sub_82251D38, sub_82251AB0).
++#pragma once
++
++#include <simde/x86/sse4.1.h>
++
++namespace rex::ppc {
++
++// Registers are in the SDK's order: the console's first element is the highest lane, so vA fills the upper half.
++class VmxPack {
++ public:
++  // vpkuhus: 8 numbers of 16 bits from each operand to 16 bytes.
++  static simde__m128i HalvesToBytes(simde__m128i a, simde__m128i b) noexcept {
++    const simde__m128i largestByte = simde_mm_set1_epi16(0x00FF);
++    return simde_mm_packus_epi16(simde_mm_min_epu16(b, largestByte), simde_mm_min_epu16(a, largestByte));
++  }
++
++  // vpkuwus: 4 numbers of 32 bits from each operand to 8 numbers of 16 bits.
++  static simde__m128i WordsToHalves(simde__m128i a, simde__m128i b) noexcept {
++    const simde__m128i largestHalf = simde_mm_set1_epi32(0x0000FFFF);
++    return simde_mm_packus_epi32(simde_mm_min_epu32(b, largestHalf), simde_mm_min_epu32(a, largestHalf));
++  }
++};
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/context.h b/include/rex/ppc/context.h
+index 7011c9f..c05792a 100755
+--- a/include/rex/ppc/context.h
++++ b/include/rex/ppc/context.h
+@@ -25,15 +25,6 @@
+ #include <simde/x86/sse.h>
+ #include <simde/x86/sse4.1.h>
+ 
+-//=============================================================================
+-// Pack/Unpack Constants (NORMPACKED32 - 2:10:10:10 format)
+-//=============================================================================
+-
+-constexpr float kPack2101010_Min10 = std::bit_cast<float>(0x403FFE01u);
+-constexpr float kPack2101010_Max10 = std::bit_cast<float>(0x404001FFu);
+-constexpr float kPack2101010_Min2 = std::bit_cast<float>(0x40400000u);
+-constexpr float kPack2101010_Max2 = std::bit_cast<float>(0x40400003u);
+-
+ namespace rex::ppc {
+ 
+ //=============================================================================
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+index 76d7577..8eeeceb 100755
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -27,11 +27,13 @@
+ #endif
+ 
+ #include <rex/platform/fpscr.h>
++#include <rex/ppc/console_float/d3d_vertex_formats.h>
+ #include <rex/ppc/console_float/scalar_double.h>
+ #include <rex/ppc/console_float/scalar_estimates.h>
+ #include <rex/ppc/console_float/scalar_single.h>
+ #include <rex/ppc/console_float/stored_single.h>
+ #include <rex/ppc/console_float/vmx_float.h>
++#include <rex/ppc/console_float/vmx_pack.h>
+ #include <rex/ppc/console_float/vmx_reciprocal_sqrt_estimate.h>
+ #include <rex/types.h>
+ 
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index 781570a..22636c4 100755
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -13,6 +13,7 @@
+ #include "helpers.h"
+ 
+ #include <cmath>
++#include <iterator>
+ 
+ #include <simde/x86/sse.h>
+ 
+@@ -1077,6 +1078,23 @@ bool build_vspltw(BuilderContext& ctx) {
+ // Vector Pack
+ //=============================================================================
+ 
++// Prints a call of rex::ppc::VmxPack. Both operands are read before the result is written, so the result's register may
++// also be an operand.
++static void emitUnsignedPack(BuilderContext& ctx, const char* function) {
++  ctx.println(
++      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
++      "rex::ppc::VmxPack::{}(simde_mm_load_si128((simde__m128i*){}.u8), "
++      "simde_mm_load_si128((simde__m128i*){}.u8)));",
++      ctx.v(ctx.insn.operands[0]), function, ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
++}
++
++// The seven vertex formats, as rex::ppc::D3dVertexPack and D3dVertexUnpack name them. nullptr: no such format.
++static const char* vertexFormatName(uint32_t type) {
++  static constexpr const char* kNames[] = {"Color",      "NormShort2",  "NormPacked32", "Float16Pair",
++                                           "NormShort4", "Float16Quad", "NormPacked64"};
++  return type < std::size(kNames) ? kNames[type] : nullptr;
++}
++
+ bool build_vpkshus(BuilderContext& ctx) {
+   ctx.println(
+       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
+@@ -1099,17 +1117,7 @@ bool build_vpkuhum(BuilderContext& ctx) {
+ 
+ bool build_vpkuhus(BuilderContext& ctx) {
+   // Vector Pack Unsigned Halfword Unsigned Saturate
+-  // NOTE(tomc): _mm_packus_epi16 treats inputs as signed, so we need custom saturation for
+-  // unsigned. Unsigned halfwords >= 0x8000 would be interpreted as negative and clamped to 0
+-  // instead of 0xFF.
+-  for (size_t i = 0; i < 8; i++) {
+-    ctx.println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (uint8_t){}.u16[{}];",
+-                ctx.v(ctx.insn.operands[0]), 15 - i, ctx.v(ctx.insn.operands[1]), 7 - i,
+-                ctx.v(ctx.insn.operands[1]), 7 - i);
+-    ctx.println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (uint8_t){}.u16[{}];",
+-                ctx.v(ctx.insn.operands[0]), 7 - i, ctx.v(ctx.insn.operands[2]), 7 - i,
+-                ctx.v(ctx.insn.operands[2]), 7 - i);
+-  }
++  emitUnsignedPack(ctx, "HalvesToBytes");
+   return true;
+ }
+ 
+@@ -1127,17 +1135,7 @@ bool build_vpkuwum(BuilderContext& ctx) {
+ 
+ bool build_vpkuwus(BuilderContext& ctx) {
+   // Vector Pack Unsigned Word Unsigned Saturate
+-
+-  // NOTE(tomc): _mm_packus_epi32 treats inputs as signed, so we need custom saturation for unsigned
+-  // Saturate each u32 to [0, 0xFFFF], then pack to u16
+-  for (size_t i = 0; i < 4; i++) {
+-    ctx.println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (uint16_t){}.u32[{}];",
+-                ctx.v(ctx.insn.operands[0]), 7 - i, ctx.v(ctx.insn.operands[1]), 3 - i,
+-                ctx.v(ctx.insn.operands[1]), 3 - i);
+-    ctx.println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (uint16_t){}.u32[{}];",
+-                ctx.v(ctx.insn.operands[0]), 3 - i, ctx.v(ctx.insn.operands[2]), 3 - i,
+-                ctx.v(ctx.insn.operands[2]), 3 - i);
+-  }
++  emitUnsignedPack(ctx, "WordsToHalves");
+   return true;
+ }
+ 
+@@ -1172,215 +1170,15 @@ bool build_vpkswus(BuilderContext& ctx) {
+ }
+ 
+ bool build_vpkd3d128(BuilderContext& ctx) {
+-  // TODO(tomc): vectorize
+-  // NOTE: handling vector reversal here too
+-  ctx.emit_set_flush_mode(true);
+-  switch (ctx.insn.operands[2]) {
+-    case 0:  // D3D color
+-    {
+-      uint32_t mask = ctx.insn.operands[3];
+-      uint32_t shift = ctx.insn.operands[4];
+-
+-      // Pack the 4 floats to D3DCOLOR
+-      for (size_t i = 0; i < 4; i++) {
+-        constexpr size_t indices[] = {3, 0, 1, 2};
+-        ctx.println("\t{}.u32[{}] = 0x404000FF;", ctx.v_temp(), i);
+-        // Use !(x >= 3.0f) instead of (x < 3.0f) to properly clamp NaN to minimum
+-        ctx.println(
+-            "\t{}.f32[{}] = !({}.f32[{}] >= 3.0f) ? 3.0f : ({}.f32[{}] > {}.f32[{}] ? {}.f32[{}] : "
+-            "{}.f32[{}]);",
+-            ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i, ctx.v(ctx.insn.operands[1]), i,
+-            ctx.v_temp(), i, ctx.v_temp(), i, ctx.v(ctx.insn.operands[1]), i);
+-        ctx.println("\t{}.u32 {}= uint32_t({}.u8[{}]) << {};", ctx.temp(), i == 0 ? "" : "|",
+-                    ctx.v_temp(), i * 4, indices[i] * 8);
+-      }
+-
+-      // Handle mask operand:
+-      // mask=1: Write result to word[shift]
+-      // mask=2: Write result to word[shift], clear word[shift+1] to 0
+-      // mask=3: Same as mask=2, but for shift=3 only clear word[0] (don't write result)
+-      if (mask == 3 && shift == 3) {
+-        // Special case: mask=3, shift=3 - only clear word 0
+-        ctx.println("\t{}.u32[0] = 0;", ctx.v(ctx.insn.operands[0]));
+-      } else {
+-        // Write result to word[shift]
+-        ctx.println("\t{}.u32[{}] = {}.u32;", ctx.v(ctx.insn.operands[0]), shift, ctx.temp());
+-        // For mask=2 or mask=3, also clear the adjacent word
+-        if (mask >= 2 && shift < 3) {
+-          ctx.println("\t{}.u32[{}] = 0;", ctx.v(ctx.insn.operands[0]), shift + 1);
+-        }
+-      }
+-      break;
+-    }
+-
+-    case 1:  // NORMSHORT2 - pack 2 floats (in 3.0+X form) to 2 signed shorts
+-    {
+-      // Extract signed 16-bit values from floats and pack into one 32-bit word
+-      // floats are in form: 3.0f + X (stored as integer add to 3.0f representation 0x40400000)
+-      // We need to saturate to signed 16-bit range [-32767, 32767] (NOT -32768, based on tests)
+-      // NOTE: Guest element 0 is at array index 3, element 1 is at index 2 (reversed for host)
+-      // Element 0 (index 3) goes to HIGH word, element 1 (index 2) goes to LOW word
+-      ctx.println("\t{}.s32 = {}.s32[3] - 0x40400000;", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.s32 = {}.s32 > 32767 ? 32767 : ({}.s32 < -32767 ? -32767 : {}.s32);",
+-                  ctx.temp(), ctx.temp(), ctx.temp(), ctx.temp());
+-      ctx.println("\t{}.u32[0] = uint32_t(uint16_t({}.s32)) << 16;", ctx.v_temp(),
+-                  ctx.temp());  // element 0 to high word
+-      ctx.println("\t{}.s32 = {}.s32[2] - 0x40400000;", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.s32 = {}.s32 > 32767 ? 32767 : ({}.s32 < -32767 ? -32767 : {}.s32);",
+-                  ctx.temp(), ctx.temp(), ctx.temp(), ctx.temp());
+-      ctx.println("\t{}.u32[0] |= uint16_t({}.s32);", ctx.v_temp(),
+-                  ctx.temp());  // element 1 to low word
+-      ctx.println("\t{}.u32[{}] = {}.u32[0];", ctx.v(ctx.insn.operands[0]), ctx.insn.operands[4],
+-                  ctx.v_temp());
+-      break;
+-    }
+-
+-    case 2:  // NORMPACKED32 - pack 4 floats (in 3.0+X form) to 2:10:10:10 format (w:x:y:z)
+-    {
+-      // Format: 2 bits for w (element 3), 10 bits each for x, y, z (elements 0, 1, 2)
+-      // Input floats are in 3.0+X form where X is the integer to pack
+-      // Algorithm: saturate float to range, then mask low bits to extract X
+-      // Constants kPack2101010_* are defined in ppc/context.h
+-      ctx.println("\t{}.u32[0] = 0;", ctx.v_temp());
+-
+-      // Pack x (10 bits, position 0-9) - Guest element 0 is at index 3
+-      ctx.println(
+-          "\t{}.f32 = {}.f32[3] < kPack2101010_Min10 ? kPack2101010_Min10 : ({}.f32[3] > "
+-          "kPack2101010_Max10 ? kPack2101010_Max10 : {}.f32[3]);",
+-          ctx.temp(), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[1]),
+-          ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u32[0] = {}.u32 & 0x3FF;", ctx.v_temp(), ctx.temp());
+-
+-      // Pack y (10 bits, position 10-19) - Guest element 1 is at index 2
+-      ctx.println(
+-          "\t{}.f32 = {}.f32[2] < kPack2101010_Min10 ? kPack2101010_Min10 : ({}.f32[2] > "
+-          "kPack2101010_Max10 ? kPack2101010_Max10 : {}.f32[2]);",
+-          ctx.temp(), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[1]),
+-          ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u32[0] |= ({}.u32 & 0x3FF) << 10;", ctx.v_temp(), ctx.temp());
+-
+-      // Pack z (10 bits, position 20-29) - Guest element 2 is at index 1
+-      ctx.println(
+-          "\t{}.f32 = {}.f32[1] < kPack2101010_Min10 ? kPack2101010_Min10 : ({}.f32[1] > "
+-          "kPack2101010_Max10 ? kPack2101010_Max10 : {}.f32[1]);",
+-          ctx.temp(), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[1]),
+-          ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u32[0] |= ({}.u32 & 0x3FF) << 20;", ctx.v_temp(), ctx.temp());
+-
+-      // Pack w (2 bits, position 30-31) - Guest element 3 is at index 0
+-      ctx.println(
+-          "\t{}.f32 = {}.f32[0] < kPack2101010_Min2 ? kPack2101010_Min2 : ({}.f32[0] > "
+-          "kPack2101010_Max2 ? kPack2101010_Max2 : {}.f32[0]);",
+-          ctx.temp(), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[1]),
+-          ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u32[0] |= ({}.u32 & 0x3) << 30;", ctx.v_temp(), ctx.temp());
+-
+-      ctx.println("\t{}.u32[{}] = {}.u32[0];", ctx.v(ctx.insn.operands[0]), ctx.insn.operands[4],
+-                  ctx.v_temp());
+-      break;
+-    }
+-
+-    case 3:  // FLOAT16_2 - pack 2 floats to 2 float16s
+-    {
+-      // Pack 2 elements into 32 bits (1 word)
+-      // Guest element 0 goes to high 16 bits, element 1 to low 16 bits
+-      // Output u16 index = (1-i) + 2*shift for element i
+-      for (size_t i = 0; i < 2; i++) {
+-        size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
+-        size_t dstIdx =
+-            (1 - i) + (2 * ctx.insn.operands[4]);  // Output reversed: elem 0 to high, elem 1 to low
+-        ctx.println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", ctx.temp(), ctx.v(ctx.insn.operands[1]),
+-                    srcIdx);
+-        ctx.println(
+-            "\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
+-            "(({2}.u32[{3}]&0x7f800000)>>23);",
+-            ctx.v_temp(), ctx.temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+-        ctx.println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", ctx.temp(),
+-                    ctx.v_temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+-        ctx.println(
+-            "\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
+-            "((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : "
+-            "((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;",
+-            ctx.v(ctx.insn.operands[0]), dstIdx, ctx.v_temp(), ctx.temp());
+-        ctx.println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", ctx.v(ctx.insn.operands[0]),
+-                    dstIdx, ctx.v(ctx.insn.operands[1]), srcIdx);
+-      }
+-      break;
+-    }
+-
+-    case 4:  // NORMSHORT4 - pack 4 floats (in 3.0+X form) to 4 signed shorts
+-    {
+-      // Pack 4 elements into 64 bits (2 words)
+-      // Guest element 0 goes to highest 16-bit position, element 3 to lowest
+-      // Output u16 index = (3-i) + 2*shift for element i
+-      for (size_t i = 0; i < 4; i++) {
+-        size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
+-        size_t dstIdx = (3 - i) + (2 * ctx.insn.operands[4]);  // Output also reversed
+-        ctx.println("\t{}.s32 = {}.s32[{}] - 0x40400000;", ctx.temp(), ctx.v(ctx.insn.operands[1]),
+-                    srcIdx);
+-        ctx.println("\t{}.s32 = {}.s32 > 32767 ? 32767 : ({}.s32 < -32767 ? -32767 : {}.s32);",
+-                    ctx.temp(), ctx.temp(), ctx.temp(), ctx.temp());
+-        ctx.println("\t{}.u16[{}] = uint16_t({}.s32);", ctx.v(ctx.insn.operands[0]), dstIdx,
+-                    ctx.temp());
+-      }
+-      break;
+-    }
+-
+-    case 5:  // float16_4
+-    {
+-      // Pack 4 elements into 64 bits (4 x 16-bit floats)
+-      // Guest element 0 goes to highest 16-bit position, element 3 to lowest
+-      // Output u16 index = (3-i) + 2*shift for element i
+-      if (ctx.insn.operands[3] != 2 || ctx.insn.operands[4] > 2)
+-        REXCODEGEN_WARN("Unexpected float16_4 pack instruction at {:X}", ctx.base);
+-
+-      for (size_t i = 0; i < 4; i++) {
+-        size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
+-        size_t dstIdx = (3 - i) + (2 * ctx.insn.operands[4]);  // Output also reversed
+-        ctx.println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", ctx.temp(), ctx.v(ctx.insn.operands[1]),
+-                    srcIdx);
+-        ctx.println(
+-            "\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
+-            "(({2}.u32[{3}]&0x7f800000)>>23);",
+-            ctx.v_temp(), ctx.temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+-        ctx.println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", ctx.temp(),
+-                    ctx.v_temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+-        ctx.println(
+-            "\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
+-            "((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : "
+-            "((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;",
+-            ctx.v(ctx.insn.operands[0]), dstIdx, ctx.v_temp(), ctx.temp());
+-        ctx.println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", ctx.v(ctx.insn.operands[0]),
+-                    dstIdx, ctx.v(ctx.insn.operands[1]), srcIdx);
+-      }
+-      break;
+-    }
+-
+-    case 6:  // NORMPACKED64 - pack 4 floats to 4:20:20:20 format
+-    {
+-      // Format: 4 bits for w, 20 bits each for x, y, z (packed into 64 bits)
+-      ctx.println("\t{}.u64[0] = 0;", ctx.v_temp());
+-      // Pack x (20 bits, position 0-19)
+-      ctx.println("\t{}.s32 = int32_t({}.f32[0]);", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u64[0] = uint64_t({}.s32 & 0xFFFFF);", ctx.v_temp(), ctx.temp());
+-      // Pack y (20 bits, position 20-39)
+-      ctx.println("\t{}.s32 = int32_t({}.f32[1]);", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u64[0] |= uint64_t({}.s32 & 0xFFFFF) << 20;", ctx.v_temp(), ctx.temp());
+-      // Pack z (20 bits, position 40-59)
+-      ctx.println("\t{}.s32 = int32_t({}.f32[2]);", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u64[0] |= uint64_t({}.s32 & 0xFFFFF) << 40;", ctx.v_temp(), ctx.temp());
+-      // Pack w (4 bits, position 60-63)
+-      ctx.println("\t{}.s32 = int32_t({}.f32[3]);", ctx.temp(), ctx.v(ctx.insn.operands[1]));
+-      ctx.println("\t{}.u64[0] |= uint64_t({}.s32 & 0xF) << 60;", ctx.v_temp(), ctx.temp());
+-      ctx.println("\t{}.u64[{}] = {}.u64[0];", ctx.v(ctx.insn.operands[0]),
+-                  ctx.insn.operands[4] >> 1, ctx.v_temp());
+-      break;
+-    }
+-
+-    default:
+-      ctx.println("\t__builtin_debugtrap();");
+-      break;
++  const uint32_t mode = ctx.insn.operands[3], shift = ctx.insn.operands[4];
++  const char* format = vertexFormatName(ctx.insn.operands[2]);
++  if (!format) {
++    ctx.println("\t__builtin_debugtrap();");
++    return true;
+   }
++  ctx.println(
++      "\trex::ppc::D3dVertexPack::Store({}.u32, rex::ppc::D3dVertexPack::{}({}.u32).bits, {}, {});",
++      ctx.v(ctx.insn.operands[0]), format, ctx.v(ctx.insn.operands[1]), mode, shift);
+   return true;
+ }
+ 
+@@ -1389,143 +1187,13 @@ bool build_vpkd3d128(BuilderContext& ctx) {
+ //=============================================================================
+ 
+ bool build_vupkd3d128(BuilderContext& ctx) {
+-  // TODO(tomc): Vectorize
+-  // NOTE: handling vector reversal here too
+-  switch (ctx.insn.operands[2] >> 2) {
+-    case 0:  // D3D color
+-      for (size_t i = 0; i < 4; i++) {
+-        constexpr size_t indices[] = {3, 0, 1, 2};
+-        ctx.println("\t{}.u32[{}] = {}.u8[{}] | 0x3F800000;", ctx.v_temp(), i,
+-                    ctx.v(ctx.insn.operands[1]), indices[i]);
+-      }
+-      ctx.println("\t{} = {};", ctx.v(ctx.insn.operands[0]), ctx.v_temp());
+-      break;
+-
+-    case 1:  // NORMSHORT2 - unpack 2 shorts to floats (3.0+X form)
+-      for (size_t i = 0; i < 2; i++) {
+-        ctx.println("\t{}.f32 = 3.0f;", ctx.temp());
+-        ctx.println("\t{}.s32 += {}.s16[{}];", ctx.temp(), ctx.v(ctx.insn.operands[1]), 1 - i);
+-        ctx.println("\t{}.f32[{}] = {}.f32;", ctx.v_temp(), 3 - i, ctx.temp());
+-      }
+-      ctx.println("\t{}.f32[1] = 0.0f;", ctx.v_temp());
+-      ctx.println("\t{}.f32[0] = 1.0f;", ctx.v_temp());
+-      ctx.println("\t{} = {};", ctx.v(ctx.insn.operands[0]), ctx.v_temp());
+-      break;
+-
+-    case 2:  // NORMPACKED32 - unpack 2:10:10:10 to floats
+-    {
+-      // Format: w(2 bits):z(10 bits):y(10 bits):x(10 bits) in Guest element 3 (host s32[0])
+-      // x, y, z --> 3.0+X form (signed 10-bit), w --> 1.0+w form
+-      // Output: x --> Guest element 0 (host u32[3]), y --> Guest element 1 (host u32[2]),
+-      //         z --> Guest element 2 (host u32[1]), w --> Guest element 3 (host u32[0])
+-      auto vSrc = ctx.v(ctx.insn.operands[1]);
+-      auto vDst = ctx.v(ctx.insn.operands[0]);
+-      // x (bits 0-9) - sign extend from 10 bits --> Guest element 0 (host u32[3])
+-      ctx.println("\t{}.s32 = ({}.s32[0] << 22) >> 22;", ctx.temp(), vSrc);
+-      ctx.println("\t{}.s32[0] = {}.s32 == -512 ? 0x7FC00000 : ({}.s32 + 0x40400000);",
+-                  ctx.v_temp(), ctx.temp(), ctx.temp());
+-      ctx.println("\t{}.u32[3] = {}.u32[0];", vDst, ctx.v_temp());
+-      // y (bits 10-19) - sign extend from 10 bits --> Guest element 1 (host u32[2])
+-      ctx.println("\t{}.s32 = ({}.s32[0] << 12) >> 22;", ctx.temp(), vSrc);
+-      ctx.println("\t{}.s32[0] = {}.s32 + 0x40400000;", ctx.v_temp(), ctx.temp());
+-      ctx.println("\t{}.u32[2] = {}.u32[0];", vDst, ctx.v_temp());
+-      // z (bits 20-29) - sign extend from 10 bits --> Guest element 2 (host u32[1])
+-      ctx.println("\t{}.s32 = ({}.s32[0] << 2) >> 22;", ctx.temp(), vSrc);
+-      ctx.println("\t{}.s32[0] = {}.s32 + 0x40400000;", ctx.v_temp(), ctx.temp());
+-      ctx.println("\t{}.u32[1] = {}.u32[0];", vDst, ctx.v_temp());
+-      // w (bits 30-31) - 2 bits, convert to 1.0+w form --> Guest element 3 (host u32[0])
+-      ctx.println("\t{}.u32[0] = ({}.u32[0] >> 30) | 0x3F800000;", ctx.v_temp(), vSrc);
+-      ctx.println("\t{}.u32[0] = {}.u32[0];", vDst, ctx.v_temp());
+-      break;
+-    }
+-
+-    case 3:  // FLOAT16_2 - unpack 2 float16 to floats
+-    {
+-      auto vSrc = ctx.v(ctx.insn.operands[1]);
+-      auto vDst = ctx.v(ctx.insn.operands[0]);
+-      // Unpack 2 float16s from u16[0,1] to elements 0,1 (stored at u32[3,2])
+-      // Element 0 (at u32[3]) from u16[1] (high), element 1 (at u32[2]) from u16[0] (low)
+-      for (size_t i = 0; i < 2; i++) {
+-        size_t srcIdx = 1 - i;  // Read from u16[1], u16[0]
+-        size_t dstIdx = 3 - i;  // Write to u32[3], u32[2]
+-        ctx.println("\t{}.u32 = {}.u16[{}];", ctx.temp(), vSrc, srcIdx);
+-        // Extract sign, exponent, mantissa
+-        ctx.println(
+-            "\t{}.u32[0] = (({}.u32 & 0x8000) << 16) | ((({}.u32 & 0x7C00) + 0x1C000) << 13) | "
+-            "(({}.u32 & 0x03FF) << 13);",
+-            ctx.v_temp(), ctx.temp(), ctx.temp(), ctx.temp());
+-        // Handle zero/denorm case
+-        ctx.println("\tif (({}.u32 & 0x7C00) == 0) {}.u32[0] = ({}.u32 & 0x8000) << 16;",
+-                    ctx.temp(), ctx.v_temp(), ctx.temp());
+-        ctx.println("\t{}.u32[{}] = {}.u32[0];", vDst, dstIdx, ctx.v_temp());
+-      }
+-      ctx.println("\t{}.f32[1] = 0.0f;", vDst);
+-      ctx.println("\t{}.f32[0] = 1.0f;", vDst);
+-      break;
+-    }
+-
+-    case 4:  // NORMSHORT4 - unpack 4 shorts to floats (3.0+X form)
+-    {
+-      // Unpack 4 shorts from Guest elements 2-3 (host u16[0-3]) to 4 floats
+-      // Guest element order is reversed in host arrays
+-      for (size_t i = 0; i < 4; i++) {
+-        size_t srcIdx = 3 - i;  // Read from u16 indices 3, 2, 1, 0 (guest shorts 0, 1, 2, 3)
+-        size_t dstIdx = 3 - i;  // Write to f32 indices 3, 2, 1, 0 (Guest elements 0, 1, 2, 3)
+-        ctx.println("\t{}.f32 = 3.0f;", ctx.temp());
+-        ctx.println("\t{}.s32 += {}.s16[{}];", ctx.temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+-        ctx.println("\t{}.f32[{}] = {}.f32;", ctx.v(ctx.insn.operands[0]), dstIdx, ctx.temp());
+-      }
+-      break;
+-    }
+-
+-    case 5:  // FLOAT16_4 - unpack 4 float16 to floats
+-    {
+-      auto vSrc = ctx.v(ctx.insn.operands[1]);
+-      auto vDst = ctx.v(ctx.insn.operands[0]);
+-      // Unpack 4 float16s from Guest elements 2-3 (host u16[0-3]) to elements 0-3
+-      // Guest element order is reversed in host arrays
+-      for (size_t i = 0; i < 4; i++) {
+-        size_t srcIdx = 3 - i;  // Read from u16 indices 3, 2, 1, 0 (guest shorts 0, 1, 2, 3)
+-        size_t dstIdx = 3 - i;  // Write to u32 indices 3, 2, 1, 0 (Guest elements 0, 1, 2, 3)
+-        ctx.println("\t{}.u32 = {}.u16[{}];", ctx.temp(), vSrc, srcIdx);
+-        // Extract sign, exponent, mantissa and convert to float32
+-        ctx.println(
+-            "\t{}.u32[0] = (({}.u32 & 0x8000) << 16) | ((({}.u32 & 0x7C00) + 0x1C000) << 13) | "
+-            "(({}.u32 & 0x03FF) << 13);",
+-            ctx.v_temp(), ctx.temp(), ctx.temp(), ctx.temp());
+-        // Handle zero/denorm case
+-        ctx.println("\tif (({}.u32 & 0x7C00) == 0) {}.u32[0] = ({}.u32 & 0x8000) << 16;",
+-                    ctx.temp(), ctx.v_temp(), ctx.temp());
+-        ctx.println("\t{}.u32[{}] = {}.u32[0];", vDst, dstIdx, ctx.v_temp());
+-      }
+-      break;
+-    }
+-
+-    case 6:  // NORMPACKED64 - unpack 4:20:20:20 to floats
+-    {
+-      auto vSrc = ctx.v(ctx.insn.operands[1]);
+-      auto vDst = ctx.v(ctx.insn.operands[0]);
+-      // Format: w(4 bits):z(20 bits):y(20 bits):x(20 bits) in 64 bits
+-      // x, y, z --> floats, w --> float
+-      ctx.println("\t{}.u64[0] = {}.u64[1];", ctx.v_temp(), vSrc);
+-      // x (bits 0-19) - sign extend from 20 bits
+-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 44) >> 44);", ctx.temp(), ctx.v_temp());
+-      ctx.println("\t{}.f32[0] = float({}.s32);", vDst, ctx.temp());
+-      // y (bits 20-39) - sign extend from 20 bits
+-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 24) >> 44);", ctx.temp(), ctx.v_temp());
+-      ctx.println("\t{}.f32[1] = float({}.s32);", vDst, ctx.temp());
+-      // z (bits 40-59) - sign extend from 20 bits
+-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 4) >> 44);", ctx.temp(), ctx.v_temp());
+-      ctx.println("\t{}.f32[2] = float({}.s32);", vDst, ctx.temp());
+-      // w (bits 60-63) - 4 bits
+-      ctx.println("\t{}.f32[3] = float({}.u64[0] >> 60);", vDst, ctx.v_temp());
+-      break;
+-    }
+-
+-    default:
+-      ctx.println("\t__builtin_debugtrap();");
+-      break;
++  const char* format = vertexFormatName(ctx.insn.operands[2] >> 2);
++  if (!format) {
++    ctx.println("\t__builtin_debugtrap();");
++    return true;
+   }
++  ctx.println("\trex::ppc::D3dVertexUnpack::{}({}.u32, {}.u32);", format, ctx.v(ctx.insn.operands[1]),
++              ctx.v(ctx.insn.operands[0]));
+   return true;
+ }
+ 

@@ -20,6 +20,8 @@ import tkinter.font as tkfont
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import theme
+from .fonts import FontFace
+from .title_marks import TitleMark, TitlePlace
 
 # How bright (relative luminance) the backdrop may get behind the title:
 # white text then has 5.5:1 at least (7:1 in High contrast).
@@ -399,6 +401,12 @@ def _text(cv, x: float, baseline: float, text: str, font: tuple, fill: str) -> N
                    anchor="sw")
 
 
+def _reach(size: float, capital: float) -> float:
+    """How far a line of capitals reaches above its baseline: a little more than their height, for the round ones.
+    Not the font's own line height: it leaves room for accents, and differs between Windows and Linux."""
+    return size * capital * 1.08
+
+
 def _spaced(cv, x: float, baseline: float, text: str, font: tuple, fill: str, tracking: float,
             big_initials: Optional[tuple] = None) -> float:
     """Text with extra space between the letters (and, with `big_initials`,
@@ -436,10 +444,9 @@ def hero_colors(c: Dict[str, str]) -> Dict[str, str]:
 
 
 def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict[str, str],
-              display: Tuple[str, str], small_family: str, ui_family: str, strong: bool = False) -> Dict[str, object]:
+              display: FontFace, ui_family: str, mark: TitleMark, strong: bool = False) -> Dict[str, object]:
     """Draws the header for a game on canvas `cv` at its current size.
-    `display`: the title's (family, weight); `small_family`: the small
-    capitals' type; `ui_family`: the tagline's; `strong`: High contrast
+    `display`: the title's type; `ui_family`: the tagline's; `mark`: the line under it; `strong`: High contrast
     (7:1 instead of 4.5:1). Returns the text colors and the colors drawn
     under the text."""
     cv.delete("all")
@@ -450,7 +457,7 @@ def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict
     target = theme.HIGH_CONTRAST if strong else theme.BODY_CONTRAST
 
     # Lay out the text first: the backdrop is kept dark where it goes.
-    family, weight = display
+    family, weight, capital = display
     left = h * 0.26
     room = max(80.0, w * 0.62 - left)
     top, big = wordmark
@@ -458,15 +465,15 @@ def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict
     if stacked:
         # United Offensive: spaced, with bigger initials; World at War: set tight, like a poster.
         tracking = 0.05 if game_id == "coduo" else -0.015
-        size = _fit(family, weight, int(h * 0.38), [big], room, tracking=tracking * 1.25)
+        size = _fit(family, weight, int(h * 0.27 / capital), [big], room, tracking=tracking * 1.25)
         font = (family, -size, weight)
         initials = (family, -int(size * 1.22), weight) if game_id == "coduo" else None
         title_w = _spaced_width(big, font, size * tracking, initials)
         small = max(11, int(size * 0.34))
-        small_font = (small_family, -small, "bold")
+        small_font = (family, -small, weight)
         title_w = max(title_w, _spaced_width(top, small_font, small * 0.45))
     else:
-        size = _fit(family, weight, int(h * 0.42), [top + "  " + big], room)
+        size = _fit(family, weight, int(h * 0.29 / capital), [top + "  " + big], room)
         font = (family, -size, weight)
         num_font = (family, -int(size * 1.25), weight)
         title_w = tkfont.Font(font=font).measure(top + " ") + tkfont.Font(font=num_font).measure(big)
@@ -486,15 +493,14 @@ def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict
     accent = theme.ensure_contrast(c["accent_text"], under, 4.5 if strong else 3.0)
     small_color = theme.ensure_contrast(c["accent_text"], under, target)
     shadow = theme.mix(c["bg"], "#000000", 0.7)
-    base = h * 0.56                     # the title's baseline
-    before_title = set(cv.find_all())   # [acct2-ocr] 2026-11-22 (below)
+    # The title's baseline: higher when the lines under it need the room above the tagline.
+    lines = mark.depth(size * capital, h) + h * 0.015
+    base = min(h * 0.56, h * 0.965 - tkfont.Font(font=tag_font).metrics("linespace") - lines)
     if stacked:
         # "CALL OF DUTY" small and spaced over "WORLD AT WAR" / "UNITED OFFENSIVE" big.
-        # About the capitals' height: 0.66 to 0.79 of the size in common
-        # fonts (Tk's ascent varies too much from font to font to go by).
-        cap = size * (1.22 if initials else 1.0) * 0.76
+        cap = _reach(size * (1.22 if initials else 1.0), capital)
         # [acct2-ocr] 2026-11-22 never above the header's top edge (United Offensive's line reached 2 px past it)
-        top_base = max(base - cap - small * 0.6, tkfont.Font(font=small_font).metrics("ascent") + 1)
+        top_base = max(base - cap - small * 0.6, _reach(small, capital) + 1)
         _spaced(cv, left + 1, top_base, top, small_font, small_color, small * 0.45)
         under_copy = shadow
         if game_id == "waw" and not strong:
@@ -514,6 +520,7 @@ def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict
                 cv.create_oval(x - r, y - r, x + r, y + r, fill=fleck, outline="")
     else:
         # "CALL OF DUTY 3": one line, the number bigger and in the accent color.
+        base = max(base, _reach(size * 1.25, capital) + 2)     # never above the header's top edge
         f = tkfont.Font(font=font)
         nx = left + f.measure(top + " ")
         if game_id == "cod2":
@@ -528,22 +535,11 @@ def draw_hero(cv, game_id: str, wordmark: Tuple[str, str], tagline: str, c: Dict
         _text(cv, left, base, top, font, text)
         _text(cv, nx, base, big, num_font, accent)
         end = nx + tkfont.Font(font=num_font).measure(big)
-    # [acct2-ocr] 2026-11-22 the title never past the header's top edge: a font can draw a few pixels higher than
-    # its ascent says (United Offensive's small line at 125% and up, Call of Duty 2's numeral at 200%), so the
-    # letters as drawn are measured and moved down to fit
-    title = [i for i in cv.find_all() if i not in before_title]
-    box = cv.bbox(*title) if title else None
-    if box and box[1] < 1:
-        for i in title:
-            cv.move(i, 0, 1 - box[1])
-    # A rule under the title with a small diamond, then the tagline.
+    # The line that goes with the title, then the tagline.
     rule = theme.ensure_contrast(c["accent"], under, 3.0)
-    ry = h * 0.70
-    cv.create_line(left, ry, end, ry, fill=rule, width=max(2, int(h / 60)))
-    d = max(3.0, h / 32)
-    cv.create_polygon(end + d * 2, ry - d, end + d * 3, ry, end + d * 2, ry + d, end + d, ry, fill=rule, outline="")
+    mark.draw_in_header(cv, TitlePlace(left, end, base, size * capital), rule)
     tag_color = theme.ensure_contrast(c["text_dim"], under, target)
-    cv.create_text(left, ry + h * 0.065, text=tagline, font=tag_font, fill=tag_color, anchor="nw")
+    cv.create_text(left, max(h * 0.765, base + lines), text=tagline, font=tag_font, fill=tag_color, anchor="nw")
     # The edge between the header and the window below.
     cv.create_rectangle(0, h - max(2, h / 50), w, h, fill=c["accent"], outline="")
     return {"text": text, "tagline": tag_color, "small": small_color, "accent": accent, "under": under}

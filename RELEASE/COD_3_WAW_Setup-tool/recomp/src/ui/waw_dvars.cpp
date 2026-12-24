@@ -13,6 +13,7 @@
 #include "game/aim_assist.h"
 #include "game/mouse_look.h"
 #include "game/render_resolution.h"
+#include "game/ultrawide.h"  // [win-builds] 2026-11-30 res-fix: ParseAspectText, kMinAspect, kMaxAspect
 #include "game/viewmodel.h"  // [claude-9b] CS2 weapon position
 
 namespace cod3::ui::waw {
@@ -135,8 +136,10 @@ const Dvar kDvars[] = {
      "Rings drawn when a new objective appears"},
     {"compassObjectiveRingTime", Kind::kGame, "cg_hudObjectiveRingTime", Conv::kSame,
      "Milliseconds between those rings"},
-    {"r_aspectRatio", Kind::kGame, "cg_widescreen", Conv::kAspect,
-     "auto, standard (4:3) or wide 16:9 (CoD3's cg_widescreen 0/1)"},
+    // [win-builds] 2026-11-30 res-fix: the picture's shape is the port's cod3_aspect_ratio (F2 > Video > Aspect
+    // ratio); cg_widescreen only changed the game's own 4:3/16:9 view, which the picture's shape then fought
+    {"r_aspectRatio", Kind::kPort, "cod3_aspect_ratio", Conv::kAspect,
+     "auto, standard (4:3), wide 16:10 or wide 16:9 (F2 > Video > Aspect ratio; any W:H there too)"},
     // --- Frame rate, time, language, vehicles ------------------------------
     {"cl_wadefps", Kind::kGame, "cg_drawFPS", Conv::kSame, "Frame rate counter"},
     {"com_timescale", Kind::kGame, "timescale", Conv::kSame, "Game speed (cheat-protected)"},
@@ -184,15 +187,15 @@ const Dvar kDvars[] = {
 
     // --- [claude-9b] Counter-Strike 2's weapon position (game/viewmodel.h) -------
     {"viewmodel_offset_x", Kind::kPort, "cod3_viewmodel_offset_x", Conv::kViewmodelOffset,
-     "Counter-Strike 2: weapon to the right (-2.5 to 2.5; F2 > Game > Weapon)"},
+     "Weapon to the right, in game units (-2.5 to 2.5; F2 > Game > Weapon)"},
     {"viewmodel_offset_y", Kind::kPort, "cod3_viewmodel_offset_y", Conv::kViewmodelOffset,
-     "Counter-Strike 2: weapon away from you (-2 to 2)"},
+     "Weapon away from you, in game units (-2 to 2)"},
     {"viewmodel_offset_z", Kind::kPort, "cod3_viewmodel_offset_z", Conv::kViewmodelOffset,
-     "Counter-Strike 2: weapon up (-2 to 2)"},
+     "Weapon up, in game units (-2 to 2)"},
     {"viewmodel_presetpos", Kind::kPort, "cod3_viewmodel_presetpos", Conv::kSame,
-     "Counter-Strike 2: 1 Desktop, 2 Couch, 3 Classic, 0 your own offsets"},
+     "Weapon position preset: 1 Desktop, 2 Couch, 3 Classic, 0 your own offsets"},
     {"viewmodel_fov", Kind::kPort, "cod3_viewmodel_fov", Conv::kNotInPort,
-     "Counter-Strike 2: the weapon's own field of view (none here: Call of Duty 3 draws the weapon "
+     "The weapon's own field of view (none here: Call of Duty 3 draws the weapon "
      "with the view's, cg_fov)"},
 
     // --- Port settings (F2) ----------------------------------------------------
@@ -251,7 +254,8 @@ std::string FromTarget(const Dvar& d, const std::string& v) {
     case Conv::kTimes10: return Num(ToNum(v) / 10.0);
     case Conv::kPairMax: return v + " " + v;
     case Conv::kFadeTime: return ToNum(v) >= kNeverFade ? "0" : v;
-    case Conv::kAspect: return v == "0" ? "standard" : "wide 16:9";
+    case Conv::kAspect:  // [win-builds] 2026-11-30 res-fix: cod3_aspect_ratio
+      return v == "4:3" ? "standard" : v == "16:10" ? "wide 16:10" : v == "16:9" ? "wide 16:9" : v;
     case Conv::kBool: return Truthy(v) ? "1" : "0";
     case Conv::kNotBool: return Truthy(v) ? "0" : "1";
     case Conv::kAimAssist: {
@@ -329,10 +333,29 @@ SetResult Set(const Dvar& d, const std::string& value) {
       break;
     }
     case Conv::kFadeTime: v = ToNum(value) <= 0.0 ? Num(kNeverFade) : Num(ToNum(value)); break;
-    case Conv::kAspect: {
+    case Conv::kAspect: {  // [win-builds] 2026-11-30 res-fix: cod3_aspect_ratio, as WaW's names or a shape
       std::string lower;
       for (char c : value) lower += char(std::tolower(static_cast<unsigned char>(c)));
-      v = lower.find("standard") != std::string::npos || lower == "0" ? "0" : "1";
+      float shape = 0.0f;
+      if (lower == "auto" || lower == "0")  // WaW: 0 auto, 1 standard, 2 wide 16:10, 3 wide 16:9
+        v = "auto";
+      else if (lower.find("standard") != std::string::npos || lower == "1")
+        v = "4:3";
+      else if (lower.find("16:10") != std::string::npos || lower == "2")
+        v = "16:10";
+      else if (lower.find("16:9") != std::string::npos || lower.find("wide") != std::string::npos || lower == "3")
+        v = "16:9";
+      else if (lower == "resolution" || (cod3::ParseAspectText(lower, &shape) && shape >= cod3::kMinAspect - 0.001f &&
+                                         shape <= cod3::kMaxAspect + 0.001f)) {
+        v = lower;
+        for (char& ch : v)
+          if (ch == 'x' || ch == '/') ch = ':';
+      } else {
+        r.ok = false;
+        r.message = "^1" + std::string(d.name) + ": use auto, standard, wide 16:10, wide 16:9, resolution or a "
+                    "shape W:H from 4:3 to 48:9\n";
+        return r;
+      }
       break;
     }
     case Conv::kBool: v = Truthy(value) ? "true" : "false"; break;
@@ -359,22 +382,25 @@ SetResult Set(const Dvar& d, const std::string& value) {
       break;
     }
     case Conv::kResolution: {
-      if (EqualsNoCase(value, "auto") || EqualsNoCase(value, "original")) {
-        v = value;
-      } else {
-        unsigned w = 0, h = 0;
-        // The same bounds as ParseResolutionChoice (game/render_resolution.h).
-        if (value.size() > 16 || std::sscanf(value.c_str(), "%ux%u", &w, &h) != 2 ||
-            w < cod3::kMinCustomWidth || h < cod3::kMinCustomHeight || w > cod3::kMaxCustomWidth ||
-            h > cod3::kMaxCustomHeight) {
-          r.ok = false;
-          r.message = "^1" + std::string(d.name) + ": use WIDTHxHEIGHT from " +
-                      std::to_string(cod3::kMinCustomWidth) + "x" + std::to_string(cod3::kMinCustomHeight) +
-                      " to " + std::to_string(cod3::kMaxCustomWidth) + "x" +
-                      std::to_string(cod3::kMaxCustomHeight) + " (e.g. 1920x1080) or auto\n";
-          return r;
-        }
-        v = std::to_string(w) + "x" + std::to_string(h);
+      // [win-builds] 2026-11-30 res-fix (owner 23:33: "consider the custom resolution options and text box
+      // entries"): the same choices as F2, read the same way (game/render_resolution.h NormalizedResolutionChoice):
+      // AUTO and Original were written as typed and then not recognised, 1080p and 4k were refused, and
+      // "1920x1080junk" was taken as 1920x1080; a size this card can't draw natively is refused with why, as in F2
+      v = cod3::NormalizedResolutionChoice(value);
+      uint32_t w = 0, h = 0;
+      std::string why;
+      if (v.empty()) {
+        r.ok = false;
+        r.message = "^1" + std::string(d.name) + ": use auto, original, 720p, 1080p, 1440p, 2160p (4k), 4320p (8k) "
+                    "or WIDTHxHEIGHT from " + std::to_string(cod3::kMinCustomWidth) + "x" +
+                    std::to_string(cod3::kMinCustomHeight) + " to " + std::to_string(cod3::kMaxCustomWidth) + "x" +
+                    std::to_string(cod3::kMaxCustomHeight) + " (e.g. 1920x1080)\n";
+        return r;
+      }
+      if (cod3::ParseResolutionChoice(v, &w, &h) && !cod3::NativeSizeAllowed(w, h, &why)) {
+        r.ok = false;
+        r.message = "^1" + std::string(d.name) + ": " + why + "\n";
+        return r;
       }
       break;
     }

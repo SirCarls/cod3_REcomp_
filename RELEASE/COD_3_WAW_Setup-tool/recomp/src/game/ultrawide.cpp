@@ -18,6 +18,7 @@
 #include <rex/logging.h>
 
 #include "game/addresses.h"
+#include "game/button_prompts.h"  // [acct2-bro] 2026-11-29 NoteStringDrawn: the key caps where their names were drawn
 #include "game/font_fill.h"  // [acct2-ocr]
 #include "ui/text_overlay.h"  // [acct2-ocr]
 #include "game/color_text.h"  // [acct2-ocr]
@@ -25,13 +26,18 @@
 #include "ui/text_native.h"  // [acct2-ocr]
 #include "game/text_language.h"  // [acct2-ocr] RawTextFor
 #include "game/program.h"
+#include "game/game_api.h"  // [thread2 hudarea] CvarSet2: cg_widescreen as the console's display setting gave it
 #include "game/guest.h"
+#include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 each view's HUD area: the player's choice, no coordinates
 #include "game/pc_menu.h"  // [acct2-bro] 2026-11-15 DrawingSystem: a quad a menu system draws
 #include "game/render_resolution.h"
 #include "ui/crosshair_texture.h"  // [acct2-ocr] 2026-11-21 task 125
+#if !defined(COD3_MP)
+#include "game/native_movies.h"  // [claude-9b-think] v3 (claude-9b-test's s154 fix 2): CaptureFilmTextLine
+#endif
 
 REXCVAR_DEFINE_STRING(cod3_aspect_ratio, "auto", "cod3/Display",
-                      "Picture shape: auto (the window's, or the screen's in fullscreen), "
+                      "Picture shape: auto (the window's, or the screen's in fullscreen, 4:3 to 48:9), "
                       "resolution (the shape of cod3_render_resolution's size, e.g. 2560x1080), "
                       "4:3, 16:10, 16:9 (the game's own), 21:9, 32:9 or your own W:H (e.g. 24:10 or "
                       "2.39:1) from 4:3 to 48:9. The view up and down stays the game's (Hor+): wider "
@@ -141,8 +147,12 @@ std::atomic<bool> g_hud_mapping{true};
 
 // The 3D view and the 2D drawn around it (the game's main thread).
 std::atomic<int> g_scene_depth{0};   // inside RE_RenderScene
+// [acct2-bro] 2026-11-29 D14: the shape the scene setup's nglSetAspect gave the view now being drawn (after
+// Cod3SceneAspectHook below; a split-screen view's own: a cod3mp half view twice the picture's), 0 before the first.
+// The same setup builds the game's view check after it (SP 0x82430210 calls 0x82419470 after its nglSetAspect at
+// 0x82430340; cod3mp's 0x824483C0 the same order), which view_cull.cpp sizes from this.
+std::atomic<float> g_scene_view_aspect{0.0f};
 std::atomic<int> g_scene_frames{0};  // > 0: a 3D view was drawn this frame or the last
-std::atomic<bool> g_logged_target{false};
 
 // [claude-9b] cod3mp split screen (owner 2026-10-27 05:49: "splitscreen hud drawing seems off, like it's
 // not scaling correct"; dev/agents/claude-9b-think/FINDINGS-SPLITSCREEN-VIEW.md): the part of the
@@ -150,8 +160,27 @@ std::atomic<bool> g_logged_target{false};
 // in full-screen coordinates and puts a quarter view's HUD in its own half of the width itself
 // (0x82448ED8: layouts 5 and 7 x * 0.5, 6 and 8 x * 0.5 + 320), so the squeeze is centered on that
 // view. Everything else (menus, the divider bars, the campaign) keeps the whole width.
-std::atomic<float> g_view_x0{0.0f};
-std::atomic<float> g_view_x1{640.0f};
+// [thread2 hudarea] 2026-12-01 the whole view (x and y; was x0 / x1 typed as 0 / 320 / 640): the view's own rectangle
+// from the game's layout of its virtual screen (hud_area.h LayoutRect); the whole screen outside a player's 2D. The
+// game's main thread only (the 2D hooks run there), so thread-local.
+struct HudViewState {
+  bool set = false;             // inside a player's CG_Draw2D (cod3mp)
+  uint32_t layout = 0;
+  int player = 0;               // whose HUD-area choice
+  cod3::hud_area::Rect rect;    // the view, in the virtual screen's units
+  float in_share_x = 0.0f;      // the share of the view the split placement spread the HUD over
+  float in_share_y = 0.0f;
+};
+thread_local HudViewState t_view;
+cod3::hud_area::Rect ViewRect() { return t_view.set ? t_view.rect : cod3::hud_area::LayoutRect(0); }
+float ViewX0() { return ViewRect().x0; }
+float ViewX1() { return ViewRect().x1; }
+// The game's full-screen quads end half a unit short of the virtual screen's edges (pixel centers: x -0.5 and 639.5
+// at 640 wide; claude-9b-test's bars bisect, below): an edge is within half a unit. A tolerance, not a place.
+constexpr float kHalfUnit = 0.5f;
+// [acct2-bro] 2026-11-29 the local player whose 2D (CG_Draw2D) is being drawn, plus 1; 0 outside it (the campaign,
+// menus, the divider bars). The game's main thread (HudView): each view's key caps are kept apart.
+thread_local uint32_t t_hud_view = 0;
 
 bool IsWide(float aspect) { return aspect > cod3::kSixteenByNine + cod3::kSameShape; }
 
@@ -202,7 +231,7 @@ float ResolutionAspect(uint32_t window_width, uint32_t window_height) {
   const std::string choice = rex::cvar::GetFlagByName("cod3_render_resolution");
   uint32_t w = 0, h = 0;
   float shape = cod3::kSixteenByNine;  // the named sizes, "original" (shown as 16:9)
-  if (choice.find('x') != std::string::npos && cod3::ParseResolutionChoice(choice, &w, &h))
+  if (cod3::IsTypedResolution(choice) && cod3::ParseResolutionChoice(choice, &w, &h))  // [win-builds] res-fix
     shape = float(w) / float(h);  // a size of the player's own
   else if (!cod3::ParseResolutionChoice(choice, &w, &h) && choice != "original" && window_width &&
            window_height)
@@ -319,12 +348,23 @@ float AspectForWindow(uint32_t width, uint32_t height) {
   // A listed shape (4:3, 16:10, 21:9, 32:9) or one of the player's own;
   // anything that isn't one counts as "auto".
   if (float custom = 0.0f; choice != "auto" && ParseAspect(choice, &custom)) return custom;
-  // "auto": the window's shape, kept between the game's 16:9 (a narrower
-  // window gets the 16:9 picture with bars, as before) and kMaxAspect.
+  // "auto": the window's own shape, between kMinAspect (4:3) and kMaxAspect.
+  // [win-builds] 2026-11-30 res-fix C5: a window narrower than 16:9 (a 4:3 or
+  // 16:10 size from cod3_render_resolution) used to get a 16:9 picture with
+  // bars, so the chosen size was not drawn pixel for pixel; it now gets its own
+  // shape, as the 4:3 and 16:10 choices of cod3_aspect_ratio already do.
+  // [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29, a 4:3 size stretched): a chosen render resolution is drawn
+  // in its own shape whatever the window's or screen's, its view, HUD and menus too, and then scaled into the window
+  // by Display scaling (stretched over all of it by default)
+  if (uint32_t w = 0, h = 0;
+      cod3::ParseResolutionChoice(rex::cvar::GetFlagByName("cod3_render_resolution"), &w, &h)) {
+    width = w;
+    height = h;
+  }
   if (!width || !height) return kSixteenByNine;
   const float shape = float(width) / float(height);
-  if (shape < kSixteenByNine + kSameShape) return kSixteenByNine;
-  return std::min(shape, kMaxAspect);
+  if (std::abs(shape - kSixteenByNine) < kSameShape) return kSixteenByNine;
+  return std::clamp(shape, kMinAspect, kMaxAspect);
 }
 
 void UpdateDisplayAspect(uint32_t window_width, uint32_t window_height) {
@@ -334,11 +374,23 @@ void UpdateDisplayAspect(uint32_t window_width, uint32_t window_height) {
   NoteWindowSize(window_width, window_height);
   g_hud_mapping.store(REXCVAR_GET(cod3_ultrawide_hud), std::memory_order_relaxed);
   const float aspect = AspectForWindow(window_width, window_height);
-  if (aspect == g_presented_aspect) return;
+  // [win-builds] 2026-12-01 res-fix rev 3.3: the emulated GPU's picture goes to the presenter, which places it by
+  // this shape: a chosen size stretched (Display scaling, the default) is given the window's shape so it fills it;
+  // fit (and center, which only the native renderer offers) keep its own, with bars (present_letterbox)
+  float presented = aspect;
+  if (uint32_t w = 0, h = 0;
+      cod3::DisplayScaling() == cod3::kScalingStretch &&
+      cod3::ParseResolutionChoice(rex::cvar::GetFlagByName("cod3_render_resolution"), &w, &h))
+    presented = std::clamp(float(window_width) / float(window_height), kMinAspect, kMaxAspect);
+  static float presented_now = 0.0f;
+  if (aspect == g_presented_aspect && presented == presented_now) return;
+  presented_now = presented;
   const bool first = g_presented_aspect == 0.0f;
+  const bool same_aspect = aspect == g_presented_aspect;
   g_presented_aspect = aspect;
   g_aspect.store(aspect, std::memory_order_relaxed);
-  SetPresenterShape(aspect);
+  SetPresenterShape(presented);
+  if (same_aspect) return;  // only the presenter's shape moved (Display scaling)
   if (IsWide(aspect))
     REXLOG_INFO("cod3: picture shape {:.3f}:1 for {}x{} ({}): more to the sides, the HUD and menus "
                 "16:9 in the middle",
@@ -353,6 +405,9 @@ void UpdateDisplayAspect(uint32_t window_width, uint32_t window_height) {
 }
 
 float DisplayAspect() { return g_aspect.load(std::memory_order_relaxed); }
+
+// [acct2-bro] 2026-11-29 D14 ultrawide.h
+float SceneViewAspect() { return g_scene_view_aspect.load(std::memory_order_relaxed); }
 
 void ForgetSavedDisplayShape() {
   if (!rex::cvar::GetFlagInfo("video_mode_width")) return;
@@ -386,45 +441,80 @@ void ForgetSavedDisplayShape() {
 }  // namespace cod3
 
 namespace {
+// Says where the 2D goes whenever that changes (a live resolution change remakes the targets), 40 lines at most.
+void LogTargetChange(uint32_t list, uint32_t target, uint32_t flags, bool virtual_screen) {
+  static std::atomic<uint64_t> last_seen{~uint64_t{0}};
+  static std::atomic<int> lines{0};
+  const int scene_depth = g_scene_depth.load(std::memory_order_relaxed);
+  const uint64_t seen = ((uint64_t(target) << 32) | flags) ^ (scene_depth > 0 ? 1u << 31 : 0u);
+  if (last_seen.exchange(seen, std::memory_order_relaxed) == seen) return;
+  if (lines.fetch_add(1, std::memory_order_relaxed) >= 40) return;
+  REXLOG_INFO("cod3: ultrawide HUD: 2D list {:08X} draws into {:08X} (flags {:08X}), {} 3D views open{}", list, target,
+              flags, scene_depth, virtual_screen ? "" : ": not the back buffer, left alone");
+}
+
 // The list being recorded draws into the back buffer, whose 2D coordinates
 // are the 640x480 virtual screen (not into an off-screen texture).
 bool RecordingToBackBuffer(uint8_t* base) {
   const uint32_t list = ReadU32(base, uw::kCurrentList);
   if (!list) return false;
   const uint32_t target = ReadU32(base, list + uw::kListTarget);
-  const bool virtual_screen = target && (ReadU32(base, target + uw::kTargetFlags) & uw::kTargetVirtual);
-  if (!g_logged_target.exchange(true))
-    REXLOG_INFO("cod3: ultrawide HUD: first 2D list {:08X} draws into {:08X} (flags {:08X}){}", list,
-                target, target ? ReadU32(base, target + uw::kTargetFlags) : 0,
-                virtual_screen ? "" : ": not the back buffer, left alone");
+  const uint32_t flags = target ? ReadU32(base, target + uw::kTargetFlags) : 0;
+  const bool virtual_screen = (flags & uw::kTargetVirtual) != 0;
+  LogTargetChange(list, target, flags, virtual_screen);
   return virtual_screen;
 }
 
 // The factor that squeezes the 640-wide virtual screen into the picture's
 // centered 16:9 part, or 0 when 2D is drawn as the game draws it.
-float HudScale(uint8_t* base) {
-  const float aspect = g_aspect.load(std::memory_order_relaxed);
-  if (!IsWide(aspect) || !g_hud_mapping.load(std::memory_order_relaxed)) return 0.0f;
+// [thread2 hudarea] 2026-12-01 round 3 (coordinator: no HUD or menu item stretched or squashed at any shape): the
+// menus' fit is hud_area.h MenuFit, x and y (was the 16:9 x squeeze on a wider picture only: a 4:3 layout on 3:2 and
+// the 16:9 one on 16:10 were stretched or squashed). False: drawn as the game draws it.
+bool MenuFitNow(uint8_t* base, float* sx, float* sy) {
+  if (!g_hud_mapping.load(std::memory_order_relaxed)) return false;
+  cod3::hud_area::MenuFit(g_aspect.load(std::memory_order_relaxed), sx, sy);
+  if (*sx == 1.0f && *sy == 1.0f) return false;
   // The 3D view's own 2D (lens flares, full-screen effects) covers the view.
-  if (g_scene_depth.load(std::memory_order_relaxed) > 0) return 0.0f;
-  if (!RecordingToBackBuffer(base)) return 0.0f;
-  return cod3::kSixteenByNine / aspect;
+  if (g_scene_depth.load(std::memory_order_relaxed) > 0) return false;
+  return RecordingToBackBuffer(base);
+}
+float HudScale(uint8_t* base) {
+  float sx = 1.0f, sy = 1.0f;
+  return MenuFitNow(base, &sx, &sy) ? sx : 0.0f;
+}
+// [thread2 hudarea] the same fit's up and down (0 when drawn as the game draws it).
+float HudScaleY(uint8_t* base) {
+  float sx = 1.0f, sy = 1.0f;
+  return MenuFitNow(base, &sx, &sy) ? sy : 0.0f;
 }
 
 float MapX(float x, float scale) {
-  const float center = 0.5f * (g_view_x0.load(std::memory_order_relaxed) + g_view_x1.load(std::memory_order_relaxed));
+  const float center = 0.5f * (ViewX0() + ViewX1());  // [thread2 hudarea]
   return center + (x - center) * scale;
+}
+float MapY(float y, float scale) {  // [thread2 hudarea]
+  const float center = ViewRect().cy();
+  return center + (y - center) * scale;
 }
 
 // An edge of the screen, or of the view whose 2D is being drawn when the quad covers that whole view
 // (a quarter view's own overlays: fades, flashes). [claude-9b] 2026-10-27 Only for quads spanning the view:
 // run c9b-test-ss-4p-219 showed the top-right player's compass spokes stretched out of its circle, their
 // ends at x = 320 (that quarter's left edge) kept while the rest was squeezed.
+// [thread2 hudarea] 2026-12-01 the screen's width read (hud_area.h VirtualScreen), not typed.
 bool AtEdge(float x, bool spans_view) {
-  if (x <= 0.5f || x >= 639.5f) return true;
-  return spans_view && (std::abs(x - g_view_x0.load(std::memory_order_relaxed)) <= 0.5f ||
-                        std::abs(x - g_view_x1.load(std::memory_order_relaxed)) <= 0.5f);
+  const float width = cod3::hud_area::VirtualScreen().w;
+  if (x <= kHalfUnit || x >= width - kHalfUnit) return true;
+  return spans_view && (std::abs(x - ViewX0()) <= kHalfUnit || std::abs(x - ViewX1()) <= kHalfUnit);
 }
+
+void NoteWholeScreen(uint8_t* base);  // [thread2 hudarea] below
+void SyncGameWidescreen(PPCContext& ctx, uint8_t* base);  // [thread2 hudarea] below
+bool HudAreaNow(uint8_t* base, uint32_t quad, cod3::hud_area::Area* out);  // [thread2 hudarea] below
+// How the 2D map moves a text's string, `item` being the box the string belongs to. Below.
+cod3::prompts::StringSpot MapSpotInArea(const cod3::hud_area::Area& area, const cod3::hud_area::Rect& item,
+                                        const cod3::prompts::StringSpot& laid_out);
+cod3::prompts::StringSpot MapSpotInMenu(uint8_t* base, const cod3::prompts::StringSpot& laid_out);
 
 #if defined(COD3_MP)
 // [claude-9b] cod3mp addresses (MP only, so not in addresses.h's table).
@@ -446,6 +536,8 @@ constexpr uint32_t kDvarValue = 0x1C;
 // renderer's refdef is in pixels). Returns the dvar written (0: none) and its value before.
 uint32_t MpLayout(uint8_t* base, uint32_t client);  // below
 void RefreshSplitHudSettings(uint8_t* base);          // [claude-9b-think] below
+float SplitShareX(uint32_t layout);                    // [thread2 hudarea] below: the split placement's share
+float SplitShareY(uint32_t layout);
 
 uint32_t SplitLodBegin(uint8_t* base, float* saved) {
   if (!REXCVAR_GET(cod3mp_split_lod)) return 0;
@@ -499,13 +591,66 @@ void LogViewShape(double game, double used) {
   logged[client] = float(used);
   logged_w[client] = w;
   logged_h[client] = h;
-  const double shown = h > 0 ? double(w) / double(h) * 0.75 * g_aspect.load(std::memory_order_relaxed) : 0.0;
-  REXLOG_INFO("cod3mp: player {}'s 3D view (layout {}, {}x{} of 640x480): projection shape {:.4f} (the "
+  // [thread2 hudarea] the view's share of the virtual screen times the picture's shape (was x 0.75 = 480 / 640 typed)
+  const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
+  const double shown = h > 0 ? double(w) / double(h) * double(screen.h) / double(screen.w) *
+                                   g_aspect.load(std::memory_order_relaxed)
+                             : 0.0;
+  REXLOG_INFO("cod3mp: player {}'s 3D view (layout {}, {}x{} of {:.0f}x{:.0f}): projection shape {:.4f} (the "
               "game's {:.4f}), shape on the picture {:.4f}",
-              client + 1, MpLayout(g_mp_base, client), w, h, used, game, shown);
+              client + 1, MpLayout(g_mp_base, client), w, h, screen.w, screen.h, used, game, shown);
 }
 #endif
 }  // namespace
+
+namespace cod3 {
+// [acct2-bro] 2026-11-29 ultrawide.h: nglListAddString's x map (HudScale, MapX) for a point noted elsewhere.
+prompts::PromptBox HudMappedBox(uint8_t* base, const prompts::PromptBox& box) {
+  const prompts::StringSpot corner{box.x0, box.y0, 1.0f, 1.0f};
+  const hud_area::Rect item = hud_area::TextItemOr({box.x0, box.y0, box.x1, box.y1});
+  hud_area::Area area;
+  const prompts::StringSpot moved =
+      HudAreaNow(base, 0, &area) ? MapSpotInArea(area, item, corner) : MapSpotInMenu(base, corner);
+  return prompts::StringPlacement(corner, moved).Place(box);
+}
+// [acct2-bro] 2026-11-29 ultrawide.h: the 2D being recorded lands on the picture as 640x480 units (the back buffer's
+// virtual screen, outside the 3D view's own 2D), whatever its squeeze.
+bool HudDrawsOnScreen(uint8_t* base) {
+  const bool back_buffer = RecordingToBackBuffer(base);
+  return back_buffer && g_scene_depth.load(std::memory_order_relaxed) == 0;
+}
+// [acct2-bro] 2026-11-29 ultrawide.h
+uint32_t HudView() { return t_hud_view; }
+// [acct2-bro] 2026-11-29 ultrawide.h. The views' rectangles from the layouts (CG_Draw2D's hook above: 5 and 7 the left
+// half of the width, 6 and 8 the right; 3, 5 and 6 the top half of the height, 4, 7 and 8 the bottom; 3 and 4 the
+// whole width), 8 units in from each edge, so a text placed on the line between two views (a whole-screen box's
+// middle at 320 x 240) is no one view's.
+// [thread2 hudarea] 2026-12-01 the rectangles from hud_area.h LayoutRect (the virtual screen's size read, not typed),
+// the 8 units as a share of the view's height (8 of a quarter's 240).
+int32_t HudPlayerAt(uint8_t* base, float x, float y) {
+#if defined(COD3_MP)
+  const uint32_t players = ReadU32(base, kMpLocalPlayers);
+  if (players < 2 || players > 4 || g_scene_frames.load(std::memory_order_relaxed) <= 0) return -1;
+  if (!std::isfinite(x) || !std::isfinite(y)) return -1;
+  constexpr float kInShare = 1.0f / 30.0f;  // of the view's height
+  int32_t found = -1;
+  for (uint32_t client = 0; client < 4; ++client) {
+    const uint32_t l = MpLayout(base, client);
+    if (l < 3 || l > 8) continue;
+    const cod3::hud_area::Rect r = cod3::hud_area::LayoutRect(l);
+    const float in = kInShare * r.h();
+    if (x > r.x0 + in && x < r.x1 - in && y > r.y0 + in && y < r.y1 - in) {
+      if (found >= 0) return -1;  // two views claim it: the layouts are changing
+      found = int32_t(client);
+    }
+  }
+  return found;
+#else
+  (void)base, (void)x, (void)y;
+  return -1;
+#endif
+}
+}  // namespace cod3
 
 // ---------------------------------------------------------------------------
 // 3D: mid-asm hook at 0x82430340, the `bl nglSetAspect` of the scene setup
@@ -522,12 +667,20 @@ void LogViewShape(double game, double used) {
 void Cod3SceneAspectHook(PPCRegister& f1) {
   const float aspect = g_aspect.load(std::memory_order_relaxed);
   [[maybe_unused]] const double game = f1.f64;
-  if (!cod3::IsSixteenByNine(aspect)) {
-    if (std::abs(f1.f64 - 16.0 / 9.0) < 1e-3 || std::abs(f1.f64 - 4.0 / 3.0) < 1e-3)
-      f1.f64 = aspect;
-    else if (cod3::kMultiplayer && (std::abs(f1.f64 - 32.0 / 9.0) < 1e-3 || std::abs(f1.f64 - 8.0 / 3.0) < 1e-3))
-      f1.f64 = 2.0 * aspect;
-  }
+  const bool whole = std::abs(f1.f64 - 16.0 / 9.0) < 1e-3 || std::abs(f1.f64 - 4.0 / 3.0) < 1e-3;
+  const bool half =
+      cod3::kMultiplayer && (std::abs(f1.f64 - 32.0 / 9.0) < 1e-3 || std::abs(f1.f64 - 8.0 / 3.0) < 1e-3);
+  // [win-builds] 2026-11-30 res-fix: also on a 16:9 picture: with the game's cg_widescreen 0 (the dvar page, a config)
+  // it gave 4/3, which was kept and then stretched across the 16:9 picture; the picture's shape is always the one
+  // drawn now (16/9 exactly for a 16:9 picture, as the game gives it)
+  const double shape = cod3::IsSixteenByNine(aspect) ? 16.0 / 9.0 : double(aspect);
+  if (whole)
+    f1.f64 = shape;
+  else if (half)
+    f1.f64 = 2.0 * shape;
+  // [acct2-bro] 2026-11-29 D14: the shape as given, at both of cod3mp's sites (its second: a dvar's own, f27) and for
+  // the square renders too (1.0: their view checks are square, which view_cull.cpp leaves alone)
+  if (f1.f64 > 0.0 && f1.f64 < 100.0) g_scene_view_aspect.store(float(f1.f64), std::memory_order_relaxed);
 #if defined(COD3_MP)
   // Only the screen's views (not the game's square renders).
   const bool screen = std::abs(game - 16.0 / 9.0) < 1e-3 || std::abs(game - 4.0 / 3.0) < 1e-3 ||
@@ -537,7 +690,7 @@ void Cod3SceneAspectHook(PPCRegister& f1) {
 }
 
 // RE_RenderScene(refdef): the 3D view. 2D recorded inside it belongs to the
-// view and keeps the full width; a view drawn this frame also tells the quads
+// view and keeps the full width (except the front end manager's: ScreenDrawScope below); a view drawn this frame also tells the quads
 // below that the game is being played (not a menu, movie or loading screen).
 REX_EXTERN(__imp__RE_RenderScene);
 REX_HOOK_RAW(RE_RenderScene) {
@@ -560,10 +713,42 @@ REX_HOOK_RAW(RE_RenderScene) {
   cod3::budgets::DetailEnd(base, detail_dvar, detail_saved);
 }
 
+#if !defined(COD3_MP)
+namespace {
+// While it lives, 2D counts as the screen's own although the game is still inside RE_RenderScene.
+class ScreenDrawScope {
+ public:
+  ScreenDrawScope() : open_views_(g_scene_depth.exchange(0, std::memory_order_relaxed)) {}
+  ~ScreenDrawScope() { g_scene_depth.store(open_views_, std::memory_order_relaxed); }
+  ScreenDrawScope(const ScreenDrawScope&) = delete;
+  ScreenDrawScope& operator=(const ScreenDrawScope&) = delete;
+
+ private:
+  const int open_views_;
+};
+}  // namespace
+
+// The front end manager's draw: the in-game HUD (compass, hints, objectives) and the menus open over the game. The
+// campaign calls it as the last step of its scene function (0x82430210), so inside RE_RenderScene, but after the
+// scene's own lists are closed and into a list of its own: it is the screen's 2D, not the 3D view's. Without this the
+// HUD was stretched with the picture while its key caps, drawn by the overlay, were fitted to 16:9. cod3mp calls its
+// copy (0x824DE9D8) from CG_Draw2D, outside RE_RenderScene, and needs nothing here.
+REX_EXTERN(__imp__sub_824CEDB8);
+REX_HOOK_RAW(sub_824CEDB8) {
+  const ScreenDrawScope screen_draw;
+  __imp__sub_824CEDB8(ctx, base);
+}
+#endif
+
 REX_EXTERN(__imp__RE_BeginFrame);
 REX_HOOK_RAW(RE_BeginFrame) {
   if (g_scene_frames.load(std::memory_order_relaxed) > 0)
     g_scene_frames.fetch_sub(1, std::memory_order_relaxed);
+  // [thread2 hudarea] 2026-12-01 the players' HUD-area choices for this frame, and the game's virtual screen from its
+  // own whole-screen view (one player's refdef)
+  cod3::hud_area::RefreshChoices();
+  NoteWholeScreen(base);
+  SyncGameWidescreen(ctx, base);
 #if defined(COD3_MP)
   RefreshSplitHudSettings(base);  // [claude-9b-think] the split HUD's settings, taken while every view is whole
 #endif
@@ -579,8 +764,9 @@ bool QuadSpace(uint8_t* base, float* w, float* h) {
   const uint32_t target = list ? ReadU32(base, list + uw::kListTarget) : 0;
   if (!target) return false;
   if (ReadU32(base, target + uw::kTargetFlags) & uw::kTargetVirtual) {
-    *w = 640.0f;
-    *h = 480.0f;
+    const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();  // [thread2 hudarea] read, not typed
+    *w = screen.w;
+    *h = screen.h;
   } else {
     *w = float(ReadU32(base, target + 0));
     *h = float(ReadU32(base, target + 4));
@@ -665,7 +851,9 @@ bool CinematicBar(PPCContext& ctx, uint8_t* base, uint32_t quad, float w, float 
   }
   const float x0 = std::min({x[0], x[1], x[2], x[3]}), x1 = std::max({x[0], x[1], x[2], x[3]});
   const float y0 = std::min({y[0], y[1], y[2], y[3]}), y1 = std::max({y[0], y[1], y[2], y[3]});
-  const float slack = w > 640.5f ? 2.0f : 2.0f * w / 640.0f;  // 2 units of the virtual screen, or 2 pixels
+  // 2 units of the virtual screen, or 2 pixels ([thread2 hudarea] its width read, not typed)
+  const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
+  const float slack = w > screen.w + kHalfUnit ? 2.0f : 2.0f * w / screen.w;
   const bool across = x0 <= slack && x1 >= w - slack;
   const bool at_edge = y0 <= slack || y1 >= h - slack;
   const bool thin = (y1 - y0) <= h / 3.0f && (y1 - y0) > 0.0f;
@@ -701,7 +889,7 @@ bool CinematicBar(PPCContext& ctx, uint8_t* base, uint32_t quad, float w, float 
     g_bars_by_black.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
-  const float tall = (y1 - y0) * 480.0f / h;  // in the virtual screen's units
+  const float tall = (y1 - y0) * screen.h / h;  // in the virtual screen's units
   if (tall >= 55.0f && tall <= 65.0f) {
     g_bars_by_size.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -740,8 +928,9 @@ bool EdgeSpace(uint8_t* base, float* w, float* h, bool* screen) {
   if (!target) return false;
   *screen = (ReadU32(base, target + uw::kTargetFlags) & uw::kTargetVirtual) != 0;
   if (*screen) {
-    *w = 640.0f;
-    *h = 480.0f;
+    const cod3::hud_area::Size virtual_screen = cod3::hud_area::VirtualScreen();  // [thread2 hudarea] read
+    *w = virtual_screen.w;
+    *h = virtual_screen.h;
   } else {
     *w = float(ReadU32(base, target + 0));
     *h = float(ReadU32(base, target + 4));
@@ -797,8 +986,8 @@ void EdgeFillApply(uint8_t* base, uint32_t quad, bool mapped, EdgeFill* fill) {
   if (!(std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1))) return;
   constexpr float kNear = 0.5f;  // as AtEdge: the game's own quads end at -0.5 and 639.5
   constexpr float kPast = 2.0f;  // as the bars: 2 units (or pixels) past the edge; the target clips the rest
-  const float vx0 = screen ? g_view_x0.load(std::memory_order_relaxed) : 0.0f;
-  const float vx1 = screen ? g_view_x1.load(std::memory_order_relaxed) : w;
+  const float vx0 = screen ? ViewX0() : 0.0f;  // [thread2 hudarea]
+  const float vx1 = screen ? ViewX1() : w;
   const bool across = (x0 <= kNear && x1 >= w - kNear) || (x0 <= vx0 + kNear && x1 >= vx1 - kNear);
   const bool down = y0 <= kNear && y1 >= h - kNear;
   const bool at_edge = x0 <= kNear || x1 >= w - kNear || y0 <= kNear || y1 >= h - kNear;
@@ -862,6 +1051,257 @@ void EdgeFillApply(uint8_t* base, uint32_t quad, bool mapped, EdgeFill* fill) {
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// [thread2 hudarea] 2026-12-01 The HUD area (game/hud_area.h; owner 07:57 "the player should be able to choose", "the
+// safe area can't have hard-coded coordinates though.", "same goes for hud elements."). During play, each HUD quad
+// and text the game draws on the screen goes where its view's HUD area puts it: the view's rectangle (the whole
+// screen, or a cod3mp player's own: t_view), the player's choice (16:9, full width, a safe area in percent) and the
+// picture's shape. An item keeps the edge it was laid out at (hud_area.h AnchorOf: its own extent against the box
+// the HUD came in), its size and shape. Menus (a quad a menu system draws), the movie, loading screens and 2D drawn
+// into a target or inside the 3D view keep the old map (HudScale): menus stay 16:9 in the middle.
+// cod3_debug_hud_area_old: the old map for everything (A/B shots).
+// ---------------------------------------------------------------------------
+namespace {
+namespace ha = cod3::hud_area;
+
+#if defined(COD3_MP)
+// cod3mp's cg.showScores per local client: CG_ScoresDown_f (0x82453128, mp/decomp/82450000.c) sets it to 1 and opens
+// the player's front-end page 9 (the scoreboard panel, "MP_ingame_scoreboard.panel"); -scores clears it.
+constexpr uint32_t kMpShowScores = 0x82C7ED50;  // + client * kMpCgStride (0x18E0)
+bool ScoresShown(uint8_t* base, uint32_t client) {
+  return client < 4 && ReadU32(base, kMpShowScores + client * kMpCgStride) != 0;
+}
+bool AnyScoresShown(uint8_t* base) {
+  for (uint32_t c = 0; c < 4; ++c)
+    if (ScoresShown(base, c)) return true;
+  return false;
+}
+#endif
+
+// The area for 2D being recorded now, or false when this 2D isn't the HUD during play (or nothing would move).
+// quad: the quad (0 for a string).
+bool HudAreaNow(uint8_t* base, uint32_t quad, ha::Area* out) {
+  if (ha::OldPath() || !g_hud_mapping.load(std::memory_order_relaxed)) return false;
+  if (g_scene_depth.load(std::memory_order_relaxed) > 0) return false;   // the 3D view's own 2D
+  if (g_scene_frames.load(std::memory_order_relaxed) <= 0) return false; // not playing: menus, loading, the front end
+  if (cod3::pcmenu::DrawingSystem() != 0) return false;                  // a menu's own (stays 16:9, centered)
+  if (!cod3::kMultiplayer && quad && quad == ReadU32(base, uw::kMovieQuadPtr)) return false;  // the movie
+  if (!RecordingToBackBuffer(base)) return false;
+#if defined(COD3_MP)
+  // Test option (runs H3 / H6): a player's scoreboard up: that view's 2D as a menu's (the old map).
+  if (ha::ScoresAsMenu()) {
+    if (t_view.set ? ScoresShown(base, uint32_t(t_view.player)) : AnyScoresShown(base)) return false;
+  }
+#endif
+  const float in_x = t_view.set && t_view.in_share_x > 0.0f ? t_view.in_share_x : ha::GameShareX();
+  const float in_y = t_view.set && t_view.in_share_y > 0.0f ? t_view.in_share_y : ha::GameShareY();
+  *out = ha::AreaFor(ViewRect(), t_view.set ? t_view.player : 0, g_aspect.load(std::memory_order_relaxed), in_x, in_y);
+  ha::LogArea(t_view.set ? "split view" : "screen", *out);
+  return !out->identity;
+}
+
+// A quad's corners mapped (written into the quad); the game's own corners returned in x, y to be put back after the
+// list's copy.
+void MapHudQuad(uint8_t* base, uint32_t quad, const ha::Area& a, float x[4], float y[4]) {
+  for (int i = 0; i < 4; ++i) {
+    x[i] = ReadF32(base, quad + uw::kQuadVertexStride * i);
+    y[i] = ReadF32(base, quad + uw::kQuadVertexStride * i + 4);
+  }
+  const float lo = std::min({x[0], x[1], x[2], x[3]}), hi = std::max({x[0], x[1], x[2], x[3]});
+  const float top = std::min({y[0], y[1], y[2], y[3]}), bottom = std::max({y[0], y[1], y[2], y[3]});
+  if (!(std::isfinite(lo) && std::isfinite(hi) && std::isfinite(top) && std::isfinite(bottom))) return;
+  const ha::Rect& v = a.view;
+  const bool spans_view = lo <= v.x0 + kHalfUnit && hi >= v.x1 - kHalfUnit;
+  const bool down_view = top <= v.y0 + kHalfUnit && bottom >= v.y1 - kHalfUnit;
+  const bool at_side = AtEdge(lo, true) || AtEdge(hi, true);
+  float nx[4], ny[4];
+  ha::Anchor ax = ha::Anchor::kMiddle, ay = ha::Anchor::kMiddle;
+  char kind = 'q';
+  if (spans_view || (at_side && down_view)) {
+    // Across the whole view (fades, flashes, damage, the cinematic bars) or down a side of it from top to bottom (an
+    // edge effect): its sides on the view's edges stay there, the rest maps about the middle; up and down the game's
+    // (the 3D view's, which no shape changes). WIDESCREEN.md 5 and 12.8.
+    for (int i = 0; i < 4; ++i) {
+      nx[i] = (AtEdge(x[i], true)) ? x[i] : a.MapX(x[i], ha::Anchor::kMiddle);
+      ny[i] = y[i];
+    }
+  } else if (ha::InWorldScope()) {
+    // Placed on the world by cgame (WorldScope): its middle where the world is, its size as any item's.
+    kind = 'w';
+    const float mid_x = 0.5f * (lo + hi), mid_y = 0.5f * (top + bottom);
+    for (int i = 0; i < 4; ++i) {
+      nx[i] = a.MapWorldX(x[i], mid_x);
+      ny[i] = a.MapWorldY(y[i], mid_y);
+    }
+  } else {
+    // A HUD item: the whole quad by its own edge, so a piece touching the screen's edge moves with the rest
+    // (WIDESCREEN.md 9.4: before, its edge stayed and it widened).
+    ax = ha::AnchorOf(lo, hi, a.in_box.x0, a.in_box.x1);
+    ay = ha::AnchorOf(top, bottom, a.in_box.y0, a.in_box.y1);
+    for (int i = 0; i < 4; ++i) {
+      nx[i] = a.MapX(x[i], ax);
+      ny[i] = a.MapY(y[i], ay);
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    WriteF32(base, quad + uw::kQuadVertexStride * i, nx[i]);
+    WriteF32(base, quad + uw::kQuadVertexStride * i + 4, ny[i]);
+  }
+  if (ha::Debug())
+    ha::LogItem(a, kind, lo, hi, top, bottom, ax, ay, std::min({nx[0], nx[1], nx[2], nx[3]}),
+                std::max({nx[0], nx[1], nx[2], nx[3]}));
+}
+
+// A string's width in its font's own units (the game's pen: each character's advance, a space as an 'a'; the font
+// record as button_prompts.cpp reads it, addresses.h pc_menu), and its line height; 0 when the font can't tell.
+void StringExtent(uint8_t* base, uint32_t font, uint32_t text, float* width, float* line) {
+  namespace pm = cod3::addr::pc_menu;
+  *width = 0.0f;
+  *line = 0.0f;
+  if (font < 0x10000 || text < 0x10000) return;
+  const int32_t first = int32_t(ReadU32(base, font + pm::kFontFirstChar));
+  const int32_t count = int32_t(ReadU32(base, font + pm::kFontGlyphCount));
+  const uint32_t glyphs = ReadU32(base, font + pm::kFontGlyphs);
+  if (count <= 0 || count > 4096 || glyphs < 0x10000) return;
+  constexpr uint32_t kAdvanceField = 4 * 6;  // a glyph's {.., .., width, height, x off, y off, advance}
+  constexpr int kMostCharacters = 512;
+  float pen = 0.0f;
+  for (int i = 0; i < kMostCharacters; ++i) {
+    uint8_t c = cod3::guest::ReadU8(base, text + uint32_t(i));
+    if (c == 0) break;
+    if (c == ' ') c = 'a';
+    const int32_t at = std::clamp(int32_t(c) - first, 0, count - 1);  // others clamp to the ends (the game's)
+    pen += float(int32_t(ReadU32(base, glyphs + pm::kGlyphSize * uint32_t(at) + kAdvanceField)));
+  }
+  *width = pen;
+  const int32_t height = int32_t(ReadU32(base, font + pm::kFontLineHeight));
+  *line = height > 0 && height < 1024 ? float(height) : 0.0f;
+}
+
+// A string of the HUD during play: the item it belongs to keeps its edge of the view, the string its place in the item.
+cod3::prompts::StringSpot MapSpotInArea(const ha::Area& a, const ha::Rect& item,
+                                        const cod3::prompts::StringSpot& laid_out) {
+  cod3::prompts::StringSpot moved = laid_out;
+  if (ha::InWorldScope()) {
+    moved.x = a.MapWorldX(laid_out.x, item.cx());
+    moved.y = a.MapWorldY(laid_out.y, item.cy());
+  } else {
+    moved.x = a.MapX(laid_out.x, ha::AnchorOf(item.x0, item.x1, a.in_box.x0, a.in_box.x1));
+    moved.y = a.MapY(laid_out.y, ha::AnchorOf(item.y0, item.y1, a.in_box.y0, a.in_box.y1));
+  }
+  moved.x_scale *= a.size_x;
+  moved.y_scale *= a.size_y;
+  return moved;
+}
+
+// A string of a menu: the whole menu is fitted into the picture, so every string moves the same way.
+cod3::prompts::StringSpot MapSpotInMenu(uint8_t* base, const cod3::prompts::StringSpot& laid_out) {
+  cod3::prompts::StringSpot moved = laid_out;
+  float fit_x = 1.0f, fit_y = 1.0f;
+  if (!MenuFitNow(base, &fit_x, &fit_y)) return moved;
+  moved.x = MapX(laid_out.x, fit_x);
+  moved.y = MapY(laid_out.y, fit_y);
+  moved.x_scale *= fit_x;
+  moved.y_scale *= fit_y;
+  return moved;
+}
+
+// nglListAddString's x, y and its glyphs' scale (f1, f2, f4, f5) mapped as one item: its extent from its font.
+void MapHudString(uint8_t* base, PPCContext& ctx, const ha::Area& a) {
+  float width = 0.0f, line = 0.0f;
+  StringExtent(base, ctx.r3.u32, ctx.r4.u32, &width, &line);
+  const float x = float(ctx.f1.f64), y = float(ctx.f2.f64);
+  const float lo = x, hi = x + width * float(ctx.f4.f64);
+  const float top = y, bottom = y + line * float(ctx.f5.f64);
+  const ha::Rect item = ha::TextItemOr({lo, top, hi, bottom});
+  const cod3::prompts::StringSpot moved = MapSpotInArea(a, item, {x, y, 1.0f, 1.0f});
+  const float nx = moved.x;
+  ctx.f1.f64 = double(moved.x);
+  ctx.f2.f64 = double(moved.y);
+  ctx.f4.f64 *= double(a.size_x);
+  ctx.f5.f64 *= double(a.size_y);
+  if (ha::Debug())
+    ha::LogItem(a, ha::InWorldScope() ? 'w' : 's', lo, hi, top, bottom,
+                ha::AnchorOf(item.x0, item.x1, a.in_box.x0, a.in_box.x1),
+                ha::AnchorOf(item.y0, item.y1, a.in_box.y0, a.in_box.y1), nx, nx + (hi - lo) * a.size_x);
+}
+
+// The game's cg_widescreen integer (the vmCvar's; Sys_Main writes it, then the dvar: campaign 0x82400098, decomp/
+// 82400000.c:70-80; cod3mp 0x82417F78, mp/decomp/82410000.c:4895-4905; every reader in globals.tsv / mp/globals.tsv).
+#if defined(COD3_MP)
+constexpr uint32_t kWidescreenInt = 0x82B9F0DC;
+#else
+constexpr uint32_t kWidescreenInt = 0x82A0DEDC;
+#endif
+
+// The campaign's cg.refdef for its one local client (CG_CalcFov 0x82443A98 writes it: decomp/82440000.c:2011-2214;
+// the same address fix-v11/cgame_view_shape.cpp reads): s32 x, y, width, height in the virtual screen's units.
+#if !defined(COD3_MP)
+constexpr uint32_t kSpCgRefdef = 0x82A99EF0;
+#endif
+
+}  // namespace
+
+namespace {
+// The virtual screen's size from the game's own whole-screen view: the campaign's view, or cod3mp's one player's
+// (layout 0) at the screen's origin. Once a frame (RE_BeginFrame).
+void NoteWholeScreen(uint8_t* base) {
+#if defined(COD3_MP)
+  if (ReadU32(base, kMpLocalPlayers) > 1 || MpLayout(base, 0) != 0) return;
+  const uint32_t at = kMpCgRefdef;
+#else
+  const uint32_t at = kSpCgRefdef;
+#endif
+  if (cod3::guest::ReadS32(base, at) != 0 || cod3::guest::ReadS32(base, at + 4) != 0) return;
+  cod3::hud_area::NoteWholeView(float(cod3::guest::ReadS32(base, at + 8)), float(cod3::guest::ReadS32(base, at + 12)));
+}
+}  // namespace
+
+// [thread2 hudarea] 2026-12-01 (coordinator decision 1: at 4:3 the console's own look) The game's cg_widescreen as the
+// console's display setting gave it for the picture's shape (hud_area.h WantGameWidescreen): 0 on a 4:3 picture, so
+// the game lays its HUD, menus and view out for 4:3 itself (its widgets and menus follow a change at once: IGOFrontEnd
+// vfunc_4 0x824D9758, FrontEndMenuSystem vfunc_11 0x824EF788), 1 from 16:10 up. Written the way Sys_Main writes it:
+// the integer, then the dvar (Cvar_Set2, forced). Before, the port kept it 1 at every shape, so a 4:3 picture showed
+// the 16:9 HUD squashed into it. Once a frame, the game's main thread; only when it changes.
+namespace {
+void SyncGameWidescreen(PPCContext& ctx, uint8_t* base) {
+  const bool want = cod3::hud_area::WantGameWidescreen(g_aspect.load(std::memory_order_relaxed));
+  const bool now = ReadU32(base, kWidescreenInt) != 0;
+  if (now != want) {
+    cod3::guest::WriteU32(base, kWidescreenInt, want ? 1u : 0u);
+    cod3::game::CvarSet2(ctx, base, "cg_widescreen", want ? "1" : "0", true);
+    REXLOG_INFO("cod3: HUD area: cg_widescreen {} for a {:.3f}:1 picture (the console's {} layout)", want ? 1 : 0,
+                g_aspect.load(std::memory_order_relaxed), want ? "16:9" : "4:3");
+  }
+  cod3::hud_area::NoteGameWidescreen(want);
+}
+}  // namespace
+
+// [thread2 hudarea] 2026-12-01 cgame's functions that place HUD items on the world: each turns a world direction into
+// a HUD offset with refdef fov_x (campaign 0x8243D390, cod3mp 0x82457560; fix-v11/README.md) and draws there. Their
+// items are world-placed (hud_area.h WorldScope). Callers from dev/waw-decomp/cod3/calls.tsv: campaign 0x8243FD70,
+// 0x8243FF80, 0x82440128 (the scope, hooked in ui/hud_overlay.cpp) and CG_DrawCrosshair (hud_overlay.cpp); cod3mp
+// 0x82459658 (the twin of 0x8243FD70), 0x824599A0 (the scope) and 0x8245D9F8 (CG_DrawCrosshair; both in
+// hud_overlay.cpp). What 0x8243FD70 / 0x8243FF80 draw is not named yet (README).
+#if defined(COD3_MP)
+REX_EXTERN(__imp__sub_82459658);
+REX_HOOK_RAW(sub_82459658) {
+  const cod3::hud_area::WorldScope world;
+  __imp__sub_82459658(ctx, base);
+}
+#else
+REX_EXTERN(__imp__sub_8243FD70);
+REX_HOOK_RAW(sub_8243FD70) {
+  const cod3::hud_area::WorldScope world;
+  __imp__sub_8243FD70(ctx, base);
+}
+REX_EXTERN(__imp__sub_8243FF80);
+REX_HOOK_RAW(sub_8243FF80) {
+  const cod3::hud_area::WorldScope world;
+  __imp__sub_8243FF80(ctx, base);
+}
+#endif
+
 // nglListAddQuad(quad): every 2D picture (RE_StretchPic, the menus' panels,
 // the movie) is a quad in virtual coordinates that the list copies. The quad
 // can be a struct the game keeps between frames (the movie, menu panels), so
@@ -882,8 +1322,9 @@ REX_HOOK_RAW(nglListAddQuad) {
         return;
       }
       bar = true;
-      const float slack_x = w > 640.5f ? 2.0f : 2.0f * w / 640.0f;
-      const float slack_y = w > 640.5f ? 2.0f : 2.0f * h / 480.0f;
+      const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();  // [thread2 hudarea] read, not typed
+      const float slack_x = w > screen.w + kHalfUnit ? 2.0f : 2.0f * w / screen.w;
+      const float slack_y = w > screen.w + kHalfUnit ? 2.0f : 2.0f * h / screen.h;
       for (int i = 0; i < 4; ++i) {
         const uint32_t at = quad + uw::kQuadVertexStride * i;
         bar_x[i] = ReadF32(base, at);
@@ -913,12 +1354,28 @@ REX_HOOK_RAW(nglListAddQuad) {
   const bool bar = false;  // [acct2-ocr] no cinematic bars in cod3mp
 #endif
   const float scale = quad ? HudScale(base) : 0.0f;
+  // [thread2 hudarea] 2026-12-01 a HUD quad during play goes where its view's HUD area puts it (MapHudQuad)
+  cod3::hud_area::Area area;
+  const bool in_area = quad && !bar && HudAreaNow(base, quad, &area);
   // [acct2-ocr] 2026-11-21 task 125: a piece of the game's own crosshair (only while its CG_DrawCrosshair runs) is
   // drawn from a sharp copy of its picture made at the size it is drawn; its texture is put back when this returns,
   // after the list has copied the quad (ui/crosshair_texture.h).
-  const cod3::crosshair_texture::QuadSwap sharp_crosshair(base, quad, scale);
+  const cod3::crosshair_texture::QuadSwap sharp_crosshair(base, quad, in_area ? area.size_x : scale);
   EdgeFill fill;  // [acct2-ocr] cod3_edge_fill
-  if (quad && !bar) EdgeFillApply(base, quad, scale > 0.0f, &fill);
+  // [thread2 hudarea] mapped: x moved afterwards (the menus' fit at 16:10 moves only y; its x edges are the picture's)
+  if (quad && !bar) EdgeFillApply(base, quad, (scale > 0.0f && scale != 1.0f) || in_area, &fill);
+  if (in_area) {
+    float x[4], y[4];
+    MapHudQuad(base, quad, area, x, y);
+    __imp__nglListAddQuad(ctx, base);
+    for (int i = 0; i < 4; ++i) {
+      WriteF32(base, quad + uw::kQuadVertexStride * i, x[i]);
+      WriteF32(base, quad + uw::kQuadVertexStride * i + 4, y[i]);
+    }
+    put_bar_back();
+    fill.PutBack(base, quad);
+    return;
+  }
   if (scale <= 0.0f) {
     __imp__nglListAddQuad(ctx, base);
     put_bar_back();
@@ -930,17 +1387,28 @@ REX_HOOK_RAW(nglListAddQuad) {
   // menus and loading screens are 16:9 pictures and get bars instead.
   const bool movie = !cod3::kMultiplayer && quad == ReadU32(base, uw::kMovieQuadPtr);  // [mp] no films
   const bool playing = !movie && g_scene_frames.load(std::memory_order_relaxed) > 0;
-  float x[4];
-  for (int i = 0; i < 4; ++i) x[i] = ReadF32(base, quad + uw::kQuadVertexStride * i);
+  float x[4], y[4];
+  for (int i = 0; i < 4; ++i) {
+    x[i] = ReadF32(base, quad + uw::kQuadVertexStride * i);
+    y[i] = ReadF32(base, quad + uw::kQuadVertexStride * i + 4);
+  }
   const float lo = std::min({x[0], x[1], x[2], x[3]}), hi = std::max({x[0], x[1], x[2], x[3]});
-  const bool spans_view = lo <= g_view_x0.load(std::memory_order_relaxed) + 0.5f &&
-                          hi >= g_view_x1.load(std::memory_order_relaxed) - 0.5f;
+  const bool spans_view = lo <= ViewX0() + kHalfUnit && hi >= ViewX1() - kHalfUnit;  // [thread2 hudarea]
+  // [thread2 hudarea] round 3: up and down too (16:10 with the 16:9 layout: bars above and below); during play an
+  // edge of the screen stays the picture's, as for x
+  const float scale_y = HudScaleY(base), height = cod3::hud_area::VirtualScreen().h;
   for (int i = 0; i < 4; ++i) {
     const bool edge = AtEdge(x[i], spans_view);
     if (!(playing && edge)) WriteF32(base, quad + uw::kQuadVertexStride * i, MapX(x[i], scale));
+    const bool edge_y = y[i] <= kHalfUnit || y[i] >= height - kHalfUnit;
+    if (scale_y > 0.0f && scale_y != 1.0f && !(playing && edge_y))
+      WriteF32(base, quad + uw::kQuadVertexStride * i + 4, MapY(y[i], scale_y));
   }
   __imp__nglListAddQuad(ctx, base);
-  for (int i = 0; i < 4; ++i) WriteF32(base, quad + uw::kQuadVertexStride * i, x[i]);
+  for (int i = 0; i < 4; ++i) {
+    WriteF32(base, quad + uw::kQuadVertexStride * i, x[i]);
+    WriteF32(base, quad + uw::kQuadVertexStride * i + 4, y[i]);
+  }
   put_bar_back();  // [claude-9b-think]
   fill.PutBack(base, quad);  // [acct2-ocr]
 }
@@ -953,10 +1421,36 @@ REX_HOOK_RAW(nglListAddString) {
   cod3::font_fill::OnFontUsed(base, ctx.r3.u32);  // [acct2-ocr] a font's added glyphs, before its first string
   if (const uint32_t t = cod3::text::RawTextFor(base, ctx.r4.u32)) ctx.r4.u64 = t;  // [acct2-ocr] raw English: ours
   cod3::text_overlay::OnString(base, ctx);  // [acct2-ocr] Russian/CJK lines: noted (unmapped place), drawn by us
-  if (const float scale = HudScale(base); scale > 0.0f) {
+#if !defined(COD3_MP)
+  // [claude-9b-think] v3 (claude-9b-test's s154 fix 2): the film screens' text lines for the PC's film
+  // (game/native_movies.h), with the game's arguments, before the scaling below. Campaign only. [acct2-ocr]
+  // 2026-11-14 v4: after RawTextFor (the line the game will draw) and the text overlay's note, as the hook reads now.
+  cod3::movies::CaptureFilmTextLine(base, ctx.r4.u32, ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64, ctx.f5.f64,
+                                    ctx.r8.u32);
+#endif
+  const auto spot_now = [&ctx] {
+    return cod3::prompts::StringSpot{float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f4.f64), float(ctx.f5.f64)};
+  };
+  const cod3::prompts::StringSpot laid_out = spot_now();
+  if (cod3::hud_area::Area area; HudAreaNow(base, 0, &area)) {
+    MapHudString(base, ctx, area);  // [thread2 hudarea] 2026-12-01
+    // the text layer's line (if it noted one above) is drawn where this map put it, over the whole picture
+    cod3::text_overlay::OnStringPlaced(float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f5.f64));
+  } else if (const float scale = HudScale(base); scale > 0.0f) {
     ctx.f1.f64 = MapX(float(ctx.f1.f64), scale);
     ctx.f4.f64 *= scale;
+    if (const float scale_y = HudScaleY(base); scale_y > 0.0f && scale_y != 1.0f) {  // [thread2 hudarea] round 3
+      ctx.f2.f64 = MapY(float(ctx.f2.f64), scale_y);
+      ctx.f5.f64 *= scale_y;
+    }
   }
+  // [acct2-bro] 2026-11-29 (owner 02:05: "Really make the glyphs logic fool-proof"): while a prompt line is drawn, each
+  // of its strings as it goes to the renderer, before and after this map, so its key caps go where their names were
+  // really drawn (button_prompts.h NoteStringDrawn)
+  if (cod3::prompts::NotingStrings())
+    cod3::prompts::NoteStringDrawn(base, ctx.r3.u32, ctx.r4.u32,
+                                   cod3::prompts::StringPlacement(laid_out, spot_now()), ctx.r8.u32,
+                                   cod3::HudDrawsOnScreen(base));
   // [acct2-ocr] Russian/CJK lines: drawn as runs of our glyph pages through the game's own text (ui/text_native.h)
   if (cod3::text_native::DrawLine(base, ctx, [](PPCContext& c, uint8_t* b) { __imp__nglListAddString(c, b); })) return;
   // [acct2-ocr] ^0-^9 / ^: inside the line (names): drawn as colored runs (game/color_text.h)
@@ -973,20 +1467,30 @@ REX_EXTERN(__imp__sub_82460620);
 REX_HOOK_RAW(sub_82460620) {
   const uint32_t client = ReadU32(base, kMpActiveLocalClient);
   const uint32_t layout = MpLayout(base, client);
-  float x0 = 0.0f, x1 = 640.0f;
-  if (layout == 5 || layout == 7) x1 = 320.0f;
-  if (layout == 6 || layout == 8) x0 = 320.0f;
+  // [thread2 hudarea] 2026-12-01 the view's whole rectangle from the game's layout (hud_area.h LayoutRect: the
+  // virtual screen's size read, not 0 / 320 / 640 typed), whose HUD-area choice (the client's), and the share of it
+  // the split placement (the leaf hooks below) spread the HUD over.
+  HudViewState view;
+  view.set = true;
+  view.layout = layout;
+  view.player = client < 4 ? int(client) : 0;
+  view.rect = cod3::hud_area::LayoutRect(layout);
+  view.in_share_x = SplitShareX(layout);
+  view.in_share_y = SplitShareY(layout);
   static uint32_t logged[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
   if (client < 4 && logged[client] != layout) {
     logged[client] = layout;
-    REXLOG_INFO("cod3mp: player {}'s HUD in x {:.0f}-{:.0f} of 640 (layout {}){}", client + 1, x0, x1, layout,
-                IsWide(g_aspect.load(std::memory_order_relaxed)) ? ", 16:9 in its middle" : "");
+    const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
+    REXLOG_INFO("cod3mp: player {}'s HUD in x {:.0f}-{:.0f} y {:.0f}-{:.0f} of {:.0f}x{:.0f} (layout {}), HUD area {}",
+                client + 1, view.rect.x0, view.rect.x1, view.rect.y0, view.rect.y1, screen.w, screen.h, layout,
+                cod3::hud_area::ChoiceSetting(cod3::hud_area::PlayerChoice(view.player)));
   }
-  g_view_x0.store(x0, std::memory_order_relaxed);
-  g_view_x1.store(x1, std::memory_order_relaxed);
+  const HudViewState outer = t_view;
+  t_view = view;
+  t_hud_view = client < 4 ? client + 1 : 0;  // [acct2-bro] 2026-11-29 HudView
   __imp__sub_82460620(ctx, base);
-  g_view_x0.store(0.0f, std::memory_order_relaxed);
-  g_view_x1.store(640.0f, std::memory_order_relaxed);
+  t_hud_view = 0;
+  t_view = outer;
 }
 
 // [claude-9b] 2026-10-27 owner 07:14: "So I think the safe area is affecting where various hud elements are drawn.
@@ -1041,8 +1545,16 @@ REX_HOOK_RAW(sub_82460620) {
 // - cod3_debug_hud_layout logs each distinct placement through the forward functions (with the game's own value) and
 //   each panel quad and text moved.
 namespace {
-constexpr float kHudLayoutWidth = 540.0f, kHudLayoutHeight = 400.0f;  // x 50-590, y 40-440 of 640x480
-constexpr float kGameHudShareX = kHudLayoutWidth / 640.0f, kGameHudShareY = kHudLayoutHeight / 480.0f;
+// [thread2 hudarea] 2026-12-01 (owner: "the safe area can't have hard-coded coordinates though."; "same goes for hud
+// elements."): the layout box (x 50-590, y 40-440 of 640x480) is no longer typed here. Its shares are the game's own
+// (hud_area.h GameShareX / GameShareY, from these leafs' constants), each view's rectangle the game's layout of its
+// virtual screen (LayoutRect), the screen's middle the virtual screen's (VirtualScreen). What stays a number is a
+// scale, not a place: the game's own element offset scale in quarters (0x8244A7C8 / 0x8244A710: 0.65), ours in halves.
+// Every forward and inverse below gives the same values as before at 640x480 (README: the check by hand).
+using cod3::hud_area::GameShareX;
+using cod3::hud_area::GameShareY;
+using cod3::hud_area::LayoutRect;
+using cod3::hud_area::VirtualScreen;
 constexpr float kSplitHudQuarterOffset = 0.65f;
 // [rexglue-native] 2026-11-24 (owner 01:04 "in 2 player splitscreen the lettering within the hud wasn't centered",
 // 01:15 "We have encountered this with 4 players and it was fixed"): a half view draws the HUD at 3/4 of its size, but
@@ -1051,7 +1563,7 @@ constexpr float kSplitHudQuarterOffset = 0.65f;
 // left of its cell and "32" 3.6 right. Halves now take the offset at their own scale, pulled in toward the widget (the
 // digits land on their cells' centres), as quarters take theirs at 0.65. Only right-anchored elements (flags bit 1:
 // the ammo box, the grenade count): the left group's (compass, stance, chevron) are placed right as they are.
-inline bool IsHalfLayout(uint32_t layout) { return layout == 3 || layout == 4; }
+using cod3::hud_area::IsHalfLayout;
 constexpr float kSplitHudHalfOffset = 0.75f;
 constexpr uint32_t kHudElementRight = 0x2;  // an element's flags: anchored to the HUD's right edge
 // The offset a half view's x takes: right-anchored elements' only (see kSplitHudHalfOffset).
@@ -1098,8 +1610,8 @@ void TakeSplitHudSettings() {
   g_split_hud_taken.store(true, std::memory_order_release);
   REXLOG_INFO("cod3mp: split HUD: safe area {} ({:.1f}% of each view across, {:.1f}% up and down, halves at most "
               "{}%), TV insets {}; kept until every view is whole again",
-              REXCVAR_GET(cod3_hud_safe_area), (safe > 0.0f ? safe : kGameHudShareX) * 100.0f,
-              (safe > 0.0f ? safe : kGameHudShareY) * 100.0f, kMaxHudSafePercentHalfY, tv ? "on" : "off");
+              REXCVAR_GET(cod3_hud_safe_area), (safe > 0.0f ? safe : GameShareX()) * 100.0f,
+              (safe > 0.0f ? safe : GameShareY()) * 100.0f, kMaxHudSafePercentHalfY, tv ? "on" : "off");
 }
 
 SplitHud Hud() {
@@ -1111,8 +1623,8 @@ SplitHud Hud() {
   return h;
 }
 
-bool IsQuarter(uint32_t layout) { return layout >= 5 && layout <= 8; }
-bool IsHalf(uint32_t layout) { return layout == 3 || layout == 4; }
+bool IsQuarter(uint32_t layout) { return cod3::hud_area::IsQuarterLayout(layout); }
+bool IsHalf(uint32_t layout) { return cod3::hud_area::IsHalfLayout(layout); }
 
 // Ours: quarters' x always (centered in the view); halves' x too (their element offsets at 0.75; their spread only
 // with cod3_hud_safe_area given); y in halves and quarters. [rexglue-native] 2026-11-24: halves always (were: only
@@ -1122,42 +1634,51 @@ bool OursX(const SplitHud& h, uint32_t layout) {
 }
 bool OursY(const SplitHud& h, uint32_t layout) { return !h.tv_insets && (IsQuarter(layout) || IsHalf(layout)); }
 
-float ShareX(const SplitHud& h) { return h.safe > 0.0f ? h.safe : kGameHudShareX; }
+float ShareX(const SplitHud& h) { return h.safe > 0.0f ? h.safe : GameShareX(); }
 float ShareY(const SplitHud& h, uint32_t layout) {
-  if (h.safe <= 0.0f) return kGameHudShareY;
+  if (h.safe <= 0.0f) return GameShareY();
   return IsHalf(layout) ? std::min(h.safe, float(kMaxHudSafePercentHalfY) / 100.0f) : h.safe;
 }
-// View units per one-player unit.
+// View units per one-player unit: the view's size times the share it spreads the HUD over, against the game's own
+// layout box on the whole virtual screen. [thread2 hudarea] was 320 or 640 x share / 540 and 240 x share / 400.
 float SlopeX(const SplitHud& h, uint32_t layout) {
-  return (IsQuarter(layout) ? 320.0f : 640.0f) * ShareX(h) / kHudLayoutWidth;
+  return LayoutRect(layout).w() * ShareX(h) / (GameShareX() * VirtualScreen().w);
 }
-float SlopeY(const SplitHud& h, uint32_t layout) { return 240.0f * ShareY(h, layout) / kHudLayoutHeight; }
-// A quarter's left edge; a half-view War row: the quarter's placement centered in the half.
-float QuarterX0(uint32_t layout, bool centered_in_half) {
-  if (centered_in_half) return 160.0f;
-  return (layout == 6 || layout == 8) ? 320.0f : 0.0f;
+float SlopeY(const SplitHud& h, uint32_t layout) {
+  return LayoutRect(layout).h() * ShareY(h, layout) / (GameShareY() * VirtualScreen().h);
 }
-float ViewY0(uint32_t layout) { return (layout == 4 || layout == 7 || layout == 8) ? 240.0f : 0.0f; }
+// The rectangle a layout's HUD is placed in: the view's own; a half-view War row: the quarter's, moved to the
+// middle of its half (its own half's middle; [thread2 hudarea] was 160 typed).
+cod3::hud_area::Rect PlacementRect(uint32_t layout, bool centered_in_half) {
+  cod3::hud_area::Rect r = LayoutRect(layout);
+  if (centered_in_half) {
+    const float dx = LayoutRect(layout == 7 ? 4u : 3u).cx() - r.cx();
+    r.x0 += dx;
+    r.x1 += dx;
+  }
+  return r;
+}
 float OffsetScaleY(uint32_t layout) { return IsHalf(layout) ? 1.0f : kSplitHudQuarterOffset; }
 
+// [thread2 hudarea] 2026-12-01 the view's middle and the virtual screen's (were 160 / 320 and 120 / 240 typed).
 float ForwardX(const SplitHud& h, uint32_t layout, float x, float offset, bool centered_in_half) {
-  if (IsQuarter(layout))
-    return QuarterX0(layout, centered_in_half) + 160.0f + (x - 320.0f) * SlopeX(h, layout) +
-           kSplitHudQuarterOffset * offset;
+  const float mid = 0.5f * VirtualScreen().w, view_mid = PlacementRect(layout, centered_in_half).cx();
+  if (IsQuarter(layout)) return view_mid + (x - mid) * SlopeX(h, layout) + kSplitHudQuarterOffset * offset;
   // halves: the game's spread (slope 1 without cod3_hud_safe_area), the element's offset at 0.75, inward
-  return 320.0f + (x - 320.0f) * SlopeX(h, layout) - kSplitHudHalfOffset * offset;  // [rexglue-native] 2026-11-24
+  return view_mid + (x - mid) * SlopeX(h, layout) - kSplitHudHalfOffset * offset;  // [rexglue-native] 2026-11-24
 }
 float InverseX(const SplitHud& h, uint32_t layout, float x, float offset, bool centered_in_half) {
-  if (IsQuarter(layout))
-    return 320.0f +
-           (x - QuarterX0(layout, centered_in_half) - 160.0f - kSplitHudQuarterOffset * offset) / SlopeX(h, layout);
-  return 320.0f + (x - 320.0f + kSplitHudHalfOffset * offset) / SlopeX(h, layout);  // [rexglue-native] 2026-11-24
+  const float mid = 0.5f * VirtualScreen().w, view_mid = PlacementRect(layout, centered_in_half).cx();
+  if (IsQuarter(layout)) return mid + (x - view_mid - kSplitHudQuarterOffset * offset) / SlopeX(h, layout);
+  return mid + (x - view_mid + kSplitHudHalfOffset * offset) / SlopeX(h, layout);  // [rexglue-native] 2026-11-24
 }
 float ForwardY(const SplitHud& h, uint32_t layout, float y, float offset) {
-  return ViewY0(layout) + 120.0f + (y - 240.0f) * SlopeY(h, layout) + OffsetScaleY(layout) * offset;
+  const float mid = 0.5f * VirtualScreen().h, view_mid = LayoutRect(layout).cy();
+  return view_mid + (y - mid) * SlopeY(h, layout) + OffsetScaleY(layout) * offset;
 }
 float InverseY(const SplitHud& h, uint32_t layout, float y, float offset) {
-  return 240.0f + (y - ViewY0(layout) - 120.0f - OffsetScaleY(layout) * offset) / SlopeY(h, layout);
+  const float mid = 0.5f * VirtualScreen().h, view_mid = LayoutRect(layout).cy();
+  return mid + (y - view_mid - OffsetScaleY(layout) * offset) / SlopeY(h, layout);
 }
 
 // The War row's layout change in progress (main thread): its real layouts were halves.
@@ -1168,6 +1689,9 @@ thread_local WarRowChange t_war_row;
 bool WarRowInHalf(uint32_t layout, bool half) { return t_war_row.active && half && (layout == 5 || layout == 7); }
 
 // The weapon name's update in progress: its first x is the box's left edge, 545 - (width + 16).
+// [thread2 hudarea] 2026-12-01 OPEN: 545 and 16 are IGOWeaponNameWidget vfunc 0x824F9F38's own immediates (the game's
+// one-player layout of that widget, mirrored here), not a place of ours; reading them from the widget (its x and the
+// name's width, FEText 0x824EC9F0) needs the widget's field offsets, not yet known (README, open questions).
 constexpr float kWeaponBoxRight = 545.0f, kWeaponBoxPad = 16.0f;
 struct WeaponNameUpdate {
   bool active = false;
@@ -1206,12 +1730,22 @@ float GameValue(PPCFunc* fn, PPCContext& parent, uint8_t* base, float in, float 
 }
 
 // The players' own panels: how far an element laid out in the top-left view is moved for a layout. The game: 280 and
-// 200 (the TV inset); ours: 320 and 240. Halves keep their x.
-float PanelShiftX(const SplitHud& h, uint32_t layout) {
-  return (layout == 6 || layout == 8) ? (h.tv_insets ? 280.0f : 320.0f) : 0.0f;
+// 200 (the TV inset; its own function, called with cod3mp_split_hud_tv_insets); ours: the difference of the views'
+// origins (the top-left view's is the screen's), [thread2 hudarea] 2026-12-01 from LayoutRect (were 320 and 240
+// typed). Halves keep their x (their origin's x is the screen's).
+float PanelShiftX(uint32_t layout) { return LayoutRect(layout).x0 - LayoutRect(0).x0; }
+float PanelShiftY(uint32_t layout) { return LayoutRect(layout).y0 - LayoutRect(0).y0; }
+
+// [thread2 hudarea] 2026-12-01 the share of a layout's view the HUD came in spread over (the 2D hooks' starting box):
+// ours when the forward functions above are ours, else the game's one-player share (its TV insets are not centered;
+// the HUD area then maps from the game's share, an approximation logged by cod3_debug_hud_area).
+float SplitShareX(uint32_t layout) {
+  const SplitHud h = Hud();
+  return OursX(h, layout) ? ShareX(h) : GameShareX();
 }
-float PanelShiftY(const SplitHud& h, uint32_t layout) {
-  return (layout == 4 || layout == 7 || layout == 8) ? (h.tv_insets ? 200.0f : 240.0f) : 0.0f;
+float SplitShareY(uint32_t layout) {
+  const SplitHud h = Hud();
+  return OursY(h, layout) ? ShareY(h, layout) : GameShareY();
 }
 // A panel quad's corners (0x824E1C60): x at +0x10, y at +0x14, 0x14 apart.
 constexpr uint32_t kPanelQuadX = 0x10, kPanelQuadStride = 0x14;
@@ -1352,7 +1886,7 @@ REX_HOOK_RAW(sub_824E1C60) {
     return;
   }
   if (to == from) return;
-  const float dx = PanelShiftX(h, to) - PanelShiftX(h, from), dy = PanelShiftY(h, to) - PanelShiftY(h, from);
+  const float dx = PanelShiftX(to) - PanelShiftX(from), dy = PanelShiftY(to) - PanelShiftY(from);
   float lo_x = 1e9f, hi_x = -1e9f, lo_y = 1e9f, hi_y = -1e9f;
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t at = element + kPanelQuadX + kPanelQuadStride * i;
@@ -1364,13 +1898,10 @@ REX_HOOK_RAW(sub_824E1C60) {
     WriteF32(base, at, x + dx);
     WriteF32(base, at + 4, y + dy);
   }
-  if (DebugHudLayout()) {
-    const SplitHud game{h.safe, true};  // the game's own moves, for comparison
+  if (DebugHudLayout())  // [thread2 hudarea] the game's own moves are in its function (run with TV insets on)
     REXLOG_INFO("cod3mp: HUD layout: panel quad {:08X} layout {} -> {}: x {:.1f}-{:.1f} y {:.1f}-{:.1f} moved {:+.0f} "
-                "{:+.0f} (the game's {:+.0f} {:+.0f})",
-                element, from, to, lo_x, hi_x, lo_y, hi_y, dx, dy, PanelShiftX(game, to) - PanelShiftX(game, from),
-                PanelShiftY(game, to) - PanelShiftY(game, from));
-  }
+                "{:+.0f}",
+                element, from, to, lo_x, hi_x, lo_y, hi_y, dx, dy);
 }
 
 // [claude-9b-think] A player's panel text moved between layouts (FEText vfunc_73: r3 the text, r4 the new layout, r5
@@ -1390,8 +1921,8 @@ REX_HOOK_RAW(FEText__vfunc_73) {
   const float x = float(call.ResultF1());
   call.Invoke(VirtualSlot(base, text, kTextGetY), {text});
   const float y = float(call.ResultF1());
-  const float new_x = float(float(x - PanelShiftX(h, from)) + PanelShiftX(h, to));
-  const float new_y = float(float(y - PanelShiftY(h, from)) + PanelShiftY(h, to));
+  const float new_x = float(float(x - PanelShiftX(from)) + PanelShiftX(to));
+  const float new_y = float(float(y - PanelShiftY(from)) + PanelShiftY(to));
   call.Invoke(VirtualSlot(base, text, kTextSetPos), {text}, {double(new_x), double(new_y)});
   if (DebugHudLayout())
     REXLOG_INFO("cod3mp: HUD layout: panel text {:08X} \"{}\" layout {} -> {}: ({:.1f}, {:.1f}) -> ({:.1f}, {:.1f})",
@@ -1465,13 +1996,16 @@ void SetGrassFade(uint8_t* base, uint32_t manager, float d) {
 }  // namespace
 
 REX_EXTERN(__imp__sub_8240C138);
+// [native1201] 2026-12-01 the cull itself: grass_native.cpp (native, checked against __imp__sub_8240C138,
+// which it runs itself when off or when it can't follow a call).
+extern "C" void cod3_grass_cull(PPCContext& ctx, uint8_t* base);
 REX_HOOK_RAW(sub_8240C138) {
   const uint32_t manager = ctx.r3.u32;
   const int percent = REXCVAR_GET(cod3mp_split_grass);
   const bool split = percent < 100 && ReadU32(base, kMpLocalPlayers) >= 2;
   if (!split) {
     SetGrassFade(base, manager, 0.0f);
-    __imp__sub_8240C138(ctx, base);
+    cod3_grass_cull(ctx, base);
   } else {
     const float k = float(std::clamp(percent, 30, 100)) / 100.0f;
     const float distance = ReadF32(base, kGrassDistance), full_density = ReadF32(base, kGrassFullDensity);
@@ -1481,7 +2015,7 @@ REX_HOOK_RAW(sub_8240C138) {
       WriteF32(base, kGrassFullDensity, full_density * k);
       SetGrassFade(base, manager, distance * k);
     }
-    __imp__sub_8240C138(ctx, base);
+    cod3_grass_cull(ctx, base);
     if (sane) {
       WriteF32(base, kGrassDistance, distance);
       WriteF32(base, kGrassFullDensity, full_density);

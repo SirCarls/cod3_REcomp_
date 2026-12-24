@@ -68,6 +68,11 @@ struct Options {
   bool move = false;             // the test: chosen cached blocks come from guest virtual memory
   bool native_renderer = false;  // the port's native renderer is on (the move is refused without it)
   uint32_t move_blocks = 0;      // bit N set: block N may move (write-combined blocks never do)
+  // [overnight-1215] 2026-12-15 the sound guardrail, in code instead of in a setting's help text: blocks that may
+  // hold data the console's XMA decoder is given by physical address stay in the pool until the port's own native
+  // audio is on. "large" (block 5) is the one not yet checked for sound (waw_memory_move_blocks' text).
+  bool native_audio = false;           // the port decodes its sound itself (no XMA hardware path reads game memory)
+  uint32_t sound_blocks = 1u << 5;     // bit N set: block N may hold sound data
 };
 
 // The port's hook on DB_AllocXZoneMemory calls this in place of the game's function; `original` runs the game's.

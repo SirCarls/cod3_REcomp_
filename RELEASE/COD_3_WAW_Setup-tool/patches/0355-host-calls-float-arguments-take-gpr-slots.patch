@@ -1,0 +1,37 @@
+diff --git a/include/rex/ppc/function.h b/include/rex/ppc/function.h
+--- a/include/rex/ppc/function.h
++++ b/include/rex/ppc/function.h
+@@ -317,9 +317,16 @@
+ // Argument Gathering
+ //=============================================================================
+ 
++// The Xbox 360's calling convention (64-bit PowerPC, like the 64-bit ELF ABI): every argument takes the next
++// parameter slot, and slots 0-7 are r3-r10, whatever the argument's type; a float or double goes in the next FPR
++// (f1, f2, ...) and its slot's GPR is skipped. So in foo(float, int) the int is in r4, not r3. CoD3's own code
++// shows it: nglListAddString(font, text, x, y, z, color, x scale, y scale) is called with color in r8 (slot 5),
++// and the function reads r3, r4, r8 and f1-f5, never r5-r7. Integer ordinals are slots (an argument past slot 7
++// is on the stack at the slot's place, GetIntegerArgumentValue); float ordinals count floats.
++// [rexglue-native thread2 sdkcheck, patch 0355]
+ struct Argument {
+   int type{};     // 0 = integer, 1 = float
+-  int ordinal{};  // Position in integer or float argument list
++  int ordinal{};  // integer: its parameter slot (r3 + slot); float: its place among the floats (f1 + ordinal)
+ };
+ 
+ // Helper to detect precise types
+@@ -334,14 +341,13 @@
+   std::array<Argument, sizeof...(Args)> args{};
+   if constexpr (sizeof...(Args) > 0) {
+     int floatOrdinal{};
+-    int intOrdinal{};
+     size_t i{};
+     (
+         [&]<typename T>() {
+           if constexpr (is_precise_type<T>()) {
+             args[i] = {1, floatOrdinal++};
+           } else {
+-            args[i] = {0, intOrdinal++};
++            args[i] = {0, static_cast<int>(i)};
+           }
+           i++;
+         }.template operator()<Args>(),

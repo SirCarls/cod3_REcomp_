@@ -164,25 +164,16 @@ def downloads(tools_dir: Path) -> List[Install]:
     return [] if deps._portable_ok(tools_dir, key) else [deps.tool_install(key, tools_dir)]
 
 
-def _cargo() -> Optional[Path]:
-    """Rust's cargo, if this PC has it (rustup's folder first, then PATH). The ripper is only built when no prebuilt
-    one fits."""
-    cargo = deps.cargo_bin_dir() / exe_name("cargo")
-    if cargo.is_file():
-        return cargo
-    found = shutil.which("cargo")
-    return Path(found) if found else None
-
-
-def _ripper(output_root: Path, tool_root: Path, target_dir: Path, jobs: int, runner: Runner, log: Log) -> Path:
+def _ripper(output_root: Path, tool_root: Path, tools_dir: Path, target_dir: Path, jobs: int, runner: Runner, log: Log) -> Path:
     """A ripper that writes the current layout: the one a Call of Duty 3 build left in <output>/tools, the
     prebuilt one, or one built now (when the PC has Rust)."""
     kept = output_root / "tools" / exe_name("rip")
     if kept.is_file() and rippers.works(kept, runner):
         return kept
-    if rippers.needs_build(tool_root, runner) and _cargo() is None:
+    cargo = deps.find_cargo(tools_dir)   # only used when no prebuilt ripper fits
+    if rippers.needs_build(tool_root, runner) and cargo is None:
         raise SetupError("the ripper must be built and this PC has no Rust (Call of Duty 3's Build installs it)")
-    return rippers.install_copy(rippers.get_rip(tool_root, target_dir, _cargo(), jobs, runner, log), output_root)
+    return rippers.install_copy(rippers.get_rip(tool_root, target_dir, cargo, jobs, runner, log), output_root)
 
 
 def build(game: str, game_out: Path, tool_root: Path, tools_dir: Path, scratch: Path, settings: "upscale.Settings",
@@ -194,7 +185,7 @@ def build(game: str, game_out: Path, tool_root: Path, tools_dir: Path, scratch: 
         source = g.source(game_out)
         if source is None:
             raise SetupError("the disc's textures aren't in the game's folder (copy the disc's files again)")
-        rip = _ripper(Path(game_out).parent, tool_root, scratch / "rust-target", jobs, runner, log)
+        rip = _ripper(Path(game_out).parent, tool_root, tools_dir, scratch / "rust-target", jobs, runner, log)
         textures = textures_dir(game_out)
         log.info(f"Reading the disc's textures into {textures}...")
         rc = runner.run([rip, g.rip_command, source, hd_dir(game_out), *g.extra(game_out)], quiet=True,

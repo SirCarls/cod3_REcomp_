@@ -243,6 +243,44 @@ bool CensorNewerThanPack(const std::filesystem::path& root) {
   return !choice_ec && !built_ec && choice > built;
 }
 
+// [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the setup tool's choices
+// as the game found them at its start, for F2 (hd_textures.h CensorChosenAtStart ...); set once by ApplyHdTextures.
+std::atomic<bool> g_censor_chosen{false};
+std::atomic<bool> g_censor_newer{false};
+std::atomic<CensoredCampaign> g_censored_campaign{CensoredCampaign::kUnknown};
+
+// Whether a folder of assets/censored/ holds a campaign archive (a .cod file); a few thousand entries looked at, at
+// most (it holds 84 archives and 6 level copies).
+bool StoreHasArchive(const std::filesystem::path& folder) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(folder, ec)) return false;
+  std::filesystem::recursive_directory_iterator it(
+      folder, std::filesystem::directory_options::skip_permission_denied, ec);
+  size_t seen = 0;
+  for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (++seen > 4096) break;
+    std::error_code file_ec;
+    if (!it->is_regular_file(file_ec)) continue;
+    std::string ext = it->path().extension().string();
+    for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".cod") return true;
+  }
+  return false;
+}
+
+// c3w/censored.py keeps in assets/censored/german/ or .../uncut/ the version of each archive that isn't in use.
+CensoredCampaign ReadCensoredCampaign(const std::filesystem::path& root) {
+  const std::filesystem::path store = root / "assets" / "censored";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(store, ec)) return CensoredCampaign::kNotSetUp;
+  const bool german = StoreHasArchive(store / "german");
+  const bool uncut = StoreHasArchive(store / "uncut");
+  if (german && uncut) return CensoredCampaign::kBoth;
+  if (uncut) return CensoredCampaign::kOn;
+  if (german) return CensoredCampaign::kOff;
+  return CensoredCampaign::kNotSetUp;
+}
+
 // Decides the user pack (after the HD pack's decision).
 void ApplyUserTextures(const std::filesystem::path& root) {
   const std::filesystem::path pack = root / "data" / "cod3" / "user_textures";
@@ -362,6 +400,9 @@ void ApplyHdPack(const std::filesystem::path& root, bool gpu) {
 void ApplyHdTextures(const std::filesystem::path& root, bool gpu) {
   if (g_state.load() != HdTextures::kUndecided) return;
   ApplyHdPack(root, gpu);
+  g_censor_chosen = CensorChosen(root);                  // [acct2-main] 2026-11-28 for F2 (hd_textures.h)
+  g_censor_newer = CensorNewerThanPack(root);            // [acct2-main]
+  g_censored_campaign = ReadCensoredCampaign(root);      // [acct2-main]
   // The SDK's live switch is only turned off for a moment, by cod3_hd_compare
   // (game/screenshot.h): a value saved in cod3.toml in that moment would
   // keep the pack off at every start.
@@ -427,6 +468,10 @@ const char* DescribeHdTextures(HdTextures state) {
 namespace hd {
 
 HdTextures GetUserTextures() { return g_user_state.load(); }
+
+bool CensorChosenAtStart() { return g_censor_chosen.load(); }                      // [acct2-main] 2026-11-28
+bool CensorNewerThanPackAtStart() { return g_censor_newer.load(); }                // [acct2-main]
+CensoredCampaign CensoredCampaignAtStart() { return g_censored_campaign.load(); }  // [acct2-main]
 
 const uint64_t* MultiplayerInsigniaKeys(size_t& count_out) {
   count_out = std::size(kMultiplayerInsigniaKeys);

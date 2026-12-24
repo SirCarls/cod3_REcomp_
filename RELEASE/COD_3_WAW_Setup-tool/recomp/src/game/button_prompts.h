@@ -48,6 +48,10 @@
 #include <string>
 #include <vector>
 
+#include "game/prompt_placement.h"
+
+struct PPCContext;  // [native1201] AfterPadRead
+
 namespace rex::ui {
 class Window;
 }
@@ -56,6 +60,11 @@ class InputSystem;
 }
 
 namespace cod3::prompts {
+
+// [native1201] 2026-12-01 (E-input): after the game read user `user`'s pads into guest `state` (ctx.r3 the result,
+// 0 when read): the key caps' game frame, the device watch, rumble's hold-back, the port's key binds and the stick
+// battle mouse, in that order (as the 0x82344F98 hook did). Game thread; called by game/native_input.cpp's hook.
+void AfterPadRead(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state);
 
 // UI thread: watch the window's keyboard and mouse (never takes an event).
 void Attach(rex::ui::Window* window, size_t z_order);
@@ -121,8 +130,25 @@ struct KeyCap {
   Look look = Look::kKeys;
   bool picture = false;
   bool fitted = false;
+  // [acct2-bro] 2026-11-29 x0 / x1 already where the game's own 2D map put the line's text (ultrawide.h
+  // HudMappedBox: a wider picture's 16:9 squeeze around the middle of the part drawn, a cod3mp quarter view's own):
+  // the overlay maps them across the whole picture, not its centered 16:9 part.
+  bool mapped = false;
+  // How far down the line (0 its top, 1 its bottom) the middle of the font's capitals is: caps are centered on it.
+  float capitals_middle = 0.5f;
 };
 std::vector<KeyCap> CurrentKeyCaps(int max_age_ms);
+
+// [acct2-bro] 2026-11-29 (owner 02:05: "Really make the glyphs logic fool-proof"): the key caps go where the game
+// really drew their names. While a prompt line is drawn, nglListAddString's hook (ultrawide.cpp) passes each of the
+// line's strings as it goes to the renderer: its x before and after the port's 2D map, its glyphs' width before and
+// after, and whether that 2D lands on the screen in the 640x480 virtual screen's units. NotingStrings: a line is being
+// drawn on this thread now (the game's main thread).
+// [acct2-bro] 2026-11-29 also each string's font, y, y scale and color (D3DCOLOR), for a plain text's caps.
+bool NotingStrings();
+// 2026-12-21 as one StringPlacement (prompt_placement.h), up and down as well as sideways.
+void NoteStringDrawn(uint8_t* base, uint32_t font, uint32_t text, const StringPlacement& placement, uint32_t color,
+                     bool on_screen);
 
 // [rexglue-native] 2026-11-17 P0 (owner 16:48: "text flickers at low FPS", menus, HUD, subtitles, both renderers; 16:52: "EVERY HUD
 // element needs to draw at every FPS properly"; main 17:00 / 17:35, claude/native-hud-text-plan-2026-11-17.md): the

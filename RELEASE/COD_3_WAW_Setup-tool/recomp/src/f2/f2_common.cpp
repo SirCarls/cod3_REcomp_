@@ -531,7 +531,7 @@ const char* const kResolutionSettings[8] = {"f2_render_resolution", "f2_refresh_
                                             "present_letterbox", "window_width",           "window_height"};
 
 void DrawResolutionSection(PageContext& c) {
-  Section("Resolution");
+  // [menus-native] 2026-12-07 portlayout: no "Resolution" heading (Call of Duty 3 draws none)
   if (Has("resolution_scale")) {
     // [f2-menus] 2026-11-11 02:40 Call of Duty 3's Render resolution row: the same names in the same order, and a
     // size typed as WIDTHxHEIGHT. Each picks the Render scale below (display::Apply).
@@ -1251,15 +1251,16 @@ void DrawThisWindowRows(PageContext& c, const char* pad_shortcut_setting) {
     c.dirty |= Choice("Text size", look.text_size_name, v, n, 5, Applies::kAtOnce, &c.restart);
     Help("The size of the text in this window. The game's own menus are not changed.");
   }
-  c.dirty |= SliderDouble("Window opacity", look.opacity_name, 0.6, 1.0, "%.2f", Applies::kAtOnce, &c.restart);
-  Help("Lower it to see the game behind this window while you change settings.");
-  if (pad_shortcut_setting && pad_shortcut_setting[0] && Has(pad_shortcut_setting)) {
-    Section("Opening it");
-    c.dirty |= Check("Back + Start held 1 second opens these settings", pad_shortcut_setting, Applies::kAtOnce,
-                     &c.restart);
-    Help("Any controller. While this window is open the game gets no input; the D-pad or left stick moves, A chooses, "
-         "B goes back, LB and RB change the page. F2 opens and closes it too.");
+  {  // [menus-native] 2026-12-07 portlayout: Call of Duty 3's row, in % from 60 to 100
+    float opacity = static_cast<float>(GetDouble(look.opacity_name)) * 100.0f;
+    if (ImGui::SliderFloat("Window opacity", &opacity, 60.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+      rex::cvar::SetFlagByName(look.opacity_name, std::to_string(opacity / 100.0f));
+      c.dirty = true;
+    }
   }
+  Help("Lower it to see the game behind this window while you change settings.");
+  // [menus-native] 2026-12-07 portlayout: no "Opening it" row: no controller hold, as in Call of Duty 3
+  (void)pad_shortcut_setting;
 }
 
 // [acct2-main] 2026-11-28 INTERFACE > On screen: the version number (was the end of the INTERFACE page)
@@ -1466,6 +1467,14 @@ void TestScript::Run(Overlay& overlay, CommandQueue& commands) {
       if (auto* w = overlay.settings_window()) w->Save();
     } else if (action.rfind("console ", 0) == 0) {
       commands.Push(action.substr(8));  // as if typed on the CONSOLE page
+    } else if (action.rfind("pick ", 0) == 0) {
+      // [waw-decomp] 2026-12-07 menus batch: as a click in a list (f2_rows.h TestPick)
+      const std::string rest = action.substr(5);
+      const size_t space = rest.find(' ');
+      if (space != std::string::npos) TestPick(rest.substr(0, space), rest.substr(space + 1));
+    } else if (action.rfind("subtab ", 0) == 0) {
+      // [waw-decomp] 2026-12-07 menus batch: a page's subtab (f2_rows.h TestSubTab)
+      TestSubTab(action.substr(7));
     } else if (action == "shot") {  // [menus-native] 2026-11-25 as CONSOLE > Logs > Take a screenshot
       const std::string file = TakeScreenshot();
       REXLOG_INFO("f2: test step: screenshot {}", file.empty() ? std::string("not queued") : file);
@@ -1687,7 +1696,9 @@ void Tick() {
 
 // ------------------------------------------------------------------------------------------------- low-end PC
 // [f2-menus] 2026-11-11 13:15 Call of Duty 3's PERFORMANCE > Low-end PC in every port (FEATURES.md section 6 item 2):
-// one click for a PC with 2-4 CPU cores and integrated graphics. The SDK settings that cost the most for the least
+// one click for a low-end PC. [lowspec-1207] 2026-12-07 (owner: "our low PC spec is EXTREMELY out of date"): the
+// target is now the project's low-end PC (the same line as Call of Duty 3's: a 6-core CPU, an RX 580-era GPU with
+// Vulkan 1.1 or newer in the 8 GB VRAM class, 16 GB RAM), no longer the 2-4 core integrated-graphics machine of 2026-10. The game's own 2x MSAA is never used. The SDK settings that cost the most for the least
 // difference on screen (as Call of Duty 3's preset), the render resolution back to the game's own 1280 x 720, and
 // the game's own picture switches this game has (sun and model shadows, depth of field, glow, distortion, soft
 // smoke) off. The game's speed, the frame rate limit and V-Sync stay; a setting already cheaper is kept.
@@ -1720,10 +1731,12 @@ bool Apply() {
     std::string value;
   };
   const Change changes[] = {
-      // Extra full-screen passes after the game's own picture; the game's own texture filtering.
+      // Extra full-screen passes after the game's own picture. [lowspec-1207] 2026-12-07 2x texture filtering, as
+      // Call of Duty 3's low-end preset: cheap on any current GPU, sharper than the game's own (an "Off" chosen by
+      // hand stays, below).
       {"swap_post_effect", "none"},
       {"present_effect", "bilinear"},
-      {"anisotropic_override", "-1"},
+      {"anisotropic_override", "2"},
       // Don't send geometry the game hasn't changed to the emulated GPU again every frame.
       {"clear_memory_page_state", "false"},
       {"vulkan_pipeline_creation_threads", threads},
@@ -1752,6 +1765,9 @@ bool Apply() {
       {"vulkan_log_state_reuse", "false"},
       {"f2_frame_cost", "false"},
       {"f2_frame_cost_log", "0"},
+      // [lowspec-1207] 2026-12-07 never the game's own 2x MSAA (owner: "Nothing should be using the game's MSAA for
+      // 2x's"); the 3D scene at the screen's size, not the console's stretched one.
+      {"game_draw_msaa", "false"},
   };
   bool restart = false;
   for (const Change& ch : changes) {
@@ -1786,9 +1802,10 @@ void DrawButton(PageContext& c) {
     ImGui::SetTooltip("Turns down what costs most on a slow PC, with the list shown first. If something in the world\n"
                       "then stops updating, turn on Video > Renderer > \"Re-send all memory the game wrote\".");
   if (ImGui::BeginPopupModal("Low-end PC settings##lowend", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    ImGui::TextUnformatted("For a PC with 2-4 CPU cores and integrated graphics:");
-    ImGui::BulletText("Render resolution: the game's own 1280 x 720 (the console's own size stays if chosen)");
-    ImGui::BulletText("No FXAA, plain bilinear scaling, the game's own texture filtering");
+    ImGui::TextUnformatted("For a low-end PC (6-core CPU, RX 580-era GPU with Vulkan 1.1+, 16 GB RAM):");
+    ImGui::BulletText("Render resolution: the game's own 1280 x 720 (the console's own size stays if chosen); "
+                      "never the game's 2x MSAA");
+    ImGui::BulletText("No FXAA, plain bilinear scaling, 2x texture filtering");
     ImGui::BulletText("Geometry the game hasn't changed isn't sent to the GPU again every frame");
     ImGui::BulletText("%d shader build thread(s), shaders kept on disk", ShaderThreads());
     ImGui::BulletText("The game's shadows, depth of field, glow and distortion off (those it has)");
@@ -2112,16 +2129,15 @@ void SendGameNumbers(const std::function<void(std::string)>& push) {
     double sent = 0.0;
   };
   static Number numbers[] = {
-      {"f2_gun_own", "f2_gun_x", "cg_gun_x"},
-      {"f2_gun_own", "f2_gun_y", "cg_gun_y"},
-      {"f2_gun_own", "f2_gun_z", "cg_gun_z"},
-      {"f2_crosshair_alpha_own", "f2_crosshair_alpha", "cg_crosshairAlpha"},
+      // [menus-native] 2026-12-07 portcheat: cg_gun_x/y/z and cg_crosshairAlpha are cheat
+      // protected in every port's program (CHEAT, 0x80): not sent, as Call of Duty 3's F2 sets no cheat dvar.
       {"f2_stick_sens_own", "f2_stick_sens", "input_viewSensitivity"},  // [f2-menus] 2026-11-10 21:00
       {"f2_mouse_sens_own", "f2_mouse_sens", "sensitivity"},
       {"f2_gamma_own", "f2_gamma", "r_gamma"},  // [f2-menus] 2026-11-10 22:30
       {"f2_dlights_own", "f2_dlights", "r_dlightLimit"},  // [f2-menus] 2026-11-11 07:35 Call of Duty 2
       {"f2_corpses_own", "f2_corpses", "ai_corpseCount"},  // [f2-menus] 2026-11-11 07:52 Call of Duty 2's campaign
-      {"f2_brightness_own", "f2_brightness", "r_brightness"},
+      // [menus-native] 2026-12-07 portcheat: r_brightness (CHEAT in Call of Duty 4 and
+      // World at War; Call of Duty 2 has none): not sent.
   };
   static std::chrono::steady_clock::time_point last_resend{};
   const auto time = std::chrono::steady_clock::now();
@@ -2482,7 +2498,8 @@ void DrawVideoPage(PageContext& c, const Spec& s) {
     c.dirty = true;
   }
   namespace video = layout::video;
-  const bool colors = Has("display_hdr") || Has("f2_gamma_own");
+  // [f2-function] 2026-12-08 shared-gamerows: the game's gamma only where SendGameNumbers sends it
+  const bool colors = Has("display_hdr") || (s->game_numbers && Has("f2_gamma_own"));
   DrawSubTabs("##video_views", c, {
       {video::kDisplay,
        [s](PageContext& c) {
@@ -2512,9 +2529,9 @@ void DrawVideoPage(PageContext& c, const Spec& s) {
        }},
       {video::kColors, colors ? Rows([s](PageContext& c) {
                          DrawHdrRows(c);
-                         if (Has("f2_gamma_own")) {
+                         if (s->game_numbers && Has("f2_gamma_own")) {  // [f2-function] shared-gamerows
                            Section("The game's own picture");
-                           DrawGamePictureRows(c, s->game_brightness);
+                           DrawGamePictureRows(c, false);  // [menus-native] 2026-12-07 portcheat: no brightness (cheat)
                          }
                        })
                               : Rows()},
@@ -2522,11 +2539,14 @@ void DrawVideoPage(PageContext& c, const Spec& s) {
        [s](PageContext& c) {
          Section("Anti-aliasing & scaling");
          DrawPictureSection(c);
-         if (Any(*s, Place::kQuality) || Has("f2_dlights_own") || Has("f2_corpses_own") || s->quality) {
+         // [f2-function] 2026-12-08 shared-gamerows: the number rows only where they reach the game
+         const bool lights = s->game_numbers && Has("f2_dlights_own");
+         const bool corpses = s->game_numbers && s->game_corpses && Has("f2_corpses_own");
+         if (Any(*s, Place::kQuality) || lights || corpses || s->quality) {
            Section("The game's own picture switches");
            RowsAt(c, *s, Place::kQuality);
-           DrawGameLightRows(c);
-           DrawGameCorpseRows(c);
+           if (lights) DrawGameLightRows(c);
+           if (corpses) DrawGameCorpseRows(c);
            if (s->quality) s->quality(c);
          }
        }},
@@ -2572,14 +2592,17 @@ void DrawGamePage(PageContext& c, const Spec& s) {
       }
     };
   };
-  const bool weapon = s->weapon || Any(*s, Place::kWeapon) || Has("f2_gun_own");
+  // [f2-function] 2026-12-08 shared-gamerows: not for f2_gun_own any more (portcheat took the weapon-position rows
+  // out), so a port with no weapon rows of its own shows no empty Weapon subtab (Call of Duty 3's rule).
+  const bool weapon = s->weapon || Any(*s, Place::kWeapon);
   DrawSubTabs("##game_views", c, {
       {game::kView, with(s->view, Place::kView, s, "The game's own")},
       {game::kWeapon, weapon ? Rows([s](PageContext& c) {
                          if (s->weapon) s->weapon(c);
                          Section("The game's own");
                          RowsAt(c, *s, Place::kWeapon);
-                         DrawGameWeaponRows(c);
+                         // [menus-native] 2026-12-07 portcheat
+                         // no weapon-position rows: cg_gun_x/y/z are cheat protected
                        })
                              : Rows()},
       {game::kAim, with(s->aim, Place::kAim, s, "Aim assist (the game's own)")},
@@ -2611,21 +2634,22 @@ void DrawControlsPage(PageContext& c, const Spec& s) {
          DrawKeyboardMouseRows(c, s->mouse_look_setting, [s](PageContext& c) {
            if (s->mouse) s->mouse(c);
            RowsAt(c, *s, Place::kMouse);
-           DrawGameMouseRows(c);
+           if (s->game_mouse_sensitivity) DrawGameMouseRows(c);  // [f2-function] shared-gamerows
          });
        }},
       {controls::kController,
        [s](PageContext& c) {
-         if (Any(*s, Place::kController) || Has("f2_stick_sens_own")) {
+         const bool stick = s->game_numbers && Has("f2_stick_sens_own");  // [f2-function] shared-gamerows
+         if (Any(*s, Place::kController) || stick) {
            Section("The game's own controller switches");
            RowsAt(c, *s, Place::kController);
-           DrawGameStickRows(c);
+           if (stick) DrawGameStickRows(c);
          }
          DrawStickSensitivityRow(c, s->mouse_look_setting);  // [acct2-main] 2026-11-28 as Call of Duty 3's
          if (s->controller) s->controller(c);
          DrawControllerOrderRows(c);
-         Help("The game's own button layouts and look sensitivity are in its Options. The controller shortcut that "
-              "opens this window is INTERFACE > This window.");
+         // [menus-native] 2026-12-07 portlayout: no shortcut to point at
+         Help("The game's own button layouts and look sensitivity are in its Options.");
        }},
       {controls::kKeyBindings,
        [s](PageContext& c) {
@@ -2640,7 +2664,7 @@ void DrawInterfacePage(PageContext& c, const Spec& s) {
   if (ResetButton("reset_interface", "interface settings")) {
     c.restart |= ResetSettings({look.theme_name, look.text_size_name, look.opacity_name});
     if (version::Offered()) c.restart |= ResetSettings({"f2_show_version"});
-    if (s->pad_shortcut_setting[0]) c.restart |= ResetSettings({s->pad_shortcut_setting});
+    // [menus-native] 2026-12-07 portlayout: the shortcut has no row, so it isn't in the Reset
     c.restart |= ResetAt(*s, Place::kOnScreen);
     for (int i = 4; i < 6; ++i)  // the game crosshair's opacity
       if (Has(kGameNumberSettings[i])) c.restart |= ResetSettings({kGameNumberSettings[i]});
@@ -2652,10 +2676,9 @@ void DrawInterfacePage(PageContext& c, const Spec& s) {
       {tabs::kPrompts, s->prompts},
       {tabs::kOnScreen,
        [s](PageContext& c) {
-         if (Any(*s, Place::kOnScreen) || Has("f2_crosshair_alpha_own")) {
+         if (Any(*s, Place::kOnScreen)) {  // [menus-native] 2026-12-07 portcheat: no crosshair opacity (cheat)
            Section("The game's own HUD");
            RowsAt(c, *s, Place::kOnScreen);
-           DrawGameCrosshairOpacityRows(c);
          }
          if (s->on_screen) s->on_screen(c);
          DrawOnScreenRows(c);

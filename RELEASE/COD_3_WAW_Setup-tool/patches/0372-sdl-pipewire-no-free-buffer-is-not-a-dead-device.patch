@@ -1,0 +1,28 @@
+diff --git a/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c b/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
+--- a/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
++++ b/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
+@@ -974,18 +974,21 @@
+ 
+ static Uint8 *PIPEWIRE_GetDeviceBuf(SDL_AudioDevice *device, int *buffer_size)
+ {
+-    // See if a buffer is available. If this returns NULL, SDL_PlaybackAudioThreadIterate will return false, but since we own the thread, it won't kill playback.
+-    // !!! FIXME: It's not clear to me if this ever returns NULL or if this was just defensive coding.
+-
++    // [cod3-port] No free buffer is not a dead device. PipeWire asks once for every cycle, also for the cycles this thread missed
++    // while it was held up, so after a hold-up it asks more often than there are free buffers. *buffer_size = 0 makes
++    // SDL_PlaybackAudioThreadIterate skip such a request. A NULL alone makes it drop the device for good: nothing is heard any
++    // more, and the game is asked for a whole buffer in every cycle, up to 8 times too fast. (SDL's main branch does the same.)
+     struct pw_stream *stream = device->hidden->stream;
+     struct pw_buffer *pw_buf = PIPEWIRE_pw_stream_dequeue_buffer(stream);
+     if (pw_buf == NULL) {
++        *buffer_size = 0;
+         return NULL;
+     }
+ 
+     struct spa_buffer *spa_buf = pw_buf->buffer;
+     if (spa_buf->datas[0].data == NULL) {
+         PIPEWIRE_pw_stream_queue_buffer(stream, pw_buf);
++        *buffer_size = 0;
+         return NULL;
+     }
+ 

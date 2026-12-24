@@ -1,0 +1,115 @@
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -230,6 +230,29 @@
+   return result;
+ }
+ 
++// vmaxfp, vminfp (and vmaxfp128, vminfp128), as the PS3's VMX gives them (20,000 lanes of stored
++// PS3 records match). x86's maxps and minps return the second operand when either one is a NaN or
++// both are zeros, so vmaxfp lost a NaN in vA (and returned a signaling NaN in vB unquieted), and
++// max(+0, -0) gave -0. Here a NaN in vA, else one in vB, comes back quieted, max(+0, -0) is +0 and
++// min(+0, -0) is -0. Called under the VMX flush mode, whose DAZ reads a denormal as a zero of its
++// sign, as VSCR[NJ] does. [ps3-oracle, patch 0364]
++inline simde__m128 VectorNaNFirst(simde__m128 result, simde__m128 a, simde__m128 b) noexcept {
++  const simde__m128 quiet = simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000));
++  result = simde_mm_blendv_ps(result, simde_mm_or_ps(b, quiet), simde_mm_cmpunord_ps(b, b));
++  return simde_mm_blendv_ps(result, simde_mm_or_ps(a, quiet), simde_mm_cmpunord_ps(a, a));
++}
++
++// Without a NaN, maxps gives the same bits in either order except for two zeros, where it gives the
++// second one; the AND of both orders is then +0 unless both are -0 (the OR, for min, is -0 unless
++// both are +0).
++inline simde__m128 VectorMaximum(simde__m128 a, simde__m128 b) noexcept {
++  return VectorNaNFirst(simde_mm_and_ps(simde_mm_max_ps(a, b), simde_mm_max_ps(b, a)), a, b);
++}
++
++inline simde__m128 VectorMinimum(simde__m128 a, simde__m128 b) noexcept {
++  return VectorNaNFirst(simde_mm_or_ps(simde_mm_min_ps(a, b), simde_mm_min_ps(b, a)), a, b);
++}
++
+ // Vector Shift Right
+ inline simde__m128i simde_mm_vsr(simde__m128i a, simde__m128i b) {
+   b = simde_mm_srli_epi64(simde_mm_slli_epi64(b, 61), 61);
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -111,14 +111,24 @@
+ }
+ 
+ bool build_vmaxfp(BuilderContext& ctx) {
++  // NaN lanes and +0/-0 as the hardware gives them (rex::ppc::VectorMaximum).
++  // [ps3-oracle, patch 0364]
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("max");
++  ctx.println(
++      "\tsimde_mm_store_ps({}.f32, rex::ppc::VectorMaximum(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32)));",
++      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+ bool build_vminfp(BuilderContext& ctx) {
++  // NaN lanes and +0/-0 as the hardware gives them (rex::ppc::VectorMinimum).
++  // [ps3-oracle, patch 0364]
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("min");
++  ctx.println(
++      "\tsimde_mm_store_ps({}.f32, rex::ppc::VectorMinimum(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32)));",
++      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]));
+   return true;
+ }
+ 
+@@ -573,21 +583,26 @@
+   ctx.emit_set_flush_mode(true);
+   // vcmpbfp: Vector Compare Bounds Floating Point
+   // For each element i:
+-  //   bit 0 (0x80000000) = 1 if vSrcA[i] > vSrcB[i]
+-  //   bit 1 (0x40000000) = 1 if vSrcA[i] < -vSrcB[i]
++  //   bit 0 (0x80000000) = 1 unless vSrcA[i] <= vSrcB[i]
++  //   bit 1 (0x40000000) = 1 unless vSrcA[i] >= -vSrcB[i]
++  // A NaN in either makes both comparisons false, so both bits are set (the PS3 does; cmpgt/cmplt
++  // gave 0 there). Written as ANDNOT of cmple/cmpge: simde's cmpnle/cmpnge are cmpgt/cmplt, which
++  // are false for a NaN too. [ps3-oracle, patch 0364]
+   auto vA = ctx.v(ctx.insn.operands[1]);
+   auto vB = ctx.v(ctx.insn.operands[2]);
+   auto vD = ctx.v(ctx.insn.operands[0]);
+ 
+   // Use v_temp as intermediate storage
+-  // gt_mask = (vA > vB) & 0x80000000
++  // gt_mask = !(vA <= vB) & 0x80000000
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_and_ps(simde_mm_cmpgt_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32)), simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
++      "\tsimde_mm_store_ps({}.f32, simde_mm_andnot_ps(simde_mm_cmple_ps("
++      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)), "
++      "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
+       ctx.v_temp(), vA, vB);
+-  // lt_neg_mask = (vA < -vB) & 0x40000000
++  // lt_neg_mask = !(vA >= -vB) & 0x40000000
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_and_ps(simde_mm_cmplt_ps(simde_mm_load_ps({}.f32), "
++      "\tsimde_mm_store_ps({}.f32, simde_mm_andnot_ps(simde_mm_cmpge_ps("
++      "simde_mm_load_ps({}.f32), "
+       "simde_mm_xor_ps(simde_mm_load_ps({}.f32), "
+       "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))))), "
+       "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x40000000)))));",
+@@ -601,12 +616,16 @@
+   // CR6 from vD: movemask_ps only checks bit 31, but lower-bound violations only
+   // set bit 30. Shift left by 1 to move bit 30 into bit 31, then OR with original
+   // so movemask detects both upper and lower bound violations.
+-  if (isRecordForm(ctx.insn))
++  // CR6 is 0 0 (all in bounds) 0: the ISA's bit 0 is always 0 for vcmpbfp., where setFromMask sets
++  // LT when every lane is out of bounds (the PS3 gives 0 there). [ps3-oracle, patch 0364]
++  if (isRecordForm(ctx.insn)) {
+     ctx.println(
+         "\t{}.setFromMask(simde_mm_castsi128_ps(simde_mm_or_si128("
+         "simde_mm_load_si128((simde__m128i*){}.f32), "
+         "simde_mm_slli_epi32(simde_mm_load_si128((simde__m128i*){}.f32), 1))), 0xF);",
+         ctx.cr(6), vD, vD);
++    ctx.println("\t{}.lt = 0;", ctx.cr(6));
++  }
+   return true;
+ }
+ 

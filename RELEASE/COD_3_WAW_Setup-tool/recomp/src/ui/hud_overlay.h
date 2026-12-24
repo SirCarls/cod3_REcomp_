@@ -57,10 +57,16 @@ void ShowCrosshairPreview(float x0, float y0, float x1, float y1);
 // when a wider picture keeps the HUD 16:9 (game/ultrawide.h), else the
 // picture itself (the window, or its letterboxed part). The port's own HUD
 // text (watermark, announcements) is placed inside it.
+// [thread2 hudarea] 2026-12-01 player 1's HUD area (game/hud_area.h PictureHudRect): 16:9 in the middle, the whole
+// picture for full width, or the frame whose margins land on the chosen safe area; the menus' 640x480 space (the
+// old meaning) is hud_overlay.cpp's CurrentMenuArea.
 struct HudArea {
   float x, y, width, height;
 };
 HudArea CurrentHudArea(const ImGuiIO& io);
+// [acct2-bro] 2026-11-29 the whole picture on the window (the bars left out), in Dear ImGui's units: where the game's
+// 640x480 virtual screen lies before any HUD squeeze (the key caps noted already squeezed, button_prompts.h).
+HudArea CurrentPictureArea(const ImGuiIO& io);
 
 #if defined(COD3_MP)
 // [f2-menus] 2026-11-11 cod3mp: the language settings (Text, Voices, Console language, Text by kind) are the
@@ -125,7 +131,6 @@ class SettingsWindow : public rex::ui::ImGuiDialog {
   void DrawControlsKeys();
   void DrawInterface();
   void DrawInterfaceWindow();  // [acct2-main] 2026-11-28 INTERFACE > This window
-  void DrawUseHold();          // [acct2-main] 2026-11-28 CONTROLS > Controller (was Game > Prompts)
   void DrawControllerOrder();  // [acct2-main] 2026-11-28 CONTROLS > Controller (was Game > Player)
   void DrawVideoNativeCode();  // [acct2-main] 2026-11-28 VIDEO > Native code (was the SYSTEM tab, DrawPerformance)
   void DrawLowEndSetup();      // [acct2-main] 2026-11-28 the low-end PC button on VIDEO (was SYSTEM > Quick setup)
@@ -134,7 +139,6 @@ class SettingsWindow : public rex::ui::ImGuiDialog {
   // [claude-9b] 2026-10-27 EMULATION and its subtabs. [acct2-bro] 2026-11-21 the tab is gone; its pages are drawn
   // by VIDEO (Gpu as Renderer, Speedups), SYSTEM (Native) and SOUND (Sound).
   void DrawEmulationGpu();
-  void DrawEmulationSpeedups();
   void DrawEmulationNative();
   void DrawEmulationSound();
   void DrawConsole();

@@ -82,6 +82,7 @@
 #include <rex/system/xthread.h>
 
 #include "game/guest.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 native-only: NativeStarted
 #include "game/program.h"  // COD3_ADDR
 
 REXCVAR_DEFINE_BOOL(cod3_native_memory_shadow, false, "cod3/Debug",
@@ -117,7 +118,8 @@ REXCVAR_DEFINE_INT32(cod3_native_effects_pool_scale, 2, "cod3/Debug",
                      "Applies after a restart")
     .range(1, 4)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DECLARE(bool, cod3_native_vulkan);
+// [rexglue-native thread2] 2026-12-01 native-only: the move goes with the native renderer having started
+// (cod3::ngl_side::NativeStarted), not with the retired cod3_native_vulkan setting.
 
 // [acct2-decomp] 2026-11-15 the move's and the moved pool's bounds, declared in native_memory.h, whose inline
 // InMovedMemory and InMovedPool read them; the code below uses them by these names.
@@ -369,14 +371,14 @@ bool MoveOn() {
   if (m >= 0) return m == 1;
   m = 0;
   if (REXCVAR_GET(cod3_native_memory_move)) {
-    if (!REXCVAR_GET(cod3_native_vulkan)) {
+    if (!cod3::ngl_side::NativeStarted()) {
       // [acct2-decomp] 2026-11-21 on by default: only someone who turned it on is warned.
       if (rex::cvar::GetFlagSource("cod3_native_memory_move") == rex::cvar::Source::kDefault)
-        REXLOG_INFO("cod3: memory move: the game's memory stays in the console's 512 MB with the emulated GPU (the "
-                    "move goes with the native renderer, cod3_native_vulkan)");
+        REXLOG_INFO("cod3: memory move: the game's memory stays in the console's 512 MB without a GPU (the "
+                    "move goes with the native renderer, which cod3_no_gpu leaves off)");
       else
-        REXLOG_WARN("cod3: memory move: cod3_native_memory_move is on, but it is for the native renderer "
-                    "(cod3_native_vulkan); nothing moves");
+        REXLOG_WARN("cod3: memory move: cod3_native_memory_move is on, but it is for the native renderer, "
+                    "which cod3_no_gpu leaves off; nothing moves");
     } else if (kMoveList[0].what == nullptr) {
       REXLOG_WARN("cod3: memory move: cod3_native_memory_move is on, but this program has no list of call sites "
                   "yet; nothing moves");
@@ -555,8 +557,12 @@ uint32_t MoveArena(uint8_t* base) {
   std::lock_guard lock(g_move_mu);
   if (uint32_t h = g_move_header.load(std::memory_order_acquire)) return h;
   if (g_move_failed.load(std::memory_order_relaxed)) return 0;
-  g_move_failed.store(true, std::memory_order_relaxed);  // until made
-  if (!bytes) return 0;
+  // [overnight-1215] 2026-12-15 the flag is set only where the move really can't be made (no room, no free header),
+  // never "until made": a reader between the two stores saw a failure that hadn't happened.
+  if (!bytes) {
+    g_move_failed.store(true, std::memory_order_relaxed);
+    return 0;
+  }
 
   // A free header, from the last: the game makes arenas of its own at run time with 0x820CB5E0, which takes the
   // first free one, and uses 0 and 2 by number.
@@ -570,6 +576,7 @@ uint32_t MoveArena(uint8_t* base) {
   }
   if (!header) {
     REXLOG_WARN("cod3: memory move: the game's arena headers 3 to 7 are all in use; nothing moves");
+    g_move_failed.store(true, std::memory_order_relaxed);
     return 0;
   }
   // As 0x820CB5E0 does: the dlmalloc state zeroed, then the arena's fields.
@@ -583,7 +590,6 @@ uint32_t MoveArena(uint8_t* base) {
   cod3::guest::WriteU32(base, header + kArenaFieldUsed, 0);
   cod3::guest::WriteU32(base, header + kArenaFieldPeak, 0);
   cod3::guest::WriteU32(base, header + kArenaFieldNext, 0);
-  g_move_failed.store(false, std::memory_order_relaxed);
   g_move_header.store(header, std::memory_order_release);
   REXLOG_INFO("cod3: memory move: arena header {} ({:08X}) now holds {} MB of guest virtual memory at {:08X}-{:08X}",
               (header - kArenaHeaders) / kArenaHeaderBytes, header, bytes >> 20, start, end);
@@ -754,6 +760,39 @@ PoolStats Pool() {
 
 // --- The arena's allocate, free and resize -------------------------------------------------------------------------
 
+namespace {
+
+// [overnight-1215] 2026-12-15 The game's current arena set to another for the length of one call into the game's
+// allocator, and put back however that call is left. The game makes the same swap itself (0x820CC2A0) inside its
+// allocator's critical section (0x826A2810), and every direct caller of the three functions hooked below holds that
+// lock (read in the campaign's decomp, 820C0000.c: allocate from 0x820CC1D0, 0x820CC238, 0x820CC2A0, 0x820CC330,
+// 0x820CC398; resize from 0x820CBB38, 0x820CBBA0; free from 0x820CC468, 0x820CC4C0). So the swap is already under
+// one lock, the game's, and takes none of the port's (a second lock here could only add a lock-order problem).
+class CurrentArenaSwap {
+ public:
+  CurrentArenaSwap(uint8_t* base, uint32_t arena) : base_(base), before_(ReadU32(base, kCurrentArena)) {
+    cod3::guest::WriteU32(base_, kCurrentArena, arena);
+  }
+  ~CurrentArenaSwap() { cod3::guest::WriteU32(base_, kCurrentArena, before_); }
+  CurrentArenaSwap(const CurrentArenaSwap&) = delete;
+  CurrentArenaSwap& operator=(const CurrentArenaSwap&) = delete;
+
+ private:
+  uint8_t* base_;
+  uint32_t before_;
+};
+
+// This thread is inside the game's allocator on the hooks' behalf (t_depth), for the length of one call.
+class InsideAllocator {
+ public:
+  InsideAllocator() { ++t_depth; }
+  ~InsideAllocator() { --t_depth; }
+  InsideAllocator(const InsideAllocator&) = delete;
+  InsideAllocator& operator=(const InsideAllocator&) = delete;
+};
+
+}  // namespace
+
 REX_EXTERN(__imp__sub_820CBC40);
 REX_HOOK_RAW(sub_820CBC40) {
   const bool shadow = On(), move = MoveOn();
@@ -776,11 +815,11 @@ REX_HOOK_RAW(sub_820CBC40) {
   const Listed* listed = may_move ? OnMoveList(key) : nullptr;
   if (listed) {
     if (const uint32_t header = MoveArena(base)) {
-      cod3::guest::WriteU32(base, kCurrentArena, header);
-      ++t_depth;
-      __imp__sub_820CBC40(ctx, base);
-      --t_depth;
-      cod3::guest::WriteU32(base, kCurrentArena, arena);
+      {
+        const CurrentArenaSwap swap(base, header);
+        const InsideAllocator inside;
+        __imp__sub_820CBC40(ctx, base);
+      }
       if (ctx.r3.u32) {
         NotePool(key, ctx.r3.u32, size, true);
         if (g_moved.fetch_add(1, std::memory_order_relaxed) < 32)
@@ -819,10 +858,8 @@ REX_HOOK_RAW(sub_820CB778) {
   const uint32_t old_block = ctx.r3.u32, size = ctx.r4.u32;
   // The move: the game resizes in the current arena (its dlmalloc state); a moved block is resized in the move's.
   if (InMoveArena(old_block)) {
-    const uint32_t arena = ReadU32(base, kCurrentArena), header = g_move_header.load(std::memory_order_acquire);
-    cod3::guest::WriteU32(base, kCurrentArena, header);
+    const CurrentArenaSwap swap(base, g_move_header.load(std::memory_order_acquire));
     __imp__sub_820CB778(ctx, base);
-    cod3::guest::WriteU32(base, kCurrentArena, arena);
     return;
   }
   if (!On()) {

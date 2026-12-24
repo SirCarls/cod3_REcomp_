@@ -55,7 +55,7 @@ index d0e7252..e69bc53 100644
 +
  // clang-format on
 diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
-index 896dfec..edefdea 100644
+index 7379654..83b416f 100644
 --- a/src/core/threading_win.cpp
 +++ b/src/core/threading_win.cpp
 @@ -56,11 +56,18 @@ void raise_thread_name_exception(HANDLE thread, const std::string& name) {
@@ -78,10 +78,10 @@ index 896dfec..edefdea 100644
  
  static void set_thread_name_impl(HANDLE thread, const std::string_view name) {
 diff --git a/src/input/xinput/xinput_input_driver.cpp b/src/input/xinput/xinput_input_driver.cpp
-index a6a1da9..45c242a 100644
+index 4001abf..4febbcd 100644
 --- a/src/input/xinput/xinput_input_driver.cpp
 +++ b/src/input/xinput/xinput_input_driver.cpp
-@@ -115,12 +115,12 @@ X_STATUS XinputInputDriver::Setup() {
+@@ -133,12 +133,12 @@ X_STATUS XinputInputDriver::Setup() {
    }
  
    module_ = module;
@@ -101,10 +101,10 @@ index a6a1da9..45c242a 100644
    return X_STATUS_SUCCESS;
  }
 diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
-index fc46d86..5e241f9 100644
+index 1a5c0cf..69745f8 100644
 --- a/src/system/CMakeLists.txt
 +++ b/src/system/CMakeLists.txt
-@@ -54,6 +54,22 @@ add_library(rex::system ALIAS rexruntime)
+@@ -54,6 +54,26 @@ add_library(rex::system ALIAS rexruntime)
  add_library(rex::kernel ALIAS rexruntime)
  
  set_target_properties(rexruntime PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
@@ -117,9 +117,13 @@ index fc46d86..5e241f9 100644
 +        message(FATAL_ERROR "MinGW build: no nm found (CMAKE_NM); it lists the kernel exports")
 +    endif()
 +    set(_rex_kernel_def "${CMAKE_CURRENT_BINARY_DIR}/rexruntime_kernel_exports.def")
++    # The objects' names go through a file: on a Windows PC this command runs from a .bat file, where cmd takes at
++    # most 8191 characters a line, and the names alone are longer than that.
++    set(_rex_kernel_objects "${CMAKE_CURRENT_BINARY_DIR}/rexruntime_kernel_objects.txt")
++    file(GENERATE OUTPUT "${_rex_kernel_objects}" CONTENT "$<JOIN:$<TARGET_OBJECTS:rexruntime>,\n>\n")
 +    add_custom_command(TARGET rexruntime PRE_LINK
 +        COMMAND ${CMAKE_COMMAND} "-DNM=${CMAKE_NM}" "-DOUT=${_rex_kernel_def}"
-+                "-DOBJECTS=$<JOIN:$<TARGET_OBJECTS:rexruntime>,|>"
++                "-DOBJECTS_FILE=${_rex_kernel_objects}"
 +                -P "${CMAKE_CURRENT_SOURCE_DIR}/mingw_kernel_exports.cmake"
 +        VERBATIM)
 +    target_link_options(rexruntime PRIVATE "-Wl,--export-all-symbols" "${_rex_kernel_def}")
@@ -129,17 +133,23 @@ index fc46d86..5e241f9 100644
      <mutex>
 diff --git a/src/system/mingw_kernel_exports.cmake b/src/system/mingw_kernel_exports.cmake
 new file mode 100644
-index 0000000..b1171b0
+index 0000000..ef4b502
 --- /dev/null
 +++ b/src/system/mingw_kernel_exports.cmake
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,38 @@
 +# Writes OUT, a module-definition (.def) file exporting every kernel export
-+# (__imp__*) that the object files in OBJECTS ("|"-separated) define.
++# (__imp__*) that the object files listed in OBJECTS_FILE (one a line) define.
 +# Used by the MinGW build of rexruntime; see CMakeLists.txt.
-+string(REPLACE "|" ";" objects "${OBJECTS}")
++file(STRINGS "${OBJECTS_FILE}" objects ENCODING UTF-8)
 +# Object files only (TARGET_OBJECTS also lists the precompiled header).
 +list(FILTER objects INCLUDE REGEX "\\.(obj|o)$")
-+execute_process(COMMAND "${NM}" --extern-only --defined-only ${objects}
++# nm reads their names from a response file too: a program can't be started
++# with more than 32767 characters on Windows.
++list(TRANSFORM objects PREPEND "\"")
++list(TRANSFORM objects APPEND "\"")
++string(REPLACE ";" "\n" objects "${objects}")
++file(WRITE "${OBJECTS_FILE}.rsp" "${objects}\n")
++execute_process(COMMAND "${NM}" --extern-only --defined-only "@${OBJECTS_FILE}.rsp"
 +                OUTPUT_VARIABLE listing RESULT_VARIABLE rc ERROR_VARIABLE err)
 +if(NOT rc EQUAL 0)
 +    message(FATAL_ERROR "nm failed (${rc}): ${err}")

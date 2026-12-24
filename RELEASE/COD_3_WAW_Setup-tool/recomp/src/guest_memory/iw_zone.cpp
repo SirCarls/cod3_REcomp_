@@ -138,6 +138,25 @@ class SizesBack {
   uint32_t size_[kZoneBlocks] = {};
 };
 
+// [overnight-1215] 2026-12-15 hands one zone's room blocks back unless the game's function returned. A load error
+// that leaves the game's function another way (the game's error path unwinding past the hook) used to leave them in
+// the room until ReleaseAllZones: the zone has no pairs written yet, so ReleaseZoneBlocks never sees them.
+class RoomBlocksGuard {
+ public:
+  explicit RoomBlocksGuard(uint32_t serial) : serial_(serial) {}
+  RoomBlocksGuard(const RoomBlocksGuard&) = delete;
+  RoomBlocksGuard& operator=(const RoomBlocksGuard&) = delete;
+  ~RoomBlocksGuard() {
+    if (taken_ && !kept_) g_room.FreeOwner(serial_);
+  }
+  void Took() { taken_ = true; }
+  void Keep() { kept_ = true; }
+
+ private:
+  uint32_t serial_;
+  bool taken_ = false, kept_ = false;
+};
+
 }  // namespace
 
 void AllocZoneMemory(PPCContext& ctx, uint8_t* base, const Game& game, const Options& options,
@@ -165,22 +184,33 @@ void AllocZoneMemory(PPCContext& ctx, uint8_t* base, const Game& game, const Opt
 
   const uint32_t serial = g_zone_serial.fetch_add(1, std::memory_order_relaxed) + 1;
   uint64_t refused = 0;
+  RoomBlocksGuard room_blocks(serial);
   {
     SizesBack sizes_back(base, sizes);
     if (move) {
       for (uint32_t i = 0; i < kZoneBlocks; ++i) {
-        const bool wanted = size[i] != 0 && kind[i] < 2 && ((options.move_blocks >> i) & 1) != 0;
+        bool wanted = size[i] != 0 && kind[i] < 2 && ((options.move_blocks >> i) & 1) != 0;
+        if (wanted && !options.native_audio && ((options.sound_blocks >> i) & 1) != 0) {
+          wanted = false;  // may feed the console's sound decoder by physical address: stays in the pool
+          static std::atomic<bool> said{false};
+          if (!said.exchange(true))
+            REXLOG_WARN("{}: zone memory move: block {} may hold sound data and the port's native audio is not on; "
+                        "it stays in the game's pool",
+                        game.name, i);
+        }
         if (!wanted || !Room(game)) continue;
         moved[i] = g_room.Allocate(size[i] + kCachedSlack, serial, i);
         if (moved[i] == 0) {
           ++refused;  // no room: this block comes from the pool, as without the move
           continue;
         }
+        room_blocks.Took();
         sizes_back.Hide(i, size[i]);  // the game's function skips a block of size 0
       }
     }
     original();
   }
+  room_blocks.Keep();  // the game's function returned: the zone owns its blocks until ReleaseZoneBlocks
   // The moved blocks' pairs, as the game's function writes them for its own: the address, and the size as asked.
   // A block the pool hands out more than once isn't cleared by the game either, but this one is: the same contents
   // every run.

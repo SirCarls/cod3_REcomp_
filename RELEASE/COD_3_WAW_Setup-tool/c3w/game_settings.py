@@ -64,6 +64,19 @@ def _is_aspect(value: Any) -> bool:
     return w > 0 and h > 0 and MIN_ASPECT - 0.001 <= w / h <= MAX_ASPECT + 0.001
 
 
+# [thread2 hudarea] 2026-12-01 cod3_hud_area and _p2 .. _p4 (recomp/src/game/hud_area.h): where the HUD sits in each
+# player's view: "16:9" (the game's own), "full" (full width) or a safe area of 50 to 95 percent ("90%" or "90").
+HUD_AREA_PERCENT = (50, 95)
+
+
+def _is_hud_area(value: Any) -> bool:
+    """A HUD area the game takes (hud_area.h ParseChoice): 16:9, full, or a percent from 50 to 95."""
+    if value in ("16:9", "full"):
+        return True
+    m = re.fullmatch(r"(\d{2,3})%?", value) if isinstance(value, str) else None
+    return bool(m) and HUD_AREA_PERCENT[0] <= int(m.group(1)) <= HUD_AREA_PERCENT[1]
+
+
 # [claude-setup] 2026-11-03 Player names may carry World at War's color codes (owner: "names and other user supplied
 # text things can inherit those various color codes. ^0-9", "rainbow code is "^:" with the colon") and are made safe
 # (owner: "these user supplied entries need to be safe guarded too"). The same rule as the game's
@@ -215,7 +228,9 @@ SETTINGS: List[Setting] = [
             "Shows each new picture only when the monitor starts a new refresh, so there is no tearing. "
             "It doesn't cap the frame rate.",
             "bool", default=False, invert=True,
-            cvars=("vulkan_allow_present_mode_immediate", "d3d12_allow_variable_refresh_rate_and_tearing")),
+            # [rexglue-native thread2] 2026-12-01 native-only: the Vulkan flag only (the Direct3D 12 one is dropped
+            # by save(), RETIRED_RENDERER_SETTINGS)
+            cvars=("vulkan_allow_present_mode_immediate",)),
     # The same choices, in the same order, as F2 > Video > Aspect ratio
     # (ui/hud_overlay.cpp); "resolution" is kMatchResolution (game/ultrawide.h).
     Setting("cod3_aspect_ratio", "Aspect ratio",
@@ -228,15 +243,56 @@ SETTINGS: List[Setting] = [
                        ("16:9", "16:9 (the game's own)"), ("21:9", "21:9 (ultrawide)"),
                        ("32:9", "32:9 (super ultrawide)")), default="auto",
             also=_is_aspect),
+    # [thread2 hudarea] 2026-12-01 (owner: "the player should be able to choose") the same choices and names as F2 >
+    # Video > HUD area (ui/hud_overlay.cpp, game/hud_area.cpp ChoiceName); a safe area of your own typed as "80%".
+    Setting("cod3_hud_area", "HUD area",
+            "Where the HUD sits in your view. 16:9 centered: the game's own look (on a wider picture the sides stay "
+            "free). Full width: each HUD item at its own edge or corner, as far in as the game puts it at 16:9. A "
+            "safe area (type 50% to 95%): each item at the edges of that much of the view. Items keep their size "
+            "and shape; menus stay 16:9 in the middle. In split screen this is player 1's and the others' unless "
+            "they have their own.",
+            "choice", (("16:9", "16:9 centered (the game's own)"), ("full", "Full width"),
+                       ("90%", "Safe area 90%")), default="16:9", also=_is_hud_area),
+    Setting("cod3_hud_area_p2", "Player 2 HUD area",
+            "Split-screen player 2's own HUD area in multiplayer (as HUD area), or player 1's.",
+            "choice", (("", "Player 1's"), ("16:9", "16:9 centered (the game's own)"), ("full", "Full width"),
+                       ("90%", "Safe area 90%")), default="", also=_is_hud_area),
+    Setting("cod3_hud_area_p3", "Player 3 HUD area",
+            "Split-screen player 3's own HUD area in multiplayer (as HUD area), or player 1's.",
+            "choice", (("", "Player 1's"), ("16:9", "16:9 centered (the game's own)"), ("full", "Full width"),
+                       ("90%", "Safe area 90%")), default="", also=_is_hud_area),
+    Setting("cod3_hud_area_p4", "Player 4 HUD area",
+            "Split-screen player 4's own HUD area in multiplayer (as HUD area), or player 1's.",
+            "choice", (("", "Player 1's"), ("16:9", "16:9 centered (the game's own)"), ("full", "Full width"),
+                       ("90%", "Safe area 90%")), default="", also=_is_hud_area),
     # [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the five labels
     # below are F2's own now, so a setting has one name in both (F2 > VIDEO; F2 also has an MSAA row).
-    Setting("swap_post_effect", "Post-process AA",
-            "Smooths jagged edges after the picture is drawn. Costs very little; Extreme smooths more.",
-            "choice", (("none", "Off"), ("fxaa", "FXAA"), ("fxaa_extreme", "FXAA (extreme)")), default="none"),
+    # [rexglue-native thread2] 2026-12-07 lowspec (coordinator item 1): "Post-process AA" (swap_post_effect, FXAA) retired: FXAA runs in the
+    # emulated GPU's swap, which the native picture never passes through; save() drops its line
+    # (RETIRED_RENDERER_SETTINGS). The native renderer's anti-aliasing is MSAA, below.
     Setting("anisotropic_override", "Anisotropic filtering",
             "Keeps floors and walls sharp when you look along them at a distance.",
             "choice", ((-1, "Game default"), (0, "Off"), (1, "1x"), (2, "2x"), (3, "4x"), (4, "8x"), (5, "16x")),
             default=3),
+    # [rexglue-native thread2] 2026-12-07 lowspec: F2 > VIDEO > Quality's MSAA (game/ngl_side.cpp cod3_native_msaa), the
+    # native renderer's own, so the low-end preset can turn it off here too. Both names are written: the older
+    # supersampling setting cod3_native_antialiasing asks for MSAA as well and the game takes the larger
+    # (ngl_side.cpp MsaaAsked), and with the same number both ask for the same samples (1 none, 2 2x, 4 4x, 8 8x).
+    Setting("cod3_native_msaa", "MSAA (native renderer)",
+            "Real multisampling for the 3D scene: smooth edges on guns, soldiers and the world, and soft edges on "
+            "leaves and fences. 4x is a good balance; 8x costs more on slower graphics cards. Off draws one sample "
+            "a pixel. Never the game's own 2x MSAA. Applies after a restart.",
+            "choice", ((1, "Off"), (2, "2x"), (4, "4x"), (8, "8x")), default=4,
+            cvars=("cod3_native_msaa", "cod3_native_antialiasing")),
+    # [rexglue-native thread2] 2026-12-01 F5 (owner 08:20 "Add a longer grass option"): F2 > VIDEO > Quality's
+    # Grass distance (recomp/src/game/console_budgets.cpp); it replaces cod3_grass_patches (see load()).
+    Setting("cod3_grass_distance", "Grass distance",
+            "Console: the grass the Xbox 360 draws, the 88 patches nearest you, out to 2000 units; its far edge "
+            "moves as you turn where grass is dense. Long: every patch in view is drawn, out to the level's own "
+            "grass distance and never less far than Console, so the grass reaches farther and its edge holds still "
+            "as you turn; it costs frame time on maps with a lot of grass. The same in every player's view. "
+            "Applies from the next level or map.",
+            "choice", (("console", "Console"), ("long", "Long")), default="console"),
     Setting("cod3_shadow_quality", "Shadow quality",   # [acct2-main] 2026-11-28 F2's
             "Shadows of soldiers, vehicles and other moving things. Off removes them and keeps the "
             "sunlight.",
@@ -253,11 +309,9 @@ SETTINGS: List[Setting] = [
     Setting("cod3_user_textures", "Your own textures (insignia censor)",   # [acct2-main] 2026-11-28 F2's
             "Use the texture pack built from the insignia censor (Textures page) and your own pictures, when it is "
             "there.", "bool", default=True),
-    Setting("cod3_graphics_api", "Graphics API",
-            "Which graphics API draws the game. Automatic uses Vulkan; Direct3D 12 is there if Vulkan "
-            "doesn't work on your PC.",
-            "choice", (("auto", "Automatic (Vulkan)"), ("d3d12", "Direct3D 12"), ("vulkan", "Vulkan")),
-            default="auto", platforms=("windows",)),
+    # [rexglue-native thread2] 2026-12-01 native-only (owner 2026-12-01: "emulation is no-longer a goal, we need native
+    # only"): the Windows "Graphics API" row (Direct3D 12 drew through the emulated GPU) is gone; the game draws with
+    # its native Vulkan renderer on both systems. A saved choice is dropped (RETIRED_RENDERER_SETTINGS, save()).
     Setting("cod3_skip_movies", "Skip cutscenes automatically",   # [acct2-main] 2026-11-28 F2's
             "Skips the logos, the briefing films and the level intros as soon as the game allows it.",
             "bool", default=False),
@@ -387,20 +441,73 @@ SETTINGS: List[Setting] = [
                        ("rainbow", "Rainbow (smooth)"),
                        ("rainbow_codes", "Rainbow (^ colors)"),  # [claude-setup] 2026-11-03 "Both as choices"
                        ("gold", "Gold, like the key caps")), default="original"),
-    # [acct2-decomp] 2026-11-05 (owner 08:50: "reduce or completely eliminate the need to "press and hold""):
-    # game/use_hold.h, both programs.
-    Setting("cod3_use_hold_ms", "Use: hold or press",
-            "How long Use is held to pick up a weapon or ammo, man a gun or get into a vehicle. The game's own is "
-            "250 ms; 0 makes it a press, and the hints then say \"Press\" instead of \"Press and hold\". On a "
-            "controller Use is also Reload, so at 0 a press near a weapon picks it up instead of reloading. "
-            "Planting a charge or opening a gate keeps its own time. In multiplayer each player's own setting "
-            "counts, on their own console (split-screen players 2 to 4: the game's F2 > Prompts).",  # [acct2-main]
-            # [rexglue-native] 2026-11-24 (owner 06:15: "our options for hold to press needs to be revisited and
-            # corrected"): in order on one scale, as the game's OPTIONS row and F2; 250 ms listed once (the game's).
-            "int", ((0, "0 ms (a press)"), (100, "100 ms"), (-1, "250 ms (the game's)"), (500, "500 ms")),
+    # The buttons that are held or pressed, both programs, in the same words as the game's Options and F2.
+    # [sens-1222] 2026-12-22 (owner: "That option needs a complete audit ... including the wording change"): each row
+    # names its button (it was "Use: hold or press" alone, taken for sprint's).
+    Setting("cod3_sprint_toggle", "Sprint button",
+            "Hold: you sprint while the button is held. Tap or hold: a short tap also keeps you sprinting until you "
+            "stop, aim, fire, crouch or tap again. Split-screen players 2 to 4 choose their own in the game.",
+            "choice", ((False, "Hold"), (True, "Tap or hold")), default=False),
+    Setting("cod3_use_hold_ms", "Use on controller",
+            "How long the controller's Use button is held to pick up a weapon or ammo, man a gun or get into a "
+            "vehicle. The same button reloads, so a shorter press reloads; as a press it takes what is in reach and "
+            "reloads only when nothing is. The hints say \"Press\" or \"Press and hold\" to match. Planting a "
+            "charge or opening a gate keeps its own time. Split-screen players 2 to 4 choose their own in the game.",
+            "int", ((0, "Press"), (100, "Hold 100 ms"), (-1, "Hold 250 ms (the game's)"), (500, "Hold 500 ms")),
             min=-1, max=1000, default=-1),
+    Setting("cod3_use_hold_kbm_ms", "Use on keyboard",
+            "The same for the keyboard's Use key. A press, because reloading has a key of its own.",
+            "int", ((-2, "Not picked (a press, or the time picked for the controller)"), (0, "Press"), (100, "Hold 100 ms"),
+                    (250, "Hold 250 ms"), (500, "Hold 500 ms")),
+            min=-2, max=1000, default=-2),
 ]
 BY_KEY: Dict[str, Setting] = {s.key: s for s in SETTINGS}
+
+
+# [rexglue-native thread2] 2026-12-07 lowspec (owner: "Also our low PC spec is EXTREMELY out of date. Nothing should be
+# using the game's MSaa for 2x's."): the game's F2 > VIDEO "Low-end PC settings" (recomp/src/ui/hud_overlay.cpp
+# ApplyLowEndPreset), for the rows this tool has; the game's button also sets what only F2 has (Output scaling,
+# the game's own MSAA off, split-screen grass, the CPU waits, native code, test checks). The same values in both
+# (tests/test_game_settings.py LowEndPresetTests). Every one is for the whole screen, on Windows and Linux alike.
+LOW_END_PRESET: Dict[str, Any] = {
+    "cod3_render_resolution": "720p",   # the native picture is drawn at this size (1080p: 2.25x the pixels)
+    "cod3_native_msaa": 1,              # MSAA off: one sample a pixel (4x: four times the 3D scene's traffic)
+    "anisotropic_override": 2,          # 2x: half the texture reads of the default 4x; natively "Game default" is none
+    "cod3_hd_textures": False,          # the HD pack takes about 4x the texture memory
+    "cod3_shadow_quality": "off",       # no dynamic shadow maps, the game's or the native renderer's
+    "cod3_grass_distance": "console",   # the console's 88 grass patches
+    "cod3_depth_of_field": False,       # the game's full-screen blur passes
+    "cod3_motion_blur": False,
+}
+# Anisotropic filtering values the native renderer draws with one sample (Game default, Off, 1x): already cheaper.
+_ONE_SAMPLE_ANISOTROPY = (-1, 0, 1)
+
+
+def _render_height(value: Any) -> Optional[int]:
+    """The height of a cod3_render_resolution value, or None (Match the screen, Xbox 360 original, unknown)."""
+    named = {"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160, "4320p": 4320, "4k": 2160, "8k": 4320}
+    if value in named:
+        return named[value]
+    m = re.fullmatch(r"(\d{1,5})x(\d{1,5})", value) if isinstance(value, str) else None
+    return int(m.group(2)) if m else None
+
+
+def low_end_changes(current: dict) -> dict:
+    """The settings LOW_END_PRESET changes in `current` (the form's values), as the game's button does: a choice
+    already cheaper is kept (Xbox 360 original or a size up to 720 lines; Anisotropic filtering that draws one sample)."""
+    changes = {}
+    for key, value in LOW_END_PRESET.items():
+        before = current.get(key, BY_KEY[key].default)
+        if before == value and type(before) is type(value):
+            continue
+        if key == "cod3_render_resolution":
+            height = _render_height(before)
+            if before == "original" or (height is not None and height <= 720):
+                continue
+        if key == "anisotropic_override" and before in _ONE_SAMPLE_ANISOTROPY and not isinstance(before, bool):
+            continue
+        changes[key] = value
+    return changes
 
 
 # [f2-menus] 2026-11-10 The functions below also take another game's settings (c3w/x360_ports.py: World at War,
@@ -688,7 +795,35 @@ def load(out_dir: Path, settings: Optional[Iterable[Setting]] = None, file_name:
         if raw is not None:
             value = _from_toml(s, raw)
         result[s.key] = value if value is not None and s.valid(value) else s.default
+    # [rexglue-native thread2] 2026-12-01 F5: a file the game hasn't carried over yet shows what it will make of it
+    # (console_budgets.cpp MigrateGrassSetting): a saved cod3_grass_patches above 88 is "long", unless
+    # cod3_grass_distance is saved too.
+    old_grass = found.get("cod3_grass_patches")
+    if "cod3_grass_distance" in result and "cod3_grass_distance" not in found and old_grass is not None:
+        patches = _from_toml(_RETIRED_GRASS, old_grass)
+        if patches is not None:
+            result["cod3_grass_distance"] = "long" if patches > 88 else "console"
     return result
+
+
+# [rexglue-native thread2] 2026-12-01 native-only: settings that chose the emulated GPU, retired in the game
+# (recomp/src/ui/hud_overlay.cpp cod3_graphics_api, game/ngl_side.cpp cod3_native_vulkan). The game drops a saved value
+# at its start; save() drops the line too, whatever its value, so a file the tool writes never asks for emulation.
+# The Direct3D 12 backend's V-Sync flag goes the same way: vsync writes only the Vulkan one now (the window is always
+# Vulkan's, the host backend's presenter), so a d3d12_allow_variable_refresh_rate_and_tearing line is dropped too.
+# [rexglue-native thread2] 2026-12-07 lowspec: and swap_post_effect, the emulated swap's FXAA (nothing reads it natively).
+RETIRED_RENDERER_SETTINGS = ("cod3_graphics_api", "cod3_native_vulkan",
+                             "d3d12_allow_variable_refresh_rate_and_tearing", "swap_post_effect")
+
+
+def retired_renderer_lines(out_dir: Path, file_name: str = FILE_NAME) -> Dict[str, Any]:
+    """The retired renderer settings cod3.toml still has (name: value), which save() drops."""
+    found = read_values(out_dir, file_name)
+    return {name: found[name] for name in RETIRED_RENDERER_SETTINGS if name in found}
+
+
+# The game's grass count before 2026-12-01, read only to carry it over (load()).
+_RETIRED_GRASS = Setting("cod3_grass_patches", "", "", "int", min=88, max=1024, default=88)
 
 
 def check(values: dict, settings: Optional[Iterable[Setting]] = None) -> None:
@@ -735,7 +870,7 @@ def save(out_dir: Path, values: dict, settings: Optional[Iterable[Setting]] = No
     if settings is None:
         values = with_console_language(values)
     check(values, settings)
-    if not values:
+    if not values and not retired_renderer_lines(out_dir, file_name):
         return
     if game_running(out_dir, names=exes):
         raise common.SetupError("Close the game first: it saves its own settings when it quits.")
@@ -751,7 +886,11 @@ def save(out_dir: Path, values: dict, settings: Optional[Iterable[Setting]] = No
             wanted[name] = (by_key[key], value)
     done: Set[str] = set()
     first_header = None
+    retired: List[int] = []   # native-only: lines of RETIRED_RENDERER_SETTINGS, dropped below
     for i, info in enumerate(_scan(lines)):
+        if info.name in RETIRED_RENDERER_SETTINGS:
+            retired.append(i)
+            continue
         if info.header and first_header is None:
             first_header = i
         if info.name in wanted:
@@ -761,6 +900,10 @@ def save(out_dir: Path, values: dict, settings: Optional[Iterable[Setting]] = No
                 continue   # already so: the line stays as it is
             line = lines[i]
             lines[i] = line[:info.start] + _to_toml(s, value) + line[info.end:]
+    for i in reversed(retired):
+        if first_header is not None and i < first_header:
+            first_header -= 1
+        del lines[i]
     # A setting the file doesn't have is its default already; only others are added.
     added = [f"{name} = {_to_toml(s, value)}{newline}" for name, (s, value) in wanted.items()
              if name not in done and not (value == s.default and type(value) is type(s.default))]

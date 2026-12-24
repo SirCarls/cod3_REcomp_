@@ -119,58 +119,19 @@ class WindowTests(unittest.TestCase):
         root.update_idletasks()
         self.assertEqual(panel["titles"], ["Display", "Sound"])
         frames = [w for w in s.winfo_children() if isinstance(w, ttk.Frame)]   # the tab bar, the tabs, the buttons
-        buttons = frames[0].winfo_children()
+        buttons = [w for w in frames[0].winfo_children() if isinstance(w, ttk.Button)]
         styles = sorted(str(b.cget("style")) for b in buttons)
         self.assertEqual(styles, ["SubTab.Accent.TButton", "SubTab.Ghost.TButton"])
         panel["show"]("Sound")
         self.assertEqual(sorted(str(b.cget("style")) for b in buttons), styles)   # one chosen, one not
-        save_btn = next(w for w in frames[-1].winfo_children() if w.cget("text") == "Save game settings")
+        save_btn = next(w for w in frames[-1].winfo_children()
+                        if isinstance(w, ttk.Button) and w.cget("text") == "Save game settings")
         self.assertEqual(str(save_btn.cget("state")), "disabled")      # nothing changed yet
         mute.set(True)
         self.assertEqual(str(save_btn.cget("state")), "normal")
         save_btn.invoke()
         self.assertTrue(saved["mute"])
         self.assertEqual(str(save_btn.cget("state")), "disabled")
-
-    def test_a_long_checkbox_wraps(self):
-        from tkinter import ttk
-        w = self.widgets
-        box = w.autowrap(ttk.Checkbutton(self.root, text="A long checkbox text " * 6), 300)
-        style = str(box.cget("style"))
-        self.assertTrue(style.startswith("C3WWrap") and style.endswith(".TCheckbutton"), style)
-        self.assertEqual(w._wrap_of(box), w.px(300))
-        w._set_wrap(box, w.px(200))
-        self.assertEqual(w._wrap_of(box), w.px(200))
-        other = w.autowrap(ttk.Checkbutton(self.root, text="Another"), 300)
-        self.assertNotEqual(str(other.cget("style")), style)   # each its own: one wrap doesn't move the other
-        self.assertEqual(w._wrap_of(box), w.px(200))
-
-    def test_a_packed_row_reflows(self):
-        from tkinter import ttk
-        bar = ttk.Frame(self.root)
-        bar.pack()
-        self.widgets.button_row(bar, [(f"Button {i}", lambda: None, "") for i in range(4)])
-        ttk.Button(bar, text="One more").pack(side="left")
-        self.widgets.reflow(bar)
-        self.assertEqual({b.winfo_manager() for b in bar.winfo_children()}, {"grid"})
-        self.assertEqual({b.grid_info()["row"] for b in bar.winfo_children()}, {0})
-
-    def test_a_row_of_buttons_wraps_and_comes_back(self):
-        from tkinter import ttk
-        bar = ttk.Frame(self.root)
-        bar.pack()
-        for i in range(6):
-            ttk.Button(bar, text=f"Button {i}", width=0)
-        self.widgets.flow(bar, gap=4)
-        self.root.update_idletasks()
-        one_row = sum(b.winfo_reqwidth() for b in bar.winfo_children())
-        self.assertEqual({b.grid_info()["row"] for b in bar.winfo_children()}, {0})
-        self.assertTrue(self.widgets._place_flow(bar, one_row // 2))
-        rows = {b.grid_info()["row"] for b in bar.winfo_children()}
-        self.assertGreater(len(rows), 1)
-        self.assertFalse(self.widgets._place_flow(bar, one_row // 2))   # the same room: nothing to do
-        self.assertTrue(self.widgets._place_flow(bar, None))
-        self.assertEqual({b.grid_info()["row"] for b in bar.winfo_children()}, {0})
 
 
 if __name__ == "__main__":

@@ -1,0 +1,40 @@
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -634,6 +634,20 @@
+   fused_detail::VectorMultiplyAdd(d, a, c, b, true);
+ }
+ 
++//=============================================================================
++// vrsqrtefp, vrsqrtefp128: NaN for a negative input
++//=============================================================================
++// A negative input (not -0, and not a denormal, which VSCR[NJ] reads as -0 and so gives -inf) gives the VMX default
++// NaN, 0x7FC00000, on the PS3 (3332 of 3332 stored records). x86's sqrtps gives its own default NaN, 0xFFC00000,
++// which the division keeps. A NaN input still comes back quieted, unchanged, as on the hardware. Under the VMX flush
++// mode's DAZ a negative denormal compares equal to zero, so it isn't caught here. [rexglue-native thread2 sdkcheck,
++// patch 0363]
++inline simde__m128 VectorReciprocalSqrtEstimate(simde__m128 x) noexcept {
++  const simde__m128 result = simde_mm_div_ps(simde_mm_set1_ps(1.0f), simde_mm_sqrt_ps(x));
++  const simde__m128 negative = simde_mm_cmplt_ps(x, simde_mm_setzero_ps());  // false for -0 and NaN
++  return simde_mm_blendv_ps(result, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7FC00000)), negative);
++}
++
+ }  // namespace rex::ppc
+ 
+ //=============================================================================
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -131,9 +131,10 @@
+ 
+ bool build_vrsqrtefp(BuilderContext& ctx) {
+   // TODO: see if we can use rsqrt safely
++  // Also builds vrsqrtefp128. A negative input gives 0x7FC00000 as on the hardware (rex::ppc::
++  // VectorReciprocalSqrtEstimate). [rexglue-native thread2 sdkcheck, patch 0363]
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_unary_expr(
+-      "simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(simde_mm_load_ps({vA}.f32)))");
++  ctx.emit_vec_fp_unary_expr("rex::ppc::VectorReciprocalSqrtEstimate(simde_mm_load_ps({vA}.f32))");
+   return true;
+ }
+ 

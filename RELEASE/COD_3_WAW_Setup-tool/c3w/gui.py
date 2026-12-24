@@ -38,17 +38,23 @@ from .gui_ports import Ports  # [waw-decomp] World at War, Call of Duty 2 and Ca
 from .gui_log import LogPage
 from .gui_pages import Pages, clean_path_text  # [acct2-decomp] clean_path_text
 from .gui_updates import Updates  # [updater] the setup tool's own update checks
-from .gui_addons import Addons  # [acct2-decomp] map packs (and later mods) on Set up
+from .gui_my_games import MyGames
+from .menu_lettering import MenuLetterings
 from .gui_tabkit import TabKit  # [acct2-ocr] 2026-11-22 the other tabs in Call of Duty 3's layout
+from . import disc_programs
 from . import disc_needs  # [acct2-decomp] what each disc gives
 from . import build_needs  # [acct2-decomp] what the build needs on this PC, kept up to date on Set up
 from .pipeline import KNOWN_XEX, TOOL_VERSION, BuildOptions, Pipeline
+from .project_paths import ProjectPaths
+from .small_window import PageList, SmallestWindow
+from .window_size import Screens, WindowSize
 from .widgets import ScrollFrame, px, section, hint, tip  # noqa: F401 - ScrollFrame/px kept importable from gui
+from .window_picture import WindowPicture, name_this_program  # [portable-1221] the window's icon, from the disc
 from .xiso import XisoImage
 
 SETTINGS_FILE = common.config_dir() / "settings.json"
 PAD = {"padx": 6, "pady": 3}
-DISC_TYPES = [("Disc images", "*.iso *.ISO")]
+DISC_TYPES = [("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip")]
 
 
 PATCH_TYPES = [("Patch downloads", "*.zip *.ZIP *.exe *.EXE")]
@@ -58,14 +64,14 @@ _USER = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
 OLD_WORK_DEFAULTS = {common.cache_dir() / "work", Path("/var/tmp") / f"{common.APP_ID}-{_USER}"}
 # The window's own settings, saved with the others but not part of a profile
 # (games.TabState writes the tab keys).
-UI_KEYS = ("ui_geometry", "ui_zoomed")
+UI_KEYS = (WindowSize.SETTING, WindowSize.SCALE_SETTING, "ui_zoomed")
 SIDEBAR_W, SIDEBAR_COMPACT_W = 200, 132
 LABEL_W, LABEL_COMPACT_W = 190, 150   # the forms' label column
 COMPACT_BELOW = 900   # window width (at 96 DPI) under which the sidebar and the label column get narrow
 # [acct2-ocr] 2026-11-22 (860 before: the widest pages, Set up's and Big Red One's and Finest Hour's Play, need
 # 650 to 670 px beside the full sidebar, so 860 to 880 px windows scrolled sideways.) A page name too long for
 # the narrow sidebar has a short form there:
-COMPACT_PAGE_LABELS = {"Textures & censoring": "Textures"}
+COMPACT_PAGE_LABELS = {"Textures & censoring": "Textures", "Camos & gloves": "Camos"}
 
 
 def desktop_scale(root: tk.Tk) -> float:
@@ -104,7 +110,7 @@ def apply_desktop_scale(root: tk.Tk) -> float:
         return scale   # Windows: Tk already sizes its point-sized fonts for the DPI
     root.tk.call("tk", "scaling", scale * 96.0 / 72.0)
     for name in tkfont.names(root):
-        f = tkfont.nametofont(name, root=root)
+        f = tkfont.Font(root=root, name=name, exists=True)
         size = int(f.cget("size"))
         if size < 0:   # pixels
             f.configure(size=-max(1, round(-size * scale)))
@@ -123,7 +129,7 @@ def format_duration(seconds: float) -> str:
 
 # [acct2-ocr] 2026-11-22 TabKit first: its Set up and Play pages of Big Red One, Finest Hour and the Xbox 360 ports
 # (Call of Duty 3's layout) take the place of gui_games', gui_fh's and gui_ports' own, whose logic they use.
-class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [waw-decomp] Ports
+class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-decomp] Ports
     def __init__(self, root: tk.Tk, launcher: bool):
         self.root = root
         self.launcher = launcher
@@ -138,10 +144,12 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         # A settings file copied from another system (Linux to Windows or
         # back) has paths that mean something else here: use the defaults.
         from .profiles import PATH_KEYS
-        s, foreign = common.drop_foreign_paths(s, PATH_KEYS)
+        path_keys = PATH_KEYS + (MyGames.FILES_SETTING,)
+        s, foreign = common.drop_foreign_paths(s, path_keys)
         if foreign:
             self.log.warn(f"{SETTINGS_FILE} was saved on another kind of system; its folders were "
                           f"not used here ({', '.join(foreign)}). Pick them again, or keep the defaults.")
+        s = ProjectPaths().after_loading(s, path_keys)   # saved relative to the project folder, which may have moved
         self._saved_ui = {k: s.get(k) for k in UI_KEYS}
 
         # Launched from <output>/launcher: that output folder is the default.
@@ -242,31 +250,27 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self._init_bro_settings(s)   # [acct2-bro]
         self._init_fh_settings(s)   # [acct2-decomp] 2026-11-21
         self._init_port_settings(s)   # [waw-decomp]
+        self.my_games = MyGames(self, s)
         self._last_out = self.v_out.get().strip()
 
-        # The mouse wheel scrolls the page, never the value of a number box or
-        # list under the pointer (that changed "Build threads" while scrolling).
-        for cls in ("TSpinbox", "TCombobox"):
-            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                root.bind_class(cls, ev, lambda e: None)
         root.title(common.APP_NAME)
+        self._window_picture = WindowPicture(root)   # [portable-1221] and again in _output_changed
+        self._window_picture.show(self.v_out.get())
         # Small windows (and small screens) work: the pages scroll.
-        root.minsize(px(420), px(320))
-        # The game's F2 font (from the project, for this program only) for
-        # the tabs, the main buttons and Call of Duty 3's title.
-        self._chrome_font = fonts.load_project_font(root, Path(__file__).resolve().parent.parent,
-                                                    common.config_dir())
-        if self._chrome_font:
-            theme.set_chrome_font(root, *self._chrome_font)
-        self._display_font = theme.set_game_fonts(root, self.tabs.game)
+        root.minsize(*SmallestWindow.on(Screens.under_the_pointer(root)))
+        self._title_fonts = fonts.TitleFonts(root, MenuLetterings.SHARED.fonts,
+                                             {game: own.fonts for game, own in MenuLetterings.BY_GAME.items()},
+                                             otherwise=fonts.FontFace(theme.ui_family(root), "bold"))
+        theme.set_tab_font(root, self._title_fonts.shared)
+        theme.set_title_font(root, self._title_fonts.of_game(self.tabs.game))
         theme.apply(root, self.tabs.theme_for(self.tabs.game), self.accent, px)
         theme.listeners.append(self._on_theme)
 
         self._build_shell()
         self.pages: Dict[str, dict] = {}
         builders = {"setup": self._page_setup, "play": self._page_play, "textures": self._page_textures,
-                    "maps": self._page_maps, "tools": self._page_tools, "log": self._page_log,
-                    "about": self._page_about, "waw_content": self._page_waw_content,
+                    "camos_gloves": self._page_camos_gloves, "maps": self._page_maps, "tools": self._page_tools,
+                    "log": self._page_log, "about": self._page_about, "waw_content": self._page_waw_content,
                     # [acct2-bro] Big Red One (gui_games.py, c3w/bro.py)
                     "bro_setup": self._page_bro_setup, "bro_play": self._page_bro_play,
                     # [acct2-decomp] 2026-11-21 Finest Hour (gui_fh.py, c3w/fh.py)
@@ -293,6 +297,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         for v in (self.v_steam, self.v_xbox, self.v_pc, self.v_alt):
             v.trace_add("write", lambda *a: self._validate_waw())
         self._validate_iso()
+        self.my_games.start()
         self._bro_check_disc()   # [acct2-bro]
         self._fh_check_disc()   # [acct2-decomp] 2026-11-21
         for gid in games.X360_PORTS:   # [waw-decomp]
@@ -329,11 +334,13 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         divider.grid(row=2, column=1, sticky="ns")
         theme.recolor(divider)
 
-        ttk.Frame(sb, style="Sidebar.TFrame", height=px(14)).pack(side="top", fill="x")
+        top_margin = ttk.Frame(sb, style="Sidebar.TFrame", height=px(14))
+        top_margin.pack(side="top", fill="x")
         # Each tab's own pages (gui_games._build_navs); only the current tab's show.
         self.nav_host = ttk.Frame(sb, style="Sidebar.TFrame")
         self.nav_host.pack(side="top", fill="x")
         self._build_navs()
+        self.page_list = PageList(root, top_margin, self.navs)
 
         # The look, at the sidebar's foot (also on Tools > Appearance): for the tab in view.
         foot = self.sidebar_foot = ttk.Frame(sb, style="Sidebar.TFrame", padding=(px(16), px(8), px(12), px(14)))
@@ -356,6 +363,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self.swatches.append(sw)
         tip(ttk.Button(arow, text="Accent color...", style="SidebarLink.TButton", cursor="hand2",
                        command=self._pick_accent), "Pick this tab's highlight color.").pack(side="left")
+        widgets.DropDownList.of(cb)
         self.lbl_version = ttk.Label(foot, text=f"Version {TOOL_VERSION}", style="SidebarDim.TLabel")
         self.lbl_version.pack(anchor="w", pady=(px(10), 0))
 
@@ -401,12 +409,19 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         # [acct2-ocr] 2026-11-22 fitted at once: a page that changed while hidden (another sub-tab, the window
         # resized) kept its old size, a scroll bar it no longer needed or the bottom cut off, for up to 0.5 s
         p["scroll"].relayout()
+        self._letter_page_title()
         for (gid, k), (btn, _) in self.nav_items.items():
             if gid == owner:
                 btn.configure(style="NavSelected.TButton" if k == key else "Nav.TButton")
         self._color_stripes()
         if p.get("on_show"):
             p["on_show"]()
+
+    def _letter_page_title(self) -> None:
+        """The shown page's title in the shown game's lettering (the Log page belongs to every game)."""
+        title = getattr(self.pages[self.page]["scroll"].inner, "c3w_page_title", None)
+        if title is not None:
+            title.show(MenuLetterings.of_game(self.tabs.game), self._title_fonts.of_game(self.tabs.game))
 
     def _color_stripes(self) -> None:
         """The marker beside the current tab's selected page."""
@@ -443,11 +458,15 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         # The header follows the window's height; a low window gives its
         # room to the page (and the bottom bar's buttons get the usual size).
         self._fit_hero(event.height)
+        self._fit_page_list()
         low = not self._hero_h
         if low != self._low or getattr(self, "_actions_compact", None) != (compact or low):
             self._low = low
             self._compact_actions(compact or low)
         self._fit_bottom_soon()   # [acct2-ocr] 2026-11-22
+
+    def _fit_page_list(self) -> None:
+        self.page_list.fit(self.root.winfo_height() - self.tabbar.winfo_reqheight() - self._hero_h)
 
     # [acct2-ocr] 2026-11-22 (owner 00:13: "sizing issues ... every tab and sub-tab"): the game tabs always fit.
     # With seven of them, "UNITED OFFENSIVE" was cut off (or hidden) in any window under 1212 px at 96 DPI, the
@@ -466,8 +485,8 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         bar.columnconfigure(len(cells) + 1, weight=1)
         self.root.update_idletasks()
         btn = self.tab_items[games.GAMES[0].id]["button"]
-        self._tab_font = tkfont.nametofont(str(ttk.Style(self.root).lookup("GameTab.TButton", "font") or
-                                               "TkDefaultFont"), root=self.root)
+        tab_font = str(ttk.Style(self.root).lookup("GameTab.TButton", "font") or "TkDefaultFont")
+        self._tab_font = tkfont.Font(root=self.root, name=tab_font, exists=True)   # nametofont(root=) needs Python 3.10
         self._tab_extra = max(0, btn.winfo_reqwidth() - self._tab_font.measure(btn.cget("text")))
         self._tab_fit: Optional[tuple] = None
         self._tab_cells = cells   # last: _fit_tabs (from a <Configure> above) waits for it
@@ -527,13 +546,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         enough for the Set up page without scrolling. Never bigger than the
         screen (then the scrollbars take over)."""
         self.root.update_idletasks()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        saved = str(self._saved_ui.get("ui_geometry") or "")
-        try:
-            w, h = (int(v) for v in saved.lower().split("x", 1))
-        except ValueError:
-            w = h = 0
-        if w < px(420) or h < px(320):
+        w, h = WindowSize.saved(self._saved_ui) or (0, 0)
+        smallest = SmallestWindow.on(Screens.under_the_pointer(self.root))
+        if w < smallest[0] or h < smallest[1]:
             pages = [p["scroll"] for p in self.pages.values()]
             setup = self.pages["setup"]["scroll"]
             w = (px(SIDEBAR_W) + 1 + max(p.inner.winfo_reqwidth() for p in pages) +
@@ -542,7 +557,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
                  px(HERO_H) + px(8))
             # [acct2-ocr] 2026-11-22 and wide enough for every game tab's full name (it was 72 px short)
             w = max(w, self.tabs_full_width())
-        self.root.geometry(f"{min(w, int(sw * 0.95))}x{min(h, int(sh * 0.88))}")
+        self.root.geometry(WindowSize.that_fits((w, h), Screens.under_the_pointer(self.root)))
         if self._saved_ui.get("ui_zoomed"):
             try:
                 if IS_WINDOWS:
@@ -672,6 +687,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self._theme_log(c)
         self._theme_pages(c)
         self._theme_games(c)
+        if getattr(self, "page", None):
+            self._letter_page_title()
+            self._fit_page_list()
 
     # ------------------------------------------------------------------ bottom bar and banner
     def _build_bottom_bar(self, main) -> None:
@@ -874,7 +892,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self._last_out = new
         self._update_build_state()
         self._refresh_maps()
-        self._refresh_addons()   # [acct2-decomp]
+        self.my_games.refresh()
         self._output_changed()
 
     # ------------------------------------------------------------------ helpers
@@ -999,7 +1017,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         b.pack(side="right", anchor="n", padx=(px(12), 0))
         tip(b, "Put your disc images and downloads here: they're found by themselves.")
 
-        d = section(t, "Your disc", 1, columns=1)
+        d = self.my_games.panel(t, games.COD3, 1).by_hand
         self._grid_cols(d)
         self._row(d, 0, "Call of Duty 3 (Xbox 360)", self.v_iso, [
             ("ISO...", lambda: self._pick_file(self.v_iso, "Call of Duty 3 disc image", DISC_TYPES),
@@ -1009,12 +1027,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
             tooltip="Your Call of Duty 3 Xbox 360 disc image: USA/Europe, Germany, or Europe "
                     "(French, Spanish, Italian). All three build the campaign; only the USA/Europe disc has the "
                     "multiplayer program the recomp knows. The Japanese disc can't be built. Other discs add "
-                    "voices (Play page) and the censored campaign (Textures & censoring).")  # [acct2-decomp] KNOWN_XEX has all three
+                    "voices (Play page) and the German release's pictures (Textures & censoring).")  # [acct2-decomp] KNOWN_XEX has all three
         self.lbl_iso_status = hint(d, var=self.v_iso_status)
         self.lbl_iso_status.grid(row=1, column=1, columnspan=2, sticky="w")
-        hint(d, "Tip: put your disc images and downloads in the input folder and they're found by "
-                "themselves.").grid(row=2, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
-        self._addons_row(d, 3)   # [acct2-decomp] the map packs, beside the disc
 
         w = section(t, "What to build", 3, columns=1)
         self._grid_cols(w)
@@ -1193,13 +1208,16 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
                     else:
                         sha = common.sha1_file(xex)   # [acct2-decomp] read once
                         ok = sha in KNOWN_XEX
-                        msg = KNOWN_XEX.get(sha, disc_needs.unknown_name(sha, "Unknown CoD3 version (default.xex "
-                                                                               "differs)"))
+                        msg = KNOWN_XEX.get(sha) or disc_programs.other_edition("cod3", "default.xex", sha)
+                elif (packed := self.my_games.check_packed(games.COD3, p)) is not None:
+                    disc, msg = packed
+                    sha, ok = (disc.program, True) if disc else (None, False)
                 elif path.is_file():
                     with XisoImage(path) as img:
                         sha = hashlib.sha1(img.read("default.xex")).hexdigest()
                         ok = sha in KNOWN_XEX
-                        msg = KNOWN_XEX.get(sha, disc_needs.unknown_name(sha, "Unknown game / version")) + \
+                        msg = (KNOWN_XEX.get(sha) or
+                               disc_programs.other_edition("cod3", "default.xex", sha)) + \
                             f" - {len(img.files)} files, {common.human(img.total_size)}"
                 else:
                     msg = "Not found."
@@ -1330,7 +1348,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         def work():
             self.log.debug(f"{what} pressed")   # [acct2-ocr] 2026-11-22
             try:
-                Pipeline(opts, self.log, self.cancel, on_step=on_step).run()
+                with self.my_games.readable_disc(opts.cod3_source if self._takes_the_discs_files(opts) else "") as disc:
+                    opts.cod3_source = disc or opts.cod3_source
+                    Pipeline(opts, self.log, self.cancel, on_step=on_step).run()
                 spent()
                 self.q.put(("done", "good", self._where_summary(opts)))
             except common.Cancelled:
@@ -1348,6 +1368,11 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self.worker.start()
         self._update_build_state()
         self._tick()
+
+    @staticmethod
+    def _takes_the_discs_files(opts: BuildOptions) -> bool:
+        """A repair or a rip of another game leaves Call of Duty 3's disc alone (Pipeline.preflight)."""
+        return not opts.only_steps or "assets" in opts.only_steps
 
     def _tick(self) -> None:
         """The time the build has taken, next to the status."""
@@ -1408,6 +1433,8 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
         self._update_build_state()
         self._needs_soon(200)   # [acct2-decomp] what is installed now
         self._refresh_maps()
+        self.my_games.refresh()
+        self.my_games.add_packs()   # those found before there was a game to put them in, or while the job ran
         if hasattr(self, "_refresh_censored"):
             self._refresh_censored()   # [acct2-decomp] a job may have swapped (or failed to swap) them
         if kind == "good" and actions is not None:
@@ -1482,7 +1509,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
                            "Downloads are pinned releases checked against their SHA-256 (see docs/SOURCES.md). "
                            "\"Where things go\" lists every folder the tool uses.",
                            [("Download and install", lambda: finish(True)), ("Cancel", lambda: finish(False))],
-                           on_close=lambda: finish(False), shares=(0.44, 0.18, 0.38))
+                           on_close=lambda: finish(False))
 
     def _where_summary(self, opts: BuildOptions) -> str:
         out = Path(opts.output_dir)
@@ -1494,7 +1521,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
 
     def _table_window(self, title: str, heading: str, columns: List[str], rows: List[tuple], note: str,
                       buttons: List[tuple], on_close: Optional[Callable[[], None]] = None,
-                      open_column: Optional[int] = None, shares: tuple = (0.26, 0.32, 0.42)) -> None:
+                      open_column: Optional[int] = None) -> None:
         """A table that follows the font size and the screen: long text wraps
         at the width in view, the rows scroll, the buttons stay in view. The
         first button is the main one."""
@@ -1512,25 +1539,14 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
             ttk.Label(t, text=name, style="Bold.TLabel").grid(row=0, column=c, sticky="w", padx=(0, px(12)),
                                                              pady=(0, px(4)))
             t.columnconfigure(c, weight=1 if c else 0)
-        wrapped = []
         for r, row in enumerate(rows, start=1):
             for c, text in enumerate(row):
                 lbl = ttk.Label(t, text=text, justify="left", style="Bold.TLabel" if c == 0 else "Hint.TLabel")
                 lbl.grid(row=r, column=c, sticky="nw", padx=(0, px(12)), pady=px(3))
-                wrapped.append((c, lbl))
             if open_column is not None and Path(row[open_column]).is_dir():
                 folder = row[open_column]
                 ttk.Button(t, text="Open", command=lambda f=folder: self._open(f)).grid(
                     row=r, column=len(row), sticky="ne", pady=px(3))
-
-        def rewrap(_=None) -> None:
-            width = max(300, body.winfo_width() - (body.vbar.winfo_width() if body.vbar.winfo_ismapped() else 0))
-            for c, lbl in wrapped:
-                want = int(width * (shares[c] if c < len(shares) else 0.3)) - 14
-                if int(lbl.cget("wraplength") or 0) != want:
-                    lbl.configure(wraplength=want)
-            body.relayout()
-        body.bind("<Configure>", rewrap, add="+")
 
         def close(action: Optional[Callable[[], None]] = None) -> None:
             try:
@@ -1685,13 +1701,17 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates, Addons):   # [
             zoomed = False
         ui["ui_zoomed"] = zoomed
         if zoomed or self.root.state() != "normal":
-            ui["ui_geometry"] = self._saved_ui.get("ui_geometry") or ""
+            for key in (WindowSize.SETTING, WindowSize.SCALE_SETTING):
+                ui[key] = self._saved_ui.get(key) or ""
         else:
-            ui["ui_geometry"] = f"{self.root.winfo_width()}x{self.root.winfo_height()}"
+            ui.update(WindowSize.to_save(self.root.winfo_width(), self.root.winfo_height()))
         return ui
 
     def _save(self) -> None:
-        common.write_json(SETTINGS_FILE, {**self._settings(), **self._ui_settings()})
+        from .profiles import PATH_KEYS
+        kept = {**self._settings(), **self.my_games.settings()}
+        common.write_json(SETTINGS_FILE, {**ProjectPaths().for_saving(kept, PATH_KEYS + (MyGames.FILES_SETTING,)),
+                                          **self._ui_settings()})
 
     def _save_quietly(self) -> None:
         try:
@@ -1741,6 +1761,7 @@ def run(launcher: bool = False) -> int:
     # [acct2-ocr] 2026-11-22 this start's session log (cod3_waw_setup.main starts it first; this is for a start
     # without it), with the window's own versions
     common.start_session_log("the window" + (" (launcher)" if launcher else ""))
+    name_this_program()
     root = tk.Tk()
     common.session_info(f"window: Tk {root.tk.call('info', 'patchlevel')}, windowing system "
                         f"{root.tk.call('tk', 'windowingsystem')}, screen {root.winfo_screenwidth()}x"

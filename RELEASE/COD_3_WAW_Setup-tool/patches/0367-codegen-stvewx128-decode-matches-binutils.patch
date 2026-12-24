@@ -1,0 +1,16 @@
+diff --git a/src/codegen/ppc/opcode.cpp b/src/codegen/ppc/opcode.cpp
+--- a/src/codegen/ppc/opcode.cpp
++++ b/src/codegen/ppc/opcode.cpp
+@@ -1062,8 +1062,10 @@
+           return Opcode::stvx128;  // 0011100
+         case 44:
+           return Opcode::lvxl128;  // 0101100
+-        case 48:
+-          return Opcode::stvewx128;  // 0110000
++        case 24:
++          // binutils VX128_1(4, 387): xop 0x183, so bits 21-27 are 0011000. The SDK had 48 (0110000), which
++          // no VX128_1 instruction uses. [rexglue-native thread2 sdkcheck, patch 0367]
++          return Opcode::stvewx128;  // 0011000
+         case 60:
+           return Opcode::stvxl128;  // 0111100
+         case 64:

@@ -1,10 +1,10 @@
-"""Call of Duty 2, World at War and Call of Duty 4 (Xbox 360) recompiled for PC from your own disc, the same way
-Call of Duty 3 is: the same ReXGlue SDK, patches and toolchain, Linux and Windows.
+"""Call of Duty 2, World at War, Call of Duty 4 and Black Ops (Xbox 360) recompiled for PC from your own disc, the
+same way Call of Duty 3 is: the same ReXGlue SDK, patches and toolchain, Linux and Windows.
 [waw-decomp] (owner 2026-11-08 13:02: "Please include cod2 WAW and cod4 within this release"; 2026-11-07 11:49:
 "the setup tool says rust, but it should be the same as cod3's SDK / Vulkan and Dx12").
 
-Each game's port is a folder next to Call of Duty 3's recomp/ (recomp_cod2/, recomp_waw/, recomp_cod4/), made by
-the second account's chats acct2-cod2, acct2-waw and acct2-cod4. A build here:
+Each game's port is a folder next to Call of Duty 3's recomp/ (recomp_cod2/, recomp_waw/, recomp_cod4/,
+recomp_bo1/). A build here:
 
 1. Checks the disc: an Xbox 360 disc image (.iso) or a folder copied from the disc, whose programs (default.xex,
    default_mp.xex) are the ones the port's tables were made for (their SHA-1s below).
@@ -14,7 +14,8 @@ the second account's chats acct2-cod2, acct2-waw and acct2-cod4. A build here:
 4. Copies the port into <work>/<game>, the programs into its assets/, translates their PowerPC code (the codegen)
    and compiles it with CMake against the SDK.
 5. Packs each program with the libraries it needs into <output>/<game>/bin (and bin-windows for the Windows version
-   made on Linux), with launchers and <game>.json.
+   made on Linux), with launchers and <game>.json. Steps 4 and 5 are the same for Linux and Windows: what differs
+   is the kit they are given (game_kit.py).
 
 Graphics are the SDK's Xenos GPU emulation for now (Vulkan on Linux and Windows), as for Call of Duty
 3 before its native renderer; each game's native renderer comes later from its own chat. The disc is only read; what
@@ -32,10 +33,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import binaries, cross, deps, game_settings, port_hd, rippers, upscale
-from .common import (IS_LINUX, IS_WINDOWS, Log, SetupError, copy_tree, dir_size, exe_name, free_space,
-                     host_triple, human, is_within, overlaps, read_json, resolved, safe_rmtree, sha1_file,
-                     write_json)
+from . import binaries, deps, disc_programs, game_settings, packaging, port_hd, rippers, sdk_builds, upscale
+from .common import (IS_LINUX, IS_WINDOWS, Log, SetupError, dir_size, exe_name, free_space,
+                     host_triple, human, is_within, overlaps, read_json, refuse_running, resolved,
+                     safe_rmtree, sha1_file, write_json)
+from .game_kit import GameKit
 from .pipeline import (BINARIES_SIZE, TOOL_VERSION, WORK_NEEDED_RECOMP, BuildOptions, Pipeline, Step,
                        linux_launcher)
 from .common import project_link  # [waw-decomp] 2026-11-16 (rc2-paths)
@@ -77,6 +79,28 @@ class Port:
     max_fps_default: int = 0      # what the port starts with when its file has no line for it
     # Projects that build another folder's sources from ../recomp/src (Call of Duty 3's test pad).
     uses_cod3_src: bool = False
+    native_renderer: bool = True   # its CMake file builds the project's ngl_vk/ in, which needs glslc
+    # [portable-1221] The names where "Call of Duty: ..." up to its colon would not say which game it is.
+    short: str = ""               # on buttons and in labels: "Black Ops"
+    launcher: str = ""            # its Linux launcher, without the .sh
+    known_limits: str = ""        # what to know before building it, in one sentence ("" = nothing)
+
+    @property
+    def short_name(self) -> str:
+        return self.short or self.name.split(":")[0]
+
+    @property
+    def launcher_title(self) -> str:
+        return self.launcher or self.name.split(":")[0]
+
+    @property
+    def graphics(self) -> str:    # who draws it, for the Set up page
+        return ("the game's native renderer" if self.native_renderer else
+                "the ReXGlue SDK's emulation of the Xbox 360's graphics chip") + ", on Vulkan on Windows and Linux"
+
+    @property
+    def cmake_prefix(self) -> str:   # what its CMake file's own settings start with
+        return self.settings_prefix.rstrip("_").upper()
 
     @property
     def subdir(self) -> str:      # <output>/<id> and <work>/<id>
@@ -117,7 +141,7 @@ COD2 = Port("cod2", "Call of Duty 2", "recomp_cod2", (
 WAW = Port("waw", "Call of Duty: World at War", "recomp_waw", (
     Program("waw", "default.xex", "9972cdb7c1bf2f54c6ef7d58c9eb3b6d4a724708", "Campaign"),
 ), disc_size=7_300_000_000, settings_prefix="waw", fov="waw_fov", max_fps="waw_max_fps",
-    max_fps_zero="the game's own limit", uses_cod3_src=True)
+    max_fps_zero="the game's own limit", uses_cod3_src=True, short="World at War")
 
 COD4 = Port("cod4", "Call of Duty 4: Modern Warfare", "recomp_cod4", (
     Program("cod4", "default.xex", "2f3148ca7e4c17140e0d44714e204f570197af51", "Campaign"),
@@ -129,8 +153,16 @@ COD4 = Port("cod4", "Call of Duty 4: Modern Warfare", "recomp_cod4", (
     max_fps_zero="the game's own limit",   # [menus-native] 2026-11-24 up to 1000 (was 250), as cod4_max_fps
     uses_cod3_src=True)
 
-PORTS: Dict[str, Port] = {p.id: p for p in (COD2, WAW, COD4)}
-PORT_ORDER = ("cod2", "waw", "cod4")
+# [portable-1221] 2026-12-22 (owner: "yes it [...] can. We have tests for black ops."): its folder was there, only this
+# list left it out. One program holds the campaign and Zombies; the multiplayer one (default_mp.xex) has no project yet.
+BO1 = Port("bo1", "Call of Duty: Black Ops", "recomp_bo1", (
+    Program("bo1", "default.xex", "177af142c223a49b126c47b59555dd0a87a45541", "Campaign and Zombies"),
+), disc_size=7_300_000_000, settings_prefix="bo1", uses_cod3_src=True, native_renderer=False,
+    short="Black Ops", launcher="Call of Duty Black Ops",
+    known_limits="Black Ops has the campaign and Zombies, no multiplayer yet.")
+
+PORTS: Dict[str, Port] = {p.id: p for p in (COD2, WAW, COD4, BO1)}
+PORT_ORDER = ("cod2", "waw", "cod4", "bo1")
 
 # What a port's build adds to the work folder besides the SDK (the copy, the translated code and the objects).
 WORK_NEEDED_PORT = 6 * 1024 ** 3
@@ -190,15 +222,14 @@ def check_disc(p: Port, text: str, force_unknown: bool = False) -> Tuple[Optiona
         return None, (f"No {campaign.xex} in {disc.path.name}: this isn't a {p.name} Xbox 360 disc "
                       "(or the folder isn't the disc's top folder).")
     if got != campaign.sha1 and not force_unknown:
-        return None, (f"This {campaign.xex} (SHA-1 {got[:12]}...) isn't the one the port was made for "
-                      f"({campaign.sha1[:12]}...): a different release or region of {p.name}.")
+        return None, disc_programs.other_edition(campaign.name, campaign.xex, got)
     notes = []
     for prog in p.programs[1:]:
         s = disc.sha1.get(prog.name, "")
         if not s:
             notes.append(f"no {prog.xex}, so no {prog.label.lower()}")
         elif s != prog.sha1:
-            notes.append(f"{prog.xex} isn't the known one, so no {prog.label.lower()}")
+            notes.append(f"no {prog.label.lower()}: " + disc_programs.other_edition(prog.name, prog.xex, s))
     line = f"{p.name}: the disc the port knows ({human(disc.size)})"
     if got != campaign.sha1:
         line = f"{p.name}: an unknown {campaign.xex}, built anyway (expect errors or crashes)"
@@ -223,9 +254,11 @@ class PortPipeline(Pipeline):
 
     def __init__(self, p: Port, source: str, opts: BuildOptions, log: Log, cancel: threading.Event,
                  on_step: Optional[Callable[[int, int, str], None]] = None):
-        # Nothing of Call of Duty 3's own: no CoD3 disc, no World at War rip, no AppImage, no texture work.
+        # Nothing of Call of Duty 3's own: no CoD3 disc, no World at War rip, no texture work. [pkg-1215]
+        # 2026-12-15 the Linux version is an AppImage of the port's own or a plain bin/ folder, as the player picks
+        # (opts.appimage, the shared "Linux version" setting), as Call of Duty 3's is.
         super().__init__(replace(opts, cod3_source="", waw_steam="", waw_xbox360="", waw_pc_disc="",
-                                 waw_map_packs=[], appimage=False, upscale_textures=False, trace_build=False,
+                                 waw_map_packs=[], upscale_textures=False, trace_build=False,
                                  binaries_only=False, build_recomp=True, only_steps=[]),
                          log, cancel, on_step)
         self.port = p
@@ -244,6 +277,17 @@ class PortPipeline(Pipeline):
         self.rip: Optional[Path] = None
 
     # Call of Duty 3's pipeline asks these.
+    @property
+    def game_name(self) -> str:
+        return self.port.name
+
+    @property
+    def game_folder(self) -> Path:
+        return self.root
+
+    def _title_xex(self) -> Optional[Path]:
+        return self.port_assets / self.port.programs[0].xex   # [pkg-1215] the disc's title picture is the icon
+
     @property
     def protected(self) -> List[Path]:
         return [q for q in (self.port_src, self.out) if q]
@@ -303,6 +347,8 @@ class PortPipeline(Pipeline):
             raise SetupError(f"{p.name}'s Linux version is built on Linux. Tick the Windows version here.")
         if not (self.native or self.cross_windows):
             raise SetupError("Tick at least one version of the game to build (Linux and/or Windows).")
+        if self.native:
+            refuse_running(p.name, self.root / "bin")
         if IS_WINDOWS and self.o.build_linux:
             self.log.info(f"{p.name}: only the Windows version is made on Windows; build the Linux one on Linux.")
         for q in self.protected:
@@ -319,12 +365,14 @@ class PortPipeline(Pipeline):
         self.disc = disc
         self.programs = buildable(p, disc, self.o.force_unknown_iso)
         self.log.info("Building: " + ", ".join(f"{q.name} ({q.label.lower()})" for q in self.programs))
+        if p.known_limits:
+            self.log.info(p.known_limits)
 
         builds = int(self.native) + int(self.cross_windows)
         need_out = BINARIES_SIZE * builds
         if not self._files_in_place():
             need_out += disc.size
-        sdk_there = (self.sdk_install / "lib" / "cmake" / "rexglue").exists()
+        sdk_there = sdk_builds.for_system(IS_WINDOWS).is_installed(self.sdk_src)
         need_work = (0 if sdk_there else WORK_NEEDED_RECOMP) + WORK_NEEDED_PORT * builds
         free_out, free_work = free_space(self.out), free_space(self.work)
         self.log.info(f"Output: {self.root}  (needs ~{human(need_out)}, {human(free_out)} free)")
@@ -351,11 +399,14 @@ class PortPipeline(Pipeline):
             if resolved(self.port_src) == resolved(self.port_assets):
                 return
             self.log.info(f"Copying {self.port.name}'s files from {self.port_src}")
-            copy_tree(self.port_src, self.port_assets, self.log, self.cancel, "assets", hardlink=True)
-            return
-        self.log.info(f"Extracting {self.port_src.name} (read only) into {self.port_assets}")
-        with XisoImage(self.port_src) as img:
-            img.extract(self.port_assets, self.log, self.cancel)
+        else:
+            self.log.info(f"Extracting {self.port_src.name} (read only) into {self.port_assets}")
+        # [portable-1221] 2026-12-22: a file of the same size is kept, but not when the folder holds another disc's
+        again = disc_programs.holds_another_disc(self.port_assets, self.port.programs[0].xex,
+                                                 self.disc.sha1.get(self.port.programs[0].name, ""))
+        if again:
+            self.log.info(f"The files in {self.port_assets} aren't this disc's: every file is taken again.")
+        disc_programs.take_files(self.port_src, self.port_assets, self.log, self.cancel, "assets", again=again)
 
     # ------------------------------------------------------------------ 3. translate and compile
     def _copy_port(self) -> None:
@@ -400,7 +451,19 @@ class PortPipeline(Pipeline):
         args = [f"-DINPUTKIT_DIR={(project_link() / 'inputkit').as_posix()}"]
         if self.port.uses_cod3_src:
             args.append(f"-DCOD3_RECOMP_SRC={(tool_root / 'recomp' / 'src').as_posix()}")
+        # [waw-decomp] 2026-12-08 native-gaps a0: the project's ngl_vk/ (the native renderer), which the port's copy in
+        # the work folder can't find two folders up either: without it <port>_native_vulkan had nothing to draw with
+        # ("no ngl_vk (no ngl_vk/ folder found)" in every port build) and the emulated GPU drew instead.
+        # [pkg-1215] 2026-12-15 put back (it had dropped out of this file; the waw lighting lane found it).
+        if self.port.native_renderer:
+            args.append(f"-D{self.port.cmake_prefix}_NGL_VK_DIR={(project_link() / 'ngl_vk').as_posix()}")
         return args
+
+    def _glslc_names(self) -> Sequence[str]:
+        """FindVulkan's name for glslc, ngl_vk's own and the one of the port's CMake file."""
+        if not self.port.native_renderer:
+            return ()
+        return "Vulkan_GLSLC_EXECUTABLE", "NGL_VK_GLSLC", f"{self.port.cmake_prefix}_NGL_VK_GLSLC"
 
     def _projects(self) -> List[Tuple[str, List[Program]]]:
         """(project, its programs) for the programs this disc builds; cod2mp builds inside the port's own."""
@@ -411,16 +474,7 @@ class PortPipeline(Pipeline):
                 out.append((project, progs))
         return out
 
-    def _configure_native(self, src: Path, build: Path) -> list:
-        assert self.tc
-        return [self.tc.cmake, "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                f"-DCMAKE_C_COMPILER={self.tc.cc}", f"-DCMAKE_CXX_COMPILER={self.tc.cxx}",
-                f"-DCMAKE_MAKE_PROGRAM={self.tc.ninja}", f"-DCMAKE_PREFIX_PATH={self.sdk_install}",
-                "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",   # [rexglue-native thread2] 2026-12-08 no package registry: ~/.cmake/packages can name another lane's SDK
-                *self._extra_args(), *self._speed_args(build)]   # [waw-decomp/speed1] 2026-11-23 (Pipeline._speed_args)
-
-    def _translate_and_compile(self, configure: Callable[[Path, Path], list], build_name: str, label: str) -> \
-            Dict[str, Path]:
+    def _translate_and_compile(self, kit: GameKit) -> Dict[str, Path]:
         """Configure, codegen (each program), configure again (the generated source list), compile; for each
         project. Returns each program's executable."""
         assert self.tc
@@ -428,73 +482,102 @@ class PortPipeline(Pipeline):
         exes: Dict[str, Path] = {}
         for project, progs in self._projects():
             src = self._project_dir(project)
-            build = src / "out" / "build" / build_name
-            if build_name == "release":
-                self._forget_other_compiler(build)   # a folder configured with another compiler starts over
-            self.runner.run(configure(src, build), cwd=src, env=env)
+            build = src / "out" / "build" / kit.build_name
+            self._start_over_if_unfit(kit, src, build)
+            configure = self._configure_command(kit, src, build, *self._extra_args(), *self._ngl_vk_args())
+            self.runner.run(configure, cwd=src, env=env)
             for prog in progs:
                 self.log.info(f"Translating {prog.name} ({prog.xex}) to C++...")
                 self.runner.run([self.tc.cmake, "--build", build, "--target", prog.codegen_target], cwd=src, env=env,
                                 quiet=True, line_filter=self._ninja_progress(f"{prog.name} codegen"))
-            self.runner.run(configure(src, build), cwd=src, env=env)
-            self.log.info(f"Compiling {', '.join(q.name for q in progs)} ({label}) with {self.o.jobs} threads...")
+                self._record_disc_program(prog)
+            self.runner.run(configure, cwd=src, env=env)
+            self.log.info(f"Compiling {', '.join(q.name for q in progs)} ({kit.label}) with {self.o.jobs} threads...")
             self.runner.run([self.tc.cmake, "--build", build, "--parallel", str(self.o.jobs)], cwd=src, env=env,
-                            quiet=True, line_filter=self._ninja_progress(f"{self.port.id} ({label})"))
-            for prog in progs:
-                windows = build_name == "mingw" or IS_WINDOWS
-                name = prog.name + (".exe" if windows else "")
-                found = [c for c in (build / name, build / "mp" / name) if c.is_file()]
-                if not found:
-                    raise SetupError(f"The build finished but {name} was not made; see the log.")
-                exes[prog.name] = found[0]
+                            quiet=True, line_filter=self._ninja_progress(f"{self.port.id} ({kit.label})"))
+            exes.update((prog.name, self._compiled_program(kit, build, prog)) for prog in progs)
         return exes
 
-    def port_build(self) -> None:
+    def _record_disc_program(self, prog: Program) -> None:
+        """[portable-1221] 2026-12-22 Which disc the code was translated from, beside that code: generated/ in the
+        folder of the program's own manifest. The game compares it with the file in its folder at its start."""
+        own = self.port_proj / "mp"   # cod2mp and cod4mp keep their manifest and code in mp/
+        folder = own if (own / f"{prog.name}_manifest.toml").is_file() else self.port_proj
+        disc_programs.record(prog.name, folder / "generated", self.port_proj / prog.asset_dir / prog.xex)
+
+    @staticmethod
+    def _compiled_program(kit: GameKit, build: Path, program: Program) -> Path:
+        name = kit.program_file(program.name)
+        for folder in (build, build / "mp"):   # cod2mp is built in a folder of cod2's build
+            if (folder / name).is_file():
+                return folder / name
+        raise SetupError(f"The build finished but {name} was not made; see the log.")
+
+    def _compile_and_pack(self, kit: GameKit, bindir: Path) -> Tuple[List[Path], Dict[str, Path]]:
+        """The port's programs made with `kit`, packed into `bindir` with all they need. Returns the files packed and
+        each program's executable (both where the build has them)."""
         self._copy_port()
-        exes = self._translate_and_compile(self._configure_native, "release", "Windows" if IS_WINDOWS else "Linux")
-        bindir = self.root / "bin"
-        if IS_WINDOWS:
-            search = sorted({e.parent for e in exes.values()}) + [self.sdk_install / "lib", self.sdk_install / "bin"]
-            search += binaries.vc_runtime_dirs(self.tc.vs_path if self.tc else None)
-            start = list(exes.values()) + sorted(d for e in exes.values() for d in e.parent.glob("*.dll"))
-            is_system = binaries.windows_is_system_dll
+        exes = self._translate_and_compile(kit)
+        files = self._with_libraries(kit, list(exes.values()), self.port.name)
+        self._pack(files, bindir, kit.system, exes)
+        if kit.system == "windows":
+            self._brand_windows([bindir / exe.name for exe in exes.values()])   # [pkg-1215]
         else:
-            search = sorted({e.parent for e in exes.values()}) + [self.sdk_install / "lib", self.sdk_install / "bin"]
-            start = list(exes.values()) + sorted(d for e in exes.values() for d in e.parent.glob("*.so"))
-            is_system = binaries.linux_system_libraries().__contains__
-        start = self._with_gpu_plugin(_unique(start), search, IS_WINDOWS)
-        files, missing = binaries.gather(start, search, is_system)
-        if IS_WINDOWS and missing:
-            extra, missing = binaries.windows_runtime_from_system(missing)
-            files += extra
-        if missing:
-            raise SetupError(f"{self.port.name} needs libraries that aren't on this computer or in the build:\n" +
-                             "\n".join(f"  {lib} (needed by {by})" for by, lib in missing))
-        system = "windows" if IS_WINDOWS else "linux"
-        self._pack(files, bindir, system, exes)
+            icon = packaging.write_window_icon(bindir, self.title_png())
+            self.files_rel[kit.system] += [f"{bindir.name}/{name}" for name in icon]
+        return files, exes
+
+    def port_build(self) -> None:
+        """This system's own version."""
+        files, exes = self._compile_and_pack(self.own_kit, self.root / "bin")
+        if IS_WINDOWS:
+            return
+        if self.o.appimage:
+            self._port_appimage(files, exes)
+        else:
+            self._remove_port_appimage()
 
     def port_windows(self) -> None:
         """The Windows version, made on Linux with llvm-mingw against the SDK's Windows build, as cod3.exe is."""
-        assert self.tc
-        toolchain, sdk_win, toolchain_bin = self._windows_sdk()
-        if not self.native:
-            self._copy_port()   # the Linux version didn't copy it this time
+        self._compile_and_pack(self._windows_sdk(), self.root / "bin-windows")
 
-        def configure(src: Path, build: Path) -> list:
-            return [self.tc.cmake, "-S", src, "-B", build, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={self.tc.ninja}",
-                    *cross.game_configure_args(toolchain, sdk_win, self.sdk_install / "bin" / "rexglue"),
-                    *self._extra_args(),
-                    *self._speed_args(build, [toolchain_bin / (cross.TOOLCHAIN_TRIPLE + "-clang")],
-                                      native_link=False)]   # [waw-decomp/speed1] 2026-11-23
-        exes = self._translate_and_compile(configure, "mingw", "Windows")
-        search = sorted({e.parent for e in exes.values()}) + [sdk_win / "bin", cross.runtime_dll_folder(toolchain_bin)]
-        start = list(exes.values()) + sorted(d for e in exes.values() for d in e.parent.glob("*.dll"))
-        start = self._with_gpu_plugin(_unique(start), search, windows=True)
-        files, missing = binaries.gather(start, search, cross.is_windows_system_dll)
-        if missing:
-            raise SetupError(f"{self.port.name} for Windows needs DLLs that are neither built with it nor part of "
-                             "Windows: " + ", ".join(sorted({lib for _, lib in missing})))
-        self._pack(files, self.root / "bin-windows", "windows", exes)
+    # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options ... make sure each
+    # game can be play independent of having another game"): the Linux version as one AppImage in the game's own
+    # folder, <output>/<game>/<Name>-x86_64.AppImage, holding every program (campaign and multiplayer) and the
+    # libraries bin/ held; the game's files, settings and userdata stay next to it (each port's runtime finds its
+    # folder from $APPIMAGE). Failing that (no appimagetool, a failed pack), the bin/ folder just made stays.
+    @property
+    def appimage_name(self) -> str:
+        return appimage_name(self.port)
+
+    def _port_appimage(self, files: Sequence[Path], exes: Dict[str, Path]) -> None:
+        tool = deps.find_appimagetool(self.tools_dir, self.runner, self.log, self.cancel)
+        if not tool:
+            self.log.warn(f"No appimagetool; {self.port.name}'s Linux version stays a plain bin/ folder.")
+            return
+        names = [q.name for q in self.port.programs if q.name in exes]
+        spec = packaging.AppImageSpec(self.appimage_name, self.port.id, f"{self.port.name} (recomp)", names)
+        maker = packaging.AppImageMaker(tool, self.work, self.runner.run, self.log.warn, binaries.elf_section_end)
+        target = self.root / self.appimage_name
+        bindir = self.root / "bin"
+        if not maker.make(spec, [bindir / f.name for f in files], self.title_png(), target,
+                          env=self.tc.env if self.tc else None):
+            self.log.warn(f"{self.port.name}'s Linux version stays a plain bin/ folder.")
+            return
+        safe_rmtree(bindir, self.root, [q for q in self.protected if q != self.out], self.log)
+        self.exe_rels["linux"] = {name: target.name for name in names}
+        self.files_rel["linux"] = [target.name]
+        packaging.write_icon_files(self.root, self.port.id, self.title_png())
+        self.log.info(f"{self.port.name} (linux): one AppImage, {target}")
+
+    def _remove_port_appimage(self) -> None:
+        """A plain bin/ folder this time: the AppImage an earlier build left goes, so nothing starts an old game."""
+        old = self.root / self.appimage_name
+        if old.is_file() and not old.is_symlink() and is_within(old, self.root):
+            old.unlink()
+            packaging.UnpackedAppImage(old).remove()   # [portable-1221] and the copy a PC without FUSE unpacked from it
+            self.log.info(f"Removed the AppImage an earlier build made ({old.name}): this build's bin/ folder "
+                          "replaces it.")
 
     def _pack(self, files: Sequence[Path], bindir: Path, system: str, exes: Dict[str, Path]) -> None:
         if bindir.exists():
@@ -544,7 +627,9 @@ class PortPipeline(Pipeline):
             for prog in p.programs:
                 script = self.root / launcher_name(p, prog)
                 if prog.name in self.exe_rels["linux"]:
-                    script.write_text(linux_launcher(prog.name, appimage=False), encoding="utf-8")
+                    image = self.exe_rels["linux"][prog.name].endswith(".AppImage")   # [pkg-1215]
+                    script.write_text(linux_launcher(prog.name, appimage=image, image=self.appimage_name,
+                                                     selector="C3W_PROGRAM"), encoding="utf-8")
                     script.chmod(0o755)
                 elif script.exists():
                     script.unlink()
@@ -568,18 +653,19 @@ class PortPipeline(Pipeline):
                       "launcher in its folder.")
 
 
-def _unique(paths: Sequence[Path]) -> List[Path]:
-    seen, out = set(), []
-    for q in paths:
-        if q.name not in seen:
-            seen.add(q.name)
-            out.append(q)
-    return out
+# [pkg-1215] as Call of Duty 3's CoD3-x86_64.AppImage
+APPIMAGE_NAMES = {"cod2": "CoD2", "waw": "WaW", "cod4": "CoD4", "bo1": "BlackOps"}
+
+
+def appimage_name(p: Port) -> str:
+    """[pkg-1215] The port's AppImage in its folder: CoD2-x86_64.AppImage, WaW-x86_64.AppImage, CoD4-x86_64.AppImage,
+    BlackOps-x86_64.AppImage."""
+    return f"{APPIMAGE_NAMES.get(p.id, p.id)}-x86_64.AppImage"
 
 
 def launcher_name(p: Port, prog: Program) -> str:
     """The Linux launcher next to the game: 'Call of Duty 2.sh', 'Call of Duty 2 Multiplayer.sh'."""
-    return f"{p.name.split(':')[0]}{' Multiplayer' if prog.label == 'Multiplayer' else ''}.sh"
+    return f"{p.launcher_title}{' Multiplayer' if prog.label == 'Multiplayer' else ''}.sh"
 
 
 def run_build(p: Port, source: str, opts: BuildOptions, log: Log, cancel: threading.Event,
@@ -740,7 +826,9 @@ def play_command(p: Port, output: Path, opts: PlayOptions) -> Tuple[Optional[Lis
         return None, "; ".join(problems) + "."
     multiplayer = p.program(prog).label == "Multiplayer" if prog in [q.name for q in p.programs] else False
     hd = port_hd.arguments(Path(output) / p.subdir, opts.hd_textures, opts.capture_textures, multiplayer)
-    return [str(exe), *opts.arguments(p), *hd], ""
+    # [pkg-1215] one AppImage holds every program: its AppRun takes the first argument as the one to start
+    pick = [packaging.PROGRAM_ARG + prog] if exe.name.endswith(".AppImage") else []
+    return [str(exe), *pick, *opts.arguments(p), *hd], ""
 
 
 def last_build(p: Port, output: Path) -> str:
@@ -751,7 +839,7 @@ def last_build(p: Port, output: Path) -> str:
     return f"Built {m.get('built', '?')} with setup tool {m.get('tool_version', '?')}: {progs}."
 
 
-__all__ = ["Program", "Port", "PORTS", "PORT_ORDER", "COD2", "WAW", "COD4", "port", "Disc", "read_disc",
+__all__ = ["Program", "Port", "PORTS", "PORT_ORDER", "COD2", "WAW", "COD4", "BO1", "port", "Disc", "read_disc",
            "check_disc", "buildable", "PortPipeline", "run_build", "PlayOptions", "play_command", "installed",
-           "last_build", "launcher_name", "GRAPHICS_API", "settings_file_name", "game_settings_of",
+           "last_build", "launcher_name", "appimage_name", "GRAPHICS_API", "settings_file_name", "game_settings_of",
            "load_game_settings", "save_game_settings"]

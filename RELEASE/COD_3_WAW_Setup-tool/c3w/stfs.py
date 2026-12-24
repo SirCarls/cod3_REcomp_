@@ -34,8 +34,10 @@ MAX_NAME = 40                 # the field is 0x28 bytes
 END_OF_CHAIN = 0xFFFFFF
 # Characters a file name in a package may use. The real packages use letters,
 # digits, "_", "-" and "."; anything else (slashes, colons, control bytes,
-# Windows' reserved characters) is refused rather than changed.
-NAME_OK = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# Windows' reserved characters) is refused rather than changed. World at War's map packs also use "~", "&", "$" and
+# "#", as in "~zombie_zapper_s-rgb&zombie_z~6b781a7c": plain file name characters on every system, and no name from
+# a package is ever given to a shell.
+NAME_OK = re.compile(r"^[A-Za-z0-9_.\-~&$#]+$")
 WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 
 

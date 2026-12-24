@@ -135,10 +135,12 @@ biggest come first.
      multiplayer. Built (build 20261107-130659); nobody has looked at the
      rows yet. Since 23:14 the pause menu's CONTROLLER page has a STICK DEAD
      ZONE row for the menu's player too (7.10; built, not run).
-7. **Riding a tank: the turret and gun move in 60 Hz steps.** Above 60 fps
-   the hull and the camera are smooth but the turret and gun are not. The
-   fix, `cod3_blend_ride_bones` (`game/ride_bones.cpp`, claude-9b-think), is
-   off by default.
+7. **Riding a vehicle: the turret, gun and wheels move in 60 Hz steps.**
+   Above 60 fps the hull and the camera are smooth but the turret and gun
+   are not. The fix, `cod3_blend_ride_bones` (`game/ride_bones.cpp`,
+   claude-9b-think), is on by default since 2026-12-01 (rexglue-native
+   thread2, VEHICLES V3/V4; the owner's "fool proof" vehicles ask), on the
+   strength of acct2-ocr's 2026-11-07 measurement below. 0 is the old path.
    - Measured 2026-11-07 in Black Burn (uncapped, a scripted stick turning
      the turret, muted, one seat):
      - It finds the ridden tank: vehicle 16948, 44 bones, `tag_turret` 5,
@@ -155,8 +157,22 @@ biggest come first.
      - Both runs: 0 errors, 0 stalls, 0 crashes. Run 2 logged one 730 ms
        frame and one 316 ms frame. Other chats' runs were on the PC then
        (run 2 got seat 3).
-   - What is left: the owner's eyes on the turret above 60 fps with
-     `cod3_blend_ride_bones 1`. The default stays 0 (claude-9b-think's).
+   - 2026-12-01 (rexglue-native thread2, VEHICLES V3/V4; drafted, not yet
+     built or run):
+     - On by default, in both programs.
+     - A blend no longer runs while the game is paused. Before, the last
+       update's turn was replayed while the clock ran on.
+     - The ridden vehicle's other moving parts (wheels) are blended too, each
+       within 45 degrees and 16 units an update. `cod3_blend_ride_rest`
+       (debug) false gives the 11-07 behavior.
+     - Multiplayer, on the machine hosting the match: every split-screen
+       player's vehicle, and every other vehicle someone rides, is blended
+       before any view is drawn. The other vehicles are blended at their
+       first draw (`cod3_blend_pose_bones`); before this, multiplayer left
+       every vehicle in 60 Hz steps. `cod3mp_debug_vehicle_blend_old` (debug)
+       is the old path.
+   - What is left: a run per the draft's test (fix-v4/README.md), then the
+     owner's eyes above 60 fps.
 8. **Materials animated by the frame number run with the frame rate.**
    `cod3_fix_frame_param` is off "until measured" (claude-9b, 10-27).
    - Measured in run acct2-ocr-ride1 (`cod3_debug_anim_clock`, 149 one-second
@@ -170,10 +186,11 @@ biggest come first.
      (0x82483C20) runs with the characters left out. No run has met it yet.
    - The owner's Eder Dam hand test (multiplayer, his terminal) is still to
      do. The command is in `dev/agents/acct2-ocr/NOTES.md` (11-07 11:55).
-10. **Use without holding it: waiting for the owner.** The scripted run of
-    `cod3_use_hold_ms` (acct2-decomp, run acct2-decomp-hold1, 11-05 11:00)
-    was clean, but a script can't press Use at a door or a charge. No in-game
-    check has been recorded since.
+10. **Use without holding it: tested by script (12-22), not by hand yet.**
+    Scripted players press Use beside a vehicle at every frame limit from 5
+    fps up, on Linux and under Wine, with four split-screen players on four
+    different times (`docs/HOLD_OR_PRESS.md`). Holds a level script times
+    itself, such as planting a charge, keep their own time and their own hint.
 11. **No test run ever sees a real controller.** Games started from REA or
     devrun run in a sandbox without `/dev/input` (found 11-05). Pad binds,
     dead zones, L3 sprint, rumble and button pictures were tested with
@@ -494,7 +511,8 @@ biggest come first.
       the page's own labels change when the page opens again. Russian,
       Chinese, Japanese and Korean, and a change between them and the Latin
       ones, apply after a restart (as in F2).
-    - USE HOLD TIME is each player's own (owner 23:40: "it's per person";
+    - USE ON CONTROLLER (USE HOLD TIME until 12-22) is each player's own
+      (owner 23:40: "it's per person";
       7.4). Which local player a Use belongs to is taken from the local
       players' entity table; a split-screen run with `cod3_debug_use_hold`
       should log "local player 2" for the second player's Use. In system
@@ -520,7 +538,7 @@ biggest come first.
   - Drawing between updates, all on by default: `cod3_server_smooth`,
     `cod3_server_smooth_stationary`, `cod3_server_smooth_view`,
     `cod3_server_smooth_turret`, `cod3_server_smooth_ride_vehicle`,
-    `cod3_server_client_time`, `cod3_server_step_draw`,
+    `cod3_server_client_time`,
     `cod3_server_step_sync`, `cod3_server_step_systems`, `cod3_move_hz_sync`.
     Two of them take numbers: `cod3_server_smooth_ride` 1 and
     `cod3_server_smooth_body` 1. Two are bit masks of camera modes (acct2-ocr,
@@ -602,14 +620,15 @@ biggest come first.
 ### 3.1 Sprint, the sprint button and the Call of Duty 4 style (campaign)
 
 - **What:**
-  - Sprint in the campaign (the console campaign has none), held or toggled.
+  - Sprint in the campaign (the console campaign has none), held or tapped.
   - A Call of Duty 4 movement style in three parts:
     - CoD4 sprint: 4 s, then it recharges.
     - CoD4 strafe and back speeds, plus CoD4 PC's movement at 125 fps (its
       air strafing and jump height).
     - PC bounces off steep slopes.
   - `docs/MOVEMENT.md` explains every value and where it comes from.
-- **Player settings:** `cod3_sprint` on, `cod3_sprint_toggle` off (hold),
+- **Player settings:** `cod3_sprint` on, `cod3_sprint_toggle` off (hold; on: a
+  tap also keeps you sprinting, `docs/HOLD_OR_PRESS.md`),
   `cod3_cod4_movement` off (Call of Duty 3), the parts `cod3_cod4_sprint`,
   `cod3_cod4_speeds` and `cod3_cod4_jumps` on, log `cod3_debug_movement`.
 - **Match settings (protected):**
@@ -617,7 +636,7 @@ biggest come first.
     multiplayer.
   - `alternate_movement_sprint`, `_speeds`, `_jumps`: 1.
 - **Where:** SP, plus the shared rules in `game/movement/rules.cpp` (both).
-  Also `game/movement/{settings,sprint_input,hooks_sp,menu_movement}`, the
+  Also `game/movement/{settings,sprint_input,sprint_sp,hooks_sp,menu_movement}`, the
   `program*.h` tables, and `game/menu_fov.cpp` (Pause > Options >
   MOVEMENT OPTIONS). F2 > Game > Movement shows the same rows.
 - **Chat:** the movement chat (`dev/agents/movement/`), acct2-main,
@@ -900,7 +919,9 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
 ### 7.4 How long Use is held
 
 - **Settings:** `cod3_use_hold_ms` -1, the game's own `g_useholdtime` (250
-  with every layout). 0 means a plain press, and the prompts say so.
+  with every layout). 0 means a plain press, and the prompts say so. The
+  keyboard's Use key has its own, `cod3_use_hold_kbm_ms`, a press unless
+  picked (12-22). `docs/HOLD_OR_PRESS.md` has the player's view of both.
   cod3mp split screen (acct2-ocr, 23:58; owner 23:40 "it's per person"):
   `cod3_use_hold_ms_p2`..`_p4` -1 (= player 1's), -2 (the game's own) or
   milliseconds. The server's Use check (cod3mp 0x8256B478, r3 the entity)
@@ -911,8 +932,8 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
   each check took. The old note "the host's setting counts for everyone in
   its match" was wrong: each console runs its own players' ClientThink.
 - **Where:** both. `game/use_hold.{h,cpp}`, with its prompts in
-  `button_prompts.cpp`; F2 > Prompts and each player's Pause > OPTIONS >
-  GAMEPLAY (7.11).
+  `button_prompts.cpp`; F2 > Controls > Hold or press and each player's
+  Pause > OPTIONS > GAMEPLAY (7.11; the campaign's are on MOVEMENT).
 - **Chat:** acct2-decomp (11-05), acct2-ocr (per player, 11-07).
 - **State:** see 1.10.
 
@@ -1011,7 +1032,7 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
   settings F2 and the ~ console have. A change applies and saves at once.
   - Campaign, Pause > Options:
     - GAMEPLAY: BATTLE ACTIONS, SKIP CUTSCENES, HOLD TO SKIP, CUTSCENE BARS,
-      USE HOLD TIME, LEFT-HANDED WEAPON, VEHICLE FOV SCALE, TEXT LANGUAGE,
+      LEFT-HANDED WEAPON, VEHICLE FOV SCALE, TEXT LANGUAGE,
       VOICES, MASTER VOLUME.
     - CONTROLLER: SENSITIVITY LIMIT, STICK DEAD ZONE, VIBRATE WITH KEYBOARD,
       KEYS IN PROMPTS, KEYS AS KEY CAPS, BUTTON PICTURES, RAW MOUSE, INVERT
@@ -1020,7 +1041,8 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
       VEHICLE FOV SCALE, MASTER VOLUME, MOUSE ADS SCALE), like AIM's.
   - cod3mp, Pause > OPTIONS (six categories now):
     - GAMEPLAY: FIELD OF VIEW, FOV SCALE, VEHICLE FOV SCALE, LEFT-HANDED
-      WEAPON, USE HOLD TIME, SPLIT-SCREEN HUD.
+      WEAPON, SPRINT BUTTON, USE ON CONTROLLER, USE ON KEYBOARD, SPLIT-SCREEN
+      HUD (the campaign has the three on MOVEMENT).
     - CONTROLLER: as 7.10.
     - AIM: STICKY AIM, MOUSE SENSITIVITY, MOUSE ADS SCALE, INVERT MOUSE, RAW
       MOUSE, EVEN MOUSE TURNING.
@@ -1029,7 +1051,8 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
     - INTERFACE (new): TEXT LANGUAGE, KEYS IN PROMPTS, KEYS AS KEY CAPS, BUTTON
       PICTURES, BUTTON COLORS, COLORS IN NAMES, SHOW VERSION.
   - Split screen (owner 22:24, 22:48, 23:40): VEHICLE FOV SCALE, LEFT-HANDED
-    WEAPON and USE HOLD TIME are the menu's player's own. New per player:
+    WEAPON, SPRINT BUTTON and USE ON CONTROLLER are the menu's player's own.
+    New per player:
     `cod3_vehicle_fov_scale_p2`..`_p4` (-1 = player 1's), used on that
     player's view only, and `cod3_use_hold_ms_p2`..`_p4` (7.4). The mouse rows
     are the keyboard and mouse player's (the local client on controller 0).
@@ -1106,9 +1129,13 @@ Taken out on 2026-10-20. The files remain but aren't built (1.13).
 
 ### 8.5 The ridden tank's turret between updates
 
-See 1.7. `cod3_blend_ride_bones` 0, SP, `game/ride_bones.{h,cpp}`,
-claude-9b-think. Tested by its log in Black Burn on 2026-11-07 (runs
-acct2-ocr-ride1 and -ride2); how it looks is still to be checked.
+See 1.7. `cod3_blend_ride_bones` 1 (on since 2026-12-01), SP and MP,
+`game/ride_bones.{h,cpp}`, claude-9b-think; per split-screen player and
+every occupied vehicle by rexglue-native thread2 (VEHICLES V3/V4). Tested by
+its log in Black Burn on 2026-11-07 (acct2-ocr, runs acct2-ocr-ride1 and
+-ride2: 60 pairs a second, no guard tripped, 15,549 frames blended, none
+drawn outside the blend or on another thread); how it looks is still to be
+checked.
 
 ### 8.6 Full-screen 2D reaches the picture's edges
 
@@ -1146,7 +1173,63 @@ the owner asked for item 16 to be checked.
 
 ---
 
-## 10. Sources
+## 10. Vehicles and entity handles
+
+Three places where the port differs from the console on purpose, so that a
+vehicle or a seat can't be left stuck. Each is on by default; its proof
+switch (debug, one for the whole game, removed when the fix is proven) brings
+back the console's behavior. Log: `cod3_debug_vehicles`. All three in
+`game/vehicle_fixes.cpp`.
+
+### 10.1 A freed vehicle lets its riders out
+
+- **What:** when a vehicle dies, the console takes every rider out through
+  the normal exit. When a vehicle is deleted without dying (a level's delete,
+  a group of entities freed), nothing does: the player keeps the riding flag,
+  the seat and the vehicle type until the level restarts, and can't get into
+  any vehicle again. Now a vehicle about to be freed takes its riders out
+  first, through the same exit call its death makes, while it still exists.
+  The free of every entity at a level change is left as it is.
+- **Settings:** proof switch `cod3_debug_vehicle_free_old` off.
+- **Where:** both (G_FreeEntity's body: campaign 0x82494118, multiplayer
+  0x824B14F0).
+- **Split screen:** every rider of the vehicle, each through his own exit,
+  as a vehicle's death does (multiplayer: up to 11 seats, local and remote
+  players).
+- **Chat:** rexglue-native thread2 (2026-12-01).
+- **State:** UNTESTED.
+
+### 10.2 A dead rider's seat is free (campaign)
+
+- **What:** the campaign's seat claims (0x8255ABB8, 0x82508110) refused a seat
+  while its rider word was set, even when that rider no longer exists; the
+  seat stayed taken for the rest of the level. Now a seat whose rider is gone
+  is free, the rule of the multiplayer program and of the campaign's own AI
+  seat choice.
+- **Settings:** proof switch `cod3_debug_seat_claim_old` off.
+- **Where:** SP. Multiplayer already has this rule.
+- **Split screen:** the campaign has one player; multiplayer's claims are the
+  game's own.
+- **Chat:** rexglue-native thread2 (2026-12-01).
+- **State:** UNTESTED.
+
+### 10.3 Entity handle generations wrap at 18 bits
+
+- **What:** an entity's handle keeps 18 bits of its slot's generation, but the
+  slot counts it in 32. After 262,144 frees of one slot no handle can reach
+  that slot again and it is never freed: the console's own limit, far away on
+  a console, nearer on a PC session or a dedicated server that runs for days.
+  The generation now wraps at 18 bits (to 1, never 0). Nothing changes before
+  the wrap, and generations still carry over a level change.
+- **Settings:** proof switch `cod3_debug_handle_gen_old` off.
+- **Where:** both (campaign 0x82540878, multiplayer 0x82561038).
+- **Split screen:** one table for all players.
+- **Chat:** rexglue-native thread2 (2026-12-01).
+- **State:** UNTESTED.
+
+---
+
+## 11. Sources
 
 - The sources and both source lists as of 2026-11-07.
 - `docs/MOVEMENT.md`, `docs/KEYBINDS.md`, `dev/agents/BOARD.md`,

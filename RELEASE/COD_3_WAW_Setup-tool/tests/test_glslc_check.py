@@ -1,8 +1,9 @@
 """[rexglue-native-settings] 2026-11-11 (coordinator 08:30 / 08:54, dependency audit, P1 and P5): what the native
 renderer (ngl_vk) needs on Linux besides the build: glslc, the compiler of its shaders (ngl_vk/shaders), and the
-Vulkan headers (vulkan/vulkan.h, found where CMake's FindVulkan looks). Both are optional: without them the build
-leaves the native renderer out (recomp/CMakeLists.txt), so they are rows marked optional and one warning note, never
-a problem that stops a build. The build packages ("libs") bring glslc (P1). Nothing is installed or run here.
+Vulkan headers (vulkan/vulkan.h, found where CMake's FindVulkan looks). Call of Duty 3's build stops without them
+(recomp/CMakeLists.txt, COD3_REQUIRE_NGL_VK), so each brings the build packages and is one note; the other games
+build without them, so Toolchain.problems() doesn't name them (pipeline.dependencies() does, for a game that
+compiles the renderer). The build packages ("libs") bring glslc (P1). Nothing is installed or run here.
 
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
@@ -55,14 +56,14 @@ class GlslcTests(unittest.TestCase):
         self.patched(linux())
         rows = {name: (found, detail) for name, found, detail in deps.Toolchain().rows()}
         # [setup-layout] 2026-12-01 glslc isn't "(optional)" any more: Call of Duty 3's build stops without it
-        for name in ("glslc", "Vulkan headers (optional)"):
+        for name in ("glslc", "Vulkan headers"):
             self.assertIn(name, rows)
             self.assertFalse(rows[name][0])
             self.assertIn("native renderer", rows[name][1])
         rows = {name: (found, detail) for name, found, detail in
                 deps.Toolchain(glslc=Path("/usr/bin/glslc"), vulkan_headers=Path("/usr/include")).rows()}
         self.assertEqual(rows["glslc"], (True, "/usr/bin/glslc"))
-        self.assertEqual(rows["Vulkan headers (optional)"], (True, "/usr/include"))
+        self.assertEqual(rows["Vulkan headers"], (True, "/usr/include"))
 
     def test_not_a_problem(self):
         self.patched(linux())
@@ -73,7 +74,7 @@ class GlslcTests(unittest.TestCase):
         self.patched(linux())
         both = self.renderer_notes(pc_check.tool_notes(deps.Toolchain(), recomp=True))
         self.assertEqual(len(both), 1)
-        self.assertEqual(both[0].level, pc_check.WARN)
+        self.assertEqual(both[0].level, pc_check.ERROR)
         self.assertIn("glslc and the Vulkan headers", both[0].title)
         self.assertIn("shaderc", both[0].fix)
         self.assertIn("libvulkan-dev", both[0].fix)
@@ -95,7 +96,7 @@ class GlslcTests(unittest.TestCase):
         tc = deps.Toolchain()
         names = [r[0] for r in tc.rows()]
         self.assertNotIn("glslc", names)
-        self.assertNotIn("Vulkan headers (optional)", names)
+        self.assertNotIn("Vulkan headers", names)
         self.assertEqual(self.renderer_notes(pc_check.tool_notes(tc, recomp=True)), [])
 
     # [setup-layout] 2026-12-01 (owner 2026-12-01 "Check for missing dependencies too ... the end user starts from
@@ -118,7 +119,8 @@ class GlslcTests(unittest.TestCase):
         return deps.Toolchain(git=Path("/usr/bin/git"), cmake=Path("/usr/bin/cmake"), cmake_version=(3, 31),
                               ninja=Path("/usr/bin/ninja"), cc=Path("/usr/bin/clang-20"),
                               cxx=Path("/usr/bin/clang++-20"), clang_version=20, cargo=Path("/usr/bin/cargo"),
-                              rust_version=(1, 90), linker=Path("/usr/bin/cc"), sevenzip=Path("/usr/bin/7z"))
+                              rust_version=(1, 90), linker=Path("/usr/bin/cc"), sevenzip=Path("/usr/bin/7z"),
+                              vulkan_headers=Path("/usr/include"))
 
     def test_only_glslc_missing_still_brings_the_build_packages(self):
         self.patched(linux() + [mock.patch.object(deps, "_linux_package_manager", lambda: "apt"),
@@ -163,6 +165,14 @@ class GlslcTests(unittest.TestCase):
             self.assertIsNone(tc.glslc)
             self.assertEqual(tc.glslang, fake)
             self.assertFalse(tc.shader_compiler_missing())
+
+    # [missing-deps] 2026-12-23: Ubuntu 22.04 and Mint 21 have no glslc package, so glslang has to come with the others;
+    # on openSUSE some package names are only provided by others, which a search by name alone doesn't find.
+    def test_apt_systems_without_glslc_get_glslang(self):
+        self.assertIn("glslang-tools", deps.linux_packages("apt", minimal=False, windows_exe=False))
+
+    def test_opensuse_looks_for_a_package_by_what_provides_it(self):
+        self.assertIn("--provides", deps._PROBE["zypper"])
 
     def test_build_packages_bring_glslc(self):
         self.assertEqual(set(GLSLC_PACKAGE), set(deps.LINUX_PACKAGES))

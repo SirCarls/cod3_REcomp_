@@ -1,0 +1,30 @@
+diff --git a/thirdparty/sdl3/src/video/wayland/SDL_waylandevents.c b/thirdparty/sdl3/src/video/wayland/SDL_waylandevents.c
+index 05298cf..4454b88 100644
+--- a/thirdparty/sdl3/src/video/wayland/SDL_waylandevents.c
++++ b/thirdparty/sdl3/src/video/wayland/SDL_waylandevents.c
+@@ -1378,16 +1378,21 @@ static void relative_pointer_handle_relative_motion(void *data,
+     SDL_WaylandSeat *seat = data;
+ 
+     // Relative pointer event times are in microsecond granularity.
+-    seat->pointer.pending_frame.relative.dx = dx;
+-    seat->pointer.pending_frame.relative.dy = dy;
+-    seat->pointer.pending_frame.relative.dx_unaccel = dx_unaccel;
+-    seat->pointer.pending_frame.relative.dy_unaccel = dy_unaccel;
++    // [cod3 0352] Added, not replaced: a compositor that sends more than one relative_motion before its wl_pointer.frame
++    // (a high polling rate, or a client that was slow to read) would otherwise keep only the last one's motion and
++    // drop the rest. pending_frame is zeroed after each frame is dispatched, so one event per frame is unchanged.
++    // The timestamp stays the newest one's.
++    seat->pointer.pending_frame.relative.dx += dx;
++    seat->pointer.pending_frame.relative.dy += dy;
++    seat->pointer.pending_frame.relative.dx_unaccel += dx_unaccel;
++    seat->pointer.pending_frame.relative.dy_unaccel += dy_unaccel;
+     seat->pointer.pending_frame.timestamp_ns = Wayland_AdjustEventTimestampBase(SDL_US_TO_NS(((Uint64)time_hi << 32) | (Uint64)time_lo));
+ 
+     if (wl_pointer_get_version(seat->pointer.wl_pointer) >= WL_POINTER_FRAME_SINCE_VERSION) {
+         seat->pointer.pending_frame.have_relative = true;
+     } else {
+         pointer_dispatch_relative_motion(seat);
++        SDL_zero(seat->pointer.pending_frame.relative);  // [cod3 0352] no frame event to clear it: dispatched alone
+     }
+ }
+ 

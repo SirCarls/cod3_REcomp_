@@ -1,0 +1,49 @@
+--- a/src/core/cvar.cpp	2026-12-01 03:11:35.197303219 -0800
++++ b/src/core/cvar.cpp	2026-12-01 03:11:56.329047505 -0800
+@@ -52,6 +52,8 @@
+ // Set once cvar::Init has parsed the command line; later registrations are
+ // from runtime-loaded modules and drain pending values.
+ std::atomic<bool> g_init_done = false;
++// [rexglue-native thread2] 2026-12-01 (0330) a command-line parse error, logged by FinalizeInit once the log is open
++std::string g_cli_parse_error;
+ 
+ // Recursive: FlagRegistrar chain methods re-enter; change callbacks invoked
+ // from SetFlagByName must not mutate the registry.
+@@ -756,10 +758,14 @@
+           },
+           entry.description);
+     } else {
++      // [rexglue-native thread2] 2026-12-01 (0330) A setting given twice takes the last value, as a config file's
++      // later line does. CLI11's default policy for a single-value option throws on a second value, and the throw
++      // below then applied NONE of the registered command-line settings (a test run lost all of them that way).
+       app.add_option_function<std::string>(
+-          "--" + entry.name,
+-          [&entry](const std::string& val) { ApplyFromSource(entry, val, Source::kCommandLine); },
+-          entry.description);
++             "--" + entry.name,
++             [&entry](const std::string& val) { ApplyFromSource(entry, val, Source::kCommandLine); },
++             entry.description)
++          ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
+     }
+   }
+ 
+@@ -769,6 +775,8 @@
+     // TODO(tomc): dumb workaround for the stupid chicken and its egg.
+     //             dont call rex logging funcs here for now.
+     fprintf(stderr, "cvar: CLI11  parse error: %s\n", e.what());
++    // [rexglue-native thread2] 2026-12-01 (0330) kept for the log, which isn't open yet (InitLogging runs later)
++    g_cli_parse_error = e.what();
+   }
+ 
+   // Stash unrecognized --options for cvars that register later. Supported
+@@ -1252,6 +1260,10 @@
+     (void)values;
+     REXLOG_WARN("Config: unknown cvar '{}'", name);
+   }
++  if (!g_cli_parse_error.empty()) {  // [rexglue-native thread2] 2026-12-01 (0330)
++    REXLOG_ERROR("cvar: the command line couldn't be read ({}); the settings given on it may not apply",
++                 g_cli_parse_error);
++  }
+   REXLOG_DEBUG("cvar: initialization finalized");
+ }
+ 

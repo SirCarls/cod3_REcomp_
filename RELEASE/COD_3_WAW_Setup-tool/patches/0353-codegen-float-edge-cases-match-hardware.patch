@@ -1,0 +1,99 @@
+diff --git a/src/codegen/builders/floating_point.cpp b/src/codegen/builders/floating_point.cpp
+--- a/src/codegen/builders/floating_point.cpp
++++ b/src/codegen/builders/floating_point.cpp
+@@ -56,11 +56,14 @@ bool build_fcfid(BuilderContext& ctx) {
+   return true;
+ }
+ 
++// fctid/fctidz: double(LLONG_MAX) rounds up to 2^63, which doesn't fit in a signed 64-bit integer either, so 2^63
++// itself must saturate to LLONG_MAX like everything above it (x86's conversion gives 0x8000000000000000 there).
++// Checked on a real PPE (the PS3's PPU, the 360's core design): 2^63 gives 0x7FFFFFFFFFFFFFFF.
+ bool build_fctid(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+   ctx.println(
+       "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
++      "({1}.f64 >= double(LLONG_MAX)) ? LLONG_MAX : "
+       "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
+       ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+@@ -70,7 +73,7 @@ bool build_fctidz(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+   ctx.println(
+       "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
++      "({1}.f64 >= double(LLONG_MAX)) ? LLONG_MAX : "
+       "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
+       ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+   return true;
+@@ -273,8 +276,10 @@ bool build_fres(BuilderContext& ctx) {
+ }
+ 
+ bool build_frsqrte(BuilderContext& ctx) {
++  // frsqrte is a double-precision estimate (unlike fres): rounding it to single made tiny inputs infinity and huge
++  // ones zero. A negative input gives the default NaN (positive; x86's sqrt gives a negative one); -0 gives -inf.
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(1.0 / sqrt({}.f64)));", ctx.f(ctx.insn.operands[0]),
++  ctx.println("\t{0}.f64 = ({1}.f64 < 0.0) ? double(NAN) : 1.0 / sqrt({1}.f64);", ctx.f(ctx.insn.operands[0]),
+               ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -143,11 +143,19 @@ bool build_vrsqrtefp(BuilderContext& ctx) {
+ bool build_vexptefp(BuilderContext& ctx) {
+   // SIMD exp2 estimate (~12-bit precision, matching PPC vexptefp spec)
+   // Algorithm: exp2(x) = 2^n * poly(f), where n = floor(x), f = x - n
++  // 2^n is built in the exponent field, which wraps for n outside -127..128 (exp2(-140) came out as about
++  // -8e34, exp2(+inf) as NaN). So x is first clamped to [-127, 128]: n = -127 gives 0 (the result would be a
++  // denormal, which the vector unit flushes to zero) and n = 128 gives infinity; -inf and +inf land on those ends.
++  // The clamp loses NaNs (MAXPS returns its second operand), so NaN lanes are put back at the end, made quiet,
++  // as the hardware returns them. Checked against a real PPE (the PS3's PPU).
+   auto vD = ctx.v(ctx.insn.operands[0]);
+   auto vA = ctx.v(ctx.insn.operands[1]);
+   ctx.emit_set_flush_mode(true);
+   ctx.println("\t{{");
+-  ctx.println("\t\tsimde__m128 x = simde_mm_load_ps({}.f32);", vA);
++  ctx.println("\t\tsimde__m128 x_in = simde_mm_load_ps({}.f32);", vA);
++  ctx.println(
++      "\t\tsimde__m128 x = simde_mm_min_ps(simde_mm_max_ps(x_in, simde_mm_set1_ps(-127.0f)), "
++      "simde_mm_set1_ps(128.0f));");
+   ctx.println(
+       "\t\tsimde__m128 n = simde_mm_round_ps(x, "
+       "SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);");
+@@ -162,9 +170,14 @@ bool build_vexptefp(BuilderContext& ctx) {
+   // Construct 2^n by adding n to the IEEE 754 exponent bias and shifting into place
+   ctx.println("\t\tsimde__m128i exp_bits = simde_mm_slli_epi32(");
+   ctx.println("\t\t\tsimde_mm_add_epi32(simde_mm_cvttps_epi32(n), simde_mm_set1_epi32(127)), 23);");
++  ctx.println("\t\tsimde__m128 r = simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits));");
++  ctx.println("\t\tsimde__m128 nan_lanes = simde_mm_cmpunord_ps(x_in, x_in);");
++  ctx.println(
++      "\t\tsimde__m128 quieted = simde_mm_or_ps(x_in, "
++      "simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000)));");
+   ctx.println(
+-      "\t\tsimde_mm_store_ps({}.f32, "
+-      "simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits)));",
++      "\t\tsimde_mm_store_ps({}.f32, simde_mm_or_ps(simde_mm_andnot_ps(nan_lanes, r), "
++      "simde_mm_and_ps(nan_lanes, quieted)));",
+       vD);
+   ctx.println("\t}}");
+   return true;
+@@ -172,10 +185,15 @@ bool build_vexptefp(BuilderContext& ctx) {
+ 
+ bool build_vlogefp(BuilderContext& ctx) {
+   // TODO: vectorize
++  // The vector unit reads denormals as zero (VSCR[NJ]), so their log is -inf; log2f is a library call that the
++  // flush mode doesn't reach, and gave about -149 instead (or NaN for a negative denormal). A negative input gives
++  // the default NaN, which is positive on PowerPC (log2f's is negative). Checked against a real PPE.
+   ctx.emit_set_flush_mode(true);
+   for (size_t i = 0; i < 4; i++)
+-    ctx.println("\t{}.f32[{}] = log2f({}.f32[{}]);", ctx.v(ctx.insn.operands[0]), i,
+-                ctx.v(ctx.insn.operands[1]), i);
++    ctx.println(
++        "\t{0}.f32[{1}] = std::fabs({2}.f32[{1}]) < 1.17549435e-38f ? -INFINITY : "
++        "{2}.f32[{1}] < 0.0f ? NAN : log2f({2}.f32[{1}]);",
++        ctx.v(ctx.insn.operands[0]), i, ctx.v(ctx.insn.operands[1]));
+   return true;
+ }
+ 

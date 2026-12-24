@@ -9,8 +9,7 @@ Every choice is made on the PC that builds, when it builds, and falls back to wh
   browser open could start more jobs than its free memory holds and swap on the large generated files.
 - The linker, Linux only: with C3W_LINKER=auto, mold, else lld, the first that links and runs a test program with
   every compiler of the build; else the compiler's own default (GNU ld). LINKER_DEFAULT says what an unset C3W_LINKER
-  means. Windows needs nothing: CMake already links clang's MSVC-style programs with lld-link, and llvm-mingw (the
-  Windows build made on Linux) links with lld.
+  means. The Windows version needs nothing: llvm-mingw, which builds it on both systems, links with lld.
 - A compiler cache: ccache, else sccache, when one is installed and compiles a test file. Only for a build folder
   CMake hasn't configured yet, or one that already uses that cache: adding it to a configured folder would change
   every compile command, so everything would compile once more. On Windows only when asked for (not yet tried on a

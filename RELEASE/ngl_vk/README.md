@@ -23,8 +23,17 @@ model, building on Linux and Windows, adding a feature, and checking the result 
 
 | Path | What it is |
 |---|---|
-| `include/ngl_vk.h` | the whole interface, every field explained |
-| `src/ngl_vk.c` | the implementation |
+| `include/ngl_vk.h` | the whole interface: games include this one file; it includes the topic headers below |
+| `include/ngl_vk/` | the interface by topic, every field explained (startup, target, window, textures and geometry, mesh draw, shadows and post effects, grass, readback and tuning, debug and probes) |
+| `src/ngl_vk.cpp` | the implementation, compiled as C++: it includes the class files and the parts below in order (still one translation unit) |
+| `src/renderer.h` | the one `Renderer` object, which owns the classes |
+| `src/device/` | the classes for the device's side: `StartupLog` (the timed log of a start), `PipelineCacheFile` (the pipeline cache kept in a file between runs), and the steady clock both time with |
+| `src/vulkan_types.h` | vulkan.h's types without its function declarations, for class headers |
+| `src/compile_options.txt` | the compiler switches the renderer is always built with, one per line with the reason (no exceptions, no run-time type information, float maths as written); `CMakeLists.txt` and Call of Duty 3's `build_cod3.py` both read it |
+| `src/ngl_vk.c` | not the renderer any more: four lines that stop a build script still naming it, with a message pointing to `ngl_vk.cpp` |
+| `src/parts/` | the code that is not in classes yet, in topic files; `src/parts/README.md` says what is in each |
+| `tests/pipeline_cache_file/` | a test of the cache file: two starts of the renderer, the second must read what the first wrote (its `CMakeLists.txt` says how to run it) |
+| `docs/MODULE-MAP.md` | the plan for turning the implementation into C++ classes, step by step |
 | `shaders/` | GLSL, turned into SPIR-V when the library is built (nothing compiles shaders while a game runs) |
 | `CMakeLists.txt` | the static library; a game adds it with `add_subdirectory` |
 

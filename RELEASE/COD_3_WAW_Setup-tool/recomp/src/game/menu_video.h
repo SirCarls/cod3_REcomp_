@@ -20,7 +20,9 @@
 //                     not while a multiplayer match runs
 //   V-SYNC            vulkan_allow_present_mode_immediate /
 //                     d3d12_allow_variable_refresh_rate_and_tearing (after a restart)
-//   ANTI-ALIASING     swap_post_effect: off, FXAA, FXAA extreme
+//   ANTI-ALIASING     cod3_native_msaa: off, 2x, 4x, 8x (after a restart), as F2's
+//                     MSAA row; was swap_post_effect (FXAA, emulated GPU only)
+//                     [rexglue-native thread2] 2026-12-07 lowspec round 3
 //   SHADOWS           cod3_shadow_quality: original, off (game/shadows.h)
 //   HD TEXTURES       cod3_hd_textures (after a restart)
 //   BATTLE ACTIONS    cod3_qte_style: spinner or original (game/qte_actions.h);

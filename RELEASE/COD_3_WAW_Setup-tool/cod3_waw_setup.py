@@ -17,7 +17,7 @@ playable Call of Duty 3 recompilation. It installs whatever is missing.
     python3 cod3_waw_setup.py update [--check] [--yes] [--undo] [--allow|--deny]  # this tool's own updates
     python3 cod3_waw_setup.py bro check|build|play "<Big Red One disc image or folder>"  # Call of Duty 2: Big Red One
     python3 cod3_waw_setup.py fh check|build|play "<Finest Hour disc image or folder>"   # Call of Duty: Finest Hour
-    python3 cod3_waw_setup.py cod2|waw|cod4 check|build|play "<Xbox 360 disc image or folder>"  # on CoD3's SDK
+    python3 cod3_waw_setup.py cod2|waw|cod4|bo1 check|build|play "<Xbox 360 disc image or folder>"  # on CoD3's SDK
 
 Versions: by default the one for this system. --linux and --windows pick
 which to build, on either system: Linux builds the Windows version with
@@ -434,8 +434,8 @@ def cmd_update(a: argparse.Namespace) -> int:
 
 
 def cmd_port(a: argparse.Namespace) -> int:
-    """[waw-decomp] Call of Duty 2, World at War or Call of Duty 4 from your own Xbox 360 disc, recompiled on the
-    same SDK as Call of Duty 3 (c3w/x360_ports.py): check the disc, build the game, or start it. The disc is only
+    """[waw-decomp] Call of Duty 2, World at War, Call of Duty 4 or Black Ops from your own Xbox 360 disc, recompiled on
+    the same SDK as Call of Duty 3 (c3w/x360_ports.py): check the disc, build the game, or start it. The disc is only
     read."""
     from c3w import x360_ports
     from c3w.pipeline import BuildOptions
@@ -443,6 +443,8 @@ def cmd_port(a: argparse.Namespace) -> int:
     if a.action == "check":
         disc, line = x360_ports.check_disc(p, a.source or "", a.force)
         print(line)
+        if disc and p.known_limits:
+            print(p.known_limits)
         return 0 if disc else 1
     if a.action == "play":
         opts = x360_ports.PlayOptions(program=a.program or "", fullscreen=a.fullscreen, mute=a.mute,
@@ -453,7 +455,10 @@ def cmd_port(a: argparse.Namespace) -> int:
             print(why)
             return 1
         import subprocess
-        return subprocess.call(cmd)
+        # [pkg-1215] an AppImage on a PC without FUSE still starts: [portable-1221] from its unpacked copy
+        from c3w.packaging import appimage_start
+        cmd, env = appimage_start(cmd, None)
+        return subprocess.call(cmd, env=env)
     if not a.source:
         print(f"Give the disc: {a.cmd} build \"<the .iso, or a folder copied from the disc>\"")
         return 2
@@ -464,7 +469,7 @@ def cmd_port(a: argparse.Namespace) -> int:
     opts = BuildOptions(output_dir=a.output, work_dir=a.work or str(common.default_work_dir()),
                         jobs=a.jobs or common.recommended_jobs(), cleanup=not a.no_cleanup, keep_sdk=a.keep_sdk,
                         install_deps=not a.no_install_deps, build_linux=build_linux, build_windows=build_windows,
-                        force_unknown_iso=a.force)
+                        force_unknown_iso=a.force, appimage=a.appimage)   # [pkg-1215] 2026-12-15
     log = _cli_log()
     cancel = threading.Event()
     common.APPROVAL.ask = _cli_approval(a.yes)
@@ -504,7 +509,10 @@ def cmd_fh(a: argparse.Namespace) -> int:
             print(why)
             return 1
         import subprocess
-        return subprocess.call(cmd, env=fh.play_env(opts))
+        # [pkg-1215] an AppImage on a PC without FUSE still starts: [portable-1221] from its unpacked copy
+        from c3w.packaging import appimage_start
+        cmd, env = appimage_start(cmd, fh.play_env(opts))
+        return subprocess.call(cmd, env=env)
     if not a.source:
         print("Give the disc: fh build \"<the .iso, or a folder copied from the disc>\"")
         return 2
@@ -512,7 +520,8 @@ def cmd_fh(a: argparse.Namespace) -> int:
                            clear_lift_cache=a.clear_lift_cache,   # [waw-decomp/speed1] 2026-11-23
                            jobs=a.jobs or common.recommended_jobs(), install_deps=not a.no_install_deps,
                            cleanup=not a.no_cleanup, tool_version=TOOL_VERSION,
-                           windows=a.windows)   # [acct2-fh] 2026-11-28
+                           windows=a.windows,   # [acct2-fh] 2026-11-28
+                           appimage=a.appimage)   # [pkg-1215] 2026-12-15
     log = _cli_log()
     cancel = threading.Event()
     common.APPROVAL.ask = _cli_approval(a.yes)
@@ -551,7 +560,10 @@ def cmd_bro(a: argparse.Namespace) -> int:
             print(why)
             return 1
         import subprocess
-        return subprocess.call(cmd, env=bro.play_env(opts))
+        # [pkg-1215] an AppImage on a PC without FUSE still starts: [portable-1221] from its unpacked copy
+        from c3w.packaging import appimage_start
+        cmd, env = appimage_start(cmd, bro.play_env(opts))
+        return subprocess.call(cmd, env=env)
     if not a.source:
         print("Give the disc: bro build \"<the .iso, or a folder copied from the disc>\"")
         return 2
@@ -559,7 +571,8 @@ def cmd_bro(a: argparse.Namespace) -> int:
                             clear_lift_cache=a.clear_lift_cache,   # [waw-decomp/speed1] 2026-11-23
                             jobs=a.jobs or common.recommended_jobs(), install_deps=not a.no_install_deps,
                             cleanup=not a.no_cleanup, tool_version=TOOL_VERSION,
-                            windows=a.windows)   # [acct2-main] 2026-11-28
+                            windows=a.windows,   # [acct2-main] 2026-11-28
+                            appimage=a.appimage)   # [pkg-1215] 2026-12-15
     log = _cli_log()
     cancel = threading.Event()
     common.APPROVAL.ask = _cli_approval(a.yes)
@@ -783,6 +796,9 @@ def _main() -> int:
     br.add_argument("--windows", action="store_true",
                     help="build: the Windows version too (bin/bro.exe; on Linux cross-compiled with llvm-mingw; on "
                          "Windows it is always built)")
+    br.add_argument("--appimage", action="store_true",   # [pkg-1215] 2026-12-15
+                    help="build: the Linux version as one AppImage in the game's folder (every program inside; default: "
+                         "a plain bin/ folder)")
     br.set_defaults(func=cmd_bro)
 
     # [acct2-decomp] 2026-11-21 Call of Duty: Finest Hour (c3w/fh.py)
@@ -807,9 +823,12 @@ def _main() -> int:
     fp.add_argument("--windows", action="store_true",
                     help="build: the Windows version too (bin/fh.exe and play.bat; on Linux cross-compiled with "
                          "llvm-mingw; on Windows it is always built)")
+    fp.add_argument("--appimage", action="store_true",   # [pkg-1215] 2026-12-15
+                    help="build: the Linux version as one AppImage in the game's folder (every program inside; default: "
+                         "a plain bin/ folder)")
     fp.set_defaults(func=cmd_fh)
 
-    # [waw-decomp] Call of Duty 2, World at War and Call of Duty 4 on Call of Duty 3's SDK (c3w/x360_ports.py)
+    # [waw-decomp] Call of Duty 2, World at War, Call of Duty 4 and Black Ops on Call of Duty 3's SDK
     from c3w import x360_ports
     for pid in x360_ports.PORT_ORDER:
         p = x360_ports.PORTS[pid]
@@ -841,6 +860,9 @@ def _main() -> int:
         pp.add_argument("--max-fps", type=int, help="play: frame limit, 0 = none" + ("" if p.max_fps else
                                                                                       " (not in this port yet)"))
         # [setup-layout] 2026-12-01 no --graphics-api any more: native only, Vulkan always (x360_ports.GRAPHICS_API)
+        pp.add_argument("--appimage", action="store_true",   # [pkg-1215] 2026-12-15
+                        help="build: the Linux version as one AppImage in the game's folder (every program inside; default: "
+                             "a plain bin/ folder)")
         pp.set_defaults(func=cmd_port)
     a = ap.parse_args()
     if a.cmd:

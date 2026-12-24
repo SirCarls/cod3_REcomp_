@@ -129,7 +129,7 @@ class DiscNeeds(unittest.TestCase):
         self.assertIn("German needs the German disc", v.text)
         self.assertIn("French, Spanish and Italian need the Europe (Fr, Es, It) disc", v.text)
         self.assertIn("plays the game's own", v.text)
-        c = ln["Censored campaign"]
+        c = ln["German release's pictures"]
         self.assertFalse(c.ready)
         self.assertIn("needs the German disc once", c.text)
         self.assertTrue(ln["Multiplayer and map packs"].ready)
@@ -137,7 +137,7 @@ class DiscNeeds(unittest.TestCase):
         self.assertIn("built-in censor", ln["No other disc needed"].text)
         # the German disc in the input folder is named where it helps
         ln = self.lines(out, {dn.GERMANY: self.tmp / "input" / "de.iso"})
-        self.assertIn("de.iso is in the input folder", ln["Censored campaign"].text)
+        self.assertIn("de.iso is in the input folder", ln["German release's pictures"].text)
         self.assertIn("In the input folder: the German disc", ln["Your game"].text)
         # German voices added; the censored campaign's files added
         (out / "assets/sp/lvl/lvl.wde").write_bytes(b"deutsch")
@@ -146,14 +146,14 @@ class DiscNeeds(unittest.TestCase):
         ln = self.lines(out)
         self.assertIn("in the game: English and German (added);", ln["Voices"].text)
         self.assertNotIn("German needs", ln["Voices"].text)
-        self.assertTrue(ln["Censored campaign"].ready)
-        self.assertIn("it switches at once", ln["Censored campaign"].text)
+        self.assertTrue(ln["German release's pictures"].ready)
+        self.assertIn("it switches at once", ln["German release's pictures"].text)
 
     def test_german_game(self):
         out = self.game("germany")
         ln = self.lines(out, {dn.FR_ES_IT: Path("fr.iso")})
         self.assertIn("English needs the USA/Europe disc", ln["Voices"].text)
-        c = ln["Censored campaign"]
+        c = ln["German release's pictures"]
         self.assertFalse(c.ready)
         self.assertIn("your game is the German release", c.text)
         self.assertIn("needs the USA/Europe or Europe (Fr, Es, It) disc once (fr.iso is in the input folder)", c.text)
@@ -177,7 +177,7 @@ class DiscNeeds(unittest.TestCase):
         with mock.patch.object(dn, "voice_lines", side_effect=RuntimeError("boom")):
             ln = self.lines(out)
         self.assertIn("can't tell", ln["Voices"].text)
-        self.assertIn("Censored campaign", ln)
+        self.assertIn("German release's pictures", ln)
         self.assertIn("Multiplayer and map packs", ln)
 
     def test_text_and_cli(self):
@@ -187,7 +187,7 @@ class DiscNeeds(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             self.assertEqual(dn.main([str(out)]), 0)
         self.assertIn("What needs which disc:", buf.getvalue())
-        self.assertIn("[need] Censored campaign", buf.getvalue())
+        self.assertIn("[need] German release's pictures", buf.getvalue())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.assertEqual(dn.main(["--table"]), 0)
@@ -198,16 +198,13 @@ class DiscNeeds(unittest.TestCase):
         note = dn.setup_note(SHA["usa_europe"], {SHA["germany"]: Path("in/de.iso"), SHA["usa_europe"]: Path("us.iso")})
         self.assertTrue(note.startswith("\n"))
         self.assertIn("Builds the campaign and multiplayer", note)
-        self.assertIn("Also in the input folder: the German disc (de.iso: the censored campaign and German voices",
+        self.assertIn("Also in the input folder: the German disc (de.iso: the German release's pictures, Textures & censoring page, and German voices",
                       note)
         self.assertNotIn("us.iso", note)
         self.assertIn("Builds the campaign only (multiplayer needs the USA/Europe disc)",
                       dn.setup_note(SHA["germany"], {}))
         self.assertIn("can't be built", dn.setup_note(SHA["japan"], {}))
         self.assertEqual(dn.setup_note(None, {}), "")
-        self.assertEqual(dn.unknown_name(SHA["japan"], "?"), "Disc japan")
-        self.assertEqual(dn.unknown_name("0" * 40, "?"), "?")
-        self.assertEqual(dn.unknown_name(None, "?"), "?")
 
     def test_the_table(self):
         self.assertEqual(set(dn.RELEASES), {d.key for d in self.saved[1]})   # the real discs' keys

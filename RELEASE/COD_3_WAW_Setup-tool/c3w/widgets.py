@@ -10,281 +10,39 @@ from tkinter import ttk
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from . import theme
-
-# The desktop's text scale (1.0 = 96 DPI), set before the window is made.
-# Pixel sizes in the layout (wrap widths, paddings) go through px().
-_UI_SCALE = 1.0
-
-
-def set_scale(scale: float) -> None:
-    global _UI_SCALE
-    _UI_SCALE = scale
-
-
-def ui_scale() -> float:
-    return _UI_SCALE
-
-
-def px(n: float) -> int:
-    return int(round(n * _UI_SCALE))
-
+from .drop_down import DropDownList
+from .flow_row import FlowRow
+from .page_title import PageTitle
+from .scaling import px, set_scale, ui_scale  # noqa: F401 - the pages take them from here
+from .scroll_frame import ScrollFrame  # noqa: F401
+from .text_wrap import TextWrap
 
 # Help texts wrap at this width at most; on a narrower page, at the width
-# the page has (ScrollFrame re-wraps them when its width changes).
+# the page has (page_fit.py).
 WRAP = 640
-MIN_WRAP = 160
-# Labels that wrap to the page: (label, their widest wrap at 96 DPI).
-_AUTOWRAP: List[Tuple[object, int]] = []
-# [acct2-ocr] 2026-11-22 Rows of buttons that wrap onto more rows to fit the page (flow()).
-_FLOWS: List[object] = []
 
 
 def autowrap(label, wrap: int = WRAP):
-    """Makes a label's text wrap at the room its page has, never wider than
-    `wrap`. Returns the label. [acct2-ocr] 2026-11-22 A checkbox's text too (a long one kept a narrow page wide):
-    ttk checkboxes take the wrap from their style, so each gets a style of its own, under its own."""
-    if label.winfo_class() == "TCheckbutton" and not getattr(label, "c3w_wrap_style", None):
-        _WRAP_STYLES[0] += 1
-        label.c3w_wrap_style = f"C3WWrap{_WRAP_STYLES[0]}.{str(label.cget('style')) or 'TCheckbutton'}"
-        label.configure(style=label.c3w_wrap_style)
-    _AUTOWRAP.append((label, wrap))
-    _set_wrap(label, px(wrap))
+    """Makes a label's (or a checkbox's) text wrap at the room its page has, never wider than `wrap`. Returns it."""
+    TextWrap(label).set_limit(wrap)
     return label
 
 
-_WRAP_STYLES = [0]   # [acct2-ocr] the checkboxes' own styles made so far
-
-
-def _wrap_of(label) -> int:
-    style = getattr(label, "c3w_wrap_style", None)
-    value = ttk.Style(label).lookup(style, "wraplength") if style else label.cget("wraplength")
-    try:
-        return int(float(str(value) or 0))
-    except ValueError:
-        return 0
-
-
-def _set_wrap(label, n: int) -> None:
-    style = getattr(label, "c3w_wrap_style", None)
-    if style:
-        ttk.Style(label).configure(style, wraplength=n)
-    else:
-        label.configure(wraplength=n)
-
-
-def reflow(frame, gap: int = 6):
-    """[acct2-ocr] 2026-11-22 flow() for a row button_row() already packed: the buttons wrap onto more rows on
-    a narrow page. Returns the frame."""
-    for k in frame.winfo_children():
-        if k.winfo_manager() == "pack":
-            k.pack_forget()
-    return flow(frame, gap=gap)
-
-
 def flow(frame, gap: int = 4):
-    """[acct2-ocr] 2026-11-22 (owner 00:13: "sizing issues"): makes a row of buttons (children of `frame`, which
-    this places with grid) wrap onto more rows when the page is narrower than the row, as a label's text wraps
-    (ScrollFrame lays them out again when its width changes). Returns the frame."""
-    frame.c3w_flow_gap = gap
-    frame.c3w_flow_rows = None
-    _FLOWS.append(frame)
-    _place_flow(frame, None)
+    """Makes a row of buttons (children of `frame`, packed or not placed yet) take more rows on a narrow page. Returns
+    the frame."""
+    FlowRow(frame, gap).place(None)
     return frame
 
 
-def _place_flow(frame, room: Optional[int]) -> bool:
-    """Places a flow() frame's children in rows no wider than `room` (one row: None). Returns whether that
-    changed anything."""
-    kids = [k for k in frame.winfo_children() if not getattr(k, "c3w_flow_skip", False)]
-    gap = px(frame.c3w_flow_gap)
-    rows, row, used = [], [], 0
-    for k in kids:
-        w = k.winfo_reqwidth()
-        if row and room is not None and used + gap + w > room:
-            rows.append(row)
-            row, used = [], 0
-        used += (gap if row else 0) + w
-        row.append(k)
-    if row:
-        rows.append(row)
-    shape = tuple(len(r) for r in rows)
-    if shape == frame.c3w_flow_rows:
-        return False
-    frame.c3w_flow_rows = shape
-    for r, members in enumerate(rows):
-        for c, k in enumerate(members):
-            k.grid(row=r, column=c, sticky="w", padx=(0, gap), pady=(px(4) if r else 0, 0))
-    return True
+def reflow(frame, gap: int = 6):
+    """flow() for a row button_row() made."""
+    return flow(frame, gap)
 
 
-class ScrollFrame(ttk.Frame):
-    """A frame whose content (`.inner`) scrolls when the window is too small
-    for it: a vertical and a horizontal scrollbar, each shown only when
-    needed. While the window is big enough, the content stretches to fill it
-    as a plain frame would. The mouse wheel scrolls up/down, Shift + wheel
-    sideways."""
-
-    def __init__(self, parent, **kw):
-        super().__init__(parent, **kw)
-        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, background=theme.current["bg"])
-        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.hbar = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(yscrollcommand=self.vbar.set, xscrollcommand=self.hbar.set)
-        self.canvas.grid(row=0, column=0, sticky="nsew")
-        self.vbar.grid(row=0, column=1, sticky="ns")
-        self.hbar.grid(row=1, column=0, sticky="ew")
-        self.rowconfigure(0, weight=1)
-        self.columnconfigure(0, weight=1)
-        self.inner = ttk.Frame(self.canvas)
-        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", lambda e: self._layout())
-        self.bind("<Configure>", lambda e: self._layout())
-        self.bind("<Enter>", lambda e: self._wheel(True))
-        self.bind("<Leave>", lambda e: self._wheel(False))
-        self._busy = False
-        self._rewrap_width = 0
-        self._last_need = (0, 0)
-        self.after(500, self._watch)
-
-    def _watch(self) -> None:
-        """The content can come to want another size without Tk telling
-        this frame (a label's new text: the canvas fixes the content's
-        actual size, so no <Configure> comes). Looked at twice a second
-        while in view: two numbers compared."""
-        try:
-            if self.winfo_ismapped() and \
-                    (self.inner.winfo_reqwidth(), self.inner.winfo_reqheight()) != self._last_need:
-                self._layout()
-            self.after(500, self._watch)
-        except tk.TclError:
-            pass   # the window is gone
-
-    def _layout(self) -> None:
-        if self._busy:
-            return
-        self._busy = True
-        try:
-            need_w, need_h = self.inner.winfo_reqwidth(), self.inner.winfo_reqheight()
-            self._last_need = (need_w, need_h)
-            full_w, full_h = self.winfo_width(), self.winfo_height()
-            if full_w <= 1 or full_h <= 1:
-                return  # not drawn yet
-            if self._rewrap(full_w):
-                # Once the wrapped texts have their new size, lay out again:
-                # a moment later, when Tk has passed the new sizes up from
-                # the labels through their frames (one idle pass per level;
-                # the page frame itself gets no <Configure> for it, as the
-                # canvas sets its size). Not update_idletasks() here: Tk
-                # would deliver this frame's own <Configure> inside it, while
-                # busy, and lose it.
-                self.after(15, self._layout)
-                self.after(150, self._layout)    # (and once more, on a busy or slow display)
-            # Both bars are decided from the frame's whole size, in one go:
-            # deciding each from the canvas (which shrinks when the other bar
-            # shows) can flip them back and forth forever.
-            vbw, hbh = self.vbar.winfo_reqwidth(), self.hbar.winfo_reqheight()
-            need_v = need_h > full_h
-            need_h_bar = need_w > full_w - (vbw if need_v else 0)
-            if need_h_bar and not need_v:
-                need_v = need_h > full_h - hbh
-                need_h_bar = need_w > full_w - (vbw if need_v else 0)
-            have_w = full_w - (vbw if need_v else 0)
-            have_h = full_h - (hbh if need_h_bar else 0)
-            # Stretch to the window when it's big enough; otherwise keep the
-            # content's own size and scroll.
-            self.canvas.itemconfigure(self._win, width=max(need_w, have_w), height=max(need_h, have_h))
-            self.canvas.configure(scrollregion=(0, 0, max(need_w, have_w), max(need_h, have_h)))
-            # [acct2-ocr] 2026-11-22 by whether each bar is gridded, not whether it is in view: laid out while
-            # its page was hidden, an unneeded bar stayed (and took the page's room) when it came back.
-            for bar, needed in ((self.vbar, need_v), (self.hbar, need_h_bar)):
-                if needed and not bar.winfo_manager():
-                    bar.grid()
-                elif not needed and bar.winfo_manager():
-                    bar.grid_remove()
-            if not need_v:
-                self.canvas.yview_moveto(0)
-            if not need_h_bar:
-                self.canvas.xview_moveto(0)
-        finally:
-            self._busy = False
-
-    def _rewrap(self, width: int) -> bool:
-        """Wraps this page's help texts at the room they have: the page's
-        width (less the scrollbar's, always kept free so the wrap doesn't
-        flip with it) from where each text starts, less a margin. Returns
-        whether any changed."""
-        room_w = width - self.vbar.winfo_reqwidth() - px(30)
-        prefix = str(self.inner) + "."
-        changed, alive = False, []
-        for label, most in _AUTOWRAP:
-            try:
-                if not label.winfo_exists():
-                    continue
-            except tk.TclError:
-                continue
-            alive.append((label, most))
-            if not str(label).startswith(prefix):
-                continue
-            x, w = 0, label
-            while w is not None and w is not self.inner:   # where it starts, in the page
-                x += w.winfo_x()
-                w = w.master
-            # Room kept free on its right (a page title's buttons beside its text).
-            reserve = getattr(label, "c3w_reserve", None)
-            want = max(px(MIN_WRAP), min(px(most), room_w - x - (reserve() if reserve else 0)))
-            if _wrap_of(label) != want:   # [acct2-ocr] 2026-11-22 a checkbox's through its style
-                _set_wrap(label, want)
-                changed = True
-        _AUTOWRAP[:] = alive
-        # [acct2-ocr] 2026-11-22 rows of buttons (flow()) wrap the same way
-        live = []
-        for frame in _FLOWS:
-            try:
-                if not frame.winfo_exists():
-                    continue
-            except tk.TclError:
-                continue
-            live.append(frame)
-            if not str(frame).startswith(prefix):
-                continue
-            x, w = 0, frame
-            while w is not None and w is not self.inner:
-                x += w.winfo_x()
-                w = w.master
-            if _place_flow(frame, max(px(MIN_WRAP), room_w - x)):
-                changed = True
-        _FLOWS[:] = live
-        return changed
-
-    def relayout(self) -> None:
-        """After content changed its requested size (wrapped text): the
-        content's own frame doesn't report that, since the canvas sets its
-        size."""
-        self.after_idle(self._layout)
-
-    def to_top(self) -> None:
-        self.canvas.yview_moveto(0)
-
-    def _wheel(self, on: bool) -> None:
-        events = ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>",
-                  "<Shift-Button-4>", "<Shift-Button-5>")
-        if not on:
-            for ev in events:
-                self.unbind_all(ev)
-            return
-        self.bind_all("<MouseWheel>", lambda e: self._scroll(e, "y"))
-        self.bind_all("<Shift-MouseWheel>", lambda e: self._scroll(e, "x"))
-        self.bind_all("<Button-4>", lambda e: self._scroll(e, "y", -1))
-        self.bind_all("<Button-5>", lambda e: self._scroll(e, "y", 1))
-        self.bind_all("<Shift-Button-4>", lambda e: self._scroll(e, "x", -1))
-        self.bind_all("<Shift-Button-5>", lambda e: self._scroll(e, "x", 1))
-
-    def _scroll(self, event, axis: str, step: int = 0) -> None:
-        if not step:
-            step = -1 if event.delta > 0 else 1
-        bar = self.vbar if axis == "y" else self.hbar
-        if bar.winfo_ismapped():   # only when there is something to scroll
-            (self.canvas.yview_scroll if axis == "y" else self.canvas.xview_scroll)(step * 3, "units")
+def flow_again(frame) -> None:
+    """After the children of a flow() frame were replaced."""
+    frame.c3w_flow.place_again()
 
 
 class Tooltip:
@@ -319,8 +77,8 @@ class Tooltip:
     def _show(self) -> None:
         self._after = None
         text = (self.reason() if self.reason else "") or (self.text() if callable(self.text) else self.text)
-        if not text or self._tip is not None:
-            return
+        if not text or self._tip is not None or DropDownList.is_open(self.widget):
+            return               # (the open list is just where the text would stand)
         try:
             x = self.widget.winfo_rootx() + px(8)
             y = self.widget.winfo_rooty() + self.widget.winfo_height() + px(4)
@@ -377,12 +135,11 @@ def page_header(parent, title: str, subtitle: str = "", row: int = 0, columns: i
     head.grid(row=row, column=0, columnspan=columns, sticky="ew", padx=px(24), pady=(px(18), px(4)))
     text = ttk.Frame(head)
     text.pack(side="left", fill="x", expand=True)
-    ttk.Label(text, text=title, style="Title.TLabel").pack(anchor="w")
+    parent.c3w_page_title = PageTitle(text, title, head)   # App._letter_page_title finds it there
+    parent.c3w_page_title.pack(anchor="w")
     if subtitle:
         sub = autowrap(ttk.Label(text, text=subtitle, style="Hint.TLabel", justify="left"))
         sub.pack(anchor="w", pady=(px(2), 0))
-        # Buttons packed on the header's right later take their room from the text's.
-        sub.c3w_reserve = lambda: sum(k.winfo_reqwidth() + px(12) for k in head.winfo_children() if k is not text)
     return head
 
 
@@ -435,24 +192,10 @@ class LineProgress(tk.Frame):
 
 
 def fit_list_width(combo, labels: Sequence[str], most_chars: int = 34) -> None:
-    """A list box as wide as its longest choice, but no wider than
-    `most_chars` characters, so a small window doesn't scroll sideways for
-    it; its drop-down list then still opens wide enough to show every
-    choice whole (ttk's -postoffset)."""
-    want = max([12] + [len(x) + 2 for x in labels])
-    combo.configure(width=min(most_chars, want))
-    if want <= most_chars:
-        return
-    import tkinter.font as tkfont
-    try:
-        f = tkfont.nametofont("TkDefaultFont", root=combo)
-        extra = max(f.measure(x) for x in labels) + px(44) - f.measure("0") * most_chars
-    except tk.TclError:
-        return
-    if extra > 0:
-        style = f"Wide{extra}.TCombobox"
-        ttk.Style(combo).configure(style, postoffset=(0, 0, extra, 0))
-        combo.configure(style=style)
+    """A field as wide as its longest choice, but no wider than `most_chars` characters. The list it opens shows every
+    choice whole all the same (drop_down.py)."""
+    combo.configure(width=min(most_chars, max([12] + [len(label) + 2 for label in labels])))
+    DropDownList.of(combo)
 
 
 def link(parent, text: str, command: Callable[[], None], **kw) -> ttk.Button:

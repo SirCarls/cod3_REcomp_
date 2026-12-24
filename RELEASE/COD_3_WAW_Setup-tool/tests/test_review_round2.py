@@ -130,50 +130,6 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(profiles.clean_settings({key: True}), {key: True})
 
 
-class CensorBoxTests(unittest.TestCase):
-    """Pages._censor_builtin_load with plain stand-ins for the Tk variables."""
-
-    class Var:
-        def __init__(self, value=None):
-            self.value = value
-
-        def get(self):
-            return self.value
-
-        def set(self, value):
-            self.value = value
-
-    def page(self, out: Path):
-        from c3w import gui_pages
-        page = mock.Mock(spec=[])
-        page.v_cb_on, page.v_cb_flags, page.v_cb_insignia, page.v_cb_state = (self.Var() for _ in range(4))
-        page._cb_dirty = True
-        page._out_path = lambda: out
-        page._censor_builtin_show = lambda: None
-        page.load = lambda: gui_pages.Pages._censor_builtin_load(page)
-        return page
-
-    def test_a_folder_with_the_censor_off_shows_the_defaults(self):
-        try:
-            import tkinter  # noqa: F401 - gui_pages needs it
-        except ImportError:
-            self.skipTest("no tkinter here")
-        with tempfile.TemporaryDirectory() as tmp:
-            first, second = Path(tmp) / "a", Path(tmp) / "b"
-            censor_builtin.save_settings(first / "data" / "cod3",
-                                         censor_builtin.Settings(flags="trans", insignia="custom",
-                                                                 insignia_color="#123456"))
-            page = self.page(first)
-            page.load()
-            self.assertEqual(page._cb_shown, {"flags": "trans", "insignia": "custom"})
-            page._out_path = lambda: second   # another output folder, its censor off
-            page.load()
-            self.assertFalse(page.v_cb_on.get())
-            self.assertEqual(page._cb_shown, {"flags": "rainbow", "insignia": "blend"})
-            self.assertEqual(page._cb_colors, {"flags": "#808080", "insignia": "#808080"})
-            self.assertEqual(page.v_cb_flags.get(), censor_builtin.LABELS["rainbow"])
-
-
 class GuiTextTests(unittest.TestCase):
     def source(self, name: str) -> str:
         return (TOOL_ROOT / "c3w" / name).read_text(encoding="utf-8")

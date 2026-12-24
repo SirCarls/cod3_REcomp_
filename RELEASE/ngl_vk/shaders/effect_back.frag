@@ -14,6 +14,7 @@
 // differs from p's by more than 6% and by more than b's does, the pixel takes `other`; where b's differs by more than
 // 6% and by more than a's, it takes r1. The depths compared are the game's, which run backward (1 near): 1 - ours.
 #version 450
+#extension GL_GOOGLE_include_directive : require  // [frontband-nets] fb1: depth_band.glsl
 
 layout(location = 0) in vec2 picture_uv;
 layout(location = 0) out vec4 color;
@@ -27,6 +28,7 @@ const float DEPTH_EDGE = 0.06;          // c0.y
 // [rexglue-native thread2] 2026-11-24 rz: 1 with ngl_vk_set_reversed_depth (ngl_vk.c reversed_depth_shaders): the
 // depth runs backward already, as the game's (1 near), and is taken as it is; 0 (the default): 1 - ours, as before
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+#include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
 
 // [acct2-bro] 2026-11-28 tents1128 eb: the share of the depth range the game's world was drawn into, read only
 // with REVERSED_DEPTH (ngl_vk_set_effect_depth_share; 1 by default): a depth below it is the world's, taken back to
@@ -40,9 +42,8 @@ float game_depth(ivec2 at)
     ivec2 last = textureSize(scene_depth, 0) - ivec2(1);
     float depth = texelFetch(scene_depth, clamp(at, ivec2(0), last), 0).r;
 
-    if (REVERSED_DEPTH != 0)    // [acct2-bro] 2026-11-28 tents1128 eb: the world's depths as the game's own
-        return depth < share.depth_share ? depth / share.depth_share : depth;
-    return 1.0 - depth;
+    // [acct2-bro] 2026-11-28 tents1128 eb: the world's depths as the game's own (fb1: depth_band.glsl)
+    return depth_as_game(depth, share.depth_share);
 }
 
 void main()

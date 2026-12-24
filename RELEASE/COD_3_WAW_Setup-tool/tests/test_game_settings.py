@@ -50,6 +50,77 @@ class GameSettingsCase(unittest.TestCase):
         self._tmp.cleanup()
 
 
+class RetiredRendererTests(GameSettingsCase):
+    """[rexglue-native thread2] 2026-12-01 native-only (owner 2026-12-01: "emulation is no-longer a goal, we need native
+    only"): the Windows "Direct3D 12" choice is gone, and a cod3.toml that chose the emulated GPU (cod3_graphics_api,
+    cod3_native_vulkan = false) is carried over to the native renderer: save() drops those lines."""
+
+    def test_no_graphics_api_row(self):
+        self.assertNotIn("cod3_graphics_api", gs.BY_KEY)
+        for platform in ("linux", "windows"):
+            self.assertNotIn("cod3_graphics_api", [s.key for s in gs.for_platform(platform)])
+        with self.assertRaises(SetupError):
+            gs.check({"cod3_graphics_api": "d3d12"})
+
+    def test_saving_drops_a_saved_direct3d_choice(self):
+        self.file.write_text(SAMPLE.replace("fullscreen = false\n",
+                                            'fullscreen = false\ncod3_graphics_api = "d3d12"\n'))
+        self.assertEqual(gs.retired_renderer_lines(self.out), {"cod3_graphics_api": "d3d12"})
+        gs.save(self.out, {"cod3_max_fps": 144})
+        text = self.file.read_text()
+        self.assertNotIn("cod3_graphics_api", text)
+        self.assertIn("cod3_max_fps = 144\n", text)
+        # every other byte as it was
+        self.assertEqual(text, SAMPLE.replace("cod3_max_fps = 85", "cod3_max_fps = 144"))
+        self.assertEqual(gs.retired_renderer_lines(self.out), {})
+
+    def test_saving_drops_native_off_and_a_table_form(self):
+        # a top-level line and a [cod3] table line (graphics_api there is cod3_graphics_api, as the SDK reads it)
+        self.file.write_text(SAMPLE.replace("[cod3]\n", 'cod3_native_vulkan = false\n\n[cod3]\ngraphics_api = "vulkan"\n'))
+        self.assertEqual(gs.retired_renderer_lines(self.out),
+                         {"cod3_native_vulkan": False, "cod3_graphics_api": "vulkan"})
+        gs.save(self.out, {"cod3_volume": 50})
+        text = self.file.read_text()
+        self.assertNotIn("native_vulkan", text)
+        self.assertNotIn("graphics_api", text)
+        self.assertIn("[cod3]\nskip_movies = true\n", text)
+        self.assertIn("cod3_volume = 0.500000\n", text)
+
+    def test_nothing_to_change_but_a_retired_line_still_writes(self):
+        self.file.write_text(SAMPLE.replace("mnk_mode = true\n", 'mnk_mode = true\ncod3_graphics_api = "d3d12"\n'))
+        gs.save(self.out, {})
+        self.assertEqual(self.file.read_text(), SAMPLE)
+
+    def test_a_file_without_retired_lines_is_left_alone(self):
+        self.file.write_text(SAMPLE)
+        before = self.file.stat().st_mtime_ns
+        gs.save(self.out, {})
+        self.assertEqual(self.file.read_text(), SAMPLE)
+        self.assertEqual(self.file.stat().st_mtime_ns, before)
+
+    def test_loading_ignores_retired_lines(self):
+        self.file.write_text(SAMPLE + 'cod3_graphics_api = "d3d12"\n')
+        values = gs.load(self.out)
+        self.assertNotIn("cod3_graphics_api", values)
+        self.assertEqual(values["cod3_max_fps"], 85)
+
+    def test_saving_drops_the_fxaa_line(self):
+        # [rexglue-native thread2] 2026-12-07 lowspec: FXAA ran in the emulated swap only
+        self.assertNotIn("swap_post_effect", gs.BY_KEY)
+        self.file.write_text(SAMPLE.replace("fullscreen = false\n", 'fullscreen = false\nswap_post_effect = "fxaa"\n'))
+        gs.save(self.out, {})
+        self.assertEqual(self.file.read_text(), SAMPLE)
+
+    def test_saving_drops_the_direct3d_vsync_flag(self):
+        self.file.write_text(SAMPLE.replace("fullscreen = false\n",
+                                            "fullscreen = false\nd3d12_allow_variable_refresh_rate_and_tearing = true\n"))
+        gs.save(self.out, {"vsync": True})
+        text = self.file.read_text()
+        self.assertNotIn("d3d12_allow_variable_refresh_rate_and_tearing", text)
+        self.assertIn("vulkan_allow_present_mode_immediate = false\n", text)
+        self.assertIs(gs.load(self.out)["vsync"], True)
+
+
 class TableTests(unittest.TestCase):
     def test_settings_are_well_formed(self):
         keys = [s.key for s in gs.SETTINGS]
@@ -61,11 +132,16 @@ class TableTests(unittest.TestCase):
             self.assertTrue(set(s.platforms) <= {"linux", "windows"}, s.key)
             if s.kind == "choice":
                 self.assertIn(s.default, [v for v, _ in s.choices], s.key)
-        self.assertEqual(gs.BY_KEY["cod3_graphics_api"].platforms, ("windows",))
-        self.assertNotIn("cod3_graphics_api", [s.key for s in gs.for_platform("linux")])
+        # [rexglue-native thread2] 2026-12-01 native-only: no setting chooses the emulated GPU on either system
+        for retired in gs.RETIRED_RENDERER_SETTINGS:
+            self.assertNotIn(retired, gs.BY_KEY)
+        for s in gs.SETTINGS:
+            for value, label in (s.choices or ()):
+                self.assertNotIn("d3d12", str(value).lower(), s.key)
+                self.assertNotIn("direct3d", str(label).lower(), s.key)
         for key in ("cod3_render_resolution", "cod3_render_method", "cod3_render_percent", "cod3_live_resolution",
-                    "cod3_aspect_ratio", "cod3_max_fps", "fullscreen", "vsync", "swap_post_effect",
-                    "cod3_hd_textures", "cod3_shadow_quality", "cod3_graphics_api", "cod3_skip_movies",
+                    "cod3_aspect_ratio", "cod3_max_fps", "fullscreen", "vsync", "cod3_native_msaa",
+                    "cod3_hd_textures", "cod3_shadow_quality", "cod3_skip_movies",
                     "cod3_volume", "cod3_glyph_style", "cod3_depth_of_field", "cod3_motion_blur"):
             self.assertIn(key, gs.BY_KEY)
 
@@ -77,7 +153,7 @@ class TableTests(unittest.TestCase):
         self.assertEqual(d["cod3_max_fps"], 60)
         self.assertIs(d["fullscreen"], True)
         self.assertIs(d["vsync"], False)            # the SDK allows tearing by default
-        self.assertEqual(d["swap_post_effect"], "none")
+        self.assertEqual(d["cod3_native_msaa"], 4)   # [rexglue-native thread2] lowspec: game/ngl_side.cpp's default
         self.assertEqual(d["cod3_shadow_quality"], "original")
         self.assertIs(d["cod3_depth_of_field"], True)   # [post-effects] the game's own look
         self.assertIs(d["cod3_motion_blur"], True)
@@ -120,6 +196,31 @@ class TableTests(unittest.TestCase):
         for shape in ("5:4", "1:1", "49:9", "0:9", "21:0", "abc", "21:9x", "", "1" * 17, "Resolution"):
             with self.assertRaises(SetupError, msg=shape):
                 gs.check({"cod3_aspect_ratio": shape})
+
+    def test_hud_area_values(self):
+        # [thread2 hudarea] 2026-12-01 16:9, full or a safe area of 50-95 percent (game/hud_area.h kMinPercent /
+        # kMaxPercent); players 2-4 also "" (player 1's)
+        for value in ("16:9", "full", "50%", "95%", "80", "90%"):
+            gs.check({"cod3_hud_area": value})
+            gs.check({"cod3_hud_area_p2": value})
+        gs.check({"cod3_hud_area_p4": ""})
+        for value in ("49%", "96%", "100%", "Full", "16x9", "", "80 %", "abc", "%"):
+            with self.assertRaises(SetupError, msg=value):
+                gs.check({"cod3_hud_area": value})
+        self.assertEqual(gs.BY_KEY["cod3_hud_area"].default, "16:9")
+
+    def test_hud_area_matches_the_game_source(self):
+        """[thread2 hudarea] the default and the percent limits are the game's own (game/hud_area.{h,cpp})."""
+        src = TOOL / "recomp" / "src" / "game"
+        if not (src / "hud_area.cpp").is_file():
+            self.skipTest("the tool's copy of the game source has no hud_area.cpp yet")
+        cpp = (src / "hud_area.cpp").read_text(encoding="utf-8")
+        h = (src / "hud_area.h").read_text(encoding="utf-8")
+        m = re.search(r'REXCVAR_DEFINE_STRING\(cod3_hud_area, "([^"]*)"', cpp)
+        self.assertEqual(m.group(1), gs.BY_KEY["cod3_hud_area"].default)
+        low = int(re.search(r"kMinPercent = (\d+);", h).group(1))
+        high = int(re.search(r"kMaxPercent = (\d+);", h).group(1))
+        self.assertEqual((low, high), gs.HUD_AREA_PERCENT)
 
     def test_aspect_choices_match_f2(self):
         # The setup tool lists the same shapes, in the same order, as F2 >
@@ -221,7 +322,7 @@ class LoadTests(GameSettingsCase):
         self.assertEqual(v["cod3_shadow_quality"], "original")
         self.assertEqual(v["cod3_volume"], 100)
         self.assertIs(v["vsync"], True)
-        self.assertEqual(v["swap_post_effect"], "none")
+        self.assertNotIn("swap_post_effect", v)   # [rexglue-native thread2] lowspec: retired
         self.assertEqual(v["cod3_glyph_style"], "auto")
 
 
@@ -262,11 +363,12 @@ class SaveTests(GameSettingsCase):
         gs.save(self.out, {"cod3_max_fps": 60, "fullscreen": True, "cod3_volume": 50})
         self.assertEqual(self.file.read_text(encoding="utf-8"), gs.HEADER + "cod3_volume = 0.500000\n")
 
-    def test_vsync_writes_both_renderers_inverted(self):
+    def test_vsync_writes_the_vulkan_flag_inverted(self):
+        # [rexglue-native thread2] 2026-12-01 native-only: the Vulkan flag only (the window is always Vulkan's)
         gs.save(self.out, {"vsync": True})
         text = self.file.read_text(encoding="utf-8")
         self.assertIn("vulkan_allow_present_mode_immediate = false\n", text)
-        self.assertIn("d3d12_allow_variable_refresh_rate_and_tearing = false\n", text)
+        self.assertNotIn("d3d12_allow_variable_refresh_rate_and_tearing", text)
         self.assertIs(gs.load(self.out)["vsync"], True)
         gs.save(self.out, {"vsync": False})
         self.assertIn("vulkan_allow_present_mode_immediate = true\n", self.file.read_text(encoding="utf-8"))
@@ -320,6 +422,10 @@ class RunningTests(unittest.TestCase):
 
     def test_linux_game(self):
         self.process("cod3", "/games/COD3/bin/cod3")
+        self.assertTrue(gs.game_running(proc=self.proc))
+
+    def test_multiplayer_program(self):   # [acct2-main] 2026-11-28 it reads the same packs and folder
+        self.process("cod3mp", "/games/COD3/bin/cod3mp")
         self.assertTrue(gs.game_running(proc=self.proc))
 
     def test_appimage_name_cut_to_15_characters(self):
@@ -392,6 +498,144 @@ class PlayerNameRuleTests(unittest.TestCase):
         self.assertTrue(gs._is_other_player_name("^5Two"))
         self.assertFalse(gs._is_other_player_name("x" * 15))
         self.assertFalse(gs._is_other_player_name('say "hi"'))
+
+
+class LowEndPresetTests(unittest.TestCase):
+    """[rexglue-native thread2] 2026-12-07 lowspec: the setup tool's Low-end PC and the game's F2 Low-end PC settings
+    (ui/hud_overlay.cpp ApplyLowEndPreset) set the same values, for the native renderer only."""
+
+    # What only the emulated GPU read (owner 2026-12-07: "Nothing should be using the game's MSaa for 2x's").
+    EMULATED_ONLY = ("native_2x_msaa", "swap_post_effect", "clear_memory_page_state", "vulkan_", "d3d12_",
+                     "async_shader_compilation", "store_shaders", "readback_resolve", "texture_replacement_async",
+                     "render_target_path", "cod3_render_method", "cod3_render_percent")
+
+    def test_preset_values_are_valid(self):
+        gs.check(gs.LOW_END_PRESET)
+        self.assertEqual(gs.LOW_END_PRESET["cod3_native_msaa"], 1)
+
+    def test_cheaper_choices_stay(self):
+        defaults = {s.key: s.default for s in gs.SETTINGS}
+        changes = gs.low_end_changes(defaults)
+        self.assertEqual(changes, {k: v for k, v in gs.LOW_END_PRESET.items() if defaults[k] != v})
+        for kept in ("original", "1280x720", "960x540", "720p"):
+            self.assertNotIn("cod3_render_resolution", gs.low_end_changes({**defaults, "cod3_render_resolution": kept}))
+        for changed in ("auto", "1080p", "4k", "1920x1080", "2560x1080"):
+            self.assertEqual(gs.low_end_changes({**defaults, "cod3_render_resolution": changed})
+                             ["cod3_render_resolution"], "720p", changed)
+        for kept in (-1, 0, 1, 2):
+            self.assertNotIn("anisotropic_override", gs.low_end_changes({**defaults, "anisotropic_override": kept}))
+        self.assertEqual(gs.low_end_changes({**defaults, "anisotropic_override": 5})["anisotropic_override"], 2)
+        self.assertEqual(gs.low_end_changes(gs.LOW_END_PRESET), {})
+
+    def test_msaa_writes_both_names(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gs, "game_running", return_value=False):
+            out = Path(tmp)
+            (out / "cod3.toml").write_text("cod3_native_antialiasing = 9\n", encoding="utf-8")
+            gs.save(out, {"cod3_native_msaa": 1})
+            text = (out / "cod3.toml").read_text(encoding="utf-8")
+            self.assertIn("cod3_native_antialiasing = 1\n", text)
+            self.assertIn("cod3_native_msaa = 1\n", text)
+            self.assertEqual(gs.load(out)["cod3_native_msaa"], 1)
+
+    def test_the_game_sets_the_same_values(self):
+        f2 = TOOL / "recomp" / "src" / "ui" / "hud_overlay.cpp"
+        text = f2.read_text(encoding="utf-8") if f2.is_file() else ""
+        table = re.search(r"static bool ApplyLowEndPreset\(\) \{.*?kChanges\[\] = \{(.*?)\n  \};", text, re.S)
+        if not table:
+            self.skipTest("the tool's copy of the game source has no native low-end preset")
+        game = dict(re.findall(r'\{"([a-z0-9_]+)", "([^"]*)"\}', table.group(1)))
+        for name in game:
+            self.assertFalse(any(name.startswith(e) for e in self.EMULATED_ONLY), name)
+        by_name = {n: s for s in gs.SETTINGS for n in s.names}
+        tool_side = set()
+        for name, value in game.items():
+            s = by_name.get(name)
+            if s is None:
+                continue  # F2 only
+            tool_side.add(s.key)
+            self.assertIn(s.key, gs.LOW_END_PRESET, name)
+            self.assertEqual(str(gs.LOW_END_PRESET[s.key]).lower(), value, name)
+        self.assertEqual(tool_side, set(gs.LOW_END_PRESET))
+
+
+class F2WindowSources:
+    """The files Call of Duty 3's F2 window draws from: its own, and every one it includes (or that those include) that
+    draws too. A row that moves to a file of its own is found there without a change here."""
+
+    WINDOW = Path("ui") / "hud_overlay.cpp"
+    INCLUDED = re.compile(r'^\s*#\s*include\s+"([^"]+)\.h"', re.M)
+    NAMED_SETTING = re.compile(r'inline constexpr const char\* (k\w+) = "([a-z0-9_]+)";')
+    NAMESPACE = re.compile(r"^namespace (?:\w+::)*(\w+) \{", re.M)
+
+    def __init__(self, source: Path) -> None:
+        self.source = source
+        self.headers = set()
+        self.files = self._drawing_files()
+
+    def text(self) -> str:
+        """All of them as one text. F2 passes some names as constants (post_effects::kDepthOfField): each counts as
+        its string, read from the header that defines it."""
+        text = "\n".join(self._read(file) for file in self.files)
+        for header in sorted(self.headers):
+            code = self._read(header)
+            space = self.NAMESPACE.search(code)
+            for name, value in self.NAMED_SETTING.findall(code) if space else ():
+                text = re.sub(rf"\b(?:\w+::)*{space.group(1)}::{name}\b", f'"{value}"', text)
+        return text
+
+    def _drawing_files(self) -> list:
+        found, waiting = [], [self.source / self.WINDOW]
+        while waiting:
+            file = waiting.pop()
+            if file in found or not file.is_file() or "ImGui::" not in self._read(file):
+                continue
+            found.append(file)
+            for name in self.INCLUDED.findall(self._read(file)):
+                for folder in (self.source, file.parent):
+                    waiting.append(folder / f"{name}.cpp")
+                    if (folder / f"{name}.h").is_file():
+                        self.headers.add(folder / f"{name}.h")
+        return sorted(found)
+
+    @staticmethod
+    def _read(file: Path) -> str:
+        return file.read_text(encoding="utf-8", errors="replace")
+
+
+class F2ReflectsTheSetupTool(unittest.TestCase):
+    """[acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): every setting the
+    setup tool edits is in Call of Duty 3's F2 window, and a row F2 draws with one Cvar call has the setup tool's name
+    for it. "Letters the game's fonts lack" was left to F2 by the setup tool (gui_pages.GS_F2_ONLY) with no F2 row, and
+    five rows had other names in the two."""
+
+    def setUp(self):
+        source = TOOL / "recomp" / "src"
+        if not (source / F2WindowSources.WINDOW).is_file():
+            self.skipTest("the tool's copy of the game source has no F2 window")
+        self.text = F2WindowSources(source).text()
+
+    def test_post_effect_rows_through_their_constants(self):
+        # [rexglue-native thread2] 2026-12-07 lowspec: the rows themselves, not only the low-end preset's table
+        rows = dict((key, label) for label, key in re.findall(r'Cvar(?:Checkbox|Combo)\(\s*"([^"]+)",\s*"([a-z0-9_]+)"',
+                                                              self.text))
+        for key in ("cod3_depth_of_field", "cod3_motion_blur"):
+            self.assertIn(key, rows, key)
+
+    def test_every_setting_has_an_f2_row(self):
+        for s in gs.SETTINGS:
+            for name in (s.cvars or (s.key,)):
+                self.assertIn(f'"{name}"', self.text, f"{s.key} ({name}): not in F2")
+
+    def test_the_same_name_in_both(self):
+        rows = {}
+        for label, key in re.findall(r'Cvar(?:Checkbox|Combo|Slider\w*)\(\s*"([^"]+)",\s*"([a-z0-9_]+)"', self.text):
+            rows.setdefault(key, set()).add(label)
+        checked = 0
+        for s in gs.SETTINGS:
+            if s.key in rows:
+                self.assertEqual(rows[s.key], {s.label}, s.key)
+                checked += 1
+        self.assertGreater(checked, 10)
 
 
 if __name__ == "__main__":

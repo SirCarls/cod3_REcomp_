@@ -1,4 +1,4 @@
-"""HD textures for World at War, Call of Duty 2 and Call of Duty 4 (the ports in c3w/x360_ports.py).
+"""HD textures for World at War, Call of Duty 2, Call of Duty 4 and Black Ops (the ports in c3w/x360_ports.py).
 
 [setup-layout] 2026-11-24 (owner 09:15: "Please start looking for logical problems with these HD textures. Then add
 this option to the other games."; decision card: "Both, capture first").
@@ -22,8 +22,8 @@ Everything here is under the game's folder in the output folder; nothing in the 
 
 World at War needs no capture (2026-11-24 14:10, owner 13:53 "Please continue working"): `rip waw-hd-textures` reads
 every texture straight from the disc's fastfiles copied into <output>/waw/assets (with the disc's highmip/ levels),
-giving the same textures/ folder step 2 makes from a capture, for every level whether played or not. Call of Duty 2
-and Call of Duty 4 still use the capture: no ripper reads their fastfiles' textures yet.
+giving the same textures/ folder step 2 makes from a capture, for every level whether played or not. Call of Duty 2,
+Call of Duty 4 and Black Ops use the capture: no ripper reads their fastfiles' textures yet.
 """
 from __future__ import annotations
 

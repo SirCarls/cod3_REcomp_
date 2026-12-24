@@ -20,9 +20,9 @@ The Finest Hour tab (games.py) builds it in Big Red One's steps (c3w/bro.py, who
    loader waits in a loop with no kernel call in it, and under the guest CPU lock only a back edge lets another
    thread run. The C must have the loader's back edge from discs.tsv (fh_gen3.sh's check). Each step is done again
    only when something it reads changed (bro.py's stamp), so a build that stopped goes on.
-5. Build fh/ with CMake: graphics on ../ngl_vk, the window, sound and pads through SDL3. SDL3, FFmpeg's source (the
-   films) and Dear ImGui (the F2 window) are Call of Duty 3's SDK's when it is in the same work folder; without the
-   SDK the system's SDL3 is used and the films and the F2 window are left out (the log says so).
+5. Build fh/ with CMake: graphics on ../ngl_vk, the window, sound and pads through SDL3. On Linux SDL3, FFmpeg's
+   source (the films) and Dear ImGui (the F2 window) are always Call of Duty 3's SDK's; step 1 makes that SDK in the
+   work folder when it isn't there yet (borrowed_sdk.py).
 6. Install bin/fh, fh.toml (the port's settings, next to bin/; a player's own is kept), saves/, logs/, a launcher
    (play.sh) and fh.json in <output>/fh.
 7. With "Make HD textures" on, the HD texture pack from the disc's own textures (c3w/disc_hd.py, [setup-layout]
@@ -49,10 +49,15 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import bro, bro_windows, common, controller_db, disc_hd, fh_windows, upscale
+from . import bro, bro_windows, common, controller_db, disc_hd, disc_programs, fh_windows, upscale
 from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Log, Runner, SetupError, human
+from .borrowed_sdk import BorrowedSdk, SdkParts   # [portable-1221] 2026-12-21 SDL3, FFmpeg and Dear ImGui, on Linux
+from .build_result import BuildResult
+from .project_paths import BuildCaches
 from .xiso import XisoImage
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 jobs, linker, compiler cache and link pool for this PC
+from . import xbox_package   # [pkg-1215] 2026-12-15 AppImage or bin/, and the disc's picture as the icon
+from .start_check import START_CHECK   # [missing-deps] why a Linux game can't start
 
 GAME_NAME = "Call of Duty: Finest Hour"
 OUTPUT_SUBDIR = "fh"           # <output>/fh: the game, its settings, saves and launcher
@@ -269,11 +274,6 @@ class Layout(bro.Layout):
     def default_settings(self) -> Path:
         return self.fh_src / "config" / "fh.toml"
 
-    @property
-    def sdk(self) -> Path:
-        """Call of Duty 3's SDK in the same work folder (pipeline.py's), when it has been fetched there."""
-        return self.tools.parent / "rexglue-sdk"
-
 
 def layout(output: Path, work: Path, repo: Optional[Path] = None) -> Layout:
     return Layout(Path(repo or project_root()), Path(output) / OUTPUT_SUBDIR, Path(work) / WORK_SUBDIR,
@@ -286,7 +286,7 @@ def check_project(lay: Layout) -> None:
             lay.repo / "ngl_vk" / "CMakeLists.txt", lay.repo / "tools" / "fh_decomp" / "fh_stubs.py",
             # [acct2-fh] 2026-11-28 fh/CMakeLists.txt stops without the controls' rules next to fh/ (INPUTKIT_DIR),
             # as Big Red One's does (acct2-bro's check of 11-28 in bro.check_project)
-            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake",
+            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake", lay.repo / "xplat" / "cmake" / "XplatSdl3.cmake",
             *lay.patches, *lay.py_patches, *lay.last_patches]
     missing = [str(p.relative_to(lay.repo)) for p in need if not p.is_file()]
     if missing:
@@ -303,22 +303,6 @@ def installed(output: Path) -> Optional[Path]:
     rel = m.get("exe_windows" if IS_WINDOWS else "exe_linux") if isinstance(m, dict) else None
     exe = out / rel if isinstance(rel, str) and rel and ".." not in Path(rel).parts else None
     return exe if exe is not None and exe.is_file() else None
-
-
-# ---------------------------------------------------------------------------
-# What this PC needs: Big Red One's (the same packages: bro.LINUX_PACKAGES), said for Finest Hour
-# ---------------------------------------------------------------------------
-def ensure_tools(runner: Runner, log: Log, allow_install: bool, found: Optional["bro.Tools"] = None,
-                 sdk_sdl3: Optional[Path] = None) -> "bro.Tools":
-    t = found or bro.find_tools(runner, sdk_sdl3)
-    if t.problems() and allow_install:
-        log.info("Finest Hour's build needs: " + "; ".join(t.problems()))
-        bro.install_packages(runner, log)
-        t = bro.find_tools(runner, sdk_sdl3)
-    if t.problems():
-        raise SetupError("Finest Hour's build needs: " + "; ".join(t.problems()) + ". Turn on installing what's "
-                         "missing (Set up), or install them yourself.")
-    return t
 
 
 # ---------------------------------------------------------------------------
@@ -453,23 +437,6 @@ def check_back_edge(lay: Layout, edge: str) -> int:
 # ---------------------------------------------------------------------------
 # The build
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class SdkParts:
-    """What of Call of Duty 3's SDK the build can use (None: not there)."""
-    sdl3: Optional[Path]      # its static SDL3's CMake package
-    ffmpeg: Optional[Path]    # FFmpeg 4.4's source (the films; fh/cmake/fh_ffmpeg.cmake builds it)
-    imgui: Optional[Path]     # Dear ImGui (the F2 window)
-
-
-def sdk_parts(lay: Layout) -> SdkParts:
-    sdl3 = Path(lay.sdk_sdl3)
-    ffmpeg = lay.sdk / "thirdparty" / "FFmpeg"
-    imgui = lay.sdk / "thirdparty" / "imgui"
-    return SdkParts(sdl3 if (sdl3 / "SDL3Config.cmake").is_file() else None,
-                    ffmpeg if (ffmpeg / "configure").is_file() else None,
-                    imgui if (imgui / "imgui.h").is_file() else None)
-
-
 # Ninja's "[done/total]" and Make's "[ 45%]" at the start of a build line.
 _NINJA_COUNT = re.compile(r"^\[(\d+)/(\d+)\]")
 _MAKE_PERCENT = re.compile(r"^\[\s*(\d+)%\]")
@@ -499,7 +466,7 @@ def configure_command(lay: Layout, t: "bro.Tools", parts: SdkParts) -> List[str]
            f"-DFH_GEN_DIR={lay.gen}", "-DCMAKE_BUILD_TYPE=Release",
            f"-DPython3_EXECUTABLE={bro_windows.console_python()}"]
     if parts.sdl3:
-        cmd.append(f"-DSDL3_DIR={parts.sdl3}")   # (fh/CMakeLists.txt's find_package(SDL3 CONFIG))
+        cmd.append(f"-DSDL3_DIR={parts.sdl3}")   # (fh/CMakeLists.txt stops without it: xplat/cmake/XplatSdl3.cmake)
     if parts.ffmpeg:
         cmd.append(f"-DFH_FFMPEG_SOURCE_DIR={parts.ffmpeg}")
     if parts.imgui:
@@ -528,9 +495,6 @@ def build(lay: Layout, t: "bro.Tools", parts: SdkParts, jobs: int, runner: Runne
     if "FH_GLSLC:FILEPATH=FH_GLSLC-NOTFOUND" in text or "Vulkan_INCLUDE_DIR:PATH=Vulkan_INCLUDE_DIR-NOTFOUND" in text:
         raise SetupError("The build found no Vulkan or no glslc, so the game couldn't draw anything: install them "
                          "(Vulkan development files and glslc) and build again.")
-    if not parts.sdl3 and "SDL3_DIR:PATH=SDL3_DIR-NOTFOUND" in text:
-        raise SetupError("The build found no SDL3, so the game would have no window, sound or pads: install SDL3's "
-                         "development files, or build Call of Duty 3 first with the same work folder, and build again.")
     return exe
 
 
@@ -547,8 +511,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 RECOMP_GUEST_LOCK=${RECOMP_GUEST_LOCK:-1}
 export RECOMP_GUEST_LOCK
 mkdir -p "$here/saves" "$here/logs"
-exec "$here/bin/fh" "$here/game" "$here/saves" "$@"
-"""
+""" + START_CHECK.shell_function() + START_CHECK.guarded_start('"$here/bin/fh"', "Finest Hour",
+                                                             '"$here/game" "$here/saves" "$@"')
 
 
 def install(lay: Layout, exe: Optional[Path], disc: Disc, tool_version: str, log: Optional[Log] = None,
@@ -693,6 +657,9 @@ class BuildOptions:
     # [acct2-fh] 2026-11-28 Linux: the Windows version too (fh.exe and play.bat, cross-compiled with llvm-mingw); on
     # Windows it is the only one built, whatever this says (Big Red One's BuildOptions.windows).
     windows: bool = False
+    # [pkg-1215] 2026-12-15 Linux: the game as one AppImage in fh/ (FinestHour-x86_64.AppImage) instead of the plain
+    # bin/ folder; the GUI's shared "Linux version" choice, the CLI's --appimage
+    appimage: bool = False
 
 
 TITLES = ("Checking the disc", "Checking this PC", "Copying the game's files (beside the next steps)",
@@ -702,7 +669,7 @@ TITLES = ("Checking the disc", "Checking this PC", "Copying the game's files (be
 def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event,
               on_step: Optional[Callable[[int, int, str], None]] = None) -> str:
     """Every step (see the module's text); returns where the game went. A build that stopped goes on: the game's
-    files and the finished recompiler steps are kept."""
+    files and the finished recompiler steps are kept. BUILD RESULT.txt in its folder says how it went."""
     ok, why = supported()
     if not ok:
         raise SetupError(why)
@@ -710,12 +677,17 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         raise SetupError("Choose an output folder first (Set up).")
     work = Path(os.path.expanduser(o.work_dir.strip() or str(common.default_work_dir())))
     lay = layout(Path(os.path.expanduser(o.output_dir.strip())), work)
+    result = BuildResult(GAME_NAME, lay.out, work, log)
+    with result.recording():
+        return _check_and_build(o, lay, work, runner, log, cancel, result.follow(on_step))
 
+
+def _check_and_build(o: BuildOptions, lay: Layout, work: Path, runner: Runner, log: Log, cancel: threading.Event,
+                     on_step: Callable[[int, int, str], None]) -> str:
     def step(i: int) -> None:
         runner.check_cancel()
         log.step(TITLES[i])
-        if on_step:
-            on_step(i, len(TITLES), TITLES[i])
+        on_step(i, len(TITLES), TITLES[i])
 
     step(0)
     check_project(lay)
@@ -731,6 +703,7 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
     # take (bro.run_build's reason).
     lay = layout(lay.out.parent, common.build_path(work), common.project_link())
     check_room(disc, lay, windows=IS_WINDOWS or o.windows)
+    common.refuse_running(GAME_NAME, lay.out / "bin")
     try:
         lay.logs.mkdir(parents=True, exist_ok=True)
         if (lay.logs / "build.log").exists():
@@ -739,7 +712,8 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         raise SetupError(f"Can't write to the output folder {lay.out} ({e.strerror or e}).") from None
     earlier, log.file = log.file, lay.logs / "build.log"
     try:
-        return _build_steps(o, lay, work, disc, runner, log, cancel, step)
+        with BuildCaches(lay.tools).during_build():
+            return _build_steps(o, lay, work, disc, runner, log, cancel, step)
     finally:
         log.file = earlier
 
@@ -749,7 +723,7 @@ def check_room(disc: Disc, lay: Layout, windows: bool = False) -> None:
     (its compiler, SDL3 and build folder: bro.WINDOWS_ROOM, as Big Red One's)."""
     have = sum(f.stat().st_size for f in bro._folder_files(lay.game)) if lay.game.is_dir() else 0
     # [waw-decomp/speed1] 2026-11-23 and the lift cache's entry (bro.LiftCache)
-    work_need = WORK_ROOM + bro.LIFT_CACHE_ROOM + (bro.WINDOWS_ROOM if windows else 0)
+    work_need = WORK_ROOM + bro.LIFT_CACHE_ROOM + (bro.WINDOWS_ROOM if windows else 0) + bro.sdk_room(lay)
     for folder, need in ((lay.out, max(0, disc.size - have)), (lay.work, work_need)):
         probe = folder
         while not probe.exists() and probe != probe.parent:
@@ -774,21 +748,22 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         # the compiler, SDL3, the Vulkan headers and loader's list, ImGui: bro_windows (fh_windows.build)
         host = bro_windows.find_host_tools(lay.tools, runner)
         found = bro.Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
+        parts = SdkParts.in_work_folder(lay)   # there when Call of Duty 3 or one of its ports was built here
         APPROVAL.require(bro_windows.host_downloads(host, lay.tools) + bro.downloads(lay, found, runner, False) +
+                         fh_windows.film_downloads(parts.ffmpeg, lay.tools, host.git, runner) +
                          hd_downloads, log)   # one list, first
         host = bro_windows.ensure_host_tools(host, lay.tools, o.install_deps, runner, log, cancel)
         tools = bro.Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
+        log.info("SDL3, FFmpeg (the films) and Dear ImGui (the F2 window): built for Windows from their pinned sources")
     else:
-        found = bro.find_tools(runner, lay.sdk_sdl3)
-        APPROVAL.require(bro.downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads,
-                         log)   # one list, first (with the Windows version's compiler and sources when asked)
-        tools = ensure_tools(runner, log, o.install_deps, found, lay.sdk_sdl3)
-    parts = sdk_parts(lay)
-    log.info("SDL3: " + ("built for Windows (tools/bro-windows)" if IS_WINDOWS else
-                         f"Call of Duty 3's SDK's ({parts.sdl3})" if parts.sdl3 else "the system's") +
-             "; the films (FFmpeg): " + ("the SDK's" if parts.ffmpeg else "left out (no Call of Duty 3 SDK)") +
-             "; the F2 window (Dear ImGui): " + ("the SDK's" if parts.imgui or IS_WINDOWS else
-                                                 "left out (no Call of Duty 3 SDK)"))
+        sdk = BorrowedSdk("Finest Hour", o, lay, work, log, cancel)
+        found = bro.find_tools(runner)
+        # one list, first (with the Windows version's compiler and sources when asked)
+        APPROVAL.require(bro.downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads +
+                         xbox_package.downloads(lay.tools, o.appimage) + sdk.downloads(), log)
+        tools = bro.ensure_tools(runner, log, o.install_deps, found, game="Finest Hour")
+        parts = sdk.make()
+        log.info(f"SDL3, FFmpeg (the films) and Dear ImGui (the F2 window): the ReXGlue SDK's ({lay.sdk})")
     step(2)
     bro.place_xbe(disc, lay)
     copier = bro.GameCopy(disc, lay, log, cancel).start()
@@ -810,6 +785,7 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
                         keep_gen=not o.cleanup)
         bro.keep_lift(cache, lay, disc.xbe_md5, keys, ran, {**source_key(lay), "xbe_md5": disc.xbe_md5},
                       cancel, log)
+        disc_programs.record("fh", lay.gen, lay.xbe)   # [portable-1221] 2026-12-22 the game checks it
         step(5)
         exe: Optional[Path] = None
         exe_windows: Optional[Path] = None
@@ -823,6 +799,10 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         raise
     step(6)
     install(lay, exe, disc, o.tool_version, log, exe_windows=exe_windows)
+    # [pkg-1215] 2026-12-15 the AppImage or bin/, and the disc's title picture on every program
+    xbox_package.XboxPackager(xbox_package.FH, lay.out, lay.tools, lay.work / "package", runner, log, cancel,
+                              [lay.xbe, lay.game / "default.xbe"]).finish(o.appimage,
+                                                                          xbox_package.comment_lines(LAUNCHER_SH))
     if o.hd_build:
         # Before the cleanup: the ripper may be built in the work folder. A failure here is only a warning.
         log.step("Making HD textures")

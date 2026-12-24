@@ -161,6 +161,13 @@
     F(vkCmdEndQuery) \
     F(vkGetQueryPoolResults)
 
+/* [rexglue-native thread2] 2026-12-07 vkcache: the pipeline cache (core Vulkan; a device without them only goes
+ * without the cache) */
+#define NGL_VK_PIPELINE_CACHE_FUNCTIONS(F) \
+    F(vkCreatePipelineCache) \
+    F(vkDestroyPipelineCache) \
+    F(vkGetPipelineCacheData)
+
 #define NGL_VK_SWAPCHAIN_FUNCTIONS(F) \
     F(vkCreateSwapchainKHR) \
     F(vkDestroySwapchainKHR) \
@@ -179,6 +186,7 @@ NGL_VK_SURFACE_FUNCTIONS(NGL_VK_POINTER)
 NGL_VK_DEVICE_FUNCTIONS(NGL_VK_POINTER)
 NGL_VK_SWAPCHAIN_FUNCTIONS(NGL_VK_POINTER)
 NGL_VK_QUERY_FUNCTIONS(NGL_VK_POINTER)       /* [acct2-bro] rn114 */
+NGL_VK_PIPELINE_CACHE_FUNCTIONS(NGL_VK_POINTER)  /* [rexglue-native thread2] 2026-12-07 vkcache */
 #undef NGL_VK_POINTER
 
 /* How a pointer is found: through the instance (VK_NULL_HANDLE for the global ones), or through the device */
@@ -285,6 +293,8 @@ static int ngl_vk_load_device(VkDevice device)
     NGL_VK_DEVICE_FUNCTIONS(NGL_VK_FROM_DEVICE)
     NGL_VK_SWAPCHAIN_FUNCTIONS(NGL_VK_FROM_DEVICE)
     NGL_VK_QUERY_FUNCTIONS(NGL_VK_FROM_DEVICE)  /* [acct2-bro] rn114 (missing ones: no effect count) */
+    /* [rexglue-native thread2] 2026-12-07 vkcache: (missing ones: no cache) */
+    NGL_VK_PIPELINE_CACHE_FUNCTIONS(NGL_VK_FROM_DEVICE)
     NGL_VK_DEVICE_FUNCTIONS(NGL_VK_NEEDED)
     if (missing) {
         fprintf(stderr, "[ngl_vk] the Vulkan device has no %s\n", missing);

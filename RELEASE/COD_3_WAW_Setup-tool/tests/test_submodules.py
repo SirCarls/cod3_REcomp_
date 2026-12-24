@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import common, pipeline  # noqa: E402
+from c3w import common, git_folder, pipeline  # noqa: E402
 
 GIT = shutil.which("git")
 
@@ -60,7 +60,8 @@ class SubmoduleRepairTests(unittest.TestCase):
         runner = common.Runner(log, threading.Event())
         p = SimpleNamespace(log=log, runner=runner, sdk_src=self.clone, protected=[],
                             tc=SimpleNamespace(git=Path(GIT), env=self.env))
-        for name in ("_git", "_git_config", "_repair_submodules", "_fetch_submodules"):
+        for name in ("_git", "_git_config", "_repair_submodules", "_fetch_submodules", "_start_submodules_over",
+                     "_clean_checkout"):
             setattr(p, name, getattr(pipeline.Pipeline, name).__get__(p))
         p._SUBMODULE_ERROR = pipeline.Pipeline._SUBMODULE_ERROR
         return p
@@ -78,6 +79,37 @@ class SubmoduleRepairTests(unittest.TestCase):
         (self.clone / "thirdparty" / "lib" / ".git").write_text("gitdir: ../../.git/modules/thirdparty/lib\n")
         self.fake_pipeline()._fetch_submodules()
         self.assertTrue((self.clone / "thirdparty" / "lib" / "a.txt").is_file())
+
+    def test_a_checkout_that_was_cut_off_is_put_right(self):
+        """2026-12-22: a build stopped while git wrote a submodule's files left its lock file and one emptied header;
+        the next build only warned, and compiled the empty header."""
+        p = self.fake_pipeline()
+        p._fetch_submodules()
+        module, file = self.clone / ".git" / "modules" / "thirdparty" / "lib", self.clone / "thirdparty/lib/a.txt"
+        (module / "index.lock").write_bytes(b"")
+        (self.clone / ".git" / "index.lock").write_bytes(b"")
+        file.write_bytes(b"")
+        with git_folder.InUse(self.clone / ".git"):
+            git_folder.remove_locks_left_behind(self.clone / ".git", p.log)
+            p._clean_checkout("HEAD")
+        self.assertEqual(file.read_text(), "a")
+        self.assertFalse((module / "index.lock").exists())
+
+    def test_a_submodule_that_cannot_be_put_back_is_downloaded_again(self):
+        p = self.fake_pipeline()
+        p._fetch_submodules()
+        (self.clone / ".git" / "modules" / "thirdparty" / "lib" / "index").write_bytes(b"not an index")
+        (self.clone / "thirdparty" / "lib" / "a.txt").write_bytes(b"")
+        p._clean_checkout("HEAD")
+        p._fetch_submodules()
+        self.assertEqual((self.clone / "thirdparty" / "lib" / "a.txt").read_text(), "a")
+
+    def test_only_one_copy_works_in_the_folder(self):
+        with git_folder.InUse(self.clone / ".git"):
+            with self.assertRaises(common.SetupError):
+                git_folder.InUse(self.clone / ".git").__enter__()
+        with git_folder.InUse(self.clone / ".git"):
+            pass   # free again
 
     def test_repair_stays_inside_the_checkout(self):
         p = self.fake_pipeline()

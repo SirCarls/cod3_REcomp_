@@ -45,7 +45,9 @@ uint32_t Get32(const uint8_t* p) {
   return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
          (static_cast<uint32_t>(p[3]) << 24);
 }
-uint64_t Get64(const uint8_t* p) { return static_cast<uint64_t>(Get32(p)) | (static_cast<uint64_t>(Get32(p + 4)) << 32); }
+uint64_t Get64(const uint8_t* p) {
+  return static_cast<uint64_t>(Get32(p)) | (static_cast<uint64_t>(Get32(p + 4)) << 32);
+}
 float GetF(const uint8_t* p) {
   const uint32_t u = Get32(p);
   float f;
@@ -157,9 +159,8 @@ const char* Validate(const Profile& p) {
     for (int i = 0; i < 12; ++i)
       if (Number(p, i) != 0.0f) return "stock and cod4 take no numbers";
     if (p.move_step_ms != 0 || p.jump_cooldown_ms != kGameJumpCooldown) return "stock and cod4 take no numbers";
-    const uint16_t allowed = p.style == Style::kStock
-                                 ? flag::kSprint
-                                 : static_cast<uint16_t>(flag::kSprint | flag::kCod4Sprint | flag::kCod4Speeds | flag::kCod4Jumps);
+    const uint16_t cod4 = flag::kSprint | flag::kCod4Sprint | flag::kCod4Speeds | flag::kCod4Jumps;
+    const uint16_t allowed = p.style == Style::kStock ? flag::kSprint : cod4;
     if (p.flags & ~allowed) return "a flag this style doesn't have";
     return nullptr;
   }
@@ -393,7 +394,8 @@ bool ParseProfile(std::string_view text, Profile* out, std::string* why) {
   while (at != std::string_view::npos) {
     if (!KernelStyle(p.style)) return fail("stock and cod4 take no keys");
     const size_t next = text.find(',', at + 1);
-    const std::string_view item = text.substr(at + 1, next == std::string_view::npos ? std::string_view::npos : next - at - 1);
+    const size_t item_len = next == std::string_view::npos ? std::string_view::npos : next - at - 1;
+    const std::string_view item = text.substr(at + 1, item_len);
     const size_t eq = item.find('=');
     if (eq == std::string_view::npos) return fail("a key without a value");
     const std::string_view k = item.substr(0, eq), v = item.substr(eq + 1);
@@ -452,7 +454,8 @@ std::string Describe(const Profile& p) {
     } else if (key.kind == 1) {
       const uint16_t a = key.number == -1 ? p.move_step_ms : p.jump_cooldown_ms;
       const uint16_t b = key.number == -1 ? base.move_step_ms : base.jump_cooldown_ms;
-      if (a != b) s += std::string(",") + key.name + "=" + (a == kGameJumpCooldown && key.number == -2 ? "game" : std::to_string(a));
+      const bool game = a == kGameJumpCooldown && key.number == -2;
+      if (a != b) s += std::string(",") + key.name + "=" + (game ? "game" : std::to_string(a));
     } else if ((p.flags & key.bit) != (base.flags & key.bit)) {
       s += std::string(",") + key.name + "=" + ((p.flags & key.bit) ? "1" : "0");
     }
@@ -621,8 +624,9 @@ bool Timeline::Apply(uint8_t epoch, uint64_t id, int32_t from_ms, bool* gap) {
     Push({epoch, id, from_ms});
     return true;
   }
-  // Same epoch with another profile, or epochs skipped: this copy can't be trusted any more.
-  if ((ahead == 0 && id != last.id) || (ahead > 1 && ahead < 128)) {
+  // Same epoch with another profile, or epochs skipped: this copy can't be trusted any more. 128 or more "behind"
+  // but begun after the newest kept epoch: the 8-bit number wrapped while this copy missed many epochs.
+  if ((ahead == 0 && id != last.id) || (ahead > 1 && ahead < 128) || (ahead >= 128 && from_ms > last.from_ms)) {
     if (gap) *gap = true;
   }
   return false;  // a duplicate or a stale (older) record
@@ -743,7 +747,9 @@ Digest32 Digest(const Policy& policy, std::vector<PlayerRecord> records) {
   Bytes b = {'M', 'S', 'D', '2'};
   const Bytes pb = Encode(policy);
   b.insert(b.end(), pb.begin(), pb.end());
-  for (const PlayerRecord& r : records) {
+  for (size_t i = 0; i < records.size(); ++i) {
+    const PlayerRecord& r = records[i];
+    if (i + 1 < records.size() && records[i + 1].slot == r.slot) continue;  // the greatest of a slot's copies counts
     Put8(b, r.slot);
     Put8(b, r.team);
     Put8(b, r.epoch);
@@ -752,39 +758,150 @@ Digest32 Digest(const Policy& policy, std::vector<PlayerRecord> records) {
   return Sha256(b.data(), b.size());
 }
 
-void Agreement::Report(int peer, const Digest32& digest, int32_t) {
+Summary Summarize(const Policy& policy, std::vector<PlayerRecord> records) {
+  std::sort(records.begin(), records.end(), [](const PlayerRecord& a, const PlayerRecord& b) {
+    if (a.slot != b.slot) return a.slot < b.slot;
+    if (a.epoch != b.epoch) return a.epoch < b.epoch;
+    return a.effective < b.effective;
+  });
+  Summary s;
+  const Bytes pb = Encode(policy);
+  s.policy = Sha256(pb.data(), pb.size());
+  for (size_t i = 0; i < records.size(); ++i) {
+    const PlayerRecord& r = records[i];
+    if (i + 1 < records.size() && records[i + 1].slot == r.slot) continue;
+    s.players.push_back(Summary::Player{r.slot, r.team, r.epoch, static_cast<uint32_t>(r.effective)});
+  }
+  return s;
+}
+
+Bytes Encode(const Summary& s) {
+  Bytes b(s.policy.begin(), s.policy.end());
+  Put8(b, static_cast<uint8_t>(s.players.size()));
+  for (const Summary::Player& p : s.players) {
+    Put8(b, p.slot);
+    Put8(b, p.team);
+    Put8(b, p.epoch);
+    Put32(b, p.effective);
+  }
+  return b;
+}
+
+bool Decode(const uint8_t* d, size_t size, Summary* out) {
+  if (size < 33) return false;
+  const size_t n = d[32];
+  if (n > 64 || size != 33 + kSummaryPlayerBytes * n) return false;
+  Summary s;
+  std::memcpy(s.policy.data(), d, 32);
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* x = d + 33 + kSummaryPlayerBytes * i;
+    Summary::Player p;
+    p.slot = x[0];
+    p.team = x[1];
+    p.epoch = x[2];
+    p.effective = static_cast<uint32_t>(x[3]) | (static_cast<uint32_t>(x[4]) << 8) |
+                  (static_cast<uint32_t>(x[5]) << 16) | (static_cast<uint32_t>(x[6]) << 24);
+    if (p.slot >= 64 || p.team >= kMaxTeams || (!s.players.empty() && p.slot <= s.players.back().slot)) return false;
+    s.players.push_back(p);
+  }
+  *out = std::move(s);
+  return true;
+}
+
+void Agreement::Report(int peer, const Summary& summary, int32_t now_ms) {
   if (peer < 0 || peer >= kMaxPeers) return;
-  peers_[peer].known = true;
-  peers_[peer].digest = digest;
+  Peer& p = peers_[peer];
+  if (!p.known) p.first_ms = now_ms;
+  p.known = true;
+  p.summary = summary;
+  p.seen_ms = now_ms;
+  p.reported_ms = now_ms;
 }
 
 void Agreement::Forget(int peer) {
-  if (peer >= 0 && peer < kMaxPeers) peers_[peer] = Peer{};
+  if (peer >= 0 && peer < kMaxPeers) {
+    peers_[peer] = Peer{};
+    odd_ &= ~(1u << peer);
+  }
 }
 
-bool Agreement::Check(const Digest32& own, int32_t now_ms) {
-  bool differ = false;
-  for (const Peer& p : peers_)
-    if (p.known && p.digest != own) differ = true;
-  if (!differ) {
-    differing_ = false;
-  } else if (!differing_) {
-    differing_ = true;
-    differ_since_ = now_ms;
-  } else if (now_ms - differ_since_ > grace_ms_) {
-    failed_ = true;
+bool Agreement::Check(const Summary& own, int32_t now_ms, const int* slot_owner, int self) {
+  int odd_count = 0;
+  bool host_odd = false;
+  unsettled_ = 0;
+  for (int i = 0; i < kMaxPeers; ++i) {
+    Peer& p = peers_[i];
+    if (p.known && now_ms - p.seen_ms > stale_ms_) p = Peer{};  // left without a goodbye
+    if (!p.known) {
+      odd_ &= ~(1u << i);
+      continue;
+    }
+    // Which parts differ now: the policy, and each player's entry (on one side only counts as differing).
+    const bool pol = p.summary.policy != own.policy;
+    uint64_t now_differs = 0;
+    size_t a = 0, b = 0;
+    const std::vector<Summary::Player>& mine = own.players;
+    const std::vector<Summary::Player>& theirs = p.summary.players;
+    while (a < mine.size() || b < theirs.size()) {
+      if (b == theirs.size() || (a < mine.size() && mine[a].slot < theirs[b].slot)) {
+        now_differs |= 1ull << (mine[a++].slot & 63);
+      } else if (a == mine.size() || theirs[b].slot < mine[a].slot) {
+        now_differs |= 1ull << (theirs[b++].slot & 63);
+      } else {
+        if (!(mine[a] == theirs[b])) now_differs |= 1ull << (mine[a].slot & 63);
+        ++a;
+        ++b;
+      }
+    }
+    if (slot_owner) {  // only this machine's players and the peer's own count against the peer
+      for (int s = 0; s < 64; ++s) {
+        const int o = slot_owner[s];
+        if (o >= 0 && o != i && o != self) now_differs &= ~(1ull << s);
+      }
+    }
+    // Each difference has its own start: it ends only when that part is equal again.
+    int32_t longest = 0;
+    if (pol && !p.policy_differs) p.policy_since = now_ms;
+    p.policy_differs = pol;
+    if (pol) longest = now_ms - p.policy_since;
+    for (int s = 0; s < 64; ++s) {
+      const uint64_t bit = 1ull << s;
+      if (!(now_differs & bit)) continue;
+      if (!(p.differs & bit)) p.since[s] = now_ms;
+      if (now_ms - p.since[s] > longest) longest = now_ms - p.since[s];
+    }
+    p.differs = now_differs;
+    if (longest > unsettled_) unsettled_ = longest;
+    if (!pol && now_differs == 0) {
+      odd_ &= ~(1u << i);
+      continue;
+    }
+    const int32_t join_grace = 3 * grace_ms_;
+    if (now_ms - p.first_ms < join_grace || (joined_ && now_ms - joined_ms_ < join_grace)) continue;
+    if (longest > grace_ms_) {
+      odd_ |= 1u << i;
+      ++odd_count;
+      if (i == host_) host_odd = true;
+    }
   }
+  // Disagreeing with the host, or with two or more others (who is right can't be told): move stock.
+  if (host_odd || odd_count >= 2) failed_ = true;
   return !failed_;
 }
 
 void Agreement::RoundStart() {
   failed_ = false;
-  differing_ = false;
+  odd_ = 0;
+  for (Peer& p : peers_) {  // differences are judged afresh from the round start
+    p.policy_differs = false;
+    p.differs = 0;
+  }
 }
 
 // --- motion checks -------------------------------------------------------------------------------------------------
 MotionLimits LimitsFor(const Profile& p, const GameLimits& game) {
   MotionLimits m;
+  m.climb_speed = game.climb_speed > 0.0f ? game.climb_speed : game.base_speed;
   const float sprint = game.sprint_scale > 1.0f ? game.sprint_scale : 1.0f;
   switch (p.style) {
     case Style::kStock:
@@ -806,15 +923,64 @@ MotionLimits LimitsFor(const Profile& p, const GameLimits& game) {
   return m;
 }
 
-bool MotionChecker::Excuse(int32_t now_ms) {
-  if (ever_excused_ && now_ms - last_excuse_ < kExcuseGapMs) {
+namespace {
+constexpr float kUnbounded = 1e30f;
+bool SampleOk(const MotionSample& s) {
+  for (int i = 0; i < 3; ++i) {
+    if (!Finite(s.origin[i]) || !Finite(s.velocity[i])) return false;
+    if (s.origin[i] > MotionChecker::kWorldExtent || s.origin[i] < -MotionChecker::kWorldExtent) return false;
+    if (s.velocity[i] > 1e6f || s.velocity[i] < -1e6f) return false;
+  }
+  return true;
+}
+float Horizontal(float dx, float dy) { return std::sqrt(dx * dx + dy * dy); }
+}  // namespace
+
+bool MotionChecker::Allow(int32_t now_ms) {
+  if (ever_excused_ && now_ms - last_excuse_ >= 0 && now_ms - last_excuse_ < kExcuseGapMs) {
     flood_ = true;
     return false;
   }
   ever_excused_ = true;
   last_excuse_ = now_ms;
-  excused_ = true;
   return true;
+}
+
+bool MotionChecker::Excuse(int32_t now_ms) {
+  if (!Allow(now_ms)) return false;
+  excuse_at_ = now_ms;
+  excuse_extra_ = kUnbounded;
+  // A late excuse: the update just before it was flagged for the jump this event explains. Take that back.
+  if (flagged_ && now_ms - flagged_at_ >= 0 && now_ms - flagged_at_ <= kLateExcuseMs) {
+    score_ = score_ - flagged_score_;
+    if (score_ < 0.0f) score_ = 0.0f;
+    flagged_ = false;
+    Restart(newest_);
+    // Still open for the next update: which of the two the event explains can't be told, and both are real
+    // events this machine saw (never more than one a second).
+  }
+  return true;
+}
+
+bool MotionChecker::ExcuseUpTo(int32_t now_ms, float extra_units) {
+  if (!Finite(extra_units) || extra_units < 0.0f) extra_units = 0.0f;
+  if (extra_units > 4096.0f) extra_units = 4096.0f;
+  if (!Allow(now_ms)) return false;
+  excuse_at_ = now_ms;
+  excuse_extra_ = extra_units;
+  return true;
+}
+
+void MotionChecker::Reset() {
+  const MotionLimits keep = limits_;
+  *this = MotionChecker(keep);
+}
+
+void MotionChecker::Restart(const MotionSample& s) {
+  newest_ = s;
+  ring_[0] = s;
+  head_ = 0;
+  count_ = 1;
 }
 
 uint32_t MotionChecker::Feed(const MotionSample& s) {
@@ -823,43 +989,96 @@ uint32_t MotionChecker::Feed(const MotionSample& s) {
     v |= violation::kExcuseFlood;
     flood_ = false;
   }
-  const MotionSample* last = count_ > 0 ? &ring_[newest_] : nullptr;
-  const int32_t gap = last ? s.time_ms - last->time_ms : 0;
-  if (last && gap <= 0) return v;  // out of order: ignored
-  if (!last || excused_ || gap > 2000) {  // the first one, an excused jump, or a long silence: start again here
-    excused_ = false;
-    ring_[0] = s;
-    newest_ = 0;
-    count_ = 1;
+  if (!SampleOk(s)) {  // never recorded: the next good one is checked against the last good one
+    v |= violation::kInvalid;
+    for (uint32_t bit = v; bit; bit &= bit - 1) score_ = score_ + 1.0f;
+    return v;
+  }
+  const int32_t gap = count_ > 0 ? s.time_ms - newest_.time_ms : 0;
+  const bool open = excuse_extra_ >= 0.0f && s.time_ms - excuse_at_ >= 0 && s.time_ms - excuse_at_ <= kExcuseOpenMs;
+  const float extra = open ? excuse_extra_ : 0.0f;
+  if (excuse_extra_ >= 0.0f && (open || s.time_ms - excuse_at_ > kExcuseOpenMs)) excuse_extra_ = -1.0f;  // used up
+  if (count_ == 0 || gap < -kClockResetMs || extra >= kUnbounded) {
+    // The first update, a new clock, or a spawn this machine saw: start again here.
+    Restart(s);
+    flagged_ = false;
     if (v) score_ = score_ + 1.0f;
     return v;
   }
+  if (gap < 0) return v;  // out of order (older): ignored, the next one is checked against newest_
   const float dt = static_cast<float>(gap) / 1000.0f;
   score_ = score_ - 0.5f * dt;
   if (score_ < 0.0f) score_ = 0.0f;
-  const float hs = std::sqrt(s.velocity[0] * s.velocity[0] + s.velocity[1] * s.velocity[1]);
+  // Arrival times stretch and bunch (a stall, then a burst): every distance bound allows the link's jitter.
+  const float jt = static_cast<float>(jitter_ms_) / 1000.0f;
+  const float hs = Horizontal(s.velocity[0], s.velocity[1]);
   if (hs > limits_.max_horizontal * 1.15f + 8.0f) v |= violation::kSpeed;
   if (s.velocity[2] > limits_.max_rise * 1.15f + 8.0f) v |= violation::kRise;
-  const float dx = s.origin[0] - last->origin[0], dy = s.origin[1] - last->origin[1];
-  const float dist = std::sqrt(dx * dx + dy * dy);
-  if (dist > limits_.max_horizontal * 1.25f * dt + 16.0f) v |= violation::kDistance;
-  const float climb = s.origin[2] - last->origin[2];
-  if (climb > limits_.max_rise * dt + 34.0f) v |= violation::kClimb;  // 18 of step plus the rounding
-  newest_ = (newest_ + 1) % kRing;
-  ring_[newest_] = s;
-  if (count_ < kRing) ++count_;
-  // The sustained check: the oldest update at least kWindowMs back. Over 2 s the arrival jitter is a few percent,
-  // so 10 % over the profile's ceiling is enough.
-  for (int k = count_ - 1; k >= 1; --k) {
-    const MotionSample& old = ring_[(newest_ - k + kRing) % kRing];
-    const int32_t span = s.time_ms - old.time_ms;
-    if (span < kWindowMs) break;
-    const float wx = s.origin[0] - old.origin[0], wy = s.origin[1] - old.origin[1];
-    const float t = static_cast<float>(span) / 1000.0f;
-    if (std::sqrt(wx * wx + wy * wy) > limits_.max_horizontal * 1.10f * t + 24.0f) v |= violation::kSustained;
-    break;
+  // Every gap is checked over its whole length, a long silence too: going quiet buys no teleport.
+  const float dist = Horizontal(s.origin[0] - newest_.origin[0], s.origin[1] - newest_.origin[1]);
+  if (dist > limits_.max_horizontal * 1.25f * (dt + jt) + 16.0f + extra) v |= violation::kDistance;
+  const float climb = s.origin[2] - newest_.origin[2];
+  // A jump's rise, or climbing (ladders, stairs as steep as the distance covered), plus 18 of step and rounding.
+  const float rise_bound = limits_.max_rise * (dt + jt);
+  const float climb_bound = limits_.climb_speed * (dt + jt) + dist;
+  if (climb > (rise_bound > climb_bound ? rise_bound : climb_bound) + 34.0f + extra) v |= violation::kClimb;
+  newest_ = s;
+  const MotionSample& last_kept = ring_[(head_ + count_ - 1) % kRing];
+  if (extra > 0.0f) {
+    Restart(s);  // a bounded excuse used: the 2 s windows start after the jump it explained
+  } else if (s.time_ms - last_kept.time_ms >= kHistoryStepMs) {
+    // The history: at most one sample per kHistoryStepMs, so 64 samples span 6.4 s at any update rate.
+    if (count_ < kRing) {
+      ring_[(head_ + count_) % kRing] = s;
+      ++count_;
+    } else {
+      ring_[head_] = s;
+      head_ = (head_ + 1) % kRing;
+    }
   }
-  for (uint32_t bit = v; bit; bit &= bit - 1) score_ = score_ + 1.0f;
+  // The sustained checks, against the newest history sample at least kWindowMs back and against the oldest one
+  // (up to 6.4 s): the longer the span, the less the jitter at its two ends counts, so a hack 10 to 20 % over the
+  // ceiling shows over the long span even on a jittery link.
+  const MotionSample* spans[2] = {nullptr, nullptr};
+  for (int k = count_ - 1; k >= 0; --k) {
+    const MotionSample& old = ring_[(head_ + k) % kRing];
+    if (s.time_ms - old.time_ms >= kWindowMs) {
+      spans[0] = &old;
+      break;
+    }
+  }
+  if (spans[0] && &ring_[head_] != spans[0]) spans[1] = &ring_[head_];
+  const float g = limits_.gravity > 1.0f ? limits_.gravity : 1.0f;
+  const float apex = (limits_.max_rise * limits_.max_rise) / (2.0f * g);
+  for (const MotionSample* old : spans) {
+    if (!old) continue;
+    const float t = static_cast<float>(s.time_ms - old->time_ms) / 1000.0f;
+    const float wdist = Horizontal(s.origin[0] - old->origin[0], s.origin[1] - old->origin[1]);
+    if (wdist > limits_.max_horizontal * (1.10f * t + jt) + 24.0f) v |= violation::kSustained;
+    // Height over the span: one jump's apex at most, plus climbing (a ladder's speed, or stairs and ramps: over 2 s
+    // and more no map climbs steeper than kSustainedSlope on average) and steps. Not the climbing and the distance
+    // added up: that let a fly hack rise at 300 units a second while running.
+    const float wclimb = s.origin[2] - old->origin[2];
+    const float ladder = limits_.climb_speed * (1.10f * t + jt), stairs = kSustainedSlope * wdist;
+    if (wclimb > apex + (ladder > stairs ? ladder : stairs) + 48.0f) v |= violation::kSustainedClimb;
+  }
+  // Each kind adds at most 1 per kHistoryStepMs, so the score means the same at 4 updates a second and at 120.
+  float added = 0.0f;
+  for (int k = 0; k < 8; ++k) {
+    if (!(v & (1u << k))) continue;
+    if (bit_seen_ & (1u << k) && s.time_ms - bit_at_[k] >= 0 && s.time_ms - bit_at_[k] < kHistoryStepMs) continue;
+    bit_seen_ |= 1u << k;
+    bit_at_[k] = s.time_ms;
+    added = added + 1.0f;
+  }
+  score_ = score_ + added;
+  if (v & (violation::kDistance | violation::kClimb)) {
+    flagged_ = true;
+    flagged_at_ = s.time_ms;
+    flagged_score_ = added;
+  } else {
+    flagged_ = false;
+  }
   return v;
 }
 
@@ -886,46 +1105,95 @@ MotionLimits Stricter(const MotionLimits& a, const MotionLimits& b) {
   MotionLimits m = b;
   if (a.max_horizontal < m.max_horizontal) m.max_horizontal = a.max_horizontal;
   if (a.max_rise < m.max_rise) m.max_rise = a.max_rise;
+  if (a.climb_speed < m.climb_speed) m.climb_speed = a.climb_speed;
   return m;
 }
 }  // namespace
 
+MotionLimits Looser(const MotionLimits& a, const MotionLimits& b) {
+  MotionLimits m = a;
+  if (b.max_horizontal > m.max_horizontal) m.max_horizontal = b.max_horizontal;
+  if (b.max_rise > m.max_rise) m.max_rise = b.max_rise;
+  if (b.climb_speed > m.climb_speed) m.climb_speed = b.climb_speed;
+  if (b.gravity < m.gravity) m.gravity = b.gravity;
+  return m;
+}
+
+bool AllowsMore(const MotionLimits& from, const MotionLimits& to) {
+  return to.max_horizontal > from.max_horizontal || to.max_rise > from.max_rise ||
+         to.climb_speed > from.climb_speed || to.gravity < from.gravity;
+}
+
 PeerView::PeerView(const GameLimits& game) : game_(game), policy_(StockPolicy()) {
-  for (Slot& s : slots_) {
-    s.pending = LimitsFor(Stock(false), game_);
-    s.checker.SetLimits(s.pending);
-  }
+  for (Slot& s : slots_) UseLimits(s, LimitsOf(StockId()), StockId());
+}
+
+MotionLimits PeerView::LimitsOf(uint64_t id) const {
+  const Profile* p = Find(policy_, id);
+  return LimitsFor(p ? *p : Stock(false), game_);
+}
+
+void PeerView::UseLimits(Slot& s, const MotionLimits& m, uint64_t id) {
+  const MotionLimits& cur = s.checker.Limits();
+  if (m.max_horizontal != cur.max_horizontal || m.max_rise != cur.max_rise || m.gravity != cur.gravity ||
+      m.climb_speed != cur.climb_speed)
+    s.checker.SetLimits(m);
+  s.limits_id = id;
+}
+
+void PeerView::SetHost(int peer) {
+  if (host_set_ && peer != host_) frozen_ = true;  // a migration: the old host's rules until NewMatch
+  host_ = peer;
+  host_set_ = true;
 }
 
 void PeerView::SetOwner(int slot, int peer) {
   if (slot < 0 || slot >= kSlots) return;
-  if (slots_[slot].owner != peer) {
-    const MotionLimits stock = LimitsFor(Stock(false), game_);
-    slots_[slot] = Slot{};
-    slots_[slot].owner = peer;
-    slots_[slot].pending = stock;
-    slots_[slot].checker.SetLimits(stock);
+  slots_[slot] = Slot{};  // a join: always afresh, also for a peer that left and came back
+  slots_[slot].owner = peer;
+  UseLimits(slots_[slot], LimitsOf(StockId()), StockId());
+}
+
+void PeerView::Leave(int slot) {
+  if (slot < 0 || slot >= kSlots) return;
+  slots_[slot] = Slot{};
+  UseLimits(slots_[slot], LimitsOf(StockId()), StockId());
+}
+
+void PeerView::NewMatch(int host_peer) {
+  host_ = host_peer;
+  host_set_ = true;
+  frozen_ = false;
+  have_policy_ = false;
+  for (Slot& s : slots_) {
+    s.timeline.Clear();
+    s.unknown_motion = false;
+    s.switching = false;
+    s.unchecked = false;
+    s.have_held = false;
+    s.await_spawn = false;
+    s.spawn_seen = false;
+    s.later = 0;
+    s.checker.Reset();
+    UseLimits(s, LimitsOf(StockId()), StockId());
   }
 }
 
-void PeerView::Recompute(int slot, bool at_spawn) {
-  Slot& s = slots_[slot];
-  const Profile* p = Find(policy_, Expected(slot));
-  s.pending = LimitsFor(p ? *p : Stock(false), game_);
-  // Looser limits only from a spawn this machine saw (or the first facts of a player); stricter ones at once.
-  const MotionLimits use = (at_spawn || !s.limits_set) ? s.pending : Stricter(s.checker.Limits(), s.pending);
-  s.limits_set = true;
-  const MotionLimits& cur = s.checker.Limits();
-  if (use.max_horizontal != cur.max_horizontal || use.max_rise != cur.max_rise || use.gravity != cur.gravity)
-    s.checker.SetLimits(use);
+PlayerFacts PeerView::FactsOf(const Slot& s) const {
+  PlayerFacts f = s.facts;
+  f.team = s.team;
+  f.assigned = s.assigned;
+  return f;
 }
 
-uint32_t PeerView::SetPolicy(const Policy& p, int from_peer, int32_t) {
+uint32_t PeerView::SetPolicy(const Policy& p, int from_peer, int32_t now_ms) {
   if (from_peer != host_) return problem::kNotHost;
+  if (frozen_) return problem::kHostMigrated;
   if (Validate(p) != nullptr) return problem::kInvalidPolicy;
   policy_ = p;
+  have_policy_ = true;
   for (int i = 0; i < kSlots; ++i)
-    if (slots_[i].owner >= 0) Recompute(i, false);
+    if (slots_[i].owner >= 0) Reevaluate(i, now_ms);
   return 0;
 }
 
@@ -933,56 +1201,259 @@ uint32_t PeerView::SetFacts(int slot, const PlayerFacts& f, int from_peer, int32
   if (slot < 0 || slot >= kSlots) return problem::kBadSlot;
   Slot& s = slots_[slot];
   if (s.owner < 0 || from_peer != s.owner) return problem::kNotOwner;
-  if (s.have_facts && now_ms - s.facts_at < kFactsGapMs) return problem::kTooSoon;
-  s.facts = f;
+  PlayerFacts mine;
+  mine.requested = f.requested;
+  mine.caps = f.caps;
+  if (s.have_facts && now_ms - s.facts_at >= 0 && now_ms - s.facts_at < kFactsGapMs) {
+    const bool same = mine.requested == s.facts.requested && mine.caps.protocol == s.facts.caps.protocol &&
+                      mine.caps.styles == s.facts.caps.styles;
+    s.waiting = mine;  // applied by Tick once the gap has passed: never dropped (the same facts again: nothing)
+    s.have_waiting = !same;
+    return problem::kTooSoon;
+  }
+  s.facts = mine;
   s.have_facts = true;
+  s.have_waiting = false;
   s.facts_at = now_ms;
-  Recompute(slot, false);
+  Reevaluate(slot, now_ms);
   return 0;
+}
+
+void PeerView::SetTeam(int slot, uint8_t team, int32_t now_ms) {
+  if (slot < 0 || slot >= kSlots || slots_[slot].team == team) return;
+  slots_[slot].team = team;
+  Reevaluate(slot, now_ms);
+}
+
+uint32_t PeerView::SetAssigned(int slot, uint64_t id, int from_peer, int32_t now_ms) {
+  if (slot < 0 || slot >= kSlots) return problem::kBadSlot;
+  if (from_peer != host_) return problem::kNotHost;
+  if (frozen_) return problem::kHostMigrated;
+  slots_[slot].assigned = id;
+  Reevaluate(slot, now_ms);
+  return 0;
+}
+
+uint32_t PeerView::OnFullRecord(int from_peer, const PlayerRecord& r, int32_t now_ms) {
+  if (r.slot >= kSlots) return problem::kBadSlot;
+  Slot& s = slots_[r.slot];
+  if (s.owner < 0 || from_peer != s.owner) return problem::kNotOwner;
+  if (!s.timeline.Known()) return OnRecord(from_peer, r, now_ms);  // a first look
+  if (s.timeline.ByEpoch(r.epoch) == r.effective) return 0;        // already known: a refresh
+  uint32_t out = 0;
+  if (r.effective == Expected(r.slot) || r.effective == StockId()) {
+    s.have_held = false;
+    Take(r.slot, r, now_ms, &out, true);
+    return out;
+  }
+  if (!s.have_held || s.held.epoch != r.epoch || s.held.effective != r.effective || !s.held_full) {
+    s.held = r;
+    s.have_held = true;
+    s.held_full = true;
+    s.held_until = now_ms + kHoldMs;
+  }
+  return out;
 }
 
 uint64_t PeerView::Expected(int slot) const {
   if (slot < 0 || slot >= kSlots || !slots_[slot].have_facts) return StockId();
-  return Resolve(policy_, slots_[slot].facts);
+  return Resolve(policy_, FactsOf(slots_[slot]));
 }
 
-uint32_t PeerView::OnRecord(int from_peer, const PlayerRecord& r) {
+uint64_t PeerView::Current(int slot) const {
+  if (slot < 0 || slot >= kSlots || !slots_[slot].timeline.Known()) return StockId();
+  return slots_[slot].timeline.Current();
+}
+
+// A record whose profile is now the expected one (or stock, always fine) goes into the timeline.
+void PeerView::Take(int slot, const PlayerRecord& r, int32_t now_ms, uint32_t* out, bool restart) {
+  Slot& s = slots_[slot];
+  const bool first = !s.timeline.Known();
+  bool gap = false;
+  bool taken = true;
+  if (restart && !first) {
+    s.timeline.Reset(r.epoch, r.effective, r.from_ms);
+  } else {
+    taken = s.timeline.Apply(r.epoch, r.effective, r.from_ms, &gap);
+  }
+  if (gap) *out |= problem::kEpochGap;
+  if (!taken) return;
+  const MotionLimits now_l = s.checker.Limits();
+  const MotionLimits new_l = LimitsOf(r.effective);
+  const bool spawn_near = s.spawn_seen && now_ms - s.last_spawn >= 0 && now_ms - s.last_spawn <= kSpawnBeforeMs;
+  s.await_spawn = false;
+  s.unchecked = false;
+  s.switching = false;
+  if (first && r.effective != Expected(slot) && r.effective != StockId()) {
+    // A first look that can't be checked: the stricter of what it says and what the policy gives now.
+    UseLimits(s, Stricter(new_l, LimitsOf(Expected(slot))), kNoProfile);
+    s.unchecked = true;
+    s.unchecked_spawned = false;
+  } else if (first) {
+    UseLimits(s, new_l, r.effective);  // a first look that matches the policy: a late joiner sees a player mid-life
+  } else if (spawn_near || !AllowsMore(now_l, new_l) || r.effective == StockId()) {
+    // One that follows a spawn this machine saw, a stricter one, or the stock fallback (which every machine takes
+    // at once): the looser of both while the updates in flight and the owner's own switch catch up.
+    BeginSwitch(s, new_l, r.effective, now_ms);
+  } else {
+    // Looser without a spawn seen yet: the old limits stay, and a spawn within the grace starts the switch.
+    s.await_spawn = true;
+    s.await_until = now_ms + kSpawnGraceMs;
+  }
+  s.spawn_seen = false;
+}
+
+void PeerView::BeginSwitch(Slot& s, const MotionLimits& to, uint64_t id, int32_t now_ms) {
+  UseLimits(s, Looser(s.checker.Limits(), to), kNoProfile);
+  s.switching = true;
+  s.switch_until = now_ms + kSwitchMs;
+  s.switch_to = to;
+  s.switch_id = id;
+}
+
+void PeerView::EndSwitch(Slot& s, int32_t now_ms) {
+  if (!s.switching || now_ms - s.switch_until < 0) return;
+  s.switching = false;
+  UseLimits(s, s.switch_to, s.switch_id);
+}
+
+uint32_t PeerView::OnRecord(int from_peer, const PlayerRecord& r, int32_t now_ms) {
   if (r.slot >= kSlots) return problem::kBadSlot;
   Slot& s = slots_[r.slot];
   if (s.owner < 0 || from_peer != s.owner) return problem::kNotOwner;
-  if (r.effective != Expected(r.slot)) return problem::kWrongProfile;  // never applied; the limits stay the policy's
+  uint32_t out = 0;
   const bool first = !s.timeline.Known();
-  bool gap = false;
-  const bool taken = s.timeline.Apply(r.epoch, r.effective, r.from_ms, &gap);
-  uint32_t out = gap ? problem::kEpochGap : 0;
-  if (taken && !first && !s.spawn_seen) out |= problem::kChangeWithoutSpawn;
-  if (taken) s.spawn_seen = false;
+  if (first || r.effective == Expected(r.slot) || r.effective == StockId()) {
+    if (s.have_held && s.held.epoch == r.epoch) s.have_held = false;
+    Take(r.slot, r, now_ms, &out);
+    return out;
+  }
+  // A duplicate of the epoch already taken is fine even when the policy moved on (the owner promotes at a spawn).
+  if (s.timeline.ByEpoch(r.epoch) == r.effective) return 0;
+  // Doesn't match (yet): held until the facts or policy it follows arrive, reported after kHoldMs.
+  if (!s.have_held || s.held.epoch != r.epoch || s.held.effective != r.effective) {
+    s.held = r;
+    s.have_held = true;
+    s.held_full = false;
+    s.held_until = now_ms + kHoldMs;
+  }
   return out;
 }
 
-void PeerView::OnSpawn(int slot, int32_t now_ms) {
+void PeerView::Reevaluate(int slot, int32_t now_ms) {
+  Slot& s = slots_[slot];
+  facts_view_[slot] = FactsOf(s);
+  if (s.have_held && s.held.effective == Expected(slot)) {
+    s.have_held = false;
+    Take(slot, s.held, now_ms, &s.later, s.held_full);
+  }
+  // A first look that the policy now explains (its facts came after the record): the epoch's own limits.
+  if (s.unchecked && s.timeline.Known() && s.timeline.Current() == Expected(slot)) {
+    s.unchecked = false;
+    UseLimits(s, LimitsOf(s.timeline.Current()), s.timeline.Current());
+  }
+}
+
+void PeerView::OnSpawn(int slot, int32_t now_ms) { Spawned(slot, now_ms, false); }
+
+void PeerView::Spawned(int slot, int32_t now_ms, bool round_start) {
   if (slot < 0 || slot >= kSlots) return;
-  slots_[slot].spawn_seen = true;
-  Recompute(slot, true);
-  slots_[slot].checker.Excuse(now_ms);
+  Slot& s = slots_[slot];
+  // An unexplained first look: the owner had to promote what the policy gives at this spawn.
+  if (s.unchecked && !s.unchecked_spawned && (round_start || policy_.timing == Timing::kAtSpawn)) {
+    s.unchecked_spawned = true;
+    s.unchecked_from = now_ms;
+  }
+  s.spawn_seen = true;
+  s.last_spawn = now_ms;
+  if (s.await_spawn && now_ms - s.await_until <= 0) {  // the spawn came just after the record
+    s.await_spawn = false;
+    BeginSwitch(s, LimitsOf(s.timeline.Current()), s.timeline.Current(), now_ms);
+    s.spawn_seen = false;
+  }
+  s.checker.Excuse(now_ms);
 }
 
 void PeerView::OnRoundStart(int32_t now_ms) {
   for (int i = 0; i < kSlots; ++i)
-    if (slots_[i].owner >= 0) OnSpawn(i, now_ms);
+    if (slots_[i].owner >= 0) Spawned(i, now_ms, true);
 }
 
 bool PeerView::Excuse(int slot, int32_t now_ms) {
   return slot >= 0 && slot < kSlots && slots_[slot].checker.Excuse(now_ms);
 }
 
+bool PeerView::ExcuseUpTo(int slot, int32_t now_ms, float extra_units) {
+  return slot >= 0 && slot < kSlots && slots_[slot].checker.ExcuseUpTo(now_ms, extra_units);
+}
+
+void PeerView::SetJitterMs(int slot, int32_t ms) {
+  if (slot >= 0 && slot < kSlots) slots_[slot].checker.SetJitterMs(ms);
+}
+
 uint32_t PeerView::OnMotion(int slot, const MotionSample& sample) {
   if (slot < 0 || slot >= kSlots || slots_[slot].owner < 0) return 0;
-  return slots_[slot].checker.Feed(sample);
+  Slot& s = slots_[slot];
+  if (!s.timeline.Known() || s.unchecked) {
+    if (!s.unknown_motion) {
+      s.unknown_motion = true;
+      s.unknown_since = sample.time_ms;
+    }
+    if (sample.time_ms - s.unknown_since < kHoldMs) return 0;  // not yet: the record may be in flight
+  } else {
+    s.unknown_motion = false;
+  }
+  EndSwitch(s, sample.time_ms);
+  return s.checker.Feed(sample);
+}
+
+int PeerView::Tick(int32_t now_ms, uint32_t* out) {
+  int n = 0;
+  for (int i = 0; i < kSlots; ++i) {
+    Slot& s = slots_[i];
+    if (s.have_waiting && now_ms - s.facts_at >= kFactsGapMs) {
+      s.facts = s.waiting;
+      s.have_waiting = false;
+      s.facts_at = now_ms;
+      Reevaluate(i, now_ms);
+    }
+    // A held record waits while facts are waiting too: they may be what explains it (they arrived within 5 s of the
+    // last ones here, so they apply later here than at the owner).
+    if (s.have_held && !s.have_waiting && now_ms - s.held_until >= 0) {
+      s.have_held = false;
+      s.later |= problem::kWrongProfile;  // never applied; the limits stay those of the player's epoch
+    }
+    if (s.await_spawn && now_ms - s.await_until > 0) {
+      s.await_spawn = false;
+      s.later |= problem::kChangeWithoutSpawn;  // the stricter of both until the next epoch
+      UseLimits(s, Stricter(s.checker.Limits(), LimitsOf(s.timeline.Current())), kNoProfile);
+    }
+    if (s.unchecked && s.unchecked_spawned && s.have_facts && have_policy_ && !s.have_waiting &&
+        now_ms - s.unchecked_from >= kHoldMs) {
+      s.unchecked = false;  // still unexplained: reported once, the stricter limits stay
+      s.later |= problem::kWrongProfile;
+    }
+    EndSwitch(s, now_ms);
+    out[i] = s.later;
+    s.later = 0;
+    if (out[i]) ++n;
+  }
+  return n;
+}
+
+bool PeerView::Settled(int slot, uint8_t epoch, uint64_t effective) const {
+  if (slot < 0 || slot >= kSlots) return false;
+  const Slot& s = slots_[slot];
+  return s.timeline.Known() && s.timeline.Epoch() == epoch && s.timeline.Current() == effective && !s.unchecked &&
+         !s.await_spawn;
 }
 
 const MotionChecker* PeerView::Checker(int slot) const {
   return slot >= 0 && slot < kSlots ? &slots_[slot].checker : nullptr;
+}
+
+const Timeline* PeerView::TimelineOf(int slot) const {
+  return slot >= 0 && slot < kSlots ? &slots_[slot].timeline : nullptr;
 }
 
 // --- velocity kernel -------------------------------------------------------------------------------------------------
@@ -1005,8 +1476,8 @@ KernelResult StepVelocity(const Profile& p, const KernelInput& input, KernelStat
     if (v[i] < -kHardSpeed) v[i] = -kHardSpeed;
   }
   KernelInput in = input;
-  bool dir_ok = true;
-  for (int i = 0; i < 3; ++i) dir_ok = dir_ok && Finite(in.wish_dir[i]);
+  in.wish_dir[2] = 0.0f;  // only the horizontal part: a tilted input never lifts the player
+  bool dir_ok = Finite(in.wish_dir[0]) && Finite(in.wish_dir[1]);
   if (!dir_ok || Dot(in.wish_dir, in.wish_dir) > 1.01f) in.wish_dir[0] = in.wish_dir[1] = in.wish_dir[2] = 0.0f;
   if (in.msec > kMaxStepMs) in.msec = kMaxStepMs;
   const float dt = static_cast<float>(in.msec) / 1000.0f;
@@ -1015,11 +1486,16 @@ KernelResult StepVelocity(const Profile& p, const KernelInput& input, KernelStat
   if (wish < 0.0f) wish = 0.0f;
   if (in.crouched && p.crouch_scale > 0.0f) wish = wish * p.crouch_scale;
 
-  // Jump first: a jump on the landing step leaves the ground before friction (Quake's bunny hop).
-  if (st->on_ground && in.jump && (!st->jump_held || (p.flags & flag::kAutoBhop))) {
+  // The cooldown runs down with real step time, so a flood of short commands doesn't shorten it.
+  st->jump_wait_ms = st->jump_wait_ms > in.msec ? static_cast<uint16_t>(st->jump_wait_ms - in.msec) : 0;
+  // Jump first: a jump on the landing step leaves the ground before friction (Quake's bunny hop). Not on a 0 ms
+  // step, not while already rising fast, not during the cooldown.
+  if (st->on_ground && in.jump && (!st->jump_held || (p.flags & flag::kAutoBhop)) && in.msec > 0 &&
+      v[2] <= kRisingSpeed && st->jump_wait_ms == 0) {
     v[2] = (p.flags & flag::kJumpAdds) ? v[2] + p.jump_speed : p.jump_speed;
     st->on_ground = false;
     r.jumped = true;
+    if (p.jump_cooldown_ms != kGameJumpCooldown) st->jump_wait_ms = p.jump_cooldown_ms;
   }
   st->jump_held = in.jump;
 

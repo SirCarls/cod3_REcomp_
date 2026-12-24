@@ -7,10 +7,9 @@ The build bro/README.md describes under "For Windows", done by the setup tool (c
   runtime and LLVM's libc++ in one pinned download into the work folder's tools/ (no Visual Studio, nothing installed
   into the system, no administrator rights). Git, CMake and Ninja are the ones on PATH, else the pinned ones Call of
   Duty 3's build downloads (deps.py).
-- On Linux the Windows version can be built too (bro.BuildOptions.windows), with the Linux llvm-mingw Call of Duty 3's
-  Windows version uses (deps.PORTABLE "llvm-mingw-linux").
+- On Linux the Windows version can be built too (bro.BuildOptions.windows), with llvm-mingw's Linux toolchain.
 
-Both are llvm-mingw 20260908 compiling for the same target, so bro.exe is the same program whichever system built it.
+Call of Duty 3 uses the same two (deps.PORTABLE, deps.llvm_mingw_key()). Both are llvm-mingw 20260908 compiling for the same target, so bro.exe is the same program whichever system built it.
 The program is linked statically: it needs only Windows' own DLLs and the Vulkan loader (vulkan-1.dll, which every
 Vulkan driver installs). Its imports are checked after the build.
 
@@ -28,7 +27,6 @@ from __future__ import annotations
 
 import re
 import shutil
-import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,26 +34,23 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import common, cross, deps
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 configure_folder: compared without the speed arguments
-from .common import IS_WINDOWS, APPROVAL, Install, Log, Runner, SetupError
-
-TRIPLE = cross.TOOLCHAIN_TRIPLE      # x86_64-w64-mingw32
-LLVM_MINGW_LINUX = "llvm-mingw-linux"   # deps.PORTABLE's key (Call of Duty 3's Windows version uses the same)
+from .common import IS_WINDOWS, APPROVAL, Install, Log, Runner, SetupError, console_python
 
 # Pinned downloads only this build uses, in deps.PORTABLE's form: (url, folder with the programs, sha256). The
-# hashes are the ones GitHub publishes with each release file (llvm-mingw's Linux file there matches deps.PORTABLE's).
+# hashes are the ones GitHub publishes with each release file.
 DOWNLOADS: Dict[str, Tuple[str, str, str]] = {
-    "bro-llvm-mingw-win": ("https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/"
-                           "llvm-mingw-20260908-ucrt-x86_64.zip", "llvm-mingw-20260908-ucrt-x86_64/bin",
-                           "1bcf74d06b724aeecaa6412ca85f5b26fb1da770e7cdcefa9263c9c5c3ad34b6"),
     "bro-glslang-win": ("https://github.com/KhronosGroup/glslang/releases/download/16.6.0/"
                         "glslang-16.6.0-windows-x86_64-release.zip", "",
                         "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"),
+    # [bro1-native1] 2026-12-15 for the multiplayer program, on both systems (xplat/cmake/Libsodium.cmake has the
+    # same version and hash)
+    "bro-libsodium": ("https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz", "libsodium-1.0.22",
+                      "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"),
 }
 DOWNLOAD_INFO: Dict[str, Tuple[str, str]] = {
-    "bro-llvm-mingw-win": ("llvm-mingw 20260908 for Windows (compiles Big Red One: clang, lld, the mingw-w64 headers "
-                           "and libraries)", "about 180 MB, 1 GB unpacked"),
     "bro-glslang-win": ("glslang 16.6.0, Khronos' shader compiler (turns the graphics shaders into SPIR-V)",
                         "about 13 MB"),
+    "bro-libsodium": ("libsodium 1.0.22 (ISC licence): encryption for Big Red One's multiplayer", "about 2 MB"),
 }
 
 # The sources, at the commits Call of Duty 3's SDK pins (rexglue-sdk/.gitmodules; a git commit names its content, so
@@ -65,12 +60,17 @@ SOURCES: Dict[str, Tuple[str, str]] = {
     "vulkan-headers": ("https://github.com/KhronosGroup/Vulkan-Headers.git", "e3b1eec08173d6b825cd3ac88c885a63b621504a"),
     "vulkan-loader": ("https://github.com/KhronosGroup/Vulkan-Loader.git", "5f157b62e333c63260d05d81bf66faa216ab0fb8"),
     "imgui": ("https://github.com/ocornut/imgui.git", "6d910d5487d11ca567b61c7824b0c78c569d62f0"),
+    "FFmpeg": ("https://github.com/wmarti/FFmpeg.git", "0604b464c7cb4ebc94940cf1f324a3b26b87717c"),
 }
+# [portable-1221] 2026-12-22 What both Xbox games' Windows versions are built with. FFmpeg is for Finest Hour's films
+# alone (fh_windows.film_source).
+COMMON_SOURCES = ("sdl3", "vulkan-headers", "vulkan-loader", "imgui")
 SOURCE_INFO: Dict[str, Tuple[str, str]] = {
     "sdl3": ("SDL 3 (zlib licence): the window, sound and pads", "about 20 MB"),
     "vulkan-headers": ("the Vulkan headers (Apache-2.0)", "about 5 MB"),
     "vulkan-loader": ("the Vulkan loader's source (Apache-2.0), for its list of functions (vulkan-1.def)", "about 5 MB"),
     "imgui": ("Dear ImGui (MIT): the F2 window", "about 5 MB"),
+    "FFmpeg": ("FFmpeg 4.4 (LGPL): Finest Hour's films", "about 20 MB, 105 MB unpacked"),
 }
 # SDL3 as a static library, without its tests and examples
 SDL3_OPTIONS = ["-DSDL_SHARED=OFF", "-DSDL_STATIC=ON", "-DSDL_TEST_LIBRARY=OFF", "-DSDL_TESTS=OFF",
@@ -87,24 +87,6 @@ LAUNCHER_BAT = "play.bat"
 # has it. The real fix is a cast, in bro/ and in xboxrecomp's generator (acct2-bro's; generated C is never edited by
 # hand).
 C_FLAGS = "-Wno-error=int-conversion"
-
-
-def _prog(folder: Path, name: str) -> Path:
-    """A program in a toolchain's folder: name.exe on Windows."""
-    return Path(folder) / (name + (".exe" if IS_WINDOWS else ""))
-
-
-def console_python() -> str:
-    """The Python to hand CMake: on Windows the tool may run under pythonw.exe, which has no console output.
-    [waw-decomp] 2026-11-16: through a link to its folder when that folder's path has characters a build tool chokes
-    on (common.alias_path): setup.bat's Python lives in the project folder (work\\tools\\python), and this path goes
-    into the build's files and into glslc.bat."""
-    exe = Path(sys.executable)
-    if IS_WINDOWS and exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
-        exe = exe.with_name("python.exe")
-    if common.awkward_path(str(exe.parent)):
-        exe = common.alias_path(exe.parent, "python-" + common.path_digest(exe.parent)) / exe.name
-    return str(exe)
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +152,11 @@ def sdk_thirdparty(tools: Path) -> Path:
     return Path(tools).parent / "rexglue-sdk" / "thirdparty"
 
 
+# [bro1-native1] 2026-12-15 git reads every file of a fresh checkout. Beside a build on a busy disk that took over
+# capture()'s 60 seconds once, and a source that was there counted as missing: the build asked to download it again.
+GIT_STATUS_SECONDS = 600
+
+
 def _at_commit(git: Path, folder: Path, commit: str, runner: Runner) -> bool:
     """`folder` is a clean checkout of `commit`."""
     if not (folder / ".git").exists():
@@ -179,7 +166,7 @@ def _at_commit(git: Path, folder: Path, commit: str, runner: Runner) -> bool:
         return False
     # (--no-optional-locks: only read; Call of Duty 3's SDK checkout is left exactly as it is)
     rc, changed = runner.capture([git, "--no-optional-locks", "-C", folder, "status", "--porcelain",
-                                  "--untracked-files=no"])
+                                  "--untracked-files=no"], timeout=GIT_STATUS_SECONDS)
     return rc == 0 and not changed.strip()
 
 
@@ -226,23 +213,20 @@ def ensure_source(name: str, tools: Path, git: Path, runner: Runner, log: Log) -
 # ---------------------------------------------------------------------------
 def toolchain_key() -> str:
     """What the compiler is, for the stamps of what was built with it."""
-    return DOWNLOADS["bro-llvm-mingw-win"][2] if IS_WINDOWS else deps.PORTABLE[LLVM_MINGW_LINUX][2]
+    return deps.PORTABLE[deps.llvm_mingw_key()][2]
 
 
 def toolchain_install(tools: Path) -> Optional[Install]:
     """The approval entry for the compiler, or None when it is there already."""
-    if IS_WINDOWS:
-        return None if have_download(tools, "bro-llvm-mingw-win") else download_install("bro-llvm-mingw-win", tools)
-    if deps._portable_ok(Path(tools), LLVM_MINGW_LINUX) and deps._portable_bin(Path(tools), LLVM_MINGW_LINUX).is_dir():
+    key = deps.llvm_mingw_key()
+    if deps._portable_ok(Path(tools), key) and deps._portable_bin(Path(tools), key).is_dir():
         return None
-    return deps.tool_install(LLVM_MINGW_LINUX, Path(tools))
+    return deps.tool_install(key, Path(tools))
 
 
 def fetch_toolchain(tools: Path, runner: Runner, log: Log, cancel: threading.Event) -> Path:
     """llvm-mingw's bin folder for this system."""
-    if IS_WINDOWS:
-        return fetch("bro-llvm-mingw-win", tools, log, cancel)
-    return deps.fetch_portable(LLVM_MINGW_LINUX, Path(tools), runner, log, cancel)
+    return deps.fetch_portable(deps.llvm_mingw_key(), Path(tools), runner, log, cancel)
 
 
 def toolchain_file_text(toolchain_bin: Path, extra_roots: Sequence[Path] = ()) -> str:
@@ -254,9 +238,9 @@ def toolchain_file_text(toolchain_bin: Path, extra_roots: Sequence[Path] = ()) -
     return (f"# Written by the COD_3_WAW setup tool for Big Red One's Windows version (llvm-mingw).\n"
             f"set(CMAKE_SYSTEM_NAME Windows)\n"
             f"set(CMAKE_SYSTEM_PROCESSOR x86_64)\n"
-            f'set(CMAKE_C_COMPILER {q(_prog(tc, TRIPLE + "-clang").as_posix())})\n'
-            f'set(CMAKE_CXX_COMPILER {q(_prog(tc, TRIPLE + "-clang++").as_posix())})\n'
-            f'set(CMAKE_RC_COMPILER {q(_prog(tc, TRIPLE + "-windres").as_posix())})\n'
+            f'set(CMAKE_C_COMPILER {q(cross.program(tc, "clang").as_posix())})\n'
+            f'set(CMAKE_CXX_COMPILER {q(cross.program(tc, "clang++").as_posix())})\n'
+            f'set(CMAKE_RC_COMPILER {q(cross.program(tc, "windres").as_posix())})\n'
             f"set(CMAKE_FIND_ROOT_PATH {roots})\n"
             "set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)\n"
             "set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)\n"
@@ -374,7 +358,7 @@ def vulkan_import_library(loader_src: Path, toolchain_bin: Path, out: Path, runn
     out.mkdir(parents=True, exist_ok=True)
     lib = out / "libvulkan-1.a"
     new = out / "libvulkan-1.a.new"
-    runner.run([_prog(toolchain_bin, TRIPLE + "-dlltool"), "-d", deffile, "-D", "vulkan-1.dll", "-l", new])
+    runner.run([cross.program(toolchain_bin, "dlltool"), "-d", deffile, "-D", "vulkan-1.dll", "-l", new])
     if lib.is_file() and lib.read_bytes() == new.read_bytes():
         new.unlink()
     else:
@@ -436,7 +420,7 @@ def configure_command(cmake: Path, ninja: Optional[Path], bro_src: Path, build: 
 
 def imports(exe: Path, toolchain_bin: Path, runner: Runner) -> List[str]:
     """The DLLs a Windows program imports (llvm-objdump -p)."""
-    rc, out = runner.capture([_prog(toolchain_bin, "llvm-objdump"), "-p", exe])
+    rc, out = runner.capture([cross.tool(toolchain_bin, "llvm-objdump"), "-p", exe])
     if rc != 0:
         raise SetupError(f"Couldn't read {Path(exe).name}'s imports: {out.strip()[:300]}")
     return re.findall(r"DLL Name:\s*(\S+)", out)
@@ -471,7 +455,7 @@ def build(lay, host_git: Path, cmake: Path, ninja: Optional[Path], glslc_found: 
     tools = Path(lay.tools)
     toolchain_bin = fetch_toolchain(tools, runner, log, cancel)
     glslc = ensure_glslc(tools, glslc_found, log, cancel)
-    src = {name: ensure_source(name, tools, host_git, runner, log) for name in SOURCES}
+    src = {name: ensure_source(name, tools, host_git, runner, log) for name in COMMON_SOURCES}
     base = tools / "bro-windows"
     base.mkdir(parents=True, exist_ok=True)
     sdl3_install = base / "sdl3"
@@ -481,9 +465,9 @@ def build(lay, host_git: Path, cmake: Path, ninja: Optional[Path], glslc_found: 
     out = Path(lay.work) / "build-windows"
     vulkan_lib = vulkan_import_library(src["vulkan-loader"], toolchain_bin, Path(lay.work) / "windows-libs", runner)
     libs = Libraries(inc, lib, src["vulkan-headers"] / "include", vulkan_lib, src["imgui"])
-    log.info("Building the Windows version (bro.exe) with llvm-mingw" + (f" ({target})..." if target else "..."))
+    log.info(f"Building the Windows version ({lay.program}.exe) with llvm-mingw" + (f" ({target})..." if target else "..."))
     configure_folder(configure_command(cmake, ninja, lay.bro_src, out, toolchain, lay.xboxrecomp, lay.gen, libs,
-                                       glslc, console_python()), out, keep, lay, runner, log)
+                                       glslc, console_python()) + lay.cmake_extra, out, keep, lay, runner, log)
     cache = out / "CMakeCache.txt"
     missing = cache_problems(cache.read_text(encoding="utf-8", errors="replace") if cache.is_file() else "")
     if missing:
@@ -493,11 +477,12 @@ def build(lay, host_git: Path, cmake: Path, ninja: Optional[Path], glslc_found: 
                line_filter=line_filter)
     if target:
         return None
-    exe = out / EXE
+    name = lay.program + ".exe"
+    exe = out / name
     if not exe.is_file():
-        raise SetupError(f"The Windows build finished without {EXE} in {out}: see the log above.")
+        raise SetupError(f"The Windows build finished without {name} in {out}: see the log above.")
     names = check_imports(exe, toolchain_bin, runner)
-    log.info(f"{EXE} imports: " + ", ".join(names))
+    log.info(f"{name} imports: " + ", ".join(names))
     return exe
 
 
@@ -512,7 +497,8 @@ def downloads(tools: Path, git: Optional[Path], glslc_found: Optional[Path], run
         items.append(tc)
     if IS_WINDOWS and not glslc_found and not have_download(tools, "bro-glslang-win"):
         items.append(download_install("bro-glslang-win", tools))
-    items += [source_install(name, tools) for name in SOURCES if source_dir(name, tools, git, runner) is None]
+    items += [source_install(name, tools) for name in COMMON_SOURCES
+              if source_dir(name, tools, git, runner) is None]
     return items
 
 
@@ -596,6 +582,7 @@ def ensure_host_tools(t: HostTools, tools: Path, allow_install: bool, runner: Ru
     return t
 
 
-__all__ = ["DOWNLOADS", "SOURCES", "EXE", "LAUNCHER_BAT", "LAUNCHER_BAT_TEXT", "HostTools", "Libraries", "build",
+__all__ = ["DOWNLOADS", "SOURCES", "COMMON_SOURCES", "EXE", "LAUNCHER_BAT", "LAUNCHER_BAT_TEXT", "HostTools",
+           "Libraries", "build",
            "configure_command", "downloads", "ensure_glslc", "fetch_toolchain", "find_host_tools",
            "ensure_host_tools", "host_downloads", "toolchain_file_text", "check_imports"]

@@ -50,6 +50,7 @@
 #include <rex/logging.h>
 
 #include "game/guest.h"
+#include "game/surface_passes.h"
 #if defined(COD3_MP)
 #include "game/list_memory.h"  // [claude-9b-think] 2026-11-02 [mp] the scene node guard
 #endif
@@ -430,10 +431,15 @@ REX_HOOK_RAW(sub_82167688) {
   __imp__sub_82167688(ctx, base);
   cod3::viewmodel::EndScene(base, turned);
 }
-// [claude-9b] A model surface's draw (a render list item) and its own culling: counted only (tests).
+// [claude-9b] A model surface's draw (a render list item): counted (tests), and left out where only the console's
+// graphics chip used it (surface_passes.h). Then its own culling: counted only.
 REX_EXTERN(__imp__sub_8215BD78);
 REX_HOOK_RAW(sub_8215BD78) {
-  if (g_debug.load(std::memory_order_relaxed)) CountSurface(base);
+  if (g_debug.load(std::memory_order_relaxed)) {
+    CountSurface(base);
+  } else if (cod3::SurfacePasses::CanLeaveOut(base, ctx.r3.u32)) {
+    return;
+  }
   __imp__sub_8215BD78(ctx, base);
 }
 REX_EXTERN(__imp__sub_82158F38);
@@ -473,10 +479,15 @@ REX_HOOK_RAW(sub_822E6CF8) {  // the cull mode's get (r3: the mode)
   if (turn) ctx.r3.u64 = Turned(ctx.r3.u32);
   CountCull(base, false, turn);
 }
-// [claude-9b] A model surface's draw (a render list item) and its own culling: counted only (tests).
+// [claude-9b] A model surface's draw (a render list item): counted (tests), and left out where only the console's
+// graphics chip used it (surface_passes.h). Then its own culling: counted only.
 REX_EXTERN(__imp__sub_82143F70);
 REX_HOOK_RAW(sub_82143F70) {
-  if (g_debug.load(std::memory_order_relaxed)) CountSurface(base);
+  if (g_debug.load(std::memory_order_relaxed)) {
+    CountSurface(base);
+  } else if (cod3::SurfacePasses::CanLeaveOut(base, ctx.r3.u32)) {
+    return;
+  }
   __imp__sub_82143F70(ctx, base);
 }
 REX_EXTERN(__imp__sub_82141180);

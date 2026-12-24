@@ -1,0 +1,229 @@
+Black Ops' white 3D world: texture exponents on Vulkan, and textures of whole numbers. [nglvk-oop] 2026-12-22
+
+Black Ops keeps its glow in 16-bit textures of whole numbers: copies store value x 2^16, fetches multiply by 2^-16.
+- The Vulkan shader translator read a texture's exponent from word 4 of its fetch constant (there: the LOD bias), not
+  word 3, so the exponent was never applied. Direct3D 12 reads word 3.
+- Neither side knew whole numbers: a copy stored them as fractions, so everything above 1/65536 became the largest texel.
+Together the glow was 1.0 everywhere, times 64 in the final pass: a white picture.
+Now the exponent comes from word 3, and both the copy and the fetch take a whole number as 2^16 times the fraction.
+
+diff --git a/include/rex/graphics/pipeline/texture/whole_number_texels.h b/include/rex/graphics/pipeline/texture/whole_number_texels.h
+new file mode 100644
+index 0000000..faedb68
+--- /dev/null
++++ b/include/rex/graphics/pipeline/texture/whole_number_texels.h
+@@ -0,0 +1,47 @@
++// Textures whose 16-bit texels the console reads as whole numbers (0 to 65535) instead of fractions (0 to 1).
++//
++// A fetch constant's num_format and a copy's copy_dest_number choose this. The PC keeps such a texture in a format that
++// reads as fractions, so a whole number is the fraction times 2^16. Both sides of a copied texture have to know: the
++// copy stores value x 2^bias, the fetch multiplies by 2^exponent. Read as fractions, a copy with the usual bias of 11
++// turns everything brighter than 1/65536 into the largest texel. [nglvk-oop] 2026-12-22
++//
++// The fraction is value / 65535, not value / 65536. The copy and the fetch are off by that same part in opposite ways,
++// so a copied texture comes back exact; a texture from the disc reads 1.000015 times too large.
++//
++// Not handled, because no game of ours uses them: signed whole numbers, and whole numbers of 8 or 10 bits. Whole
++// numbers of depth textures are depths and need nothing.
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/graphics/xenos.h>
++
++namespace rex::graphics {
++
++struct WholeNumberTexels {
++  static constexpr int32_t kExponent = 16;
++
++  // The three texture formats with 16-bit fixed-point parts follow each other.
++  static constexpr uint32_t kFirstFormat = uint32_t(xenos::TextureFormat::k_16);
++  static constexpr uint32_t kFormatCount = 3;
++  static_assert(uint32_t(xenos::TextureFormat::k_16_16) == kFirstFormat + 1);
++  static_assert(uint32_t(xenos::TextureFormat::k_16_16_16_16) == kFirstFormat + 2);
++
++  // Where a texture's fetch constant says it.
++  static constexpr uint32_t kSignsWord = 0;                // word 0, bits 2 to 9: how each part's sign is read
++  static constexpr uint32_t kSignsMask = 0xFFu << 2;       // (all 0: unsigned)
++  static constexpr uint32_t kFormatWord = 1;               // word 1, bits 0 to 5
++  static constexpr uint32_t kFormatMask = 0x3Fu;
++  static constexpr uint32_t kNumberAndExponentWord = 3;    // word 3: bit 0 num_format, bits 13 to 18 exp_adjust
++  static constexpr uint32_t kWholeNumbersMask = 1u;
++  static constexpr uint32_t kExponentShift = 13;
++  static constexpr uint32_t kExponentBits = 6;
++
++  static constexpr bool IsStoredBy(xenos::TextureFormat copy_format, xenos::SurfaceNumberFormat copy_number) {
++    return copy_number == xenos::SurfaceNumberFormat::kUnsignedInteger &&
++           uint32_t(copy_format) - kFirstFormat < kFormatCount;
++  }
++};
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp b/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp
+index 31de175..3088dba 100644
+--- a/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/render_target/cache.h>
+ #include <rex/graphics/pipeline/shader/dxbc_translator.h>
++#include <rex/graphics/pipeline/texture/whole_number_texels.h>
+ #include <rex/math.h>
+ #include <rex/string.h>
+ 
+@@ -1952,10 +1953,46 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
+   }
+ 
+   if (instr.opcode == FetchOpcode::kTextureFetch) {
+-    // Apply the result exponent bias.
++    // Apply the result exponent bias, and the size of whole numbers
++    // (WholeNumberTexels).
+     uint32_t exp_adjust_temp = PushSystemTemp();
+-    a_.OpIBFE(dxbc::Dest::R(exp_adjust_temp, 0b0001), dxbc::Src::LU(6), dxbc::Src::LU(13),
+-              RequestTextureFetchConstantWord(tfetch_index, 3));
++    a_.OpIBFE(
++        dxbc::Dest::R(exp_adjust_temp, 0b0001), dxbc::Src::LU(WholeNumberTexels::kExponentBits),
++        dxbc::Src::LU(WholeNumberTexels::kExponentShift),
++        RequestTextureFetchConstantWord(tfetch_index, WholeNumberTexels::kNumberAndExponentWord));
++    // y = whether the parts are unsigned.
++    a_.OpAnd(dxbc::Dest::R(exp_adjust_temp, 0b0010),
++             RequestTextureFetchConstantWord(tfetch_index, WholeNumberTexels::kSignsWord),
++             dxbc::Src::LU(WholeNumberTexels::kSignsMask));
++    a_.OpIEq(dxbc::Dest::R(exp_adjust_temp, 0b0010),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kYYYY), dxbc::Src::LU(0));
++    // z = whether they have 16 bits.
++    a_.OpAnd(dxbc::Dest::R(exp_adjust_temp, 0b0100),
++             RequestTextureFetchConstantWord(tfetch_index, WholeNumberTexels::kFormatWord),
++             dxbc::Src::LU(WholeNumberTexels::kFormatMask));
++    a_.OpIAdd(dxbc::Dest::R(exp_adjust_temp, 0b0100),
++              dxbc::Src::R(exp_adjust_temp, dxbc::Src::kZZZZ),
++              dxbc::Src::LI(-int32_t(WholeNumberTexels::kFirstFormat)));
++    a_.OpULT(dxbc::Dest::R(exp_adjust_temp, 0b0100),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kZZZZ),
++             dxbc::Src::LU(WholeNumberTexels::kFormatCount));
++    // w = the exponent of whole numbers, 0 for fractions.
++    a_.OpAnd(dxbc::Dest::R(exp_adjust_temp, 0b1000),
++             RequestTextureFetchConstantWord(tfetch_index,
++                                             WholeNumberTexels::kNumberAndExponentWord),
++             dxbc::Src::LU(WholeNumberTexels::kWholeNumbersMask));
++    a_.OpMovC(dxbc::Dest::R(exp_adjust_temp, 0b1000),
++              dxbc::Src::R(exp_adjust_temp, dxbc::Src::kWWWW),
++              dxbc::Src::LI(WholeNumberTexels::kExponent), dxbc::Src::LI(0));
++    a_.OpAnd(dxbc::Dest::R(exp_adjust_temp, 0b1000),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kWWWW),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kYYYY));
++    a_.OpAnd(dxbc::Dest::R(exp_adjust_temp, 0b1000),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kWWWW),
++             dxbc::Src::R(exp_adjust_temp, dxbc::Src::kZZZZ));
++    a_.OpIAdd(dxbc::Dest::R(exp_adjust_temp, 0b0001),
++              dxbc::Src::R(exp_adjust_temp, dxbc::Src::kXXXX),
++              dxbc::Src::R(exp_adjust_temp, dxbc::Src::kWWWW));
+     a_.OpIMAd(dxbc::Dest::R(exp_adjust_temp, 0b0001),
+               dxbc::Src::R(exp_adjust_temp, dxbc::Src::kXXXX), dxbc::Src::LI(int32_t(1) << 23),
+               dxbc::Src::LF(1.0f));
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+index 9ce3bb4..4cdcfd2 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
++#include <rex/graphics/pipeline/texture/whole_number_texels.h>
+ #include <rex/math.h>
+ 
+ namespace rex::graphics {
+@@ -1409,8 +1410,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+             builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, is_all_signed);
+ 
+         // Load the fetch constant word 4, needed unconditionally for LOD
+-        // biasing, for result exponent biasing, and conditionally for stacked
+-        // texture filtering.
++        // biasing, and conditionally for stacked texture filtering.
+         id_vector_temp_.clear();
+         id_vector_temp_.push_back(const_int_0_);
+         id_vector_temp_.push_back(
+@@ -2030,11 +2030,55 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         }
+ 
+         // Apply the exponent bias from the bits 13:18 of the fetch constant
+-        // word 4.
++        // word 3, and the size of whole numbers (WholeNumberTexels).
++        auto load_fetch_constant_word = [&](uint32_t word) {
++          const uint32_t index = fetch_constant_word_0_index + word;
++          id_vector_temp_.clear();
++          id_vector_temp_.push_back(const_int_0_);
++          id_vector_temp_.push_back(builder_->makeIntConstant(int(index >> 2)));
++          id_vector_temp_.push_back(builder_->makeIntConstant(int(index & 3)));
++          return builder_->createLoad(
++              builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
++                                          id_vector_temp_),
++              spv::NoPrecision);
++        };
++        auto masked = [&](spv::Id word, uint32_t mask) {
++          return builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, word,
++                                       builder_->makeUintConstant(mask));
++        };
++        spv::Id number_and_exponent_word =
++            load_fetch_constant_word(WholeNumberTexels::kNumberAndExponentWord);
++        spv::Id has_whole_numbers = builder_->createBinOp(
++            spv::OpINotEqual, type_bool_,
++            masked(number_and_exponent_word, WholeNumberTexels::kWholeNumbersMask), const_uint_0_);
++        spv::Id is_unsigned =
++            builder_->createBinOp(spv::OpIEqual, type_bool_,
++                                  masked(load_fetch_constant_word(WholeNumberTexels::kSignsWord),
++                                         WholeNumberTexels::kSignsMask),
++                                  const_uint_0_);
++        spv::Id is_16_bit = builder_->createBinOp(
++            spv::OpULessThan, type_bool_,
++            builder_->createBinOp(spv::OpISub, type_uint_,
++                                  masked(load_fetch_constant_word(WholeNumberTexels::kFormatWord),
++                                         WholeNumberTexels::kFormatMask),
++                                  builder_->makeUintConstant(WholeNumberTexels::kFirstFormat)),
++            builder_->makeUintConstant(WholeNumberTexels::kFormatCount));
++        spv::Id whole_number_exponent = builder_->createTriOp(
++            spv::OpSelect, type_int_,
++            builder_->createBinOp(spv::OpLogicalAnd, type_bool_, has_whole_numbers,
++                                  builder_->createBinOp(spv::OpLogicalAnd, type_bool_, is_unsigned,
++                                                        is_16_bit)),
++            builder_->makeIntConstant(WholeNumberTexels::kExponent), const_int_0_);
++        spv::Id result_exponent = builder_->createBinOp(
++            spv::OpIAdd, type_int_,
++            builder_->createTriOp(
++                spv::OpBitFieldSExtract, type_int_,
++                builder_->createUnaryOp(spv::OpBitcast, type_int_, number_and_exponent_word),
++                builder_->makeUintConstant(WholeNumberTexels::kExponentShift),
++                builder_->makeUintConstant(WholeNumberTexels::kExponentBits)),
++            whole_number_exponent);
+         spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
+-            type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_,
+-            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_4_signed,
+-                                  builder_->makeUintConstant(13), builder_->makeUintConstant(6)));
++            type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_, result_exponent);
+         {
+           uint32_t result_remaining_components = used_result_nonzero_components;
+           uint32_t result_component_index;
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index 9e96082..8954b09 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -18,6 +18,7 @@
+ #include <rex/graphics/pipeline/texture/cache.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
++#include <rex/graphics/pipeline/texture/whole_number_texels.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+@@ -1075,6 +1076,10 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+       // to create a new copy info structure with one more bit just for this).
+       exp_bias = std::min(exp_bias + int32_t(5), int32_t(31));
+     }
++    // The copy shader stores fractions: a whole number is that many times larger.
++    if (WholeNumberTexels::IsStoredBy(dest_format, rb_copy_dest_info.copy_dest_number)) {
++      exp_bias = std::max(exp_bias - WholeNumberTexels::kExponent, int32_t(-32));
++    }
+     info_out.color_original_base = color_info.color_base;
+   } else {
+     info_out.color_original_base = 0;

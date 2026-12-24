@@ -2,7 +2,7 @@
 to be more akin to cod3's"; asked which parts, he chose all of them, and "We also need to extend the waifu2x options
 for them; but this will come way later"):
 
-- Set up as Call of Duty 3's: Your disc, What to build, then More options behind "Show more options";
+- Set up as Call of Duty 3's: Your discs and map packs, What to build, then More options behind "Show more options";
 - Play as Call of Duty 3's: the game's box with its Play button, then Game settings in sub-tabs (Display, Sound,
   Language, Controls, ...) with Save, Undo changes and Game defaults;
 - a Tools page (This PC, Folders, Profiles, Appearance) and an About page (Port status, Documents, Keyboard shortcuts,
@@ -21,24 +21,26 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import bro, common, fh, games, theme, widgets, x360_ports
+from . import bro, common, deps, fh, games, theme, widgets, x360_ports
 from .common import IS_LINUX, IS_WINDOWS
 from .pipeline import TOOL_VERSION
 from .widgets import hint, px, section, tip
 
-DISC_TYPES = [("Disc images", "*.iso *.ISO")]
+DISC_TYPES = [("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip")]
 NO_FOV = "Game's own"          # gui_ports' word for "the game decides"
 BRO_DEFAULT_SIZE = "Default"   # gui_games' first window size
 FH_DEFAULT_SIZE = "As in fh.toml"   # gui_fh's first window size
 
 # Each tab's documents on its About page: (path in the project, button, what it is). The project's own follow.
+X360_DOC = ("docs/X360_FAMILY.md", "Xbox 360 ports",
+            "World at War, Call of Duty 2 and 4 and Black Ops on Call of Duty 3's SDK.")
 GAME_DOCS: Dict[str, List[Tuple[str, str, str]]] = {
     games.BRO: [("bro/README.md", "Big Red One", "The port: how it is built, what works, how to play.")],
     games.FH: [("fh/README.md", "Finest Hour", "The port: how it is built, what works, how to play.")],
-    games.WAW: [("docs/X360_FAMILY.md", "Xbox 360 ports", "World at War, Call of Duty 2 and 4 on Call of Duty 3's SDK."),
-                ("docs/WAW_DECOMP.md", "World at War", "What is known of the game's code.")],
-    games.COD2: [("docs/X360_FAMILY.md", "Xbox 360 ports", "World at War, Call of Duty 2 and 4 on Call of Duty 3's SDK.")],
-    games.COD4: [("docs/X360_FAMILY.md", "Xbox 360 ports", "World at War, Call of Duty 2 and 4 on Call of Duty 3's SDK.")],
+    games.WAW: [X360_DOC, ("docs/WAW_DECOMP.md", "World at War", "What is known of the game's code.")],
+    games.COD2: [X360_DOC],
+    games.COD4: [X360_DOC],
+    games.BO1: [X360_DOC],
     games.CODUO: [("docs/NEW_COPY.md", "New copy", "The data-only copy of your PC game."),
                   ("docs/PC_SERVER.md", "LAN server", "The LAN server and how to join it."),
                   ("docs/PC_MULTIPLAYER.md", "Multiplayer", "Playing over the network.")],
@@ -60,6 +62,8 @@ CREDITS = {
                 "project it derives from.",
     games.COD4: "Call of Duty 4 is recompiled on Call of Duty 3's SDK: the ReXGlue SDK (BSD 3-Clause) and the Xenia "
                 "project it derives from.",
+    games.BO1: "Black Ops is recompiled on Call of Duty 3's SDK: the ReXGlue SDK (BSD 3-Clause) and the Xenia "
+               "project it derives from.",
     games.CODUO: "United Offensive's tools (the data-only copy and the LAN server) are this project's own code.",
 }
 TRADEMARK = ("Call of Duty is a trademark of Activision. This project contains no Activision code or assets: "
@@ -80,10 +84,6 @@ class TabKit:
         b = ttk.Button(head, text="Open input folder", command=self._open_input)
         b.pack(side="right", anchor="n", padx=(px(12), 0))
         tip(b, "Put your disc images and downloads here: they're found by themselves.")
-
-    def _kit_disc_tip(self, d, row: int) -> None:
-        hint(d, "Tip: put your disc images and downloads in the input folder and they're found by "
-                "themselves.").grid(row=row, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
 
     def _kit_output_row(self, w, row: int, game_dir: Callable[[], Optional[Path]], where: str) -> None:
         self._row(w, row, "Output folder", self.v_out, [
@@ -265,7 +265,7 @@ class TabKit:
         self._kit_header(t, "Make Call of Duty 2: Big Red One from your own Xbox disc, then press Build. Your disc is "
                             "only read, never changed.")
         self.pages["bro_setup"]["on_show"] = self._bro_check_disc
-        d = section(t, "Your disc", 1, columns=1)
+        d = self.my_games.panel(t, games.BRO, 1).by_hand
         self._grid_cols(d)
         self._row(d, 0, "Big Red One (Xbox)", self.v_bro_source, [
             ("ISO...", lambda: self._pick_file(self.v_bro_source, "Big Red One disc image", DISC_TYPES),
@@ -275,27 +275,32 @@ class TabKit:
             tooltip="Your original Xbox Call of Duty 2: Big Red One: its disc image, or a folder copied from it.")
         self.lbl_bro_status = hint(d, var=self.v_bro_status)
         self.lbl_bro_status.grid(row=1, column=1, columnspan=2, sticky="w", pady=(px(2), 0))
-        self._kit_disc_tip(d, 2)
 
         w = section(t, "What to build", 3, columns=1)
         self._grid_cols(w)
         widgets.autowrap(ttk.Label(w, text="The playable Big Red One, recompiled from your disc (about an hour the "
                                            "first time)", style="Bold.TLabel")).grid(row=0, column=0, columnspan=3,
                                                                                      sticky="w")
+        # [portable-1221] 2026-12-21 on Linux SDL3 always comes from the ReXGlue SDK (borrowed_sdk.py)
+        built = ("built with Vulkan graphics and SDL sound." if IS_WINDOWS else
+                 "built with Vulkan graphics. The window, sound and controllers come from the ReXGlue SDK, which is "
+                 "built once in the work folder and shared by every game.")
+        sdk_room = "" if IS_WINDOWS else ", and the SDK about 1.1 GB when no other game has made it yet"
+        sdk_packages = "" if IS_WINDOWS else " and what the ReXGlue SDK needs"
         hint(w, f"Version: {'Windows (.exe)' if IS_WINDOWS else 'Linux'}, this PC's own (each system builds its "
                 "own). The steps are Call of Duty 3's: your disc is checked and its files copied; xboxrecomp (the "
                 "recompiler, MIT) and Capstone are downloaded once, after you approve them; default.xbe is turned "
-                "into C (mostly on one core); then it is built with Vulkan graphics and SDL sound.").grid(
+                f"into C (mostly on one core); then it is {built}").grid(
             row=1, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
         self._kit_output_row(w, 2, self._bro_out, "bro/")
         hint(w, "The game goes into bro/ there: the disc's files (about 4 GB), the port, your saves and a launcher "
-                "(play.sh). The build itself takes about 1.5 GB in the work folder while it runs.").grid(
+                f"(play.sh). The build takes about 1.5 GB in the work folder while it runs{sdk_room}.").grid(
             row=3, column=1, columnspan=2, sticky="w")
         tip(widgets.autowrap(ttk.Checkbutton(w, text="Install anything that's missing (you approve the list first; "
                                                              "recommended)", variable=self.v_install)),
-            "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL, Vulkan, glslc, "
-            "OpenSSL) through your package manager.").grid(row=4, column=0, columnspan=3, sticky="w",
-                                                           pady=(px(4), 0))
+            "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL2, Vulkan, glslc, "
+            f"OpenSSL{sdk_packages}) through your package manager.").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
         ok, why = bro.supported()
         if not ok:
             hint(w, why, style="Warn.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
@@ -363,7 +368,7 @@ class TabKit:
         self._kit_header(t, "Make Call of Duty: Finest Hour from your own Xbox disc, then press Build. Your disc is "
                             "only read, never changed.")
         self.pages["fh_setup"]["on_show"] = self._fh_check_disc
-        d = section(t, "Your disc", 1, columns=1)
+        d = self.my_games.panel(t, games.FH, 1).by_hand
         self._grid_cols(d)
         self._row(d, 0, "Finest Hour (Xbox)", self.v_fh_source, [
             ("ISO...", lambda: self._pick_file(self.v_fh_source, "Finest Hour disc image", DISC_TYPES),
@@ -374,27 +379,34 @@ class TabKit:
                     "Europe disc (English, French, Spanish, Italian) builds; the USA disc not yet.")
         self.lbl_fh_status = hint(d, var=self.v_fh_status)
         self.lbl_fh_status.grid(row=1, column=1, columnspan=2, sticky="w", pady=(px(2), 0))
-        self._kit_disc_tip(d, 2)
 
         w = section(t, "What to build", 3, columns=1)
         self._grid_cols(w)
         widgets.autowrap(ttk.Label(w, text="The playable Finest Hour, recompiled from your disc",
                                    style="Bold.TLabel")).grid(row=0, column=0, columnspan=3, sticky="w")
-        hint(w, "Version: Linux, this PC's own (the Windows build comes next). Big Red One's steps: your disc is "
-                "checked and its files copied; xboxrecomp (the recompiler, MIT) and Capstone are downloaded once, "
-                "after you approve them (Big Red One uses the same ones); default.xbe is turned into C; then it is "
-                "built with Vulkan graphics and SDL3 for the window, sound and pads. With Call of Duty 3 built in the "
-                "same work folder, its SDK's SDL3, FFmpeg (the films) and the F2 window come along.").grid(
+        # [portable-1221] 2026-12-22 the parts come from the ReXGlue SDK on Linux (borrowed_sdk.py), and from their own
+        # pinned sources on Windows (fh_windows.py)
+        parts = ("SDL (the window, sound and controllers) and FFmpeg (the films): their sources are downloaded once "
+                 "too." if IS_WINDOWS else
+                 "the window, sound, controllers and films of the ReXGlue SDK, which is built once in the work folder "
+                 "and shared by every game.")
+        sdk_room = "" if IS_WINDOWS else ", and the SDK about 1.1 GB when no other game has made it yet"
+        hint(w, f"Version: {'Windows (.exe)' if IS_WINDOWS else 'Linux'}, this PC's own (each system builds its "
+                "own). Big Red One's steps: your disc is checked and its files copied; xboxrecomp (the recompiler, "
+                "MIT) and Capstone are downloaded once, after you approve them (Big Red One uses the same ones); "
+                f"default.xbe is turned into C; then it is built with Vulkan graphics and {parts}").grid(
             row=1, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
         self._kit_output_row(w, 2, self._fh_out, "fh/")
         hint(w, "The game goes into fh/ there: the disc's files (about 4.5 GB), the port, its settings (fh.toml), "
-                "your saves and a launcher (play.sh). The build takes about 1.5 GB in the work folder while it "
-                "runs.").grid(row=3, column=1, columnspan=2, sticky="w")
+                f"your saves and a launcher ({'play.bat' if IS_WINDOWS else 'play.sh'}). The build takes about 1.5 GB "
+                f"in the work folder while it runs{sdk_room}.").grid(
+            row=3, column=1, columnspan=2, sticky="w")
         tip(widgets.autowrap(ttk.Checkbutton(w, text="Install anything that's missing (you approve the list first; "
                                                              "recommended)", variable=self.v_install)),
-            "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL3, Vulkan, glslc, "
-            "OpenSSL) through your package manager.").grid(row=4, column=0, columnspan=3, sticky="w",
-                                                           pady=(px(4), 0))
+            "The same setting as Call of Duty 3's: the build's tools, downloaded into the work folder." if IS_WINDOWS
+            else "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, Vulkan, glslc, "
+                 "OpenSSL and what the ReXGlue SDK needs) through your package manager.").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
         ok, why = fh.supported()
         if not ok:
             hint(w, why, style="Warn.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
@@ -455,7 +467,7 @@ class TabKit:
             save=save, undo=undo, defaults=defaults, reason=reason,
             dirty=lambda: self._fh_play_options().to_settings() != saved().to_settings())
 
-    # ------------------------------------------------------------------ World at War, Call of Duty 2 and 4
+    # ------------------------------------------------------------------ World at War, Call of Duty 2 and 4, Black Ops
     def _page_port_setup(self, t, pid: str) -> None:
         p, v = x360_ports.PORTS[pid], self.port_vars[pid]
         key = f"{pid}_setup"
@@ -463,9 +475,9 @@ class TabKit:
         self._kit_header(t, f"Make {p.name} from your own Xbox 360 disc, then press Build. Your disc is only read, "
                             "never changed.")
         self.pages[key]["on_show"] = lambda g=pid: self._port_check_disc(g)
-        d = section(t, "Your disc", 1, columns=1)
+        d = self.my_games.panel(t, pid, 1).by_hand
         self._grid_cols(d)
-        short = p.name.split(":")[0] if pid != "waw" else "World at War"
+        short = p.short_name
         self._row(d, 0, f"{short} (Xbox 360)", v["source"], [
             ("ISO...", lambda: self._pick_file(v["source"], f"{p.name} Xbox 360 disc image", DISC_TYPES),
              "Pick the disc image (.iso)."),
@@ -476,7 +488,6 @@ class TabKit:
         lbl = hint(d, var=v["status"])
         lbl.grid(row=1, column=1, columnspan=2, sticky="w", pady=(px(2), 0))
         self.port_widgets.setdefault(pid, {})["status"] = lbl
-        self._kit_disc_tip(d, 2)
 
         w = section(t, "What to build", 3, columns=1)
         self._grid_cols(w)
@@ -491,13 +502,15 @@ class TabKit:
         tip(ttk.Checkbutton(vf, text="Linux", variable=self.v_linux),
             "The same setting as Call of Duty 3's." + (" On Windows this game's Linux version isn't made: build it "
                                                        "on Linux." if IS_WINDOWS else "")).pack(side="left")
+        # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options")
+        tip(ttk.Checkbutton(vf, text="as AppImage", variable=self.v_appimage),
+            "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).").pack(side="left", padx=(px(6), 0))
         tip(ttk.Checkbutton(vf, text="Windows (.exe)", variable=self.v_windows),
             "The same setting as Call of Duty 3's." + ("" if IS_WINDOWS else " Made here with llvm-mingw.")).pack(
             side="left", padx=(px(14), 0))
         hint(w, f"The same steps as Call of Duty 3: your disc is checked and its files copied; the ReXGlue SDK is "
                 f"built (or reused) with the project's patches; the game's programs, {progs}, are translated to C++ "
-                "and compiled. Graphics: the game's native renderer, on Vulkan on "
-                "Windows and Linux." +
+                f"and compiled. Graphics: {p.graphics}." + (f" {p.known_limits}" if p.known_limits else "") +
                 (" On Windows only the Windows version is made here." if IS_WINDOWS else "")).grid(
             row=2, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
         self._kit_output_row(w, 3, lambda g=pid: self._port_out(g), f"{p.subdir}/")
@@ -522,7 +535,7 @@ class TabKit:
         self.pages[key]["on_show"] = lambda g=pid: (self._port_gs_load(g, keep_edits=True), self._update_actions(),
                                                     panel.get("refresh", int)(), self._port_hd_status(g))
         v["program"].trace_add("write", lambda *a, g=pid: self._port_gs_load(g))   # [f2-menus] each program its file
-        name = p.name.split(":")[0] if pid != "waw" else "World at War"
+        name = p.short_name
         btn, reason_lbl = self._kit_game_box(
             t, p.name, f"Play {name}", lambda: self._play_port(pid), v["play_reason"],
             "In the game: F2 opens the settings window (display and resolution, frame limit, field of view, "
@@ -727,8 +740,10 @@ class TabKit:
         """This PC, for Big Red One's and Finest Hour's builds (they need the same tools): what is missing."""
         def work():
             runner = common.Runner(self.log, threading.Event())
-            tools = bro.find_tools(runner)
-            problems = tools.problems()
+            problems = bro.find_tools(runner).problems()
+            if IS_LINUX:   # both builds make the ReXGlue SDK first (borrowed_sdk.py), whose tools are more than theirs
+                toolchain = deps.detect(self._tools_dir(), runner)
+                problems += [p for p in toolchain.problems() if p not in problems + toolchain.rust_problems()]
             if problems:
                 text = "Missing for the build:\n" + "\n".join(f"- {p}" for p in problems) + \
                        ("\n\nBuild installs them by itself after you approve the list (Install anything that's "

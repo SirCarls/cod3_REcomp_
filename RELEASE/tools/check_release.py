@@ -68,6 +68,10 @@ MADE_OR_FETCHED: list[tuple[str, str]] = [
     ("*_manifest.toml", "written beside the recomp by the setup tool's code generation (rexglue init)"),
     ("build_addresses.h", "written by tools/discmap for a non-USA disc (only with COD3_BUILD_ADDRESSES)"),
     # Made during the build from a file the release does carry: checked in made_from_release(), not listed here.
+    # [rexglue-native thread2] 2026-12-15 debug builds of ngl_vk's shaders: ngl_vk/CMakeLists.txt compiles them from the
+    # release's own mesh.vert, camo.vert, grass.vert, mesh.frag and camo.frag.
+    ("*_loose.vert*", "made by ngl_vk's build from mesh.vert, camo.vert and grass.vert (NGL_VK_LOOSE_POSITION)"),
+    ("*_zprobe.frag*", "made by ngl_vk's build from mesh.frag and camo.frag (NGL_VK_ZPROBE)"),
     # Fetched by the setup tool (it lists each download and waits for the player's approval).
     ("rex/*", "the ReXGlue SDK, fetched and patched by the setup tool"),
     ("vulkan_spirv/*", "the ReXGlue SDK's compiled shaders (SDK build)"),
@@ -94,6 +98,9 @@ MADE_OR_FETCHED: list[tuple[str, str]] = [
     # System and SDK headers named in CMake checks (check_include_file and the like), from the toolchain.
     ("vulkan/*", "the Vulkan headers (system package on Linux, the SDK's copy on Windows)"),
     ("SDL3/*", "SDL3 (the SDK's thirdparty/)"),
+    # [portable-1221] 2026-12-21 The packages xplat/cmake/XplatSdl3.cmake looks for in the SDK's install folder.
+    ("SDL3Config.cmake", "SDL3's CMake package, installed by the ReXGlue SDK's build"),
+    ("rexglueConfig.cmake", "the ReXGlue SDK's own CMake package, installed by its build"),
     ("renderdoc_app.h", "optional: RenderDoc's header, used only when it is installed"),
 ]
 # CMake files whose file names all belong to a fetched project, with the reason.
@@ -102,6 +109,8 @@ FETCHED_CMAKE_FILES: dict[str, str] = {
 }
 # CMake variables that point outside the release: build folders, fetched checkouts, the player's output.
 OUTSIDE_VARIABLES: dict[str, str] = {
+    # [bro1-native1] 2026-12-15
+    "LIBSODIUM_SOURCE_DIR": "libsodium's source, unpacked: the setup tool fetches it (c3w/bro_windows.py DOWNLOADS, pinned)",
     "CMAKE_BINARY_DIR": "the build folder",
     "CMAKE_CURRENT_BINARY_DIR": "the build folder",
     "PROJECT_BINARY_DIR": "the build folder",
@@ -116,15 +125,13 @@ OUTSIDE_VARIABLES: dict[str, str] = {
 }
 # Downloads checked another way than a SHA-256 next to the URL.
 PINNED_ANOTHER_WAY: dict[str, str] = {
-    "aka.ms/vs/": "Visual Studio's bootstrapper: its Microsoft Authenticode signature is checked before it runs",
     "static.rust-lang.org/rustup/": "rustup's own installer, over https from the Rust project",
     "releases.ubuntu.com": "Ubuntu's WSL image: checked against Ubuntu's published SHA256SUMS",
 }
 # Portable tools that exist for one platform only, with the reason.
 ONE_PLATFORM: dict[str, str] = {
     "innoextract-win": "Linux uses the system's innoextract package",
-    "llvm-mingw-linux": "the Windows cross toolchain, used on Linux only",
-    "bro-llvm-mingw-win": "Big Red One's compiler on Windows; Linux uses the system's compiler",
+    "llvm-linux": "the compiler of the Linux versions; every Windows program is made with llvm-mingw",
     "bro-glslang-win": "the shader compiler on Windows; Linux uses the system's glslc or glslang package",
     "7zr-win": "Windows only: unpacks 7-Zip's installer",
     "git-win": "Linux uses the system's git",

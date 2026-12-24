@@ -108,3 +108,18 @@ return = true
 address = 0x8256B57C
 name = "Cod3UseHoldTime"
 registers = ["r11"]
+
+# ---------------------------------------------------------------------------
+# [rexglue-native thread2] 2026-12-01 V20 (game/mp/vehicle_exit_mp.cpp): the
+# vehicle exit 0x8257ABF0's tank block (0x8257B180 `lhz r11,32(r20)` ..
+# 0x8257B1B8 `bl 0x824e5a18`) resets the HUD mode of the ACTIVE local client
+# (IGOFrontEnd *0x82C6B210, word 0x80 + *0x82BCBE9C) for any rider, local or
+# not. The hook does the game's own SetHudMode(0, the rider's local client)
+# for a rider of this console and jumps to the block's end 0x8257B1BC (the
+# exit's local part, which reloads r3/r11 before any use).
+# ---------------------------------------------------------------------------
+[[midasm_hook]]
+address = 0x8257B180
+name = "Cod3MpExitTankHud"
+registers = ["ctx", "base"]
+jump_address_on_true = 0x8257B1BC

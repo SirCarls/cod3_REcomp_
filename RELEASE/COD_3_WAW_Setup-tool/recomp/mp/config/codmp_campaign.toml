@@ -3,7 +3,7 @@
 # mp/config/campaign_map.tsv; edit the table and run the tool, not this file.
 # cod3mp_manifest.toml includes it next to codmp.toml.
 
-# midasm:Cod3CrosshairHook@82444BB8: hand check: the block after the crosshair color call in CG_DrawCrosshair (MP bl 0x8244A260 with the color at r1+96, campaign r1+112); f29 the aim fraction in both; the jump is the function's own ea...
+# midasm:Cod3CrosshairHook@82444BB8: hand check: the block after the crosshair color call in CG_DrawCrosshair (MP's call of 0x8244A260 with the color at r1+96, campaign r1+112); f29 the aim fraction in both; the jump is the function's...
 [[midasm_hook]]
 address = 0x8245DD8C
 name = "Cod3MpCrosshairHook"
@@ -29,20 +29,32 @@ address = 0x82448558
 name = "Cod3SceneAspectHook"
 registers = ["f1"]
 
-# midasm:Cod3FrameLimiterHook@82536EE0: hand check: the same wait loop; MP's minimum msec is r29 (li r29,1; divw r29,1000,com_maxfps), the campaign's r30
+# midasm:Cod3FrameLimiterHook@82536EE0: hand check: the same wait loop; MP's minimum msec is r29 (1, or 1000 / com_maxfps), the campaign's r30
 [[midasm_hook]]
 address = 0x82557E98
 name = "Cod3FrameLimiterHook"
 registers = ["r11", "r29"]
 
-# midasm:Cod3VehicleViewPressed@82448084: hand check [keybinds]: right after bl of the pad's pressed-edge read (campaign 0x820E86A8, MP 0x820FA6E8) with li r5,12 (the right stick click) in the camera select (campaign 0x82447D48, MP 0x82462...
+# midasm:Cod3VehicleViewPressed@82448084: hand check [keybinds]: right after the call of the pad's pressed-edge read (campaign 0x820E86A8, MP 0x820FA6E8) for entry 12 (the right stick click) in the camera select (campaign 0x82447D48, MP 0x...
 [[midasm_hook]]
 address = 0x82462F48
 name = "Cod3VehicleViewPressed"
 registers = ["r3", "r29", "base"]
 
-# midasm:Cod3SoundStallCheck@8211ABF4: hand check [voice]: the start of nslFmodUpdate's stuck-sound check (MP 0x8212C600): lis r11 / lwz r10,0x60(r31) / lwz r11,0x199C(r11); r31 the sound's FMOD data in both
+# midasm:Cod3SoundStallCheck@8211ABF4: hand check [voice]: the start of nslFmodUpdate's stuck-sound check (MP 0x8212C600): it reads the sound's FMOD data at +0x60 and the limit (0x1800 / 0x199C); r31 the sound's FMOD data in both
 [[midasm_hook]]
 address = 0x8212CFEC
 name = "Cod3SoundStallCheck"
 registers = ["r31", "base"]
+
+# midasm:Cod3GunAnglesApproach@824373A0: hand check [rexglue-native thread2] 2026-12-01 V2: in 0x824504B8 (twin of 0x82437108, cod3_relatives.tsv), the same five instructions before the hook (fcfid f13; fcmpu cr6 f11 f12; frsp f13; fmuls...
+[[midasm_hook]]
+address = 0x82450760
+name = "Cod3GunAnglesApproach"
+registers = ["f0", "f11", "f12", "f13", "base"]
+
+# midasm:Cod3GunPositionApproach@824377CC: hand check [rexglue-native thread2] 2026-12-01 V2: in 0x82450850 (twin of 0x82437490: same stance flags, Move fields +1260/+1284/+1320/+1356, rates +1380/+1384, loop over cg +4640+68), the same fiv...
+[[midasm_hook]]
+address = 0x82450B9C
+name = "Cod3GunPositionApproach"
+registers = ["f0", "f11", "f12", "f13", "base"]

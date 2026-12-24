@@ -26,9 +26,11 @@ rows = [
   { row = "port:skip_cutscenes", only = "cod3" },
   { row = "port:hold_to_skip", only = "cod3" },
   { row = "port:cutscene_bars", only = "cod3" },
-  "port:use_hold_time",
   "port:left_handed_weapon",
   "port:vehicle_fov_scale",
+  { row = "port:sprint_button", only = "cod3mp" },      # the campaign's are on MOVEMENT
+  { row = "port:use_on_controller", only = "cod3mp" },
+  { row = "port:use_on_keyboard", only = "cod3mp" },
 ]
 
 [[page]]
@@ -54,6 +56,7 @@ id = "mouse"
 label = "COD3_OPTIONS_MOUSE"
 title = "COD3_OPTIONS_MOUSE_TITLE"
 rows = [
+  { row = "kbm:kbm_player", only = "cod3mp" },  # [acct2-bro] 2026-11-29 whole screen: who the keyboard and mouse play
   "port:raw_mouse",
   "port:invert_mouse",
   { row = "port:mouse_sensitivity", only = "cod3mp" },  # the campaign's is on AIM
@@ -87,6 +90,16 @@ rows = [
   "video:resolution",
   "video:frame_rate_limit",
   "video:vsync",
+]
+
+# [acct2-bro] 2026-11-29 GRAPHICS: VIDEO's picture-quality half, its own page, in the page order every game's
+# Options use (acct2-fh's style guide: Gameplay, Controller, Mouse & Keyboard, Crosshair, Video, Graphics, Audio,
+# Movement, Interface).
+[[page]]
+id = "graphics"
+label = "COD3_OPTIONS_GRAPHICS"
+title = "COD3_OPTIONS_GRAPHICS_TITLE"
+rows = [
   "video:anti_aliasing",
   "video:shadows",
   "video:hd_textures",
@@ -110,7 +123,9 @@ label = "COD3_OPTIONS_MOVEMENT"
 title = "COD3_OPTIONS_MOVEMENT_TITLE"
 rows = [
   "movement:sprint",
-  "movement:sprint_button",
+  "port:sprint_button",
+  "port:use_on_controller",
+  "port:use_on_keyboard",
   "movement:movement_style",
   "movement:cod4_sprint",
   "movement:cod4_speeds",

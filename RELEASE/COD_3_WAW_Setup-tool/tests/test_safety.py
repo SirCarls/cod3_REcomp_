@@ -136,35 +136,13 @@ class DependencyTests(unittest.TestCase):
                 self.assertRegex(sha, r"^[0-9a-f]{64}$", key)
                 self.assertFalse(Path(sub).is_absolute() or ".." in Path(sub).parts, key)
 
-    def test_vc_runtime_is_packed(self):
-        # Present on the build PC, but not on one without the redistributable.
-        self.assertFalse(binaries.windows_is_system_dll("MSVCP140.dll"))
-        self.assertFalse(binaries.windows_is_system_dll("vcruntime140_1.dll"))
-        self.assertTrue(binaries.windows_is_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"))
-
-    def test_vc_runtime_dirs_newest_first(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            vs = Path(tmp)
-            for ver in ("14.38.33135", "14.40.33807", "14.9.1"):
-                (vs / "VC" / "Redist" / "MSVC" / ver / "x64" / "Microsoft.VC143.CRT").mkdir(parents=True)
-            dirs = binaries.vc_runtime_dirs(vs)
-            self.assertEqual([d.parts[-3] for d in dirs], ["14.40.33807", "14.38.33135", "14.9.1"])
-            self.assertEqual(binaries.vc_runtime_dirs(None), [])
-
-    def test_windows_sdk_needs_every_file(self):
-        from c3w import deps
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {"WindowsSdkDir": tmp + os.sep, "WindowsSDKVersion": "10.0.22621.0\\"}
-            for f in deps.WINDOWS_SDK_FILES[:-1]:
-                p = Path(tmp) / f.format(v="10.0.22621.0")
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("")
-            self.assertIsNone(deps.find_windows_sdk(env))
-            last = Path(tmp) / deps.WINDOWS_SDK_FILES[-1].format(v="10.0.22621.0")
-            last.parent.mkdir(parents=True, exist_ok=True)
-            last.write_text("")
-            self.assertEqual(deps.find_windows_sdk(env), Path(tmp) / "Include" / "10.0.22621.0")
-            self.assertIsNone(deps.find_windows_sdk({}))
+    def test_a_runtime_not_every_windows_pc_has_is_no_part_of_windows(self):
+        """Such a DLL is packed with the game, or packing it stops (cross.is_windows_system_dll)."""
+        from c3w import cross
+        for name in ("MSVCP140.dll", "vcruntime140_1.dll", "libc++.dll", "libunwind.dll", "libwinpthread-1.dll"):
+            self.assertFalse(cross.is_windows_system_dll(name), name)
+        for name in ("api-ms-win-crt-runtime-l1-1-0.dll", "KERNEL32.dll", "ucrtbase.dll"):
+            self.assertTrue(cross.is_windows_system_dll(name), name)
 
 
 if __name__ == "__main__":

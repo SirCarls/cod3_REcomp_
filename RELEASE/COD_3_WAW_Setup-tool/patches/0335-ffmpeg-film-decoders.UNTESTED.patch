@@ -1,0 +1,350 @@
+[native1201] SDK 0335, 2026-12-01 UNTESTED as numbered (claimed on the board by the native1201 coordinator).
+claude-9b-think's 0137 (2026-10-27, 7ce8ba0f): the same changes, regenerated; 0137 applies cleanly to today's SDK. Built in
+acct2-ocr's private films2 (Linux and Windows) and acct2-decomp's fm2/fm3 (2026-11-14).
+What it does: FFmpeg 4.4 from the SDK's own source copy (nothing downloaded; LGPL 2.1+, CONFIG_GPL stays 0, linked
+statically like the WMA Pro decoder) gains, on x86-64: the WMV3/VC-1 and WMV2 decoders with what they select, VP9
+(the 60 fps copies), and a small libavformat (ASF and IVF demuxers, read through a custom AVIOContext; no protocols,
+no muxers). Flags in thirdparty/FFmpeg/config_film.h; overlay lists. arm64 builds keep these off.
+docs/SOURCES.md needs an FFmpeg row (LGPL 2.1+, linked, the SDK's copy): see SOURCES-row.md beside this file.
+Bases: thirdparty/CMakeLists.txt 9c7bd41e, thirdparty/FFmpeg/config.h 2132d86c, ffmpeg-overlay codec_list.c 132a2cf1,
+parser_list.c 7a5ed0cd, bsf_list.c 3bf7375b. After 0334, before 0336.
+
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index dd5b085..364d34a 100755
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -428,6 +428,14 @@ configure_file(
+   "${FFMPEG_OVERLAY_SRC_DIR}/bsf_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/bsf_list.c"
+   COPYONLY
+ )
++# [claude-9b-think] 0137 UNTESTED: libavformat's generated lists (ASF and IVF demuxers only).
++file(MAKE_DIRECTORY "${FFMPEG_OVERLAY_BUILD_DIR}/libavformat")
++foreach(list demuxer_list muxer_list protocol_list)
++  configure_file(
++    "${FFMPEG_OVERLAY_SRC_DIR}/${list}.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavformat/${list}.c"
++    COPYONLY
++  )
++endforeach()
+ 
+ # Common defines for both libraries
+ set(FFMPEG_COMMON_DEFINES
+@@ -661,6 +669,86 @@ if(IS_X86_64)
+         ${FFMPEG_DIR}/libavcodec/x86/mpegaudiodsp.c
+         ${FFMPEG_DIR}/libavcodec/x86/dct_init.c
+     )
++    # [claude-9b-think] 0137 UNTESTED: the native film player's video decoders (FFmpeg/config_film.h
++    # switches them on for x86-64): WMV3 / VC-1 and WMV2 (the game's films and WMV2 re-encodes), VP9 (the
++    # 60 fps copies), with what they select. C code (HAVE_X86ASM 0); the x86 init files register the
++    # inline-asm parts or nothing.
++    target_sources(libavcodec PRIVATE
++        ${FFMPEG_DIR}/libavcodec/vc1dec.c
++        ${FFMPEG_DIR}/libavcodec/vc1_block.c
++        ${FFMPEG_DIR}/libavcodec/vc1_loopfilter.c
++        ${FFMPEG_DIR}/libavcodec/vc1_mc.c
++        ${FFMPEG_DIR}/libavcodec/vc1_pred.c
++        ${FFMPEG_DIR}/libavcodec/vc1.c
++        ${FFMPEG_DIR}/libavcodec/vc1data.c
++        ${FFMPEG_DIR}/libavcodec/vc1dsp.c
++        ${FFMPEG_DIR}/libavcodec/msmpeg4dec.c
++        ${FFMPEG_DIR}/libavcodec/msmpeg4.c
++        ${FFMPEG_DIR}/libavcodec/msmpeg4data.c
++        ${FFMPEG_DIR}/libavcodec/wmv2dec.c
++        ${FFMPEG_DIR}/libavcodec/wmv2.c
++        ${FFMPEG_DIR}/libavcodec/wmv2data.c
++        ${FFMPEG_DIR}/libavcodec/wmv2dsp.c
++        ${FFMPEG_DIR}/libavcodec/intrax8.c
++        ${FFMPEG_DIR}/libavcodec/intrax8dsp.c
++        ${FFMPEG_DIR}/libavcodec/h263dec.c
++        ${FFMPEG_DIR}/libavcodec/h263.c
++        ${FFMPEG_DIR}/libavcodec/h263data.c
++        ${FFMPEG_DIR}/libavcodec/h263dsp.c
++        ${FFMPEG_DIR}/libavcodec/h263_parser.c
++        ${FFMPEG_DIR}/libavcodec/ituh263dec.c
++        ${FFMPEG_DIR}/libavcodec/mpeg4video.c
++        ${FFMPEG_DIR}/libavcodec/mpeg4videodec.c
++        ${FFMPEG_DIR}/libavcodec/xvididct.c
++        ${FFMPEG_DIR}/libavcodec/mpegvideo.c
++        ${FFMPEG_DIR}/libavcodec/mpegvideodsp.c
++        ${FFMPEG_DIR}/libavcodec/mpegvideo_motion.c
++        ${FFMPEG_DIR}/libavcodec/mpegvideodata.c
++        ${FFMPEG_DIR}/libavcodec/mpegutils.c
++        ${FFMPEG_DIR}/libavcodec/mpegpicture.c
++        ${FFMPEG_DIR}/libavcodec/mpeg_er.c
++        ${FFMPEG_DIR}/libavcodec/error_resilience.c
++        ${FFMPEG_DIR}/libavcodec/rl.c
++        ${FFMPEG_DIR}/libavcodec/blockdsp.c
++        ${FFMPEG_DIR}/libavcodec/h264chroma.c
++        ${FFMPEG_DIR}/libavcodec/h264qpel.c
++        ${FFMPEG_DIR}/libavcodec/hpeldsp.c
++        ${FFMPEG_DIR}/libavcodec/me_cmp.c
++        ${FFMPEG_DIR}/libavcodec/qpeldsp.c
++        ${FFMPEG_DIR}/libavcodec/startcode.c
++        ${FFMPEG_DIR}/libavcodec/videodsp.c
++        ${FFMPEG_DIR}/libavcodec/vp9.c
++        ${FFMPEG_DIR}/libavcodec/vp9data.c
++        ${FFMPEG_DIR}/libavcodec/vp9dsp.c
++        ${FFMPEG_DIR}/libavcodec/vp9dsp_8bpp.c
++        ${FFMPEG_DIR}/libavcodec/vp9dsp_10bpp.c
++        ${FFMPEG_DIR}/libavcodec/vp9dsp_12bpp.c
++        ${FFMPEG_DIR}/libavcodec/vp9lpf.c
++        ${FFMPEG_DIR}/libavcodec/vp9recon.c
++        ${FFMPEG_DIR}/libavcodec/vp9block.c
++        ${FFMPEG_DIR}/libavcodec/vp9prob.c
++        ${FFMPEG_DIR}/libavcodec/vp9mvs.c
++        ${FFMPEG_DIR}/libavcodec/vp56rac.c
++        ${FFMPEG_DIR}/libavcodec/vp9_parser.c
++        ${FFMPEG_DIR}/libavcodec/vp9_superframe_split_bsf.c
++        ${FFMPEG_DIR}/libavcodec/x86/blockdsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h263dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264chroma_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264_qpel.c
++        ${FFMPEG_DIR}/libavcodec/x86/hpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/me_cmp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideo.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideodsp.c
++        ${FFMPEG_DIR}/libavcodec/x86/qpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vc1dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vc1dsp_mmx.c
++        ${FFMPEG_DIR}/libavcodec/x86/videodsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/xvididct_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vp9dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vp9dsp_init_10bpp.c
++        ${FFMPEG_DIR}/libavcodec/x86/vp9dsp_init_12bpp.c
++        ${FFMPEG_DIR}/libavcodec/x86/vp9dsp_init_16bpp.c
++    )
+ endif()
+ 
+ # ARM64 optimizations for libavcodec
+@@ -697,6 +785,52 @@ if(WIN32)
+     target_link_libraries(libavcodec PRIVATE bcrypt)
+ endif()
+ 
++# [claude-9b-think] 0137 UNTESTED: libavformat, the ASF and IVF demuxers only (read through a custom
++# AVIOContext: no protocols, no muxers). x86-64 only, like the decoders (config_film.h).
++if(IS_X86_64)
++    add_library(libavformat STATIC
++        ${FFMPEG_DIR}/libavformat/allformats.c
++        ${FFMPEG_DIR}/libavformat/avio.c
++        ${FFMPEG_DIR}/libavformat/aviobuf.c
++        ${FFMPEG_DIR}/libavformat/dump.c
++        ${FFMPEG_DIR}/libavformat/format.c
++        ${FFMPEG_DIR}/libavformat/id3v1.c
++        ${FFMPEG_DIR}/libavformat/id3v2.c
++        ${FFMPEG_DIR}/libavformat/metadata.c
++        ${FFMPEG_DIR}/libavformat/mux.c
++        ${FFMPEG_DIR}/libavformat/options.c
++        ${FFMPEG_DIR}/libavformat/os_support.c
++        ${FFMPEG_DIR}/libavformat/protocols.c
++        ${FFMPEG_DIR}/libavformat/riff.c
++        ${FFMPEG_DIR}/libavformat/riffdec.c
++        ${FFMPEG_DIR}/libavformat/sdp.c
++        ${FFMPEG_DIR}/libavformat/url.c
++        ${FFMPEG_DIR}/libavformat/utils.c
++        ${FFMPEG_DIR}/libavformat/asfdec_f.c
++        ${FFMPEG_DIR}/libavformat/asf.c
++        ${FFMPEG_DIR}/libavformat/asfcrypt.c
++        ${FFMPEG_DIR}/libavformat/avlanguage.c
++        ${FFMPEG_DIR}/libavformat/ivfdec.c
++    )
++    target_include_directories(libavformat BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
++    target_include_directories(libavformat
++        PUBLIC
++            $<BUILD_INTERFACE:${FFMPEG_DIR}>
++            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
++        PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
++    )
++    target_compile_definitions(libavformat PRIVATE ${FFMPEG_COMMON_DEFINES})
++    target_compile_options(libavformat PRIVATE -w)
++    target_link_libraries(libavformat PUBLIC libavcodec libavutil)
++    if(WIN32)
++        target_link_libraries(libavformat PRIVATE ws2_32 bcrypt)
++    endif()
++    set_target_properties(libavformat PROPERTIES
++        C_VISIBILITY_PRESET hidden
++        VISIBILITY_INLINES_HIDDEN ON
++        FOLDER "FFmpeg")
++endif()
++
+ # Hidden visibility is required on aarch64. The NEON .S files use ADRP/ADD
+ # PC-relative addressing (movrel) for symbols like ff_cos_*, which the linker
+ # only accepts against locally bound symbols when emitting a shared object.
+diff --git a/thirdparty/FFmpeg/config.h b/thirdparty/FFmpeg/config.h
+index b6a504a..083ac7e 100755
+--- a/thirdparty/FFmpeg/config.h
++++ b/thirdparty/FFmpeg/config.h
+@@ -26,4 +26,10 @@
+ #endif
+ #else
+ #error "no config"
++#endif
++
++/* [claude-9b-think] 0137 UNTESTED: the native film player's decoders and demuxers, on x86-64 (the other
++   architectures keep the game's own film player: avcodec_find_decoder finds nothing there). */
++#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
++#include "config_film.h"
+ #endif
+\ No newline at end of file
+diff --git a/thirdparty/FFmpeg/config_film.h b/thirdparty/FFmpeg/config_film.h
+new file mode 100644
+index 0000000..037224f
+--- /dev/null
++++ b/thirdparty/FFmpeg/config_film.h
+@@ -0,0 +1,73 @@
++/* [claude-9b-think] 2026-10-27 0137 UNTESTED: the components the native film player needs, switched on over the
++ * generated x86-64 configs (config_linux_x86_64.h, config_windows_x86_64.h; included from config.h after them).
++ * All LGPL (CONFIG_GPL stays 0). With HAVE_X86ASM 0 the x86 init files only register inline-asm or nothing, so
++ * the decoders run their C code. FFmpeg 4.4 configure's selects, written out:
++ *   wmv3_decoder -> vc1_decoder -> blockdsp h263_decoder h264qpel intrax8 mpegvideo vc1dsp
++ *   wmv2_decoder -> blockdsp error_resilience h263_decoder idctdsp intrax8 videodsp wmv2dsp
++ *   h263_decoder -> error_resilience h263_parser h263dsp mpeg_er mpegvideo qpeldsp
++ *   mpegvideo -> blockdsp h264chroma hpeldsp idctdsp me_cmp mpegvideodsp videodsp
++ *   vc1dsp -> h264chroma qpeldsp startcode;  wmv2dsp -> qpeldsp;  intrax8 -> blockdsp idctdsp
++ *   vp9_decoder -> videodsp vp9_parser vp9_superframe_split_bsf
++ *   asf_demuxer -> riffdec;  ivf_demuxer -> riffdec */
++#ifndef FFMPEG_CONFIG_FILM_H
++#define FFMPEG_CONFIG_FILM_H
++
++#undef CONFIG_WMV3_DECODER
++#define CONFIG_WMV3_DECODER 1
++#undef CONFIG_VC1_DECODER
++#define CONFIG_VC1_DECODER 1
++#undef CONFIG_WMV2_DECODER
++#define CONFIG_WMV2_DECODER 1
++#undef CONFIG_H263_DECODER
++#define CONFIG_H263_DECODER 1
++#undef CONFIG_VP9_DECODER
++#define CONFIG_VP9_DECODER 1
++
++#undef CONFIG_H263_PARSER
++#define CONFIG_H263_PARSER 1
++#undef CONFIG_VP9_PARSER
++#define CONFIG_VP9_PARSER 1
++#undef CONFIG_VP9_SUPERFRAME_SPLIT_BSF
++#define CONFIG_VP9_SUPERFRAME_SPLIT_BSF 1
++
++#undef CONFIG_BLOCKDSP
++#define CONFIG_BLOCKDSP 1
++#undef CONFIG_ERROR_RESILIENCE
++#define CONFIG_ERROR_RESILIENCE 1
++#undef CONFIG_H263DSP
++#define CONFIG_H263DSP 1
++#undef CONFIG_H264CHROMA
++#define CONFIG_H264CHROMA 1
++#undef CONFIG_H264QPEL
++#define CONFIG_H264QPEL 1
++#undef CONFIG_HPELDSP
++#define CONFIG_HPELDSP 1
++#undef CONFIG_IDCTDSP
++#define CONFIG_IDCTDSP 1
++#undef CONFIG_INTRAX8
++#define CONFIG_INTRAX8 1
++#undef CONFIG_ME_CMP
++#define CONFIG_ME_CMP 1
++#undef CONFIG_MPEG_ER
++#define CONFIG_MPEG_ER 1
++#undef CONFIG_MPEGVIDEO
++#define CONFIG_MPEGVIDEO 1
++#undef CONFIG_QPELDSP
++#define CONFIG_QPELDSP 1
++#undef CONFIG_STARTCODE
++#define CONFIG_STARTCODE 1
++#undef CONFIG_VC1DSP
++#define CONFIG_VC1DSP 1
++#undef CONFIG_VIDEODSP
++#define CONFIG_VIDEODSP 1
++#undef CONFIG_WMV2DSP
++#define CONFIG_WMV2DSP 1
++
++#undef CONFIG_IVF_DEMUXER
++#define CONFIG_IVF_DEMUXER 1
++#undef CONFIG_ASF_DEMUXER
++#define CONFIG_ASF_DEMUXER 1
++#undef CONFIG_RIFFDEC
++#define CONFIG_RIFFDEC 1
++
++#endif /* FFMPEG_CONFIG_FILM_H */
+diff --git a/thirdparty/ffmpeg-overlay/bsf_list.c b/thirdparty/ffmpeg-overlay/bsf_list.c
+index 2ae103b..06ccc78 100755
+--- a/thirdparty/ffmpeg-overlay/bsf_list.c
++++ b/thirdparty/ffmpeg-overlay/bsf_list.c
+@@ -1,5 +1,9 @@
+ static const AVBitStreamFilter* const bitstream_filters[] = {
+ #if CONFIG_NULL_BSF
+     &ff_null_bsf,
++#endif
++/* [claude-9b-think] 0137: the VP9 decoder splits superframes with it. */
++#if CONFIG_VP9_SUPERFRAME_SPLIT_BSF
++    &ff_vp9_superframe_split_bsf,
+ #endif
+     NULL};
+diff --git a/thirdparty/ffmpeg-overlay/codec_list.c b/thirdparty/ffmpeg-overlay/codec_list.c
+index 8f32113..c6af1ab 100755
+--- a/thirdparty/ffmpeg-overlay/codec_list.c
++++ b/thirdparty/ffmpeg-overlay/codec_list.c
+@@ -13,5 +13,18 @@ static const AVCodec* const codec_list[] = {
+ #endif
+ #if CONFIG_XMAFRAMES_DECODER
+     &ff_xmaframes_decoder,
++#endif
++/* [claude-9b-think] 0137: the films' video (WMV3, and WMV2 / VC-1 for re-encodes) and the 60 fps copies (VP9). */
++#if CONFIG_WMV3_DECODER
++    &ff_wmv3_decoder,
++#endif
++#if CONFIG_VC1_DECODER
++    &ff_vc1_decoder,
++#endif
++#if CONFIG_WMV2_DECODER
++    &ff_wmv2_decoder,
++#endif
++#if CONFIG_VP9_DECODER
++    &ff_vp9_decoder,
+ #endif
+     NULL};
+diff --git a/thirdparty/ffmpeg-overlay/demuxer_list.c b/thirdparty/ffmpeg-overlay/demuxer_list.c
+new file mode 100644
+index 0000000..368c6fc
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/demuxer_list.c
+@@ -0,0 +1,10 @@
++/* [claude-9b-think] 0137: the containers the native film player reads: ASF (the game's .wmv) and IVF (the 60 fps
++   VP9 copies). Read through a custom AVIOContext: no protocols. */
++static const AVInputFormat * const demuxer_list[] = {
++#if CONFIG_ASF_DEMUXER
++    &ff_asf_demuxer,
++#endif
++#if CONFIG_IVF_DEMUXER
++    &ff_ivf_demuxer,
++#endif
++    NULL };
+diff --git a/thirdparty/ffmpeg-overlay/muxer_list.c b/thirdparty/ffmpeg-overlay/muxer_list.c
+new file mode 100644
+index 0000000..00477aa
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/muxer_list.c
+@@ -0,0 +1,3 @@
++/* [claude-9b-think] 0137: no muxers. */
++static const AVOutputFormat * const muxer_list[] = {
++    NULL };
+diff --git a/thirdparty/ffmpeg-overlay/parser_list.c b/thirdparty/ffmpeg-overlay/parser_list.c
+index 3eb1220..b72cd84 100755
+--- a/thirdparty/ffmpeg-overlay/parser_list.c
++++ b/thirdparty/ffmpeg-overlay/parser_list.c
+@@ -1,5 +1,9 @@
+ static const AVCodecParser* const parser_list[] = {
+ #if CONFIG_MPEGAUDIO_PARSER
+     &ff_mpegaudio_parser,
++#endif
++/* [claude-9b-think] 0137 */
++#if CONFIG_VP9_PARSER
++    &ff_vp9_parser,
+ #endif
+     NULL};
+diff --git a/thirdparty/ffmpeg-overlay/protocol_list.c b/thirdparty/ffmpeg-overlay/protocol_list.c
+new file mode 100644
+index 0000000..60d53a5
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/protocol_list.c
+@@ -0,0 +1,3 @@
++/* [claude-9b-think] 0137: no protocols (the player reads files itself, through a custom AVIOContext). */
++static const URLProtocol * const url_protocols[] = {
++    NULL };

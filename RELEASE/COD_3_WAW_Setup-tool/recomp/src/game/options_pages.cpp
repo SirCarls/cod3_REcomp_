@@ -28,10 +28,11 @@ constexpr Row Port(pr::Row row) { return {Source::kPort, int8_t(row)}; }  // [ac
 // has no MOVEMENT page.
 // [acct2-ocr] 2026-11-07 More of the port's settings as rows (owner 23:17: "Option menus need more options. We can
 // edit a lot"; game/menu_port_rows.h): GAMEPLAY and AIM get more, AUDIO and INTERFACE are new. VEHICLE FOV SCALE,
-// LEFT-HANDED WEAPON and USE HOLD TIME are the page's player's own (owner 23:40 "it's per person"); the mouse rows
-// the keyboard and mouse player's.
+// LEFT-HANDED WEAPON, SPRINT BUTTON and USE ON CONTROLLER are the page's player's own (owner 23:40 "it's per person");
+// USE ON KEYBOARD and the mouse rows the keyboard and mouse player's.
 constexpr Row kMpGameplay[] = {{Source::kFov, 0},        {Source::kFov, 1},     Port(pr::kVehicleFov),
-                               Port(pr::kLeftHanded),    Port(pr::kUseHold),    Port(pr::kSplitHud)};
+                               Port(pr::kLeftHanded),    Port(pr::kSplitHud),   Port(pr::kSprintButton),
+                               Port(pr::kUseController), Port(pr::kUseKeyboard)};
 // [acct2-ocr] 2026-11-07 The page is CONTROLLER (owner 22:22: "a controller tab in every settings menu"), with
 // two of the port's rows after the game's own: SENSITIVITY LIMIT and STICK DEAD ZONE (game/menu_controller.h; the
 // dead zone is the page's player's own). Ten rows fill the panel.

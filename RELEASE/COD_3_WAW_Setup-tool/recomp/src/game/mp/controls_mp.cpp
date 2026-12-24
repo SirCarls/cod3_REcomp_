@@ -67,6 +67,7 @@
 #include <rex/input/input.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/kernel/xam/module.h>
+#include <rex/cvar.h>  // [rexglue-native thread2] 2026-12-01 ReplaceFileContents (SDK 0325)
 #include <rex/logging.h>
 #include <rex/system/kernel_state.h>
 
@@ -274,6 +275,26 @@ bool WriteConfigValue(const std::filesystem::path& path, const std::string& valu
     std::istringstream none;
     text = cod3::mpcontrols::ConfigWithCrosshair(none, value);
   }
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+  // [rexglue-native thread2] 2026-12-01 Flushed to the disk before it replaces the campaign's file (SDK 0325,
+  // ReplaceFileContents: .tmp, fsync / FlushFileBuffers, rename / MoveFileExW WRITE_THROUGH), as Engine::SaveConfig
+  // writes it. Before, the new file wasn't flushed: a power cut could leave an empty console config under the old
+  // name. A replace that fails keeps the new text in cod3_config.cfg.tmp, which the campaign's next start moves to
+  // .unsaved and names in F2; false here, as before, so Flush tries again.
+#ifdef _WIN32
+  std::string crlf_text;  // text mode, as before: CR LF on Windows
+  crlf_text.reserve(text.size() + text.size() / 16);
+  for (char c : text) {
+    if (c == '\n') crlf_text += '\r';
+    crlf_text += c;
+  }
+  text = std::move(crlf_text);
+#endif
+  std::string error;
+  if (rex::cvar::ReplaceFileContents(path, text, &error) == rex::cvar::ReplaceResult::kReplaced) return true;
+  REXLOG_WARN("cod3mp: the crosshair choice didn't go into {}: {}", cod3::PathToUtf8(path), error);
+  return false;
+#else
   std::filesystem::path temp = path;
   temp += ".cod3mp-new";
   bool written = false;
@@ -295,6 +316,7 @@ bool WriteConfigValue(const std::filesystem::path& path, const std::string& valu
     return false;
   }
   return true;
+#endif
 }
 
 }  // namespace

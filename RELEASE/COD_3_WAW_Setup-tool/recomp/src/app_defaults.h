@@ -47,32 +47,10 @@ inline constexpr AppDefault kControlDefaults[] = {
     {"mnk_mouse", "false"},
 };
 
-// Known-good GPU settings for this title (Xenia compatibility notes for
-// 415607E1): reading back resolves stops lens flares glowing through walls.
-inline constexpr AppDefault kVideoDefaults[] = {
-    {"readback_resolve", "fast"},
-    // Keep geometry the CPU hasn't touched on the GPU between frames. On,
-    // the SDK's default, every vertex and index buffer the game draws from is
-    // copied and uploaded again each frame (10-17 MB a frame); CPU writes are
-    // still caught by the write watch either way. Xenia's default is off.
-    {"clear_memory_page_state", "false"},
-    // [claude-9b] New shaders without freezes (SDK patch 0145): new pipelines
-    // are built on the pipeline threads only, with no stand-in built first and
-    // no wait for them at each submission; an object that needs one appears a
-    // frame or a few later. Frame captures, empty shader cache, 3 minutes each
-    // (frames over 33 / 50 / 100 ms after the load, before -> after): forest
-    // 25/17/10 -> 4/3/3, nightd 19/17/13 -> 3/3/3, saint_lo 19/17/11 -> 6/4/2,
-    // crssrds 36/29/17 -> 6/4/3, mp_merv 4 players 25/15/10 -> 11/3/2; pipelines
-    // made on the GPU emulation thread -> 0. A build without 0145 skips these
-    // (SetDefault only sets settings that exist).
-    {"vulkan_async_pipeline_placeholders", "false"},
-    {"vulkan_async_wait_at_submission", "false"},
-    {"vulkan_async_depth_only_pipelines", "true"},
-    // The SDK's own: a frame with a draw still waiting for its pipeline is
-    // shown (the object a frame late) instead of held, since a held frame is
-    // itself a freeze (up to 2.9 s at a level start before; none after).
-    {"vulkan_async_skip_incomplete_frames", "false"},
-};
+// [rexglue-native thread2] 2026-12-07 lowspec (the land retires the emulated GPU): kVideoDefaults is gone. It held the emulated GPU's
+// settings for this title (readback_resolve "fast", clear_memory_page_state false, the vulkan_async_* pipeline
+// switches of SDK patch 0145); the native renderer's host backend (rexglue-sdk graphics/host/command_processor.cpp)
+// reads none of them.
 
 // The value from the tables above, or nullptr.
 inline const char* AppDefaultFor(const char* cvar) {
@@ -86,8 +64,7 @@ inline const char* AppDefaultFor(const char* cvar) {
     return nullptr;
   };
   if (const char* v = find(kKeybindDefaults)) return v;
-  if (const char* v = find(kControlDefaults)) return v;
-  return find(kVideoDefaults);
+  return find(kControlDefaults);
 }
 
 }  // namespace cod3

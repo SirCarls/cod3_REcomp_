@@ -290,8 +290,10 @@ static int low_make_ring(struct low_ring *ring, size_t size, VkBufferUsageFlags 
 }
 
 static void *low_ring_take(struct low_ring *ring, size_t size, size_t alignment, size_t *offset) {
+    if (!ring || !ring->mapped || !alignment || (alignment & (alignment - 1)) != 0) return NULL;
+    if (ring->used > (~(size_t)0) - (alignment - 1)) return NULL;
     const size_t start = (ring->used + alignment - 1) & ~(alignment - 1);
-    if (start + size > ring->size) return NULL;
+    if (start > ring->size || size > ring->size - start) return NULL;
     ring->used = start + size;
     *offset = start;
     return ring->mapped + start;
@@ -523,21 +525,73 @@ static VkFramebuffer low_framebuffer(VkRenderPass pass, const VkImageView *views
 /* ---------------------------------------------------------------------------------------------------------------
  * Start and stop */
 
-static uint32_t low_borrow_target(VkImage image, VkImageView view, VkFormat format, int is_depth) {
-    const int index = LOW_PUSH(g_textures);
-    if (index < 0) return 0;
-    struct low_texture *t = &g_textures.items[index];
+static void low_set_borrowed_fields(struct low_texture *t, VkImage image, VkImageView view, VkFormat format,
+                                    uint32_t width, uint32_t height, int is_depth) {
+    memset(t, 0, sizeof(*t));
     t->image = image;
     t->view = view;
     t->format = format;
-    t->width = g.dev.width;
-    t->height = g.dev.height;
+    t->width = width;
+    t->height = height;
     t->depth = t->levels = t->layers = t->samples = 1;
     t->is_depth = is_depth;
     t->is_target = 1;
     t->borrowed = 1;
     t->layout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+static uint32_t low_borrow_target(VkImage image, VkImageView view, VkFormat format, int is_depth) {
+    const int index = LOW_PUSH(g_textures);
+    if (index < 0) return 0;
+    low_set_borrowed_fields(&g_textures.items[index], image, view, format, g.dev.width, g.dev.height, is_depth);
     return (uint32_t)index + 1;
+}
+
+/* Refreshes borrowed main color/depth targets if ngl_vk resized or replaced them via ngl_vk_set_target_size(). */
+static void low_refresh_borrowed_targets(void) {
+#ifdef NGL_VK_HAVE_BACKEND
+    struct ngl_vk_backend b;
+    if (ngl_vk_backend(&b) != 0) return;
+    g_target_layout_at_end = b.target_layout_at_end;
+    const int changed =
+        b.target != g.dev.main_color || b.target_view != g.dev.main_color_view ||
+        b.target_format != g.dev.main_color_format || b.depth != g.dev.main_depth ||
+        b.depth_view != g.dev.main_depth_view || b.depth_format != g.dev.main_depth_format ||
+        b.width != g.dev.width || b.height != g.dev.height;
+    if (!changed) return;
+
+    if (g.dev.main_color_view && b.target_view != g.dev.main_color_view) low_forget_view(g.dev.main_color_view);
+    if (g.dev.main_depth_view && b.depth_view != g.dev.main_depth_view) low_forget_view(g.dev.main_depth_view);
+
+    g.dev.main_color = b.target;
+    g.dev.main_color_view = b.target_view;
+    g.dev.main_color_format = b.target_format;
+    g.dev.main_depth = b.depth;
+    g.dev.main_depth_view = b.depth_view;
+    g.dev.main_depth_format = b.depth_format;
+    g.dev.width = b.width;
+    g.dev.height = b.height;
+
+    struct low_texture *color = low_texture_at(g.main_color);
+    if (color && b.target) {
+        low_set_borrowed_fields(color, b.target, b.target_view, b.target_format, b.width, b.height, 0);
+    } else if (color) {
+        memset(color, 0, sizeof(*color));
+        g.main_color = 0;
+    } else if (b.target) {
+        g.main_color = low_borrow_target(b.target, b.target_view, b.target_format, 0);
+    }
+
+    struct low_texture *depth = low_texture_at(g.main_depth);
+    if (depth && b.depth) {
+        low_set_borrowed_fields(depth, b.depth, b.depth_view, b.depth_format, b.width, b.height, 1);
+    } else if (depth) {
+        memset(depth, 0, sizeof(*depth));
+        g.main_depth = 0;
+    } else if (b.depth) {
+        g.main_depth = low_borrow_target(b.depth, b.depth_view, b.depth_format, 1);
+    }
+#endif
 }
 
 int ngl_vk_low_init(void) {
@@ -567,18 +621,18 @@ int ngl_vk_low_init(void) {
     VkDescriptorSetLayoutCreateInfo set_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     set_info.bindingCount = 3 + NGL_VK_LOW_MAX_TEXTURES;
     set_info.pBindings = bindings;
-    if (vkCreateDescriptorSetLayout(g.dev.device, &set_info, NULL, &g.set_layout) != VK_SUCCESS) return -1;
+    if (vkCreateDescriptorSetLayout(g.dev.device, &set_info, NULL, &g.set_layout) != VK_SUCCESS) goto fail;
     VkPipelineLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &g.set_layout;
-    if (vkCreatePipelineLayout(g.dev.device, &layout_info, NULL, &g.pipeline_layout) != VK_SUCCESS) return -1;
+    if (vkCreatePipelineLayout(g.dev.device, &layout_info, NULL, &g.pipeline_layout) != VK_SUCCESS) goto fail;
 
     for (uint32_t slot = 0; slot < g.dev.frames_in_flight; ++slot) {
         if (!low_make_ring(&g.room[slot], LOW_FRAME_ROOM,
                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
             !low_make_ring(&g.staging[slot], LOW_STAGING_ROOM, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
-            return -1;
+            goto fail;
         VkDescriptorPoolSize sizes[2] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * LOW_DESCRIPTOR_SETS},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NGL_VK_LOW_MAX_TEXTURES * LOW_DESCRIPTOR_SETS},
@@ -587,7 +641,7 @@ int ngl_vk_low_init(void) {
         pool_info.maxSets = LOW_DESCRIPTOR_SETS;
         pool_info.poolSizeCount = 2;
         pool_info.pPoolSizes = sizes;
-        if (vkCreateDescriptorPool(g.dev.device, &pool_info, NULL, &g.descriptors[slot]) != VK_SUCCESS) return -1;
+        if (vkCreateDescriptorPool(g.dev.device, &pool_info, NULL, &g.descriptors[slot]) != VK_SUCCESS) goto fail;
     }
 
     g.main_color = low_borrow_target(g.dev.main_color, g.dev.main_color_view, g.dev.main_color_format, 0);
@@ -603,9 +657,17 @@ int ngl_vk_low_init(void) {
     /* A 1x1 white texture and a plain sampler for fetch slots a draw leaves empty. */
     g.blank_texture = ngl_vk_low_texture(NGL_VK_LOW_2D, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1);
     const uint32_t white = 0xFFFFFFFFu;
-    ngl_vk_low_texture_write(g.blank_texture, 0, 0, &white, sizeof(white), 4);
+    if (!g.blank_texture ||
+        ngl_vk_low_texture_write(g.blank_texture, 0, 0, &white, sizeof(white), 4) != 0)
+        goto fail;
     g.blank_sampler = ngl_vk_low_sampler(1, 2, 0, 0, 0, 1.0f, 0);
-    return g.blank_texture && g.blank_sampler ? 0 : -1;
+    if (!g.blank_sampler) goto fail;
+    return 0;
+
+fail:
+    g.ready = 1;
+    ngl_vk_low_shutdown();
+    return -1;
 }
 
 /* Called after ngl_vk has waited for its last frame (the shared queue isn't touched here). */
@@ -681,12 +743,30 @@ static uint32_t low_texel_bytes(VkFormat format, int *block) {
     }
 }
 
+/* Packs unrecorded copies queued against slot back to offset 0 after the GPU finished slot's prior frame. */
+static void low_pack_staging(uint32_t slot) {
+    struct low_ring *ring = &g.staging[slot];
+    size_t write = 0;
+    for (uint32_t i = 0; i < g_copies.count; ++i) {
+        struct low_copy *c = &g_copies.items[i];
+        if (c->ring != slot) continue;
+        if (c->size && write != c->staging_offset) {
+            memmove(ring->mapped + write, ring->mapped + c->staging_offset, c->size);
+        }
+        c->staging_offset = write;
+        write = (write + c->size + 15u) & ~(size_t)15u;
+    }
+    ring->used = write;
+}
+
 /* Records the queued writes' copies into this frame (outside a pass). Returns a mask of the staging rings they used. */
 static uint32_t low_flush_copies(void) {
     if (g.commands == VK_NULL_HANDLE || g.in_pass) return 0;
     uint32_t rings = 0;
+    int buffer_written = 0;
     for (uint32_t i = 0; i < g_copies.count; ++i) {
         const struct low_copy *c = &g_copies.items[i];
+        if (!c->size) continue;
         const VkBuffer staging = g.staging[c->ring].buffer;
         rings |= 1u << c->ring;
         if (!c->texture) {
@@ -694,6 +774,7 @@ static uint32_t low_flush_copies(void) {
             if (!b) continue;
             VkBufferCopy region = {c->staging_offset, c->offset, c->size};
             vkCmdCopyBuffer(g.commands, staging, b->buffer, 1, &region);
+            buffer_written = 1;
             continue;
         }
         struct low_texture *t = low_texture_at(c->target);
@@ -715,6 +796,13 @@ static uint32_t low_flush_copies(void) {
         vkCmdCopyBufferToImage(g.commands, staging, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         low_transition(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
+    if (buffer_written) {
+        VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        vkCmdPipelineBarrier(g.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1,
+                             &barrier, 0, NULL, 0, NULL);
+    }
     g_copies.count = 0;
     return rings;
 }
@@ -725,11 +813,12 @@ void ngl_vk_low_frame_begin(void) {
     if (g.commands == VK_NULL_HANDLE) return;
     ++g.frame_number;
     low_free_deferred(0);
+    low_refresh_borrowed_targets();
     memset(&g.counts, 0, sizeof(g.counts));
     g.bound_pipeline = VK_NULL_HANDLE;
-    /* Writes made before this frame (at start, between frames) are recorded first; their ring is kept this time. */
-    const uint32_t kept = low_flush_copies();
-    if (!(kept & (1u << g.frame_slot))) g.staging[g.frame_slot].used = 0;
+    /* Writes made before this frame (at start, between frames) stay packed at offset 0 for this frame's copies. */
+    low_pack_staging(g.frame_slot);
+    (void)low_flush_copies();
     g.room[g.frame_slot].used = 0;
     vkResetDescriptorPool(g.dev.device, g.descriptors[g.frame_slot], 0);
 }
@@ -942,7 +1031,7 @@ uint32_t ngl_vk_low_buffer(enum ngl_vk_low_buffer_use use, size_t size) {
 
 int ngl_vk_low_buffer_write(uint32_t buffer, size_t offset, const void *data, size_t size) {
     struct low_buffer *b = low_buffer_at(buffer);
-    if (!g.ready || !b || !b->memory || !data || offset + size > b->size) return -1;
+    if (!g.ready || !b || !b->memory || !data || offset > b->size || size > b->size - offset) return -1;
     size_t staging_offset;
     void *room = low_ring_take(&g.staging[g.frame_slot], size, 16, &staging_offset);
     const int index = room ? LOW_PUSH(g_copies) : -1;
@@ -1242,6 +1331,9 @@ int ngl_vk_low_copy(uint32_t target, int32_t from_x, int32_t from_y, uint32_t wi
     struct low_texture *from = low_texture_at(target);
     struct low_texture *to = low_texture_at(texture);
     if (!g.ready || g.in_pass || g.commands == VK_NULL_HANDLE || !from || !to || from == to) return -1;
+    if ((from->samples > 1 && (from->is_depth || to->is_depth || to->samples > 1)) ||
+        (from->samples <= 1 && to->samples > 1))
+        return -1;
     const VkImageLayout from_layout = from->layout;
     low_transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     low_transition(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);

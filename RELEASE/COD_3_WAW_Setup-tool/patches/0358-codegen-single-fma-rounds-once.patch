@@ -1,0 +1,168 @@
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -26,8 +26,12 @@
+ #include <arm_neon.h>
+ #endif
+ 
++#include <rex/platform/fpscr.h>
+ #include <rex/types.h>
+ 
++#include <bit>
++#include <cstdint>
++
+ namespace rex::ppc {
+ 
+ //=============================================================================
+@@ -393,6 +397,107 @@
+   return simde_mm_packus_epi16(r_lo, r_hi);
+ }
+ 
++//=============================================================================
++// Single-precision fused multiply-add (fmadds, fmsubs, fnmadds, fnmsubs)
++//=============================================================================
++// The PowerPC rounds the exact a*c+b once, to single precision. std::fma rounds it to double and the conversion
++// rounds again; the two differ by one unit in the last place when the double lands exactly halfway between two
++// singles while the exact value was off the halfway point (the double rounding then ties to even). Example:
++// (1+2^-12)*(1+2^-12) + 2^-80 is 1+2^-11+2^-24+2^-80; the PS3 gives 1+2^-11+2^-23, fma-then-float 1+2^-11.
++// Only such halfway doubles take the slow path; it finds which side of the halfway point the exact value is on with
++// exact (error-free) sums. Directed rounding modes need no fix: rounding toward zero or an infinity twice is the
++// same as once. [rexglue-native thread2 sdkcheck, patch 0358]
++namespace fused_detail {
++
++inline void TwoSum(double a, double b, double& sum, double& err) noexcept {
++  sum = a + b;
++  const double bv = sum - a;
++  err = (a - (sum - bv)) + (b - bv);
++}
++
++// r lies exactly halfway between two neighboring singles (normal or subnormal).
++inline bool IsSingleHalfway(double r) noexcept {
++  if (!std::isfinite(r) || r == 0.0)
++    return false;
++  const int exponent = std::ilogb(r);
++  if (exponent > 127)
++    return false;
++  const int single_ulp_exponent = (exponent < -126 ? -126 : exponent) - 23;
++  const double half_ulps = std::ldexp(r, 1 - single_ulp_exponent);  // a power-of-two scale: exact
++  return std::fabs(std::fmod(half_ulps, 2.0)) == 1.0;
++}
++
++// Sign of the exact a*c + b - r: a*c = ph + pl exactly (fma), then Shewchuk's grow-expansion keeps the sum of the
++// four parts exact as non-overlapping terms; the largest non-zero one has the sign. Needs round to nearest.
++inline int ResidualSign(double a, double c, double b, double r) noexcept {
++  const double ph = a * c;
++  const double pl = std::fma(a, c, -ph);
++  double s1, e1, s2, e2;
++  TwoSum(ph, b, s1, e1);
++  TwoSum(s1, -r, s2, e2);
++  const double parts[4] = {pl, e1, e2, s2};
++  double expansion[4];
++  int size = 0;
++  for (double q : parts) {
++    for (int i = 0; i < size; ++i) {
++      double sum, err;
++      TwoSum(q, expansion[i], sum, err);
++      expansion[i] = err;
++      q = sum;
++    }
++    expansion[size++] = q;
++  }
++  for (int i = size - 1; i >= 0; --i)
++    if (expansion[i] != 0.0)
++      return expansion[i] > 0.0 ? 1 : -1;
++  return 0;
++}
++
++// The NaN the PPE's fused single ops give (PS3 oracle, W/native1201/F-hotspots/ORACLE.md): frA's NaN, else frB's,
++// else frC's, quieted and rounded to single, with its sign as it came in: fmsubs, fnmadds and fnmsubs never negate a
++// NaN. An invalid operation (inf*0, inf-inf) gives the default NaN, which is positive on PowerPC (x86's is
++// negative). Only reached on the rare branch below, where the result is a NaN. [sdkcheck, patch 0358]
++inline double FusedNaN(double a, double c, double b) noexcept {
++  for (const double x : {a, b, c})
++    if (x != x)
++      return double(float(std::bit_cast<double>(std::bit_cast<uint64_t>(x) | 0x0008000000000000ull)));
++  return std::bit_cast<double>(0x7FF8000000000000ull);
++}
++
++}  // namespace fused_detail
++
++// a*c + b rounded once to single precision, returned as the double the FPR holds. NegateAddend gives fmsubs and
++// fnmsubs (a*c - b), NegateResult fnmadds and fnmsubs; a NaN result is never negated (fused_detail::FusedNaN).
++template <bool NegateAddend = false, bool NegateResult = false>
++inline double FusedMultiplyAddSingle(double a, double c, double b) noexcept {
++  const auto out = [](double x) noexcept { return NegateResult ? -x : x; };
++  const double r = std::fma(a, c, NegateAddend ? -b : b);
++  const uint64_t bits = std::bit_cast<uint64_t>(r);
++  const uint32_t exponent_field = uint32_t(bits >> 52) & 0x7FF;
++  if (exponent_field >= 1023 - 126 && exponent_field <= 1023 + 127) {
++    // single's normal range: halfway means exactly the top one of the 29 bits single drops
++    if ((bits & 0x1FFFFFFFull) != 0x10000000ull)
++      return out(double(float(r)));
++  } else if (r != r) {
++    return fused_detail::FusedNaN(a, c, b);
++  } else if (!fused_detail::IsSingleHalfway(r)) {
++    return out(double(float(r)));
++  }
++  using FP = rex::platform::FPSCRPlatform;
++  if ((FP::getcsr() & FP::RoundMaskVal) != FP::GuestToHost[0])
++    return out(double(float(r)));
++  const double addend = NegateAddend ? -b : b;
++  const int side = fused_detail::ResidualSign(a, c, addend, r);
++  const float even = float(r);  // what the tie goes to
++  if (side == 0)
++    return out(double(even));
++  const bool even_is_above = double(even) > r;
++  const float other = std::nextafterf(even, even_is_above ? -INFINITY : INFINITY);
++  const float above = even_is_above ? even : other;
++  const float below = even_is_above ? other : even;
++  return out(double(side > 0 ? above : below));
++}
++
+ }  // namespace rex::ppc
+ 
+ //=============================================================================
+diff --git a/src/codegen/builders/floating_point.cpp b/src/codegen/builders/floating_point.cpp
+--- a/src/codegen/builders/floating_point.cpp
++++ b/src/codegen/builders/floating_point.cpp
+@@ -208,9 +208,12 @@
+   return true;
+ }
+ 
++// fmadds/fmsubs/fnmadds/fnmsubs: one rounding of the exact a*c+b to single, as the hardware does
++// (rex/ppc/intrinsics.h FusedMultiplyAddSingle; std::fma then float rounds twice). The helper negates b and the
++// result itself, so a NaN keeps the PPE's operand order and sign. [sdkcheck, patch 0358]
+ bool build_fmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, {}.f64)));",
++  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -226,7 +229,7 @@
+ 
+ bool build_fmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, -{}.f64)));",
++  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<true, false>({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -242,7 +245,7 @@
+ 
+ bool build_fnmadds(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, {}.f64)));",
++  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<false, true>({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;
+@@ -258,7 +261,7 @@
+ 
+ bool build_fnmsubs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, -{}.f64)));",
++  ctx.println("\t{}.f64 = rex::ppc::FusedMultiplyAddSingle<true, true>({}.f64, {}.f64, {}.f64);",
+               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+               ctx.f(ctx.insn.operands[3]));
+   return true;

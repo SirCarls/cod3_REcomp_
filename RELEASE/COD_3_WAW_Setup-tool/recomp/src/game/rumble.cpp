@@ -14,6 +14,7 @@
 
 #include "game/button_prompts.h"
 #include "game/guest.h"
+#include "game/native_input.h"  // [native1201] SetStateRaw
 
 REXCVAR_DEFINE_BOOL(cod3_rumble_with_keys, false, "cod3/Mouse",
                     "Let the first controller vibrate while the keyboard and mouse are in use "
@@ -21,8 +22,9 @@ REXCVAR_DEFINE_BOOL(cod3_rumble_with_keys, false, "cod3/Mouse",
                     "players 2-4 on their own controllers always feel the game's vibration; "
                     "game/rumble.h)");
 
-// The game's XamInputSetState wrapper (user r3, XINPUT_VIBRATION* r4).
-REX_EXTERN(__imp__sub_82344FA8);
+// [native1201] 2026-12-01 (E-input): the game's XamInputSetState wrapper (user r3, XINPUT_VIBRATION* r4) is hooked
+// by game/native_input.cpp now, which calls OnSetState below; the speeds go out through native_input::SetStateRaw
+// (native, or the SDK's XAM call with cod3_native_input off).
 
 namespace {
 
@@ -78,7 +80,7 @@ void Send(PPCContext& parent, uint8_t* base, uint32_t vib) {
   c.r1.u32 -= 0x70;
   c.r3.u64 = 0;
   c.r4.u64 = vib;
-  __imp__sub_82344FA8(c, base);
+  cod3::native_input::SetStateRaw(c, base);  // [native1201] was the wrapper's original
 }
 
 }  // namespace
@@ -106,12 +108,13 @@ void OnPadRead(PPCContext& ctx, uint8_t* base) {
 
 // The game asks for new motor speeds. Users 1-3 pass untouched; user 0's are
 // kept, and while the keyboard and mouse are in use it gets zero instead (a
-// copy of ours: the game's own stays as it wrote it).
-REX_HOOK_RAW(sub_82344FA8) {
+// copy of ours: the game's own stays as it wrote it). [native1201] Was the hook of 0x82344FA8; native_input.cpp's
+// hook calls it now.
+void cod3::rumble::OnSetState(PPCContext& ctx, uint8_t* base) {
   const uint32_t user = ctx.r3.u32;
   const uint32_t vib = ctx.r4.u32;
   if (!FirstUser(user) || !Valid(vib)) {
-    __imp__sub_82344FA8(ctx, base);
+    cod3::native_input::SetStateRaw(ctx, base);
     return;
   }
   const bool hold = HoldBack();
@@ -127,5 +130,5 @@ REX_HOOK_RAW(sub_82344FA8) {
                 held ? "held back" : "sent");
   }
   if (held) ctx.r4.u64 = scratch;
-  __imp__sub_82344FA8(ctx, base);
+  cod3::native_input::SetStateRaw(ctx, base);
 }

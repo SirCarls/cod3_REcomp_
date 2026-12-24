@@ -21,12 +21,13 @@
 
 #include "f2/f2_crosshair_cs2.h"   // [acct2-ocr] 2026-11-21 the CROSSHAIR page: each player's crosshair
 #include "game/fov.h"              // VehicleScale: the vehicle field of view, per player in cod3mp
+#include "game/menu_hold_rows.h"   // SPRINT BUTTON, USE ON CONTROLLER, USE ON KEYBOARD
+#include "game/hud_area.h"         // [thread2 hudarea] 2026-12-01 HUD AREA: each player's own
 #include "game/keybinds/binds.h"   // KeyboardClient: whose the keyboard and mouse are (cod3mp)
 #include "game/mouse_look.h"       // [f2-menus] ctl 14:50 INVERT MOUSE as the mouse is
 #include "game/program.h"
 #include "game/protected_dvars.h"  // SaveSettings: the in-game menus' save path
 #include "game/text_language.h"    // the Text setting's languages; PortText
-#include "game/use_hold.h"         // the Use hold per player
 #include "game/voice_language.h"
 #include "game/voice_paths.h"      // kCodes, kNames
 
@@ -84,6 +85,12 @@ constexpr Info Choices(const char* key, const char* label, const char* cvar, uin
 constexpr Info Own(const char* key, const char* label, const char* cvar, uint8_t where) {
   return {key, label, cvar, Kind::kOwn, where, false, "", 0, 0, 0, 0, 1, 0, "", false, nullptr, 0};
 }
+// As Own, but the keyboard and mouse player's.
+constexpr Info KeyboardOwn(const char* key, const char* label, const char* cvar, uint8_t where) {
+  Info info = Own(key, label, cvar, where);
+  info.mouse = true;
+  return info;
+}
 
 // In Row's order.
 constexpr Info kInfo[kRowCount] = {
@@ -93,7 +100,9 @@ constexpr Info kInfo[kRowCount] = {
            "HOW LONG SKIP IS HELD ON A BRIEFING (0: A PRESS SKIPS)", 0, 5000, 100, 100, 0.001, 1, " S", true),
     Toggle("COD3_PORT_CUTSCENE_BARS", "CUTSCENE BARS", "cod3_letterbox", kSp, false,
            "THE BLACK BARS OF THE SCENES INSIDE A MISSION (OFF: THE WHOLE PICTURE)"),
-    Own("COD3_PORT_USE_HOLD", "USE HOLD TIME", "cod3_use_hold_ms", kBoth),
+    Own("COD3_PORT_SPRINT_BUTTON", "SPRINT BUTTON", "cod3_sprint_toggle", kBoth),
+    Own("COD3_PORT_USE_CONTROLLER", "USE ON CONTROLLER", "cod3_use_hold_ms", kBoth),
+    KeyboardOwn("COD3_PORT_USE_KEYBOARD", "USE ON KEYBOARD", "cod3_use_hold_kbm_ms", kBoth),
     Own("COD3_PORT_LEFT_HANDED", "LEFT-HANDED WEAPON", "cod3_viewmodel_flip", kBoth),
     Own("COD3_PORT_VEHICLE_FOV", "VEHICLE FOV SCALE", "cod3_vehicle_fov_scale", kBoth),
     Own("COD3_PORT_TEXT_LANGUAGE", "TEXT LANGUAGE", "cod3_text_language", kBoth),
@@ -122,7 +131,9 @@ constexpr Info kInfo[kRowCount] = {
            "COLOR CODES ANYWHERE IN A NAME, AS IN WORLD AT WAR (OFF: THE GAME'S)"),
     Toggle("COD3_PORT_SHOW_VERSION", "SHOW VERSION", "cod3_show_version", kBoth, false,
            "THE SETUP TOOL'S VERSION, SMALL IN THE TOP RIGHT CORNER"),
-    Own("COD3_PORT_SPLIT_HUD", "SPLIT-SCREEN HUD", "cod3_hud_safe_area", kMp),
+    // [thread2 hudarea] 2026-12-01 was SPLIT-SCREEN HUD (cod3_hud_safe_area, cod3mp only): the HUD area, each player's
+    // own, both programs (owner 07:57: "the player should be able to choose")
+    Own("COD3_PORT_HUD_AREA", "HUD AREA", "cod3_hud_area", kBoth),
     // [acct2-ocr] 2026-11-21 the CROSSHAIR page (the setting: the menu's player's, cod3_crosshair_p1 .. _p4)
     Own("COD3_PORT_XHAIR_STYLE", "STYLE", "cod3_crosshair_p1", kBoth),
     Own("COD3_PORT_XHAIR_DOT", "CENTER DOT", "cod3_crosshair_p1", kBoth),
@@ -139,10 +150,7 @@ static_assert(std::size(kInfo) == size_t(kRowCount));
 // The weapon hand of players 1 to 4 (game/viewmodel_flip.cpp).
 constexpr const char* kFlipSetting[4] = {"cod3_viewmodel_flip", "cod3_viewmodel_flip_2", "cod3_viewmodel_flip_3",
                                          "cod3_viewmodel_flip_4"};
-constexpr int kUseHoldStep = 50;     // ms
-constexpr int kUseHoldMax = 1000;    // the setting's range: -1 (the game's; players 2-4 also -2) to 1000
-constexpr int kSplitHudLow = 50;     // cod3_hud_safe_area: 0 (the game's), else 50 to 93 percent
-constexpr int kSplitHudHigh = 93;
+constexpr int kHudAreaPercentStep = 5;  // [thread2 hudarea] HUD AREA's safe area steps (F2 has every percent)
 constexpr double kVehicleMin = 0.5, kVehicleMax = 2.0, kVehicleStep = 0.05;
 
 // Guest copies of the label texts, made once (the game keeps the pointers).
@@ -161,10 +169,6 @@ uint32_t FixedText(uint8_t* base, const char* key, const char* text) {
 }
 
 std::string Get(const char* name) { return rex::cvar::GetFlagByName(name); }
-int GetInt(const char* name, int fallback) {
-  const std::string v = Get(name);
-  return v.empty() ? fallback : std::atoi(v.c_str());
-}
 double GetDouble(const char* name, double fallback) {
   const std::string v = Get(name);
   if (v.empty()) return fallback;
@@ -217,48 +221,6 @@ bool SetText(const char* name, const std::string& value) {
 }
 
 // --- the rows of their own -------------------------------------------------------------------------------------------
-
-// USE HOLD TIME, the player's own (game/use_hold.h; owner 23:40 "it's per person"). Player 1: -1 the game's own
-// (g_useholdtime, 250 ms), 0 a press, else milliseconds. cod3mp's players 2 to 4 also -1 = player 1's (the start)
-// and -2 = the game's own.
-// [rexglue-native] 2026-11-24 (owner 06:15: "our options for hold to press needs to be revisited and corrected.
-// Please just logically fix it"): one scale in order, PRESS, 50 MS ... 200 MS, GAME'S (250 MS), 300 MS ... 1000 MS
-// (players 2 to 4: PLAYER 1'S first). Before, GAME'S came before PRESS (right from 250 ms went down to 0) and 250 MS
-// showed again further on as a value of its own; the game's own is now at its place on the scale, and a stored 250
-// counts as the game's (the same hold).
-constexpr int kUseHoldGame = 250;  // g_useholdtime with every controller layout
-// Its place on the scale: -1 for PLAYER 1'S (players 2 to 4), else milliseconds (the game's own at 250).
-int UseHoldPlace(int player, int v) {
-  if (player > 0 && v == -1) return -1;
-  return v < 0 ? kUseHoldGame : v;
-}
-// The setting's value for a place: the game's own is stored as such (-1; players 2 to 4: -2), not as 250.
-int UseHoldValue(int player, int place) {
-  if (place < 0) return -1;
-  if (place == kUseHoldGame) return player > 0 ? -2 : -1;
-  return place;
-}
-std::string UseHoldText(int player, int v) {
-  // [acct2-bro Text lane] 2026-11-22 the values in the chosen language (COD3_PORT_V_* "@port" rows), else the English
-  const int place = UseHoldPlace(player, v);
-  if (place < 0) return Words("COD3_PORT_V_PLAYER1", "PLAYER 1'S");
-  if (place == kUseHoldGame) return Words("COD3_PORT_V_GAMES", "GAME'S") + " (250 MS)";
-  return place == 0 ? Words("COD3_PORT_V_PRESS", "PRESS") : fmt::format("{} MS", place);
-}
-bool StepUseHold(int player, bool right) {
-  const char* name = use_hold::SettingName(player);
-  if (!name) return false;
-  const int v = use_hold::OwnSettingMs(player);
-  const int place = UseHoldPlace(player, v);
-  int next_place;
-  if (right)
-    next_place = place < 0 ? 0 : int(std::lround(NextStep(place, kUseHoldStep, true, 0, kUseHoldMax)));
-  else
-    next_place = place <= 0 ? (player > 0 ? -1 : 0)
-                            : int(std::lround(NextStep(place, kUseHoldStep, false, 0, kUseHoldMax)));
-  const int next = UseHoldValue(player, next_place);
-  return next != v && rex::cvar::SetFlagByName(name, std::to_string(next));
-}
 
 // Whether `player` has the keyboard and mouse: the campaign's player 1; in cod3mp the local client on controller 0
 // (binds::KeyboardClient).
@@ -333,16 +295,43 @@ int NextVoice(int from, bool right) {
   return from;
 }
 
-// SPLIT-SCREEN HUD: 0 the game's (about 84 percent), else 50 to 93 percent of each view.
-int SplitHud() { return std::clamp(GetInt("cod3_hud_safe_area", 0), 0, kSplitHudHigh); }
-bool StepSplitHud(bool right) {
-  const int v = SplitHud();
-  int next = v;
-  if (right)
-    next = v < kSplitHudLow ? kSplitHudLow : std::min(v + 1, kSplitHudHigh);
-  else
-    next = v <= kSplitHudLow ? 0 : v - 1;
-  return next != v && rex::cvar::SetFlagByName("cod3_hud_safe_area", std::to_string(next));
+// [thread2 hudarea] 2026-12-01 HUD AREA: the player's own (game/hud_area.h). The row's values in order: 16:9, FULL
+// WIDTH, then a safe area from 50 to 95 percent in steps of 5; no wrap. Players 2-4 without their own show player 1's;
+// stepping onto player 1's value hands it back, as VEHICLE FOV SCALE does.
+namespace ha = cod3::hud_area;
+int HudAreaIndex(const ha::Choice& c) {
+  switch (c.mode) {
+    case ha::Mode::kSixteenByNine: return 0;
+    case ha::Mode::kFullWidth: return 1;
+    case ha::Mode::kCustom: break;
+  }
+  return 2 + (std::clamp(c.percent, ha::kMinPercent, ha::kMaxPercent) - ha::kMinPercent) / kHudAreaPercentStep;
+}
+int HudAreaCount() { return 2 + (ha::kMaxPercent - ha::kMinPercent) / kHudAreaPercentStep + 1; }
+ha::Choice HudAreaAt(int i) {
+  if (i <= 0) return {ha::Mode::kSixteenByNine, 0};
+  if (i == 1) return {ha::Mode::kFullWidth, 0};
+  return {ha::Mode::kCustom, ha::kMinPercent + (i - 2) * kHudAreaPercentStep};
+}
+bool StepHudArea(int player, bool right) {
+  const ha::Choice now = ha::PlayerChoice(player);
+  const int i = HudAreaIndex(now);
+  const int next = std::clamp(i + (right ? 1 : -1), 0, HudAreaCount() - 1);
+  ha::Choice c = HudAreaAt(next);
+  // a safe area between two steps (set in F2) goes to the step on the side asked for
+  if (now.mode == ha::Mode::kCustom && (now.percent - ha::kMinPercent) % kHudAreaPercentStep != 0 && !right)
+    c = HudAreaAt(i);
+  if (c == now) return false;
+  if (player == 0) return ha::SetPlayerChoice(0, c);
+  return ha::SetPlayerChoice(player, c, /*own=*/c != ha::PlayerChoice(0));
+}
+std::string HudAreaText(const ha::Choice& c) {
+  switch (c.mode) {
+    case ha::Mode::kSixteenByNine: return "16:9";
+    case ha::Mode::kFullWidth: return Words("COD3_PORT_V_FULL_WIDTH", "FULL WIDTH");
+    case ha::Mode::kCustom: break;
+  }
+  return fmt::format("{}%", std::clamp(c.percent, ha::kMinPercent, ha::kMaxPercent));
 }
 
 // --- [acct2-ocr] 2026-11-21 the CROSSHAIR page ---------------------------------------------------------------------
@@ -663,7 +652,9 @@ std::string ValueFor(int player, int row) {
   }
   if (IsXhairRow(row)) return XhairValue(player, row, false);  // [acct2-ocr] 2026-11-21
   switch (row) {
-    case kUseHold: return UseHoldText(player, use_hold::OwnSettingMs(player));
+    case kSprintButton:
+    case kUseController:
+    case kUseKeyboard: return HoldRows::Value(player, row);
     case kLeftHanded: return OnOff(GetBool(FlipSetting(player)));  // [acct2-bro Text lane] 2026-11-22
     case kVehicleFov: return fmt::format("{:.2f}", fov::VehicleScale(player));
     case kTextLanguage: return LanguageText(text::ChosenLanguage());
@@ -672,10 +663,7 @@ std::string ValueFor(int player, int row) {
       // [acct2-bro Text lane] 2026-11-22
       return v < 0 || v >= voice::kLanguages ? GamesWord() : Upper(voice::kNames[v]);
     }
-    case kSplitHud: {
-      const int v = SplitHud();
-      return v == 0 ? GamesWord() : fmt::format("{}%", v);  // [acct2-bro Text lane] 2026-11-22
-    }
+    case kSplitHud: return HudAreaText(ha::PlayerChoice(player));  // [thread2 hudarea] 2026-12-01
   }
   return {};
 }
@@ -699,14 +687,9 @@ std::string NoteFor(int player, int row) {
   if (in.kind != Kind::kOwn) return Words((std::string(in.key) + "_N").c_str(), in.note);
   if (IsXhairRow(row)) return XhairNote(player, row);  // [acct2-ocr] 2026-11-21
   switch (row) {
-    case kUseHold:
-      if (player > 0 && use_hold::OwnSettingMs(player) == -1)
-        return Words("COD3_PORT_N_USE_HOLD_P1",
-                     "PLAYER 1'S UNTIL CHANGED HERE: HOW LONG USE IS HELD (THE GAME'S: 250 MS)");
-      return cod3::kMultiplayer ? Words("COD3_PORT_N_USE_HOLD_MP",
-                                        "THIS PLAYER'S OWN: HOW LONG USE IS HELD (THE GAME'S: 250 MS)")
-                                : Words("COD3_PORT_N_USE_HOLD_SP",
-                                        "HOW LONG USE IS HELD FOR A WEAPON, A GUN OR A VEHICLE (THE GAME'S: 250 MS)");
+    case kSprintButton:
+    case kUseController:
+    case kUseKeyboard: return HoldRows::Note(player, row);
     case kLeftHanded:
       return cod3::kMultiplayer ? Words("COD3_PORT_N_LEFT_HANDED_MP", "THIS PLAYER'S WEAPON IN THE LEFT HAND, MIRRORED")
                                 : Words("COD3_PORT_N_LEFT_HANDED_SP", "THE WEAPON IN THE LEFT HAND, MIRRORED");
@@ -738,9 +721,11 @@ std::string NoteFor(int player, int row) {
                                 : Words("COD3_PORT_N_VOICES_SP",
                                         "THE SOLDIERS' LANGUAGE (ANOTHER DISC'S: THE SETUP TOOL'S PLAY PAGE)");
     }
-    case kSplitHud:
-      return Words("COD3_PORT_N_SPLIT_HUD",
-                   "HOW MUCH OF EACH VIEW THE HUD SPREADS OVER, FROM THE NEXT SPLIT (GAME'S: ABOUT 84%)");
+    case kSplitHud:  // [thread2 hudarea] 2026-12-01
+      if (player > 0 && !ha::PlayerHasOwn(player))
+        return Words("COD3_PORT_N_HUD_AREA_P1", "PLAYER 1'S UNTIL CHANGED HERE: WHERE THE HUD SITS IN THE VIEW");
+      return Words("COD3_PORT_N_HUD_AREA",
+                   "16:9 IN THE MIDDLE (THE GAME'S), FULL WIDTH (EACH ITEM AT ITS EDGE) OR A SAFE AREA IN PERCENT");
   }
   return {};
 }
@@ -781,7 +766,9 @@ std::string StepFor(int player, int row, bool right) {
     }
     case Kind::kOwn:
       switch (row) {
-        case kUseHold: changed = StepUseHold(player, right); break;
+        case kSprintButton:
+        case kUseController:
+        case kUseKeyboard: changed = HoldRows::Step(player, row, right); break;
         case kLeftHanded:
           changed = rex::cvar::SetFlagByName(FlipSetting(player), GetBool(FlipSetting(player)) ? "false" : "true");
           break;
@@ -801,7 +788,7 @@ std::string StepFor(int player, int row, bool right) {
             changed = rex::cvar::SetFlagByName("cod3_voice_language", next < 0 ? "disc" : voice::kCodes[next]);
           break;
         }
-        case kSplitHud: changed = StepSplitHud(right); break;
+        case kSplitHud: changed = StepHudArea(player, right); break;  // [thread2 hudarea]
         default:
           if (IsXhairRow(row)) changed = StepXhair(player, row, right);  // [acct2-ocr] 2026-11-21
           break;

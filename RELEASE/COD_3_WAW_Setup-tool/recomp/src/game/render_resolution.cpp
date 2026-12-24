@@ -1,8 +1,15 @@
 // cod3 - the resolution the game itself draws at (see render_resolution.h).
 
 #include "game/render_resolution.h"
+#include "game/mouse_look.h"  // [mousehitch] NoteGameThreadBeat
 
 #include <algorithm>
+#include <numeric>  // [win-builds] rev 3.3.1: std::gcd (ExactShape)
+#include <utility>  // std::pair (ExactShape)
+#include <cctype>
+#include <system_error>
+#include <string_view>
+#include <charconv>  // [win-builds] 2026-11-30 res-fix
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -25,6 +32,8 @@
 #include <windows.h>
 #else
 #include <SDL3/SDL.h>
+
+#include <cstring>  // [win-builds] res-fix rev 3.2: std::strcmp
 #endif
 
 #include "game/addresses.h"
@@ -33,6 +42,8 @@
 #include "game/mp/test_autojoin_mp.h"  // [claude-9b]
 #endif
 #include "game/guest.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 native-only: NativeStarted
+#include "game/ride_test.h"  // [rexglue-native thread2 helper] 2026-12-01 ridetest (tests and debug, off)
 #include "game/list_memory.h"  // [claude-9b-think] both programs since 2026-11-02 [mp]
 #include "game/ultrawide.h"
 
@@ -47,10 +58,13 @@ REXCVAR_DEFINE_INT32(cod3_game_mode, -1, "cod3/Display",
                      "Advanced (research): use entry N of the game's video mode table as is "
                      "(-1 = no)")
     .range(-1, 7);
-REXCVAR_DEFINE_INT32(cod3_game_msaa, -1, "cod3/Display",
-                     "Advanced: the game's own 2x MSAA (-1 = as the render method plans it: off "
-                     "for native, on where it fits for scaled; 0 = off; 1 = on where it fits the "
-                     "EDRAM)")
+// [rexglue-native thread2] 2026-12-07 lowspec (owner: "Nothing should be using the game's MSaa for 2x's"): 0 by default, was -1 (the plan's
+// choice, which turned it on for "Xbox 360 original" and for a size set by hand). The native renderer has its own MSAA
+// (cod3_native_msaa); a saved -1 becomes 0 once (cod3_app.cpp settings version 3, cod3mp_app.cpp version 1).
+REXCVAR_DEFINE_INT32(cod3_game_msaa, 0, "cod3/Display",
+                     "Advanced: the game's own 2x MSAA (0 = off, the default: the native renderer's MSAA is "
+                     "cod3_native_msaa; 1 = on where it fits the EDRAM; -1 = as the render plan decides, on for "
+                     "Xbox 360 original)")
     .range(-1, 1);
 // The live switch rebuilds the game's render targets while it runs (see
 // ApplyPending); about 40 ms on a desktop GPU. Off: a change applies at the
@@ -70,6 +84,28 @@ REXCVAR_DEFINE_INT32(cod3_render_percent, 100, "cod3/Display",
                      "pixels than the window shows and shrinks the picture to fit, for smoother "
                      "edges (200 = 4x the pixels). Applies at once")
     .range(25, 200);
+// [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29: a 4:3 resolution stretched over a wider screen is kept; the
+// CoD3 thread: stretch by default, the others offered, the same result on every platform and driver)
+REXCVAR_DEFINE_STRING(cod3_display_scaling, "stretch", "cod3/Display",
+                      "How a chosen render resolution fills a screen or window of another size: stretch (fills the "
+                      "screen, no bars; the default), fit (keeps its shape, black bars) or center (its true size, "
+                      "black around; a size bigger than the screen is fitted). The game draws the chosen size and "
+                      "scales it itself, so it looks the same on every monitor and graphics card. Center needs the "
+                      "native renderer. Applies at once")
+    .allowed({"stretch", "fit", "center"});
+REXCVAR_DEFINE_BOOL(cod3_fullscreen_exclusive, false, "cod3/Display",
+                    "Fullscreen at a chosen render resolution switches the monitor to that resolution (exclusive "
+                    "mode). The monitor or the graphics card's own scaling setting then decides between stretched "
+                    "and black bars, Display scaling doesn't apply, and Wayland only pretends (the desktop scales "
+                    "it). Off (the default): fullscreen stays at the desktop's resolution and the game scales the "
+                    "chosen resolution itself (Display scaling). Applies at once");
+// [rexglue-native thread2] 2026-12-01 first frame: PROOF SWITCH for the test builds only, removed at landing (with its
+// three uses below: ChosenPicture, NamedResolutionSizesWindow twice). On: the old wait for ngl_vk to start before a
+// chosen size is planned or the window sized (res-fix rev 3.1), so one build shows the old first picture and the new.
+REXCVAR_DEFINE_BOOL(cod3_debug_firstframe_old, false, "cod3/Debug",
+                    "Test only: plan a chosen render resolution and size the window for it only once the native "
+                    "renderer has started, as before 2026-12-01 (the first picture is then the window's own)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace cod3 {
 
@@ -225,10 +261,37 @@ bool ParseResolutionChoice(const std::string& choice, uint32_t* width, uint32_t*
       return true;
     }
   }
-  unsigned w = 0, h = 0;
-  char tail = 0;
-  if (choice.size() <= 16 && std::sscanf(choice.c_str(), "%ux%u%c", &w, &h, &tail) == 2 &&
-      w >= kMinCustomWidth && h >= kMinCustomHeight && w <= kMaxCustomWidth && h <= kMaxCustomHeight) {
+  // [win-builds] 2026-11-30 res-fix: any case, spaces around the x
+  // [win-builds] 2026-12-01 res-fix rev 3.2 (the CoD3 thread's edge sheet, rows 1.5 and 1.11): each number is read
+  // whole with std::from_chars: digits only (no sign, no space inside a number), nothing after it, and a number too
+  // large for 32 bits is refused, not wrapped ("4294969216x1080" was 1920x1080 through sscanf's %u, "1920x+1080" was
+  // taken). Each refusal is the same false; the callers say "not a size" the same way for all of them.
+  const auto trim = [](std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+    return v;
+  };
+  const auto number = [](std::string_view v, uint32_t* out) {
+    if (v.empty() || !std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; })) return false;
+    const auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), *out);
+    return error == std::errc() && end == v.data() + v.size();
+  };
+  std::string lower;
+  for (char ch : choice) lower += char(std::tolower(static_cast<unsigned char>(ch)));
+  const std::string_view text = trim(lower);
+  if (text != std::string_view(choice)) {
+    for (const auto& n : kNamed)  // a named size in another case or with spaces around it ("1080P", " 4K ")
+      if (text == n.name) {
+        *width = n.w;
+        *height = n.h;
+        return true;
+      }
+  }
+  const size_t x = text.find('x');
+  if (x == std::string_view::npos || text.find('x', x + 1) != std::string_view::npos) return false;
+  uint32_t w = 0, h = 0;
+  if (number(trim(text.substr(0, x)), &w) && number(trim(text.substr(x + 1)), &h) && w >= kMinCustomWidth &&
+      h >= kMinCustomHeight && w <= kMaxCustomWidth && h <= kMaxCustomHeight) {
     *width = w;
     *height = h;
     return true;
@@ -284,6 +347,127 @@ bool GetScreenSize(uint32_t* width, uint32_t* height) {
 #endif
 }
 
+// [win-builds] 2026-11-30 res-fix
+bool IsTypedResolution(const std::string& choice) {
+  uint32_t w = 0, h = 0;
+  return (choice.find('x') != std::string::npos || choice.find('X') != std::string::npos) &&
+         ParseResolutionChoice(choice, &w, &h);
+}
+
+// [win-builds] 2026-11-30 res-fix
+std::string NormalizedResolutionChoice(const std::string& choice) {
+  std::string lower;
+  for (char ch : choice)
+    if (ch != ' ' && ch != '\t') lower += char(std::tolower(static_cast<unsigned char>(ch)));
+  if (lower == "auto" || lower == "original") return lower;
+  uint32_t w = 0, h = 0;
+  if (!ParseResolutionChoice(lower, &w, &h)) return std::string();
+  if (IsTypedResolution(lower)) return std::to_string(w) + "x" + std::to_string(h);
+  return lower;  // a named one, as the list writes it
+}
+
+// [win-builds] 2026-11-30 audit C2, res-fix: the card's own limit, not a fixed 7680x4320
+bool NativeSizeAllowed(uint32_t width, uint32_t height, std::string* why) {
+  if (rex::cvar::GetFlagByName("cod3_native_vulkan") != "true") return true;
+  uint32_t most_w = 0, most_h = 0;
+  if (!NativeTargetLimit(&most_w, &most_h) || (width <= most_w && height <= most_h)) return true;
+  if (why)
+    *why = fmt::format("{}x{} is more than this graphics card can draw ({}x{} at most)", width, height, most_w,
+                       most_h);
+  return false;
+}
+
+// [win-builds] 2026-12-01 res-fix rev 3.3
+int DisplayScaling() {
+  const std::string& value = REXCVAR_GET(cod3_display_scaling);
+  return value == "fit" ? kScalingFit : value == "center" ? kScalingCenter : kScalingStretch;
+}
+
+const char* DisplayScalingWords(int scaling) {
+  return scaling == kScalingFit      ? "fitted with black bars into"
+         : scaling == kScalingCenter ? "centered, pixel for pixel, in"
+                                     : "stretched to";
+}
+
+bool FullscreenExclusive() { return REXCVAR_GET(cod3_fullscreen_exclusive); }
+
+bool ChosenPicture(float aspect, uint32_t* width, uint32_t* height) {
+  if (rex::cvar::GetFlagByName("cod3_native_vulkan") != "true") return false;
+  uint32_t w = 0, h = 0;
+  if (!ParseResolutionChoice(rex::cvar::GetFlagByName("cod3_render_resolution"), &w, &h)) return false;
+  // [rexglue-native thread2] 2026-12-01 first frame (sdkbuild FIRSTFRAME.md): no wait for ngl_vk to start. That
+  // wait (rev 3.1: never plan a size the card can't draw) made a circle: ngl_vk's first target is sized from this
+  // plan (ngl_side ChooseTargetSize), so the first picture was always the window's own (pfff1: 640x480 stretched
+  // began as a 960x720 pillarbox). It needs only the card's limit, which NativeTargetLimit now knows before the
+  // start (LearnNativeTargetLimit), and NativeSizeAllowed refuses an over-limit size with it.
+  if (REXCVAR_GET(cod3_debug_firstframe_old))  // PROOF SWITCH, removed at landing
+    if (uint32_t sw = 0, sh = 0; !NativeDrawnSize(&sw, &sh)) return false;
+  if (!NativeSizeAllowed(w, h, nullptr)) return false;  // refused and said (NamedResolutionSizesWindow, F2)
+  // the picture's shape: the chosen size's own with Aspect ratio "auto" (game/ultrawide.cpp AspectForWindow), else
+  // the chosen size cut to it, as PlanForView does (its note says so); narrower than 4:3 (5:4) is 4:3, the narrowest
+  // the game's view, HUD and menus are drawn in
+  FitAspect(&w, &h, aspect);
+  *width = w;
+  *height = h;
+  return true;
+}
+
+// [win-builds] 2026-11-30 audit C6
+std::string ListedResolutionChoice(const std::string& choice) {
+  return choice == "4k" ? "2160p" : choice == "8k" ? "4320p" : choice;
+}
+
+// [win-builds] 2026-11-30 audit C7
+// [win-builds] 2026-12-01 res-fix rev 3.2: Wayland lets no program switch the monitor's mode; SDL3 emulates the
+// mode instead (SDL_HINT_VIDEO_WAYLAND_MODE_EMULATION, on by default): the window is the mode's size and the
+// compositor scales it to the screen, with bars keeping its shape (SDL_HINT_VIDEO_WAYLAND_MODE_SCALING "aspect",
+// the default). X11 (xrandr) and Windows really switch the monitor.
+bool DisplayModesScaledByDesktop() {
+#if defined(_WIN32)
+  return false;  // (Windows switches the monitor; its SDL is the runtime DLL's, as in GetScreenSize)
+#else
+  const char* driver = SDL_GetCurrentVideoDriver();
+  return driver && std::strcmp(driver, "wayland") == 0;
+#endif
+}
+
+bool IsFullscreenSetting() {
+  const std::string value = rex::cvar::GetFlagByName("fullscreen");
+  return value == "true" || value == "1";
+}
+
+// [win-builds] 2026-12-01 res-fix rev 3.2 (the CoD3 thread's edge sheet, row 1.21: Alt+Enter did nothing)
+void ToggleFullscreenSetting() {
+  const bool fullscreen = !IsFullscreenSetting();
+  REXLOG_INFO("cod3: Alt+Enter: {}", fullscreen ? "fullscreen" : "windowed");
+  // the setting itself, as F2's Display mode and r_fullscreen change it: its change callback (the SDK's rex_app.cpp)
+  // turns the window, and NamedResolutionSizesWindow gives it the chosen resolution's mode or size
+  rex::cvar::SetFlagByName("fullscreen", fullscreen ? "true" : "false");
+}
+
+// [win-builds] 2026-11-30 audit C1
+bool FullscreenModeForChoice(const std::string& choice, uint32_t screen_width, uint32_t screen_height,
+                             const std::vector<std::pair<uint32_t, uint32_t>>& modes, uint32_t* width,
+                             uint32_t* height, std::string* refused) {
+  uint32_t w = 0, h = 0;
+  if (!ParseResolutionChoice(choice, &w, &h)) return false;  // auto, original: the desktop's size
+  // [win-builds] 2026-11-30 res-fix rev 3.1 (the CoD3 thread: no shortcuts): the size the option names, exactly; every
+  // list label gives the full size ("1080p (1920x1080)", the in-game "1920 X 1080"), so a named size no longer
+  // takes the screen's shape (rev 3 made 1080p on a 2560x1080 screen 2560x1080). A size the display has no mode of
+  // is refused with the reason, as a size the card can't draw: the native renderer never draws one size and
+  // stretches it to another. modes empty (not known): asked for, and the SDK logs the nearest the display gave.
+  (void)screen_width;
+  (void)screen_height;
+  if (!NativeSizeAllowed(w, h, refused)) return false;  // refused, never shrunk (res-fix)
+  if (!modes.empty() && std::find(modes.begin(), modes.end(), std::make_pair(w, h)) == modes.end()) {
+    if (refused) *refused = fmt::format("the monitor has no {}x{} mode", w, h);
+    return false;
+  }
+  *width = w;
+  *height = h;
+  return true;
+}
+
 void SetRenderPlan(const RenderPlan& plan) {
   std::lock_guard lock(g_plan_mutex);
   g_plan = plan;
@@ -327,43 +511,50 @@ RenderPlan PlanForView(const std::string& choice, uint32_t view_width, uint32_t 
   uint32_t display_width = 0, display_height = 0;
   DisplayRect(view_width, view_height, aspect, &display_width, &display_height);
   if (choice == "original") {
-    // The Xbox 360's own table entry (1040x624 with its 2x MSAA) at scale 1,
+    // The Xbox 360's own table entry (1040x624) at scale 1,
     // stretched to the screen like the console's video scaler did; a bigger
     // scale would draw more than the screen and shrink it.
     RenderPlan plan;
     plan.choice = "original";
     plan.scale = 1;
+    // [rexglue-native thread2] 2026-12-07 lowspec: the game's 2x MSAA only as cod3_game_msaa says (the struct's default is on, the console's):
+    // 0 off (the default), 1 on, -1 the console's own (on; its 1040x624 always fits the console's EDRAM).
+    // WantGameMsaa decides the same at R_SetMultisample.
+    plan.msaa = REXCVAR_GET(cod3_game_msaa) != 0;
     plan.display_width = display_width;
     plan.display_height = display_height;
     plan.edram_tiles = EdramTilesAvailable();
     return plan;
   }
 
-  const bool typed = choice.find('x') != std::string::npos;
+  const bool typed = IsTypedResolution(choice);  // [win-builds] 2026-11-30 res-fix: "2560X1080" too
   uint32_t width = 0, height = 0;
   std::string note;
   if (!ParseResolutionChoice(choice, &width, &height)) {
     width = display_width;  // "auto": the window or screen, pixel for pixel
     height = display_height;
   } else {
-    // A named resolution counts lines: 1440p on a 21:9 screen is 3440x1440,
-    // 1080p in a 4:3 picture 1440x1080.
-    if (!typed && !IsSixteenByNine(aspect)) width = uint32_t(float(height) * aspect + 0.5f);
-    // The picture's shape (a typed size within 1% of it stays as typed).
+    // [win-builds] 2026-11-30 res-fix rev 3.2 (the CoD3 thread: a label has to be true in every mode): a named
+    // resolution is the size its label gives, as a typed one is (1440p is 2560x1440). It counted lines before
+    // (1440p in a 21:9 picture was 3440x1440, 1080p in a 4:3 one 1440x1080), which no label said. The picture's
+    // shape still applies to both (a size within 1% of it stays as it is), and the note below says what is drawn
+    // instead whenever it isn't the size asked for.
+    // The picture's shape (a size within 1% of it stays as it is).
     const uint32_t typed_width = width, typed_height = height;
     FitAspect(&width, &height, aspect);
-    if (typed && (width != typed_width || height != typed_height))
+    if (width != typed_width || height != typed_height)
       note = fmt::format("{} is {:.2f}:1 but the picture's shape (Aspect ratio) is {:.2f}:1, so the "
                          "game draws {}. Aspect ratio \"Match the render resolution\" keeps the "
                          "size's own shape.",
-                         Size(typed_width, typed_height), float(typed_width) / float(typed_height),
-                         aspect, Size(width, height));
+                         typed ? Size(typed_width, typed_height)
+                               : choice + " (" + Size(typed_width, typed_height) + ")",
+                         float(typed_width) / float(typed_height), aspect, Size(width, height));
     // Never bigger than the window: it would only be shrunk to fit.
     if (width > display_width || height > display_height) {
       if (!note.empty()) note += " ";
       // The picture's size on the screen or window: the whole of it for the
       // game's 16:9 on a 16:9 screen, less with bars for another shape.
-      const char* where = rex::cvar::GetFlagByName("fullscreen") == "true" ? "screen" : "window";
+      const char* where = IsFullscreenSetting() ? "screen" : "window";  // [win-builds] 2026-11-30 audit C7
       note += fmt::format("{} is bigger than the picture on the {} ({}), so the game draws that "
                           "size: a bigger picture would only be shrunk to fit.",
                           typed ? Size(width, height) : choice, where,
@@ -543,6 +734,10 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSettleTime = std::chrono::milliseconds(300);
 // Frames to wait for a safe moment before leaving it to the next start.
 constexpr int kMaxWaitFrames = 600;
+// [acct2-main] 2026-11-28 (owner: any frame rate) and at least this long: 600 frames alone were 0.6 s uncapped at
+// 1000 fps (a change made during a film was put off to the next start) and 30 s at 20 fps.
+constexpr auto kMaxWaitTime = std::chrono::seconds(10);
+Clock::time_point g_wait_since{};  // when the current wait began (game thread)
 
 // What the settings ask for. A table entry's size ("original",
 // cod3_game_mode) is read on the game thread.
@@ -815,7 +1010,8 @@ void ApplyPending(PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("cod3: render resolution {}x{}: waiting ({})", width, height, why);
       g_wait_reason = why;
     }
-    if (++g_wait_frames < kMaxWaitFrames) return;
+    if (g_wait_frames == 0) g_wait_since = Clock::now();  // [acct2-main] 2026-11-28
+    if (++g_wait_frames < kMaxWaitFrames || Clock::now() - g_wait_since < kMaxWaitTime) return;
     why = "no safe moment came: " + why;
     outcome = Outcome::kRefused;
   }
@@ -862,16 +1058,60 @@ void ApplyPending(PPCContext& ctx, uint8_t* base) {
 std::mutex g_picture_mutex;
 cod3::WindowPicture g_window_picture;
 
+// [rexglue-native thread2] 2026-12-01 first frame: one picture is another (NoteWindowSize's check at ngl_vk's start)
+bool SamePicture(const cod3::WindowPicture& a, const cod3::WindowPicture& b) {
+  return a.window_width == b.window_width && a.window_height == b.window_height && a.picture_x == b.picture_x &&
+         a.picture_y == b.picture_y && a.picture_width == b.picture_width && a.picture_height == b.picture_height &&
+         a.shape_x == b.shape_x && a.shape_y == b.shape_y && a.drawn_width == b.drawn_width &&
+         a.drawn_height == b.drawn_height && a.fit == b.fit;
+}
+
+std::string PictureWords(const cod3::WindowPicture& p) {
+  return p.drawn_width ? fmt::format("{}x{} drawn, at {},{} as {}x{}", p.drawn_width, p.drawn_height, p.picture_x,
+                                     p.picture_y, p.picture_width, p.picture_height)
+                       : fmt::format("the window's own, at {},{} as {}x{}", p.picture_x, p.picture_y,
+                                     p.picture_width, p.picture_height);
+}
+
 void NoteWindowPicture(uint32_t width, uint32_t height, float aspect) {
-  const cod3::PictureRect rect = cod3::PictureInView(width, height, aspect);
   cod3::WindowPicture picture;
   picture.window_width = width;
   picture.window_height = height;
-  picture.picture_x = rect.x;
-  picture.picture_y = rect.y;
-  picture.picture_width = rect.width;
-  picture.picture_height = rect.height;
-  cod3::ShapeRatio(aspect, &picture.shape_x, &picture.shape_y);
+  // [win-builds] 2026-12-01 res-fix rev 3.3: a chosen size is drawn at that size and scaled into the window or screen
+  // by Display scaling, by ngl_vk itself (ngl_vk_set_window_fit); its place is ngl_vk_fit_rect's
+  uint32_t drawn_w = 0, drawn_h = 0, rect_w = 0, rect_h = 0;
+  int32_t rect_x = 0, rect_y = 0;
+  const int scaling = cod3::DisplayScaling();
+  const bool chosen = cod3::ChosenPicture(aspect, &drawn_w, &drawn_h);
+  if (chosen && (drawn_w > width || drawn_h > height)) {
+    // bigger than the window or screen: it would only be shrunk (owner 11-24: nothing drawn bigger and shrunk), so the
+    // largest picture of its shape that fits is drawn (F2's Now line says so)
+    const double shrink = std::min(double(width) / drawn_w, double(height) / drawn_h);
+    drawn_w = std::max<uint32_t>(1, uint32_t(drawn_w * shrink));
+    drawn_h = std::max<uint32_t>(1, uint32_t(drawn_h * shrink));
+  }
+  if (chosen &&
+      cod3::NativeFitRect(scaling, drawn_w, drawn_h, width, height, &rect_x, &rect_y, &rect_w, &rect_h)) {
+    picture.picture_x = rect_x;
+    picture.picture_y = rect_y;
+    picture.picture_width = rect_w;
+    picture.picture_height = rect_h;
+    picture.drawn_width = drawn_w;
+    picture.drawn_height = drawn_h;
+    picture.fit = scaling;
+    // the shape the presenter takes the picture with when it goes through the CPU (ngl_side Show: the presenter
+    // places it): the window's when it is stretched over all of it, else its own (centered isn't offered there)
+    cod3::ShapeRatio(scaling == cod3::kScalingStretch ? float(width) / float(height)
+                                                      : float(drawn_w) / float(drawn_h),
+                     &picture.shape_x, &picture.shape_y);
+  } else {
+    const cod3::PictureRect rect = cod3::PictureInView(width, height, aspect);
+    picture.picture_x = rect.x;
+    picture.picture_y = rect.y;
+    picture.picture_width = rect.width;
+    picture.picture_height = rect.height;
+    cod3::ShapeRatio(aspect, &picture.shape_x, &picture.shape_y);
+  }
   std::lock_guard lock(g_picture_mutex);
   g_window_picture = picture;
 }
@@ -879,7 +1119,8 @@ void NoteWindowPicture(uint32_t width, uint32_t height, float aspect) {
 void WatchSettings() {
   for (const char* name : {"cod3_render_resolution", "cod3_render_method", "cod3_render_percent",
                            "cod3_game_width", "cod3_game_height", "cod3_game_mode", "cod3_game_msaa",
-                           "cod3_aspect_ratio", "present_letterbox"})
+                           "cod3_aspect_ratio", "present_letterbox", "cod3_display_scaling",
+                           "cod3_fullscreen_exclusive"})  // [win-builds] res-fix rev 3.3
     rex::cvar::RegisterChangeCallback(name, [](std::string_view, std::string_view) {
       g_settings_changed.store(true, std::memory_order_relaxed);
     });
@@ -900,7 +1141,29 @@ void NoteWindowSize(uint32_t width, uint32_t height) {
   // [rexglue-native thread2] 2026-11-24: the settings that move the picture (the shape, present_letterbox) are
   // watched below; read once here so the picture is worked out again for them too
   const bool settings = g_settings_changed.exchange(false, std::memory_order_relaxed);
-  if (!g_watching || changed || settings) NoteWindowPicture(width, height, aspect);
+  // [win-builds] 2026-12-01 res-fix rev 3.3: and once when the native renderer has started (ChosenPicture waits for it)
+  static bool started_seen = false;
+  uint32_t sw = 0, sh = 0;
+  const bool started = !started_seen && NativeDrawnSize(&sw, &sh);
+  started_seen |= started;
+  if (!g_watching || changed || settings || started) {
+    // [rexglue-native thread2] 2026-12-01 first frame: the note at ngl_vk's start stays, as a check only. The plan
+    // was made with the limit known before the start (NativeTargetLimit), so ngl_vk's own answer must not change it;
+    // if it does, the first picture was planned wrong (a bug: the device asked first wasn't ngl_vk's), said once.
+    cod3::WindowPicture before;
+    {
+      std::lock_guard lock(g_picture_mutex);
+      before = g_window_picture;
+    }
+    NoteWindowPicture(width, height, aspect);
+    if (started && g_watching && !changed && !settings) {
+      std::lock_guard lock(g_picture_mutex);
+      if (!SamePicture(before, g_window_picture))
+        REXLOG_WARN("cod3: render resolution: the window's picture changed when the native renderer started ({} -> "
+                    "{}): the first picture was planned without ngl_vk's real limit (a bug)",
+                    PictureWords(before), PictureWords(g_window_picture));
+    }
+  }
   if (!g_watching) {
     // The first size is the one the start planned for.
     g_watching = true;
@@ -916,25 +1179,114 @@ void NoteWindowSize(uint32_t width, uint32_t height) {
 }
 
 void NamedResolutionSizesWindow(rex::ui::Window* window) {
+  if (!window) return;
+  const std::string choice = rex::cvar::GetFlagByName("cod3_render_resolution");
+#if defined(REX_UI_WINDOW_FULLSCREEN_MODE_SIZE)
+  // [win-builds] 2026-11-30 audit C1: fullscreen at the chosen resolution, an exclusive mode of that size (either
+  // renderer); "auto" and "original": the desktop's own size. Set whether or not the window is fullscreen now, so
+  // going fullscreen later (F2, the game's Options, r_fullscreen) takes it at once.
+  {
+    // the choice and the display's size last turned into a mode size (none yet); another display (F2 > Display)
+    // has other modes, so a change of either is worked out again
+    static std::string mode_applied = "\x01";
+    uint32_t screen_width = 0, screen_height = 0, mode_width = 0, mode_height = 0;
+    window->GetCurrentDisplaySize(&screen_width, &screen_height);
+    // [win-builds] 2026-11-30 res-fix rev 3.1: with the native renderer, not before the card's limit is known, so a
+    // size it can't draw is refused before the monitor is switched to it. Nothing waits: returns at once each frame
+    // until then.
+    // [rexglue-native thread2] 2026-12-01 first frame: the limit is known before ngl_vk starts (NativeTargetLimit,
+    // LearnNativeTargetLimit), so the mode is set at the app's start (OnCreateDialogs), before the first picture;
+    // was: once ngl_vk had started (NativeDrawnSize), after its first picture
+    const bool native_on = rex::cvar::GetFlagByName("cod3_native_vulkan") == "true";
+    uint32_t limit_w = 0, limit_h = 0;
+    const bool ready = !native_on || (REXCVAR_GET(cod3_debug_firstframe_old)  // PROOF SWITCH, removed at landing
+                                          ? NativeDrawnSize(&limit_w, &limit_h)
+                                          : NativeTargetLimit(&limit_w, &limit_h));
+    // [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29, a 4:3 size stretched; the CoD3 thread: the result may
+    // not depend on the monitor, the graphics card's scaling panel or Wayland): fullscreen stays borderless at the
+    // desktop's size, and a chosen size is drawn at that size and scaled by the game itself (cod3_display_scaling,
+    // NoteWindowPicture). The monitor is switched to the chosen size only with cod3_fullscreen_exclusive, an explicit
+    // choice whose stretch or bars are the monitor's or the card's.
+    const bool exclusive = FullscreenExclusive();
+    const std::string key = choice + "@" + std::to_string(screen_width) + "x" + std::to_string(screen_height) +
+                            (exclusive ? "#exclusive" : "");
+    if (ready && key != mode_applied && !exclusive) {
+      window->SetFullscreenModeSize(0, 0);
+      uint32_t w = 0, h = 0;
+      std::string refused;
+      if (ParseResolutionChoice(choice, &w, &h) && !NativeSizeAllowed(w, h, &refused))
+        REXLOG_WARN("cod3: render resolution {}: {}; the game draws the desktop's own size", choice, refused);
+      else if (w)
+        REXLOG_INFO("cod3: render resolution {}: fullscreen stays at the desktop's {}x{} (borderless); the game "
+                    "draws {}x{} and scales it itself (Display scaling: {})",
+                    choice, screen_width, screen_height, w, h, REXCVAR_GET(cod3_display_scaling));
+      mode_applied = key;
+    } else if (ready && key != mode_applied) {
+      std::string refused;
+      if (FullscreenModeForChoice(choice, screen_width, screen_height, window->GetDisplayModeSizes(), &mode_width,
+                                  &mode_height, &refused)) {
+        // [win-builds] 2026-11-30 res-fix edge case: the desktop's own size needs no mode change; borderless, as
+        // "auto" (1440p on a 1440p monitor switched it to exclusive for nothing, and Alt+Tab then changed modes)
+        if (mode_width == screen_width && mode_height == screen_height) mode_width = mode_height = 0;
+        window->SetFullscreenModeSize(mode_width, mode_height);
+        if (mode_width)
+          REXLOG_INFO("cod3: render resolution {}: fullscreen is the display mode {}x{} (the screen {}x{})", choice,
+                      mode_width, mode_height, screen_width, screen_height);
+        else
+          REXLOG_INFO("cod3: render resolution {}: the screen's own size, fullscreen stays borderless", choice);
+      } else {
+        window->SetFullscreenModeSize(0, 0);
+        if (!refused.empty())
+          REXLOG_WARN("cod3: render resolution {}: {}; fullscreen keeps the desktop's own size", choice, refused);
+        else if (mode_applied != "\x01")
+          REXLOG_INFO("cod3: render resolution {}: fullscreen keeps the desktop's own size", choice);
+      }
+      mode_applied = key;
+    }
+  }
+#endif
 #if defined(REX_UI_WINDOW_SET_CLIENT_PHYSICAL_SIZE)
   static std::string applied;  // the choice last applied to the window ("" = none: auto, or not native)
-  if (!window) return;
-  std::string choice = rex::cvar::GetFlagByName("cod3_render_resolution");
   uint32_t width = 0, height = 0;
-  const bool native = rex::cvar::GetFlagByName("cod3_native_vulkan") == "true";
+  // [rexglue-native thread2] 2026-12-01 native-only: whether the native renderer started (not the retired setting)
+  const bool native = cod3::ngl_side::NativeStarted();
   if (!native || !ParseResolutionChoice(choice, &width, &height)) {
     applied.clear();
     return;
   }
-  if (choice == applied || window->IsFullscreen()) return;  // done for this choice (or later, once windowed)
-  applied = choice;
+  // [win-builds] 2026-12-01 res-fix rev 3.2 (the CoD3 thread's edge sheet, row 2.16): the window's size in pixels
+  // depends on the display's scale where windows are sized in points (Wayland, macOS; SDK 0324 rev 3.2), so a new
+  // scale (a setting changed, or the window moved to another monitor) sizes it again; a size changed by hand at the
+  // same scale is left alone
+  const std::string key = choice + "@" + std::to_string(window->GetDpi());
+  if (key == applied || window->IsFullscreen()) return;  // done for this choice and scale (or later, once windowed)
+  // [win-builds] 2026-11-30 res-fix rev 3.1 (the CoD3 thread: driven by the event, no fixed wait): the window is sized
+  // once the card's limit is known, never before: a size the card can't draw would otherwise size the window first
+  // and be refused only later. Nothing waits: this runs on the UI thread each frame (cod3_app.cpp) and returns at
+  // once until then. A native renderer that never starts is a start failure, logged where it fails (ngl_side,
+  // ngl_vk); the window then keeps its size.
+  // [rexglue-native thread2] 2026-12-01 first frame: the limit is known before ngl_vk starts (NativeTargetLimit), so
+  // the window is asked for the chosen size at the app's start (OnCreateDialogs), seconds before the first picture;
+  // was: once ngl_vk had started (NativeDrawnSize), after its first picture. Not known before the start (no Vulkan
+  // device to ask): once ngl_vk has started, as before.
+  if (uint32_t lw = 0, lh = 0; REXCVAR_GET(cod3_debug_firstframe_old)  // PROOF SWITCH, removed at landing
+                                   ? !NativeDrawnSize(&lw, &lh)
+                                   : !NativeTargetLimit(&lw, &lh))
+    return;
+  applied = key;
+  // [win-builds] 2026-11-30 audit C2, res-fix: a size this card can't draw is refused, never a window it would
+  // have to scale the picture into
+  if (std::string why; !NativeSizeAllowed(width, height, &why)) {
+    REXLOG_WARN("cod3: render resolution {}: {}; the window keeps its size", choice, why);
+    return;
+  }
   if (window->GetActualPhysicalWidth() == width && window->GetActualPhysicalHeight() == height) return;
   const bool asked = window->SetClientPhysicalSize(width, height);
   REXLOG_INFO("cod3: render resolution {}: the window is {} {}x{} (was {}x{}); the native picture follows it",
               choice, asked ? "asked for" : "can't be set to (maximized?)", width, height,
               window->GetActualPhysicalWidth(), window->GetActualPhysicalHeight());
 #else
-  (void)window;
+  (void)choice;
 #endif
 }
 
@@ -943,6 +1295,80 @@ bool GetWindowPicture(WindowPicture* picture) {
   if (!g_window_picture.picture_width) return false;
   *picture = g_window_picture;
   return true;
+}
+
+// [win-builds] 2026-12-01 res-fix rev 3.3.1 (render_resolution.h)
+void ShownPictureRect(const WindowPicture& picture, int32_t* x, int32_t* y, uint32_t* width, uint32_t* height) {
+  *x = picture.picture_x;
+  *y = picture.picture_y;
+  *width = picture.picture_width;
+  *height = picture.picture_height;
+  if (picture.drawn_width && picture.drawn_height && picture.window_width && picture.window_height) {
+    int32_t rx = 0, ry = 0;
+    uint32_t rw = 0, rh = 0;
+    if (NativeWindowRect(picture.drawn_width, picture.drawn_height, picture.window_width, picture.window_height, &rx,
+                         &ry, &rw, &rh) &&
+        rw && rh) {
+      *x = rx;
+      *y = ry;
+      *width = rw;
+      *height = rh;
+    }
+  }
+}
+
+void ExactShape(uint32_t width, uint32_t height, uint32_t* shape_x, uint32_t* shape_y) {
+  constexpr uint64_t kMost = 4095;  // the SDK's limit for a guest display size
+  if (!width || !height) {
+    *shape_x = 16;
+    *shape_y = 9;
+    return;
+  }
+  const uint32_t g = std::gcd(width, height);
+  uint64_t num = width / g, den = height / g;
+  if (num > kMost || den > kMost) {
+    // The closest fraction with both parts at most 4095 (continued fractions: each convergent is the best
+    // approximation for its size), so the presenter's rounding still gives the window's size to the pixel.
+    uint64_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+    uint64_t a_num = num, a_den = den;
+    uint64_t best_p = std::max<uint64_t>(1, std::min<uint64_t>(kMost, num * kMost / std::max(num, den)));
+    uint64_t best_q = std::max<uint64_t>(1, std::min<uint64_t>(kMost, den * kMost / std::max(num, den)));
+    while (a_den) {
+      const uint64_t a = a_num / a_den;
+      const uint64_t p2 = a * p1 + p0, q2 = a * q1 + q0;
+      if (p2 > kMost || q2 > kMost) {
+        // the last step doesn't fit: its largest part that does (a semiconvergent), when it is closer
+        uint64_t k = a;
+        if (p1) k = std::min(k, (kMost - p0) / p1);
+        if (q1) k = std::min(k, (kMost - q0) / q1);
+        if (k >= 1) {
+          const uint64_t sp = k * p1 + p0, sq = k * q1 + q0;
+          // |sp/sq - num/den| < |best_p/best_q - num/den|, in whole numbers
+          const auto off = [&](uint64_t pp, uint64_t qq) {
+            const uint64_t l = pp * den, r = num * qq;
+            return std::pair<uint64_t, uint64_t>(l > r ? l - r : r - l, qq);
+          };
+          const auto [e1, d1] = off(sp, sq);
+          const auto [e0, d0] = off(best_p, best_q);
+          if (e1 * d0 < e0 * d1) {
+            best_p = sp;
+            best_q = sq;
+          }
+        }
+        break;
+      }
+      best_p = p2;
+      best_q = q2;
+      p0 = p1, q0 = q1, p1 = p2, q1 = q2;
+      const uint64_t r = a_num - a * a_den;
+      a_num = a_den;
+      a_den = r;
+    }
+    num = best_p;
+    den = best_q;
+  }
+  *shape_x = uint32_t(num);
+  *shape_y = uint32_t(den);
 }
 
 void RequestRenderResolution() {
@@ -996,14 +1422,24 @@ REX_HOOK_RAW(sub_82130808) {
 #if defined(COD3_MP)
   cod3::mp_test::EachFrame(base);  // [claude-9b] tests: the menu page trace (cod3_debug_menu_pages)
 #endif
+  // [rexglue-native thread2 helper] 2026-12-01 ridetest, both programs: cod3_test_ride (a ride through the game's own
+  // use) and cod3_debug_vehicle_counters; nothing runs while both are off.
+  cod3::ride_test::EachFrame(base);
   g_fresh_list = ReadU32(base, lv::kCurrentList);
   g_fresh_cursor = ReadU32(base, lv::kListCursor);
 }
 
 // Com_Frame: the top of the game's frame, where the last frame has been
 // drawn and shown. A waiting resolution change runs here.
+// [rexglue-native thread2 mousehitch] 2026-12-07 the loading screen's update (0x82525190; cod3mp 0x82545F88 through
+// mp_aliases.h): the loader calls it about every 16.7 ms while a level loads (its callback 0x82526240, decomp
+// 82520000.c:3089-3103), when no Com_Frame runs. A beat: the game thread is alive, so a load is not taken for a stall
+// (HITCH.md section 7).
+// fixes1207: the beat is taken in watchdog.cpp's hook of 0x82525190 (one hook per function).
+
 REX_EXTERN(__imp__Com_Frame);
 REX_HOOK_RAW(Com_Frame) {
+  cod3::MouseLook::Get().NoteGameThreadBeat();  // [mousehitch] HITCH.md section 7
   if (g_pending_flag.load(std::memory_order_acquire)) ApplyPending(ctx, base);
   __imp__Com_Frame(ctx, base);
 }

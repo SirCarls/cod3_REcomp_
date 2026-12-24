@@ -41,6 +41,7 @@ class MpConsoleKeyListener : public rex::ui::WindowInputListener {
   std::function<void(bool shift)> on_toggle;
   std::function<void()> on_close;
   std::function<void()> on_settings;
+  std::function<void()> on_fullscreen;  // [win-builds] 2026-12-01 res-fix rev 3.2: Alt+Enter
 
   void OnKeyDown(rex::ui::KeyEvent& e) override;
   void OnKeyChar(rex::ui::KeyEvent& e) override;

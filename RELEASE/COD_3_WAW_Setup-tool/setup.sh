@@ -41,13 +41,13 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
       exec python "$TOOL" "$@"
     fi
     shlog "Windows shell $(uname -s): no 64-bit Python 3.9+ with Tkinter; handing over to setup.bat"
-    # No Windows Python yet: setup.bat installs it (winget) and starts the
+    # No Windows Python yet: setup.bat fetches it and starts the
     # tool. MSYS turns a lone "/c" into a path, so it gets "//c" there.
     # [acct2-decomp] 2026-11-21: "call" first: when what follows /c starts
     # with a quote, cmd drops that quote and the last one on the line unless
     # the quoted path is plain (no ( ) & ^ @ < > |, no other quotes), so a
     # folder like "cod3 (1)" or any quoted argument broke the start.
-    echo "Python for Windows isn't installed yet; setup.bat installs it..."
+    echo "Python for Windows isn't here yet; setup.bat fetches it..."
     case "$(uname -s)" in
       CYGWIN*) exec cmd.exe /c call "$(winpath "$HERE/setup.bat")" "$@" ;;
       *) exec cmd.exe //c call "$(winpath "$HERE/setup.bat")" "$@" ;;

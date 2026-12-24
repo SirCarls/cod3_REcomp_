@@ -1,0 +1,31 @@
+SDK patch 0369 (portable-1221): installing the SDK no longer writes outside its own folders.
+Upstream's install step registered its prefix in the CMake User Package Registry: on Linux and macOS a file in
+~/.cmake/packages/rexglue, on Windows a value under HKCU\Software\Kitware\CMake\Packages\rexglue. Every install from
+every work folder left an entry in the user's home folder and nothing removes them (24 were found on one PC on
+2026-12-21, most naming folders that were gone). The setup tool names its SDK with CMAKE_PREFIX_PATH and turns the
+registry off when it looks for the SDK (c3w/pipeline.py, c3w/x360_ports.py), so the entries were never used. The
+registration is now behind REXGLUE_REGISTER_PACKAGE, off by default.
+
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -195,6 +195,14 @@
+ #
+ # Windows: HKCU\Software\Kitware\CMake\Packages\rexglue  (REG_SZ, value name = MD5 hash)
+ # Unix:    ~/.cmake/packages/rexglue/<hash>               (file containing prefix path)
++#
++# [cod3 0369] Off unless asked for (-DREXGLUE_REGISTER_PACKAGE=ON). The registry is in
++# the user's home folder (or the Windows registry), outside the folders a build may
++# write to, and nothing ever removes an entry: every install of every work folder
++# left one behind, and a later find_package(rexglue) without a prefix path could
++# pick an SDK installed long ago. Builds name their SDK with CMAKE_PREFIX_PATH.
++option(REXGLUE_REGISTER_PACKAGE "Register the install prefix in the CMake User Package Registry" OFF)
++if(REXGLUE_REGISTER_PACKAGE)
+ install(CODE [[
+     # Normalize path casing on Windows before hashing to avoid duplicate entries
+     if(CMAKE_HOST_WIN32)
+@@ -219,3 +227,4 @@
+     message(STATUS "Registered rexglue in CMake user package registry")
+     message(STATUS "  -> ${CMAKE_INSTALL_PREFIX}")
+ ]])
++endif()

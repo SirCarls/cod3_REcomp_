@@ -42,10 +42,15 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct PPCContext;
 namespace rex::ui {
 class Window;
+}
+namespace rex::system {
+class IGraphicsSystem;
 }
 
 namespace cod3 {
@@ -162,11 +167,58 @@ inline constexpr ResolutionChoice kResolutionChoices[] = {
 
 // "720p", "1080p", "1440p", "2160p"/"4k", "4320p"/"8k" or "WxH" (within the
 // custom limits above); false for "auto", "original", "" or anything else.
+// [win-builds] 2026-11-30 res-fix: also "1920X1080", "1080P" and spaces around the x ("1920 x 1080"), as a settings
+// file or the console may have them; was: those were taken for "auto" without a word.
 bool ParseResolutionChoice(const std::string& choice, uint32_t* width, uint32_t* height);
+// [win-builds] 2026-11-30 res-fix: a size of the player's own ("2560x1080", any case), not a named one.
+bool IsTypedResolution(const std::string& choice);
+// [win-builds] 2026-11-30 res-fix: the setting as it should be written: "1920x1080" for a typed size, the listed name
+// for a named one ("1080P" -> "1080p", "4k" stays "4k"), "auto" / "original" in lower case; "" when it isn't a
+// choice at all (the caller says so instead of writing it).
+std::string NormalizedResolutionChoice(const std::string& choice);
 
 // The current mode of the display the game is put on (F2 > Video > Display), or of the
 // primary one, in physical pixels.
 bool GetScreenSize(uint32_t* width, uint32_t* height);
+// [win-builds] 2026-12-01 res-fix rev 3.2: true on Wayland, where a fullscreen mode is the compositor scaling the
+// picture to the screen (SDL3's mode emulation), not the monitor switched
+bool DisplayModesScaledByDesktop();
+// [win-builds] 2026-12-01 res-fix rev 3.2: Alt+Enter, fullscreen or windowed through the "fullscreen" setting, so
+// the setting, F2 and the window agree (saved with the other settings when F2 saves; UI thread)
+void ToggleFullscreenSetting();
+
+// [win-builds] 2026-11-30 (owner 23:19: "Make the resolutions function properly without any shortcuts"; audit
+// RES-AUDIT-2026-11-30.md C1, C2, C6, C7; the CoD3 thread: the device's real limits, not a flat 7680x4320).
+// The largest picture this graphics card's native renderer can be asked for (ngl_vk_max_target_size: its largest
+// image and framebuffer), in pixels; false when not known (the native renderer off, or its device not known). In
+// game/ngl_side.cpp.
+// [rexglue-native thread2] 2026-12-01 first frame: known before ngl_vk starts too (LearnNativeTargetLimit), so the
+// first picture is planned at the chosen size; ngl_vk's own answer once it has started.
+bool NativeTargetLimit(uint32_t* width, uint32_t* height);
+// [rexglue-native thread2] 2026-12-01 first frame: learns NativeTargetLimit's answer before ngl_vk starts, from the
+// device it will draw on: the window's Vulkan device (graphics: the app's graphics system, its presenter set up) with
+// cod3_native_shared_device, else the GPU ngl_vk picks for a device of its own (a temporary Vulkan instance, no
+// device). The app calls it on the UI thread at its start, before the runtime (OnCreateDialogs, ApplyRenderResolution);
+// once is enough, later calls do nothing. In game/ngl_side.cpp.
+void LearnNativeTargetLimit(rex::system::IGraphicsSystem* graphics);
+// The size the native picture is drawn at now (ngl_side's target); false before it is chosen. In game/ngl_side.cpp.
+bool NativeDrawnSize(uint32_t* width, uint32_t* height);
+// A chosen size the native renderer can draw on this card. False, with *why in plain words, when it is larger
+// than NativeTargetLimit: such a size is refused (the window and the screen's mode stay as they are; F2 says why),
+// never drawn smaller and stretched. True when the native renderer is off or its limit isn't known yet.
+bool NativeSizeAllowed(uint32_t width, uint32_t height, std::string* why);
+// "4k" / "8k" as the listed "2160p" / "4320p" (the other names ParseResolutionChoice takes for them).
+std::string ListedResolutionChoice(const std::string& choice);
+// The "fullscreen" setting is on ("true", or "1" written by hand).
+bool IsFullscreenSetting();
+// The exclusive fullscreen mode a render resolution asks for on a screen of screen_width x screen_height (the
+// display's desktop size), in physical pixels: exactly the size the option names (1080p is 1920x1080, as its label
+// says) or as typed. modes: the sizes the display offers (Window::GetDisplayModeSizes; empty when not known). False
+// for "auto" and "original" (the desktop's own size, as before), for a size NativeSizeAllowed refuses, and for a size
+// the display has no mode of (*refused set, with why, for both).
+bool FullscreenModeForChoice(const std::string& choice, uint32_t screen_width, uint32_t screen_height,
+                             const std::vector<std::pair<uint32_t, uint32_t>>& modes, uint32_t* width,
+                             uint32_t* height, std::string* refused = nullptr);
 
 // 4096 with the larger emulated EDRAM (Vulkan, SDK patch 0010), else 2048.
 void SetEdramTilesAvailable(uint32_t tiles);
@@ -226,15 +278,59 @@ struct WindowPicture {
   int32_t picture_x = 0, picture_y = 0;            // the picture's place in it
   uint32_t picture_width = 0, picture_height = 0;  // and its size
   uint32_t shape_x = 16, shape_y = 9;              // its shape for Presenter::RefreshGuestOutput
+  // [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29: a 4:3 size stretched over a wider screen): with
+  // the native renderer and a chosen resolution, the size drawn (drawn_width x drawn_height: the chosen size, in the
+  // picture's shape) and how it fills the window (fit, DisplayScaling: ngl_vk's NGL_VK_FIT_*); the picture's place
+  // above is then ngl_vk_fit_rect's, the rect ngl_vk copies it to, so the HUD, the menus and the mouse map through
+  // the same sums. 0 x 0: no chosen size ("auto", "original", the emulated GPU): drawn at the picture's own size.
+  uint32_t drawn_width = 0, drawn_height = 0;
+  int fit = 0;
 };
 bool GetWindowPicture(WindowPicture* picture);
+
+// [win-builds] 2026-12-01 res-fix rev 3.3: cod3_display_scaling, numbered as ngl_vk's NGL_VK_FIT_ASPECT, _STRETCH and
+// _CENTER (ngl_vk.h)
+inline constexpr int kScalingFit = 0;      // its own shape, black bars
+inline constexpr int kScalingStretch = 1;  // fills the window or screen, no bars (the default)
+inline constexpr int kScalingCenter = 2;   // pixel for pixel, black around (fitted when bigger than the window)
+int DisplayScaling();
+const char* DisplayScalingWords(int scaling);  // "stretched to", "fitted with black bars into", ...
+// cod3_fullscreen_exclusive: a chosen size switches the monitor to it in fullscreen (off: borderless, scaled by us)
+bool FullscreenExclusive();
+// The size the native renderer draws for the chosen render resolution in a picture of this shape: the chosen size
+// in that shape (FitAspect; the chosen shape itself with Aspect ratio "auto"). False with "auto", "original", the
+// emulated GPU, or a size this card can't draw (refused: the window's own size is drawn, as for "auto").
+bool ChosenPicture(float aspect, uint32_t* width, uint32_t* height);
+// ngl_vk_fit_rect (pure sums, any thread): where a width x height picture lands in an out_width x out_height window
+// under this scaling. False without ngl_vk's NGL_VK_WINDOW_FIT (then nothing is scaled: the picture is the window's).
+bool NativeFitRect(int scaling, uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height, int32_t* x,
+                   int32_t* y, uint32_t* rect_width, uint32_t* rect_height);
+// [win-builds] 2026-12-01 res-fix rev 3.3.1: ngl_vk_window_rect, where ngl_vk really puts a width x height picture in
+// an out_width x out_height image: the fit it is drawing with now (set between frames, so a Display scaling change
+// shows here once it is on the screen), the one source of truth for the mouse, the crosshair and the grenade arc.
+// False without ngl_vk's NGL_VK_WINDOW_FIT.
+bool NativeWindowRect(uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height, int32_t* x, int32_t* y,
+                      uint32_t* rect_width, uint32_t* rect_height);
+// The picture's place in the window now, in the window's pixels: for a chosen size scaled by ngl_vk,
+// NativeWindowRect of the drawn size in the window (the guest output is the window's size and the presenter paints it
+// one to one); else the noted place (picture_x, picture_y, picture_width x picture_height).
+void ShownPictureRect(const WindowPicture& picture, int32_t* x, int32_t* y, uint32_t* width, uint32_t* height);
+// The window's own shape as exact whole numbers for Presenter::RefreshGuestOutput (width:height reduced, or the
+// closest fraction with both at most 4095), so the presenter takes an image of the window's size one to one: no bars,
+// and no overscan cutoff, which only crops a picture of another shape.
+void ExactShape(uint32_t width, uint32_t height, uint32_t* shape_x, uint32_t* shape_y);
 
 // [rexglue-native thread2] 2026-11-24 (owner 07:48: the native renderer draws the required resolution, never scaled):
 // UI thread, every frame. With the native renderer (cod3_native_vulkan) and a windowed window, a named resolution
 // (720p ... 4320p, or WxH) sets the window's client area to that size in pixels (SDK 0322
 // Window::SetClientPhysicalSize), once each time the choice changes (and at start), so the native picture is drawn at
-// exactly that size; a resize by hand afterwards is kept. "auto", "original", fullscreen and the emulated GPU: nothing.
-// Without SDK 0322: nothing (the native picture draws the window's size either way).
+// exactly that size; a resize by hand afterwards is kept. "auto", "original" and the emulated GPU: nothing.
+// [win-builds] 2026-11-30 (audit C1): fullscreen too, with either renderer: a named or typed resolution makes
+// fullscreen an exclusive display mode of that size (SDK 0324 Window::SetFullscreenModeSize; FullscreenModeForChoice),
+// so the screen itself is at the chosen resolution and the picture is drawn one to one; "auto" and "original" keep
+// the desktop's size. A size larger than this card draws (NativeSizeAllowed) is refused and logged, never shrunk and
+// stretched. Without SDK 0322 / 0324: the parts they give are left out (the native picture draws the window's size
+// either way).
 void NamedResolutionSizesWindow(rex::ui::Window* window);
 
 // Plans the resolution the settings ask for (cod3_render_resolution,

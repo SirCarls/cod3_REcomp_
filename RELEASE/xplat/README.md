@@ -71,6 +71,25 @@ Adopters (each its own candidate, each landed by its owner):
 | Big Red One | the manifest, the monotonic clock in ngl_vk's pacing | waw-decomp/bro1 |
 | Finest Hour | `argv` and 8 `fopen` calls are narrow (names outside the ANSI code page fail): `xplat_utf8_args`, `xplat_fopen`; 4 timers read the wall clock: `xplat_monotonic_ns` | waw-decomp/fh1 |
 
+## Is the game folder from the right disc?
+
+[portable-1221] 2026-12-22. A game's C is translated from the program on one disc (`default.xex`, `default.xbe`), and
+other editions of the same game hold other programs under the same name. So Call of Duty 3, Call of Duty Classic, Big Red
+One and Finest Hour compare the file in their folder with the one they were made from, before their window opens (Call of
+Duty 2, Call of Duty 4, World at War and Black Ops don't yet):
+
+- the setup tool writes `<program>_disc_program.inc` beside the translated C (`c3w/disc_programs.py`): the SHA-1 of the
+  program it translated, and the game's other editions, each with whether it holds the same code;
+- `xplat/disc_program.h` compares, `xplat/disc_program_start.h` (Big Red One, Finest Hour) and
+  `xplat/disc_program_rex.hpp` (the games on the ReXGlue SDK) stop the game with a message box that names both discs.
+  The program then ends with exit code 6.
+
+An edition whose program holds the same code fits as well (Call of Duty 3's German disc, for example). Code translated
+by hand has no such file until it is written with
+`python3 -m c3w.disc_programs record PROGRAM FOLDER_OF_THE_C DISC_PROGRAM`; without it the game says in its log that it
+compared nothing. `XPLAT_NO_MESSAGE_BOX=1` leaves the box out (runs nobody watches), `XPLAT_ANY_DISC_PROGRAM=1` starts
+the game all the same.
+
 ## Windows toolchains
 
 Both are first class, and the modules choose by themselves:

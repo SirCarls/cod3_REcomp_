@@ -8,6 +8,7 @@ AdvancedOptionsMenu__vfunc_14	824CD530		dead			hand check: draw: the campaign's 
 AdvancedOptionsMenu__vfunc_19	824E6020		dead			hand check: select: the campaign's Options > Advanced page (AdvancedOptionsMenu: invert, vibration, crosshair, tags, subtitles, tank controls): the class does n
 AdvancedOptionsMenu__vfunc_30	824F07B0		dead			hand check: back: the campaign's Options > Advanced page (AdvancedOptionsMenu: invert, vibration, crosshair, tags, subtitles, tank controls): the class does not
 CG_GetViewFov	8243A198	82453810	mp			hand check: loads cg_fov's vmCvar value (0x82BA2BB8+8) into f1 and is called by CG_DrawSkyBoxPortal and CG_CalcFov's pair as in the campaign; the hook scales f1 after it
+CG_PredictPlayerState	8244AAE0	82465000	mp			hand check: CG_DrawActiveFrame calls it right after it counts the picture, in both; the same body: the snapshot's player state, the usercmds after it through Pmove, then the change since the last prediction
 CL_AdjustAngles	8250B460	82525698	mp			hand check: called at CL_CreateCmd+0x34 in both (MP CL_CreateCmd 0x8252C7A8 saves the pitch of cl 0x82C2ECF0 + client*6352 + 1668 before it and clamps the change after); MP's body only turns by keys, the hook adds the mouse after it
 CL_MouseMove	8250FF48	8252B578	mp			hand check: [claude-9b] the stick's turn; CL_CreateCmd calls it fifth in both (campaign 0x82510748: 8250B460, memset, 82509BB8, 8250B108, 8250FF48; MP 0x8252C7A8: 82525698, memset, 82522C38, 82525338, 8252B578); the same body in both: the right stick times the view's sensitivity scale (cl +5696, MP +1632) before the per-frame caps (+5700/+5704, MP +1636/+1640), turning cl's view angles (+5732/+5736, MP +1668/+1672)
 Cbuf_Execute	8247E380	824A27E8	mp			map: verified
@@ -22,7 +23,8 @@ Cmd_Ufo_f	82545128	8256AA60	mp			map: verified (hand check: Cmd_Ufo_f: the same 
 Com_DPrintf	82523A60	825448A0	mp			map: verified (hand check: Com_DPrintf -> 0x825448A0: the same code, 190 of 191 aligned calls; the 10-15 table's 0x8249A650 w)
 Com_Error	825239A0	825447E0	mp			map: verified (hand check: Com_Error -> 0x825447E0: the same code, 101 of 101 aligned calls (the same code is 2 functions in )
 Com_Frame	82536DD0	82557D60	mp			map: verified (hand check: listed both around the frame limiter: the same code, other registers (r29/r30/r28 for r30/r31/r29))
-Com_Printf	82523A58	82544898	mp			map: verified (hand check: Com_Printf (empty in retail: blr) -> 0x82544898; 17 of 18 aligned calls; the 10-15 table had the n)
+Com_ModifyMsec	825298D8	825445D0	mp			hand check: Com_Frame (0x82557D60) calls it with the real milliseconds and passes its answer on, as in the campaign; the same body but for the cap (1000 ms, campaign 100 ms) and the pause menu's 0
+Com_Printf	82523A58	82544898	mp			map: verified (hand check: Com_Printf (empty in retail: it returns at once) -> 0x82544898; 17 of 18 aligned calls; the 10-15 table had the n)
 Cvar_Get	8252BBE0	8254F458	mp			map: verified (86% equal, 96% same instruction kinds (193 vs 186 instructions); pair table: name (1); aligned calls: 128 of 1)
 Cvar_Set2	8252B850	8254F0C8	mp			map: verified
 DialogMenuSystem__vfunc_14	824CE3E8	8250BEE8	mp			hand check (10-20, [mp-menus] research A): the message boxes' draw: slot 14 -> 19 (the buttons are drawn after the base draw, 0x824E85A8)
@@ -44,16 +46,26 @@ FEText__dtor	824C71C8	824E0410	same			hand check [menus-native] 11-24 (shape: to
 FEText__vfunc_19	824CFD58	824ECCA0	same			hand check [menus-native] 11-24 (shape: tools/decomp image, primary/extended opcodes compared, dev/agents/menus-native/cmp_pairs.py): FEText::Draw, slot 19 of FEText's vtable in both (campaign 0x82070BE4-68, cod3mp 0x8207036C-68: 17 words before slot 36 in each); game/button_prompts.cpp sets the text again through slot 36 first, then calls it; 134 / 273 instructions, 4 / 10 calls (cod3mp's draw does more), shape 0.54; names_mp.toml has it at 0x824ECCA0
 FEText__vfunc_32	824D8380	824FD368	mp			hand check (11-15, [acct2-main]): slot 32, a text from a key's hash: both look the hash up in the string table (0x8252A638 / 0x8254B250) and give the text to slot 36 (+144); game/text_rekey.cpp records r4 and calls the slot again
 FEText__vfunc_33	824DEBA8	825021C0	mp			hand check (11-15, [acct2-main]): slot 33 SetTextKey (addresses_mp.h research A: identical): Localize (0x8252CB98 / 0x8254D180) of r4, then slot 36 (+144) with its text, or with the key when Localize gives 0; game/text_rekey.cpp records the key and calls the slot again
-FEText__vfunc_36	820ACDD0	820BBB90	same			hand check [menus-native] 11-24 (shape: tools/decomp image, primary/extended opcodes compared, dev/agents/menus-native/cmp_pairs.py): FEText's set-text, slot 36 (+144, as FEText__vfunc_32 / _33's rows: both call +144) of FEText's vtable in both (campaign 0x82070BE4, cod3mp 0x8207036C); the same 2 instructions in both: addi r3,r3,0x1C then b to the text member's set-text (campaign 0x824A8E00, cod3mp 0x821DF378); game/button_prompts.cpp may swap r4 for the named-buttons text; names_mp.toml has it at 0x820BBB90
+FEText__vfunc_36	820ACDD0	820BBB90	same			hand check [menus-native] 11-24 (shape: tools/decomp image, primary/extended opcodes compared, dev/agents/menus-native/cmp_pairs.py): FEText's set-text, slot 36 (+144, as FEText__vfunc_32 / _33's rows: both call +144) of FEText's vtable in both (campaign 0x82070BE4, cod3mp 0x8207036C); the same 2 instructions in both: it moves to the text member at +0x1C and jumps to its set-text (campaign 0x824A8E00, cod3mp 0x821DF378); game/button_prompts.cpp may swap the text argument for the named-buttons text; names_mp.toml has it at 0x820BBB90
 FrontEndMenuSystem__vfunc_14	824CE4D0	824DC718	mp			hand check (10-20, [mp-menus] research A): the front end's draw: slot 14 -> 19
+G_FreeEntity	8253D1A0	82587928	mp			hand check: the entity loop frees an event's entity with it 200 ms after the event, in both; the same start (its model's slot, then 0x82494118 / 0x824B14F0), after which the campaign frees the memory and MP keeps it on a free list
 IGOGrenadeCookWidget__vfunc_2	824D4B90	824FA238	same			hand check [acct2-ocr] 11-22: the grenade cook widget's update (ui/hud_overlay.cpp reads its fuse left, fuse and hidden flag: campaign +0x24 / +0x28 / +0x2D, cod3mp +0x28 / +0x2C / +0x31, set per program there); dis.py: 138 / 153 instructions, 8 calls each, mnemonics 0.91 alike, the same fields 4 bytes on in cod3mp; names_mp.toml has it at 0x824FA238
 IGOGrenadeCookWidget__vfunc_3	824C1D10	824D92B8	same			hand check [acct2-ocr] 11-22: the grenade cook widget's draw (ui/hud_overlay.cpp calls it or skips it, reads nothing); dis.py: 28 instructions and 3 calls in both, mnemonics identical, its fields (+32 / +45) 4 bytes on in cod3mp (+36 / +49); names_mp.toml has it at 0x824D92B8
 IGOHintWidget__vfunc_2	824ED5A8	82502850	same			hand check [menus-native] 11-24 (shape: tools/decomp image, primary/extended opcodes compared, dev/agents/menus-native/cmp_pairs.py): the in-game hint's update ("Press ~x to pick up ..."), building its text in a 256-byte stack buffer at +128; game/text_buffers.cpp runs it with room above its frame, the frame per program there (campaign 448, cod3mp 480 bytes); 484 / 694 instructions, 30 / 34 calls, shape 0.65; names_mp.toml has it at 0x82502850
 IGOTankReticleWidget__vfunc_3	824D47B8	824F9C78	same			hand check [acct2-ocr] 11-22: the tank reticle's draw (ui/hud_overlay.cpp TankReticleShown reads its +4 and its reticle, campaign +0x8 / cod3mp +0xC, and the playerState's turret fields, campaign +0x4F8 / cod3mp +0x514, +0x518, per program there); dis.py: 56 / 62 instructions, 2 calls each, mnemonics 0.93 alike, its reticle at +8 / +12 and the playerState fields at +0x4F8 / +0x514, +0x518 as hud_overlay.cpp reads them; names_mp.toml has it at 0x824F9C78
-IN_GrenadeattackDown	8250D978	8252BC78	same			hand check [acct2-ocr] 11-22: the frag button's down command, IN_KeyDown (0x8250BB50, cod3mp 0x82525B10) on its kbutton (+336) and then the offhand pick sub_82439AB0 (4); names_mp.toml has it at 0x8252BC78	
-IN_GrenadeattackUp	8250C8B0	82527210	same			hand check [acct2-ocr] 11-22: the frag button's up command, IN_KeyUp (0x8250A110, cod3mp 0x82523530) on the same kbutton (+336); names_mp.toml has it at 0x82527210	
-IN_SmokegrenadeDown	8250DA90	8252BEA8	same			hand check [acct2-ocr] 11-22: the smoke button's down command, IN_KeyDown on the same kbutton (+336) and then the offhand pick sub_82439AB0 (5); names_mp.toml has it at 0x8252BEA8	
-IN_SmokegrenadeUp	8250C908	82527268	same			hand check [acct2-ocr] 11-22: the smoke button's up command, IN_KeyUp on the same kbutton (+336); names_mp.toml has it at 0x82527268	
+IN_GrenadeattackDown	8250D978	8252BC78	same			hand check [acct2-ocr] 11-22: the frag button's down command, IN_KeyDown (0x8250BB50, cod3mp 0x82525B10) on its kbutton (+336) and then the offhand pick sub_82439AB0 (4); names_mp.toml has it at 0x8252BC78
+IN_GrenadeattackUp	8250C8B0	82527210	same			hand check [acct2-ocr] 11-22: the frag button's up command, IN_KeyUp (0x8250A110, cod3mp 0x82523530) on the same kbutton (+336); names_mp.toml has it at 0x82527210
+IN_SmokegrenadeDown	8250DA90	8252BEA8	same			hand check [acct2-ocr] 11-22: the smoke button's down command, IN_KeyDown on the same kbutton (+336) and then the offhand pick sub_82439AB0 (5); names_mp.toml has it at 0x8252BEA8
+IN_SmokegrenadeUp	8250C908	82527268	same			hand check [acct2-ocr] 11-22: the smoke button's up command, IN_KeyUp on the same kbutton (+336); names_mp.toml has it at 0x82527268
+CL_FinishMove	82509A90	82522B10	same			hand check [sens-1222] 2026-12-22: the last step of making a player's usercmd; hooked by movement/sprint_sp.cpp and movement/finished_commands_mp.cpp; names.toml and names_mp.toml have it
+IN_ActivateDown	8250CAD0	825274A8	same			hand check [sens-1222] 2026-12-22: +activate, the keyboard's Use; hooked by use_hold.cpp; names.toml and names_mp.toml have it
+IN_ActivateUp	8250B9C0	82525910	same			hand check [sens-1222] 2026-12-22: -activate; hooked by use_hold.cpp; names.toml and names_mp.toml have it
+IN_ActivatereloadDown	8250CA80	82527490	same			hand check [sens-1222] 2026-12-22: +activatereload, the controller's Use or reload; hooked by use_hold.cpp; names.toml and names_mp.toml have it
+IN_ActivatereloadUp	8250B9A8	825258F8	same			hand check [sens-1222] 2026-12-22: -activatereload; hooked by use_hold.cpp; names.toml and names_mp.toml have it
+IN_SprintDown	8250A030	825273A8	same			hand check [sens-1222] 2026-12-22: +sprint; hooked by movement/sprint_sp.cpp and sprint_mp.cpp; names.toml and names_mp.toml have it
+IN_SprintUp	8250A028	82525810	same			hand check [sens-1222] 2026-12-22: -sprint; hooked by movement/sprint_sp.cpp and sprint_mp.cpp; names.toml and names_mp.toml have it
+IN_SprintbreathDown	8250A040	82528850	same			hand check [sens-1222] 2026-12-22: +sprintbreath; hooked by movement/sprint_sp.cpp and sprint_mp.cpp; names.toml and names_mp.toml have it
+IN_SprintbreathUp	8250A038	825287B8	same			hand check [sens-1222] 2026-12-22: -sprintbreath; hooked by movement/sprint_sp.cpp and sprint_mp.cpp; names.toml and names_mp.toml have it
 InGameMenuSystem__vfunc_14	824CD9E0	824F6338	mp			hand check (10-20, [mp-menus] research A): the in-game menus' draw: slot 14 -> 19
 Localize	8252CB98	8254D180	mp			map: verified
 MainMenu__dtor	824DBFE8		dead			hand check: destructor: the campaign main menu (MainMenu): no MainMenu in MP (its main menu is MPMainMenuXBox, vtable 0x8207E95C). Campaign front end only; no p
@@ -85,11 +97,59 @@ ScriptThread_Destroy	824A3040	824C0DC8	mp			map: verified
 longjmp_guest	8234EEC0	8231E400	mp			map: verified
 nglListAddQuad	8212AC58	82142988	mp			map: verified (90% equal, 90% same instruction kinds (55 vs 60 instructions); pair table: calls (4); aligned calls: 22 of 22 )
 nglListAddString	82134F70	8214CE30	mp			map: verified (95% equal, 100% same instruction kinds (87 vs 87 instructions); field offsets differ: -5724->-16084 x4; pair t)
+sub_820A6A10	820A6A10	820B5CD8	mp			hand check [native1201] 2026-12-01 blend_native.cpp: quaternion blend (D/cod3_relatives.tsv pair); generated bodies the same with addresses masked except two independent loads in another order and the constants (0x82064200/0x8206178C, 0x8207C9A0..B8/0x82085670..88, ...); host test runs both programs bodies: 0 differences
+sub_820A6E50	820A6E50	820B6128	mp			hand check [native1201] 2026-12-01 blend_native.cpp: 4x4 cofactor (D/cod3_relatives.tsv pair); generated bodies identical (no constants); host test: 0 differences
 sub_820CB778	820CB778	820DDCC0	mp			hand check [memory-360] 2026-11-11 memory shadow: the arena's resize (r3 block, r4 size; returns the block), 128 bytes in both (820C0000.c FUN_820cb778 / mp 820D0000.c FUN_820ddcc0; names.tsv relatives)
 sub_820CBC40	820CBC40	820DE188	mp			hand check [memory-360] 2026-11-11 memory shadow: the arena's allocate (r3 size, r4 alignment) from the current arena 0x82909940 / 0x82A865D0; cod3mp's small-block fast path is laid out differently (744 bytes against 792), the same arguments and result (820C0000.c FUN_820cbc40 / mp 820D0000.c FUN_820de188; names.tsv relatives)
 sub_820CBF58	820CBF58	820DE470	mp			hand check [memory-360] 2026-11-11 memory shadow: the arena's free (r3 block); the small-block pools first (0x826A2C00.. / 0x82684010..), then the arena holding the block (820C0000.c FUN_820cbf58 / mp 820D0000.c FUN_820de470)
 sub_820CDC30	820CDC30	820E0158	mp			hand check [memory-360] 2026-11-11 memory: the arena maker (156 bytes in both): XPhysicalAlloc 0x82344EE8 / 0x823142B0 of arena 0 (0x172F0000 / 0x171F0000, protection 0x20000004) and arena 2 (0xB00000 / 0x900000, 0x20000404), and the six words 0x829099CC..E0 / 0x82A8665C..70 in the same order (decomp 820C0000.c FUN_820cdc30, mp decomp 820E0000.c FUN_820e0158)
 sub_820F8D30	820F8D30	8210ACA0	mp			hand check [acct2-decomp] 2026-11-12 effects pools: makes one effects pool (r3 blocks, r4 block size): reads the pools' list (0x8290B560 / 0x82A883F0) and jumps on to the maker 0x820F8BC0 / 0x8210AB30. The game's set-up 0x82418C80 / 0x82430A58 calls it nine times in a row, 12 bytes apart, after one call of 0x820F8D48 / 0x8210ACB8, in both programs (dev/waw-decomp/cod3/calls.tsv and mp/calls.tsv); the set-up, the maker and 0x820F8D48 are twins in dev/x360-family/cod3_links/cod3_sp_twins.tsv, and it stands 0x170 after the maker in both
+sub_821151B8	821151B8	82126F98	mp			hand check: found by the campaign function's callers and calls, the same body (offsets of sounds and voices compared): the library's play: marks a sound as to be heard
+sub_82116248	82116248	82128028	mp			hand check: found by the campaign function's callers and calls, the same body (offsets of sounds and voices compared): the library's pass over its sounds
+sub_8211A250	8211A250	8212C5A0	mp			hand check: found by the campaign function's callers and calls, the same body (offsets of sounds and voices compared): nslFmodUpdate, the library's pass over its voices
+Sys_Milliseconds	82468510	82484D60	same			hand check [cutscene-sound] 2026-12-22: names_mp.toml and the table of paired functions; hooked by game/game_time.cpp
+lit:game/client_look.cpp:82535E80	82535E80	825570F8	mp			hand check [cutscene-sound] 2026-12-22: Com_EventLoop: both programs have it by the same name (names.tsv), and the table of paired functions agrees
+lit:game/client_look.cpp:8244F080	8244F080	8246C5F0	mp			hand check [cutscene-sound] 2026-12-22: CG_ProcessSnapshots: both programs have it by the same name (names.tsv), and the table of paired functions agrees
+lit:game/client_look.cpp:8244AAE0	8244AAE0	82465000	mp			hand check [cutscene-sound] 2026-12-22: CG_PredictPlayerState: both programs have it by the same name (names.tsv), and the table of paired functions agrees
+lit:game/client_look.cpp:829C3F08	829C3F08	82C2DAC8	mp			hand check [cutscene-sound] 2026-12-22: the program's state; the instructions that use it at the same place in paired functions: 27 of 27
+lit:game/client_look.cpp:82A98D88	82A98D88	82C7A328	mp			hand check [cutscene-sound] 2026-12-22: a player's state, 2 while in a level: CG_DrawActiveFrame's pair in MP walks its players from here and asks for 2; the campaign reads the same record from 0x82A98D80 on
+lit:game/client_look.cpp:000000BC	000000BC	00000C88	mp			hand check [cutscene-sound] 2026-12-22: the size of that record: 0x2F words in the campaign's accesses, 0x322 words in MP's loops over the players
+lit:game/client_look.cpp:829C3A30	829C3A30	82B3FE30	mp			hand check [cutscene-sound] 2026-12-22: the server's time; the instructions that use it at the same place in paired functions: 3 of 3
+lit:game/client_look.cpp:82A95244	82A95244	82BA13E8	mp			hand check [cutscene-sound] 2026-12-22: the client game's time; the instructions that use it at the same place in paired functions: 35 of 35
+lit:game/client_look.cpp:82A95248	82A95248	82BA13EC	mp			hand check [cutscene-sound] 2026-12-22: its last time, the word after the time in both; CG_DrawActiveFrame's pair copies the time into it, and the code that draws moving things passes it on in both
+lit:game/client_look.cpp:82A95240	82A95240	82BA13E4	mp			hand check [cutscene-sound] 2026-12-22: its frame's length; the instructions that use it at the same place in paired functions: 43 of 51
+lit:game/client_look.cpp:82A0F8EC	82A0F8EC	82BA0C9C	mp			hand check [cutscene-sound] 2026-12-22: no prediction; the instructions that use it at the same place in paired functions: 1 of 1
+lit:game/client_look.cpp:82A98D90	82A98D90	82C7D490	mp			hand check [cutscene-sound] 2026-12-22: each player's client game; the instructions that use it at the same place in paired functions: 59 of 64
+lit:game/client_look.cpp:000016D0	000016D0	000018E0	mp			hand check [cutscene-sound] 2026-12-22: the size of a player's client game: the step of every access through the current player (0x82A98D90 / 0x82C7D490)
+lit:game/client_look.cpp:82A2A1C8	82A2A1C8	82BCBE9C	mp			hand check [cutscene-sound] 2026-12-22: the current player; the instructions that use it at the same place in paired functions: 216 of 221
+lit:game/client_look.cpp:000003F4	000003F4	000003E4	mp			hand check [cutscene-sound] 2026-12-22: an entity's last event shown: CG_CheckEvents' pair compares, limits and sets it with the same instructions
+lit:game/fmod_mix_connection.cpp:820014D0	820014D0	82001570	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (1.0); the instructions that use it in paired functions: 361 of 364
+lit:game/fmod_mix_connection.cpp:8207C880	8207C880	82016F40	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (0x38D1B717); the instructions that use it in paired functions: 8 of 14
+lit:game/fmod_mix_ramp.cpp:8204D178	8204D178	820857AC	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (1/64); the instructions that use it in paired functions: 1 of 1
+lit:game/fmod_mix_ramp.cpp:820164B0	820164B0	820161A0	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (0x358637BD); the instructions that use it in paired functions: 3 of 3
+lit:game/fmod_resampler.cpp:820014D0	820014D0	82001570	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (1.0); the instructions that use it in paired functions: 361 of 364
+lit:game/fmod_resampler.cpp:820014D8	820014D8	82001578	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (0.5); the instructions that use it in paired functions: 111 of 112
+lit:game/fmod_resampler.cpp:82018B28	82018B28	82019FC4	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (2^-32); the instructions that use it in paired functions: 28 of 28
+lit:game/fmod_resampler.cpp:8207C868	8207C868	8208552C	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (1/128); the instructions that use it in paired functions: 12 of 13
+lit:game/fmod_resampler.cpp:8207C768	8207C768	820853F4	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (1/32768); the instructions that use it in paired functions: 30 of 30
+lit:game/fmod_resampler.cpp:82017738	82017738	82017438	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (2^-23); the instructions that use it in paired functions: 9 of 9
+lit:game/fmod_resampler.cpp:82060284	82060284	8205ECB4	mp			hand check [cutscene-sound] 2026-12-22: the same number in both programs (-2^-31); the instructions that use it in paired functions: 9 of 9
+lit:game/frame_step.cpp:829BAAF0	829BAAF0	82B36B60	mp			hand check [cutscene-sound] 2026-12-22: the setting fixedtime; the instructions that use it at the same place in paired functions: 1 of 1
+lit:game/frame_step.cpp:829BAB0C	829BAB0C	82B36B7C	mp			hand check [cutscene-sound] 2026-12-22: the setting timescale; the instructions that use it at the same place in paired functions: 6 of 6
+lit:game/frame_step.cpp:829C2518	829C2518	82B3E8FC	mp			hand check [cutscene-sound] 2026-12-22: Com_Frame's time; the instructions that use it at the same place in paired functions: 2 of 2
+lit:game/frame_step.cpp:82A2ABD0	82A2ABD0	82BCC89C	mp			hand check [cutscene-sound] 2026-12-22: the frame is stopped; the instructions that use it at the same place in paired functions: 2 of 2
+lit:game/sound_mixer.cpp:8239FE58	8239FE58	8236F528	mp			hand check [cutscene-sound] 2026-12-22: the mixer's look at the play position: 155 of 155 operations the same
+lit:game/sound_mixer.cpp:8237A3A0	8237A3A0	82349A28	mp			hand check [cutscene-sound] 2026-12-22: refills the streams: the first 400 operations the same, a listed pair
+lit:game/sound_mixer.cpp:8291F7B8	8291F7B8	82A9B8E0	mp			hand check [cutscene-sound] 2026-12-22: the streams' lock; the instructions that use it at the same place in paired functions: 13 of 13
+lit:game/sound_start.cpp:8212A110	8212A110	82141E50	mp			hand check [cutscene-sound] 2026-12-22: waits for a group of jobs: the row of sub_8212A110
+sub_8212DED0	8212DED0	82146F38	mp			hand check: the end of a picture: the same calls in the same order (send the list, open the next)
+sub_822C4B48	822C4B48	82299EC0	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's part of XAudio: the render callback, one block of 256 samples
+sub_82379420	82379420	82348AA8	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's setPaused of a channel
+sub_8238A2F8	8238A2F8	823599C8	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's mixing of one block
+sub_8239FE00	8239FE00	8236F4D0	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's closing of the output
+sub_8239FE58	8239FE58	8236F528	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's look at the play position from its mixing thread
+sub_823BFBE0	823BFBE0	8238F268	mp			hand check: found by the campaign function's callers and calls, the same body (constants and offsets compared): FMOD's read of the play position
+sub_823F26A8	823F26A8	8240C138	mp			hand check [native1201] 2026-12-01 grass_native.cpp: the grass cull (D/cod3_relatives.tsv pair; console_budgets.cpp and ultrawide.cpp name the same pair); the generated bodies (cod3_recomp.72.cpp, cod3mp_recomp.12.cpp) are the same 746 lines with addresses masked (only constants/globals differ: budget 0x825CC590/0x825D5414, kept count 0x82A2AD80/0x82BCCAB0, slots 0x82A1DAA0/0x82BAF920, ...); its callees FrustumCullGPatch 0x823F10A8/0x8240AB38, 0x820FA620/0x8210C548, 0x820FA740/0x8210C668, 0x820FA7E8/0x8210C710, 0x823F1ED8/0x8240B958, 0x820C88C0/0x820D8998, 0x823EEDF0/0x82408A08, 0x823EEE70/0x82408A88 likewise (cod3mp FrustumCullGPatch leaves out the empty error print); the host test runs both programs generated bodies against the native code. In cod3mp the hook is ultrawide.cpp (sub_8240C138); grass_native.cpp compiles its hook for the campaign only
 sub_823F6A68	823F6A68	82411848	mp			hand check [acct2-decomp] 2026-11-22 grass set-up (game/console_budgets.cpp): stores the grass budget, 88 or 500 with capture_movie (campaign 0x825CC590, cod3mp 0x825D5414); both functions 226 instructions with the same two stores (xt/gr1.sh, xt/gr4.sh); dev/waw-decomp/cod3/mp/names.tsv: 82411848 relatives, campaign 823F6A68
 sub_82127A20	82127A20	8213F780	mp			hand check [claude-9b-think] 2026-11-02 list memory: the render module's allocator (size, alignment, flags), the callee of cod3mp's list init 0x8216C1F0 (campaign 0x821542F8) at +0xC0/+0xD4/+0x200/+0x214 and of its size setter 0x8216BFE0 (campaign 0x821540E8) at +0x1D8/+0x1EC, the same offsets in both; its free is 0x8213F430 (campaign 0x821276D0, not hooked in cod3mp)
 sub_8212A100	8212A100	82141E40	mp			map: verified
@@ -108,17 +168,19 @@ sub_822EC168	822EC168	822BAEB0	mp			map: verified
 sub_822F14D8	822F14D8	822C01F8	mp			hand check [memory-360] 2026-11-11 memory pool (stage 5's check): D3DVertexBuffer_Lock (r3 the buffer; address = +0x18 & ~3), 96 bytes in both (d3d_names.tsv, d3d_mp_twins.tsv; decomp 822F0000.c FUN_822f14d8 / mp 822C0000.c FUN_822c01f8)
 sub_822F15F8	822F15F8	822C0318	mp			hand check [memory-360] 2026-11-11 memory pool (stage 5's check): D3DIndexBuffer_Lock (r3 the buffer; address = +0x18), 92 bytes in both (d3d_names.tsv, d3d_mp_twins.tsv; decomp 822F0000.c FUN_822f15f8 / mp 822C0000.c FUN_822c0318)
 sub_82344F98	82344F98	82314360	mp			map: verified
-sub_82344FA8	82344FA8	82314370	mp			rumble.cpp (claude-setup 2026-10-20): the game's XamInputSetState wrapper (user, vibration); hand check: the same 6 instructions as the campaign's (mr r5,r4; li r8,0; li r7,0; li r6,0; li r4,0; b XamInputSetState), right after the XamInputGetState wrapper (sub_82344F98 / cod3mp 0x82314360) in both, and the only caller of the import in both (3 callers each: start, a motor change, stop all)
+sub_82344FA8	82344FA8	82314370	mp			rumble.cpp (claude-setup 2026-10-20): the game's XamInputSetState wrapper (user, vibration); hand check: the same 6 instructions as the campaign's (the vibration passed on with the other arguments zeroed, then a jump to XamInputSetState), right after the XamInputGetState wrapper (sub_82344F98 / cod3mp 0x82314360) in both, and the only caller of the import
 sub_82344FC0	82344FC0	82314390	mp			map: verified
 sub_82345000	82345000	823143D0	mp			map: verified
 sub_823B7ED8	823B7ED8	82387560	mp			hand check [memory-360] 2026-11-11 memory shadow: FMOD's XMA codec start (r3 the codec; its XMA block at codec+0xD8: context, two 0x800-byte input buffers, output, work; XMADisableContext, four memsets at +0x15/+0x1815/+0x2815/+0x3215, XMAInitializeContext), 464 bytes in both (823B0000.c FUN_823b7ed8 / mp 82380000.c FUN_82387560; names.tsv relatives)
 sub_82419098	82419098	82430E70	mp			map: verified (93% equal, 91% same instruction kinds (100 vs 100 instructions); pair table: calls (1); aligned calls: 2 of 2 )
+sub_82419470	82419470	82431590	mp			hand check [acct2-bro] 2026-11-29 D14 (view_cull.cpp): the game's view check, its view volume's four side planes from the renderer's refdef copy: fov_x / fov_y at tr +636 / +640 (SP tr 0x82AAD790, MP 0x82C9A040), each through the plane maker (SP 0x8234BBD8, MP 0x8231B808); called by the scene setup after its nglSetAspect (SP 0x82430210, MP 0x824483C0, the same order of calls around it: then 0x8242E168 / 0x82446170 and 0x8242EE10 / 0x82446810) and by one or two other scene paths with the same two calls after it (SP 0x8242F7B0, 0x8242EDC8; MP 0x82446FC0); 177 lines of MP generated code
 sub_82425BD0	82425BD0	8243D590	mp			map: verified (91% equal, 96% same instruction kinds (513 vs 506 instructions); field offsets differ: 2112->21604, 1212->2160)
 sub_82426500	82426500	824311E0	mp			hand check (10-20, [post-effects]): the end of the scene's post effects: the scene setup registers it (SP 0x82430210 at 0x824306B8 / MP 0x824483C0 at 0x824489D0); calls the DOF pass and the dispatcher (SP 0x8214B0B0 / MP 0x82162F58); type 4 runs while the motion blur amount isn't 0 (SP 0x82A2ABF8 / MP 0x82BCC928 + 4 per local player)
 sub_8245D7F0	8245D7F0	82479448	mp			hand check [memory-360] 2026-11-11 memory: Com_Init's streaming setup (r3 the banks' object): num_banks (default 80 / 88), 3 MB banks at +0x1C, the pool from arena 0 through 0x820CC2A0 / 0x820DE7B8 kept at 0x82A0C838 / 0x82B9D95C (decomp 82450000.c FUN_8245d7f0, mp decomp 82470000.c FUN_82479448)
 sub_82462FB0	82462FB0	8247D700	mp			map: verified (95% equal, 97% same instruction kinds (73 vs 71 instructions); field offsets differ: 196->268; pair table: cal)
 sub_82478B80	82478B80	824964E8	mp			map: verified (82% equal, 93% same instruction kinds (90 vs 87 instructions); pair table: calls (3); aligned calls: 1 of 1 re)
-sub_824631D0	824631D0	8247D918	mp			hand check [acct2-ocr] 2026-11-07: opens an archive by type and path (li r4,3; the archive lookup 0x8245CEE8 / 0x82477A98; +173 set to 1; +196 / +268 state 1 or 2 calls the pair of helpers, as sub_82462FB0 -> 8247D700 has 196 -> 268); game/voice_language.cpp registers the banks of another voice again after it (the next map)	
+sub_824631D0	824631D0	8247D918	mp			hand check [acct2-ocr] 2026-11-07: opens an archive by type and path (type 3; the archive lookup 0x8245CEE8 / 0x82477A98; +173 set to 1; +196 / +268 state 1 or 2 calls the pair of helpers, as sub_82462FB0 -> 8247D700 has 196 -> 268); game/voice_language.cpp registers the banks of another voice again after it (the next map)
+sub_824899A8	824899A8	824AF9A0	mp			hand check: the game's update of its sounds, once a frame from CL_Frame in both; MP calls the library's update at its start, the campaign queues it as a job
 sub_8248D138	8248D138	824ABCC8	mp			hand check: [claude-9b] Sticky Aim (ps, cmd, oldcmd), PM_UpdateViewAngles' one call in both (campaign from 0x8248DF18, MP from sub_824AC818); the same body: Sticky Aim byte +67 of the controls (campaign 0x82A8E610, MP the profile block 0x82C6B730 + profile*6984), weapon class 8 turns it off, then the aim point is pulled and the view angles (campaign ps+172, MP ps+204) and delta_angles (ps+88, MP ps+84) are moved by the change
 sub_824AB260	824AB260	824CB460	mp			map: verified
 sub_824AB300	824AB300	824CB500	mp			map: verified
@@ -163,7 +225,7 @@ kCbufExecuteText	8247E498	824A2900	mp			map: verified
 kCmdExecuteString	8247E228	824A2690	mp			map: verified (88% equal, 97% same instruction kinds (85 vs 86 instructions); pair table: calls (5); aligned calls: 2 of 2 re)
 kCmdAddCommand	8246CBA8	8248A490	mp			map: verified (hand check: Cmd_AddCommand: MP 0x8248A490 has the same code (masked) and the same callers (Com_Init x11, CL_In)
 kCmdFunctions	829EBA10	82B8CC88	mp			map: verified (12 of 12 aligned uses)
-kComPrintf	82523A58	82544898	mp			map: verified (hand check: Com_Printf (empty in retail: blr) -> 0x82544898; 17 of 18 aligned calls; the 10-15 table had the n)
+kComPrintf	82523A58	82544898	mp			map: verified (hand check: Com_Printf (empty in retail: it returns at once) -> 0x82544898; 17 of 18 aligned calls; the 10-15 table had the n)
 kComDPrintf	82523A60	825448A0	mp			map: verified (hand check: Com_DPrintf -> 0x825448A0: the same code, 190 of 191 aligned calls; the 10-15 table's 0x8249A650 w)
 kComError	825239A0	825447E0	mp			map: verified (hand check: Com_Error -> 0x825447E0: the same code, 101 of 101 aligned calls (the same code is 2 functions in )
 kCvarCommand	8252DB38	82551518	mp			map: verified (96% equal, 100% same instruction kinds (48 vs 48 instructions); pair table: strings (3); aligned calls: 1 of 1)
@@ -182,7 +244,7 @@ kClientActive	82A57900	82C2ECF0	mp			map: verified (hand check: clientActive (cl
 controls::kSettings	82A8E610	82C6B730	mp			map: verified (hand check: the player's control settings: MP has one per controller profile, base 0x82C6B730 and stride 6984 )
 controls::kGameplayApply	824C3E48		dead			MP never constructs OptionsGameplayMenu (its page is MPOptionsGameplayMenu)
 controls::kProfileLoad	823FBC58		dead			hand check: Profile_LoadSettings (reads the control settings from the profile save): MP keeps one settings block per profile (0x82C6B730, stride 6984) and has n
-crosshair::kAlphaVmCvar	82A0E630	82B9F8C0	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82B9F8C0 in MP (access addi vs addi))
+crosshair::kAlphaVmCvar	82A0E630	82B9F8C0	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82B9F8C0 in MP)
 cheats::kCheatsOk	825432C8	82565908	mp			map: verified (96% equal, 100% same instruction kinds (49 vs 49 instructions); field offsets differ: 500->484 x2; pair table:)
 cheats::kCheatsVmCvar	829B6110	82B322A0	mp			map: verified (4 of 4 aligned uses)
 cheats::kSvMapSetsCheatsReturn	82518DDC	82536C80	mp			map: verified (hand check: the return address of SV_Map_f's Cvar_Set2("sv_cheats", r30, 1) right after SV_SpawnServer: MP SV_)
@@ -198,7 +260,7 @@ cheats::kSpawnServer	82517A00	82535A18	mp			hand check: see SV_SpawnServer
 cheats::kMapRestart	825148D0	825357A0	mp			hand check: see SV_MapRestart_f
 cheats::kMapRestartInternal	825149A8	82533868	mp			hand check: see SV_MapRestartInternal_f
 fe::kGameplayCtor	824DBBF0		dead			hand check: OptionsGameplayMenu constructor: MP has none (nothing stores MP's vtable 0x820718EC but the destructor). MP's page constructor is MPOptionsGameplayM
-fe::kGameplayCtorCountInsn	824DBC0C		dead			hand check: li r5,4 (item count) in the campaign's OptionsGameplayMenu constructor; MP has no such constructor. The same instruction in MP's page constructor MP
+fe::kGameplayCtorCountInsn	824DBC0C		dead			hand check: the instruction that sets the item count (4) in the campaign's OptionsGameplayMenu constructor; MP has no such constructor. The same instruction in MP's page constructor MP
 fe::kGameplayInit	824E4D78		dead			MP never constructs OptionsGameplayMenu (its page is MPOptionsGameplayMenu, ctor 0x823F6900)
 fe::kGameplayUpdate	824CD2D0		dead			MP never constructs OptionsGameplayMenu
 fe::kGameplayRefresh	824DB960		dead			MP never constructs OptionsGameplayMenu
@@ -207,9 +269,9 @@ fe::kGameplayMoveB	824C3F08		dead			MP never constructs OptionsGameplayMenu
 fe::kGameplayToggle	824BD160		dead			MP never constructs OptionsGameplayMenu
 fe::kPanelFindElement	824D07D0	824EE230	mp			hand check (10-20, [mp-menus] research A): the same loop (texts +12, count +20, name via vfunc +184, strcmp), the element or 0
 fe::kPanelFindQuad	824DFC70	824EE308	mp			hand check (10-20, [mp-menus] research A): identical (50 vs 50); a missing name gives a stand-in from 0x824EAEA0
-fe::kOperatorNew	820CC1D0	820DE6D8	mp			hand check (10-20, [mp-menus] research A): the clone code: SP 0x824CFFE0 li 3,112; bl 0x820CC1D0 / MP 0x824ED158 li 3,112; bl 0x820DE6D8
-fe::kTextCtor	820ACA38	820BB820	mp			hand check (10-20, [mp-menus] research A): FEText__ctor: the clone slot SP 0x824CFFF0 / MP 0x824ED168 after li 3,112; bl new
-fe::kQuadCtor	824C8498	824E1AF0	mp			hand check (10-20, [mp-menus] research A): PanelQuad__ctor: the quad copy SP 0x824E1588 / MP 0x824F3748 li 3,80; bl new; bl ctor
+fe::kOperatorNew	820CC1D0	820DE6D8	mp			hand check (10-20, [mp-menus] research A): the clone code allocates 112 bytes and calls the game's operator new: SP 0x820CC1D0 / MP 0x820DE6D8
+fe::kTextCtor	820ACA38	820BB820	mp			hand check (10-20, [mp-menus] research A): FEText__ctor: the clone slot SP 0x824CFFF0 / MP 0x824ED168, after the 112-byte allocation
+fe::kQuadCtor	824C8498	824E1AF0	mp			hand check (10-20, [mp-menus] research A): PanelQuad__ctor: the quad copy SP 0x824E1588 / MP 0x824F3748, after an 80-byte allocation
 fe::kGameplayDraw	824CD398		dead			MP never constructs OptionsGameplayMenu
 fe::kOperatorDelete	820CC468	820DE980	mp			hand check (10-20, [mp-menus] research A): same structure (lock, free, unlock); the elements' deleting dtors call it at the same place
 fe::adv::kVtable	82071B24		dead			hand check: vtable: the campaign's Options > Advanced page (AdvancedOptionsMenu: invert, vibration, crosshair, tags, subtitles, tank controls): the class does n
@@ -240,7 +302,8 @@ fe::kArrowAlphaNormal	82062720	82062C94	mp			map: verified (84 of 89 aligned use
 fe::kArrowAlphaFlash	82064200	8206178C	mp			map: verified (186 of 195 aligned uses; same read-only value (3f800000))
 fe::kArrowFlashTime	82001930	820019C8	mp			map: verified (0x4 after 0x8200192C (-> 0x820019C4, 9 votes); same read-only value (3dcccccd))
 fe::kTextScaleDefault	825D121C	825DA49C	mp			map: verified (74 of 75 aligned uses)
-video::kModeTable	825A2168	825B24F0	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x825B24F0 in MP (access addi vs addi))
+sub_82526240	82526240	82546FF0	mp			hand check: the plain loading screen, as movie::kLoadingScreen
+video::kModeTable	825A2168	825B24F0	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x825B24F0 in MP)
 video::kSelectMode	8212FDB8	82142DE8	mp			map: verified
 video::kVideoMode	8290F2BC	82A8C1D0	mp			map: verified (13 of 13 aligned uses)
 video::kModeId	8290F29C	82A8C1B0	mp			map: verified (4 of 4 aligned uses)
@@ -260,7 +323,7 @@ movie::kLoadingScreen	82526240	82546FF0	mp			map: verified
 jobs::kQueue	8290E930	82A8B840	mp			map: verified (23 of 23 aligned uses)
 jobs::kWakeEvent	8290E98C	82A8B89C	mp			map: verified (6 of 6 aligned uses; hand-found the same (owner game/mp_hooks.cpp (job wake event)))
 jobs::kWake	8212A100	82141E40	mp			map: verified
-ultrawide::kSceneSetAspectCall	82430340	82448538	mp			map: verified (hand check: listed both: the campaign has one bl nglSetAspect (f1 = 16:9 / 4:3 constant by cg_widescreen 0x82A)
+ultrawide::kSceneSetAspectCall	82430340	82448538	mp			map: verified (hand check: listed both: the campaign has one call of nglSetAspect (f1 = 16:9 / 4:3 constant by cg_widescreen 0x82A)
 ultrawide::kRenderScene	82430710	82448A18	mp			map: verified (97% equal, 99% same instruction kinds (184 vs 184 instructions); pair table: strings (2); sources: pair; same )
 ultrawide::kSetAspect	8212AEA8	82143F10	mp			map: verified
 ultrawide::kSetPerspective	8212AEC8	82143F30	mp			map: verified
@@ -298,7 +361,7 @@ live_video::kFrontBufferA	82911068	82A8DF74	mp			map: verified (3 of 3 aligned u
 live_video::kFrontBufferB	8291103C	82A8DF48	mp			map: verified (3 of 3 aligned uses)
 live_video::kBackBufferCopy	8291100C	82A8DF18	mp			map: verified (17 of 17 aligned uses)
 live_video::kQuarterTargetA	82910FB4	82A8DEC0	mp			map: verified (9 of 9 aligned uses)
-live_video::kQuarterTargetB	82910F88	82A8DE94	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x82A8DE94 in MP (access addi vs addi))
+live_video::kQuarterTargetB	82910F88	82A8DE94	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x82A8DE94 in MP)
 live_video::kResourceRelease	822F1340	822C0060	mp			map: verified
 live_video::kCreateTexture	8214DDB8	82165CA0	mp			map: verified (74% equal, 90% same instruction kinds (115 vs 109 instructions); pair table: strings (2); aligned calls: 12 of)
 live_video::kReleaseTexture	8213F8A0	82157680	mp			map: verified (86% equal, 86% same instruction kinds (71 vs 62 instructions); pair table: strings (1); aligned calls: 11 of 1)
@@ -307,14 +370,14 @@ live_video::kDepthInUse	8290A97C	82A8760C	mp			map: verified (3 of 3 aligned use
 live_video::kMakeFullDepth	82419408	82431510	mp			hand check: makes the full-size depth texture from the video mode (0x82A8C1D0) into 0x82BCC8AC and the depth in use 0x82A8760C, as the campaign's; MP prints when it fails
 live_video::kEffectsColor	82A2ACDC	82BCCA24	mp			map: verified (6 of 6 aligned uses)
 live_video::kEffectsDepth	82A2ACE0	82BCCA28	mp			map: verified (7 of 7 aligned uses)
-live_video::kEffectsWidth	82A2ACD0	82BCCA18	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82BCCA18 in MP (access lwz,stw vs lwz,stw))
-live_video::kEffectsHeight	82A2ACD4	82BCCA1C	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82BCCA1C in MP (access lwz,stw vs lwz,stw))
+live_video::kEffectsWidth	82A2ACD0	82BCCA18	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82BCCA18 in MP)
+live_video::kEffectsHeight	82A2ACD4	82BCCA1C	mp			map: verified (1 of 1 aligned uses; users: 2 of 2 paired campaign users use 0x82BCCA1C in MP)
 live_video::kGammaDirty	8290F240	82A8C0F0	mp			map: verified (3 of 3 aligned uses; hand-found the same (owner game/color_output.cpp (gamma ramp flag)))
 live_video::kEffectsJobGroup	82A11C44	82BA3424	mp			map: verified (5 of 5 aligned uses)
 pc_menu::kProcessInput	824C4DB8	824DCE48	mp			map: verified (90% equal, 100% same instruction kinds (133 vs 133 instructions); field offsets differ: 76->120 x2, 72->116 x2)
 pc_menu::kFrameCount	825F4E08	825FEBD8	mp			map: verified (19 of 21 aligned uses)
 pc_menu::kDialogSystemVtable	820719D4	82071614	mp			map: verified (the vtable of .?AVDialogMenuSystem@@ (RTTI); slots may differ)
-pc_menu::kFEMenuOnLeft	820ADAC0	820BC960	mp			hand check (10-20, [mp-menus] research A): FEMenu slot 27 -> 34: both lwz 11,0(3); lwz 11,212/240(11); mtctr; bctr
+pc_menu::kFEMenuOnLeft	820ADAC0	820BC960	mp			hand check (10-20, [mp-menus] research A): FEMenu slot 27 -> 34, called through the vtable the same way in both
 pc_menu::kNullsub	82144CA8	8215CA98	mp			map: verified
 pc_menu::kTitleMenuVtable	82071724	82083F3C	mp			hand check (10-20, [mp-menus] research B): MP's title page is PressStartMenu (FE page 13; Start slot 31 0x82392178); nothing switches to it
 pc_menu::kTextVtable	82070B54	820702DC	mp			map: verified (RTTI .?AVFEText@@: 2 vtables in codmp; this one lines up with the campaign's slots best (vtables.py score 93.5)
@@ -352,7 +415,7 @@ shadows::kWhiteTexture	82A2AC6C	82BCC9B4	mp			map: verified (8 of 8 aligned uses
 shadows::kMaps	82A2AC44	82BCC98C	mp			map: verified (4 of 4 aligned uses)
 shadows::kSlotLights	82A2AC30	82BCC978	mp			map: verified (11 of 11 aligned uses)
 shadows::kSlotScenes	82A2AC58	82BCC9A0	mp			map: verified (10 of 10 aligned uses)
-shadows::kTestShadowCvar	82A11C4C	82BA342C	mp			map: verified (2 of 3 aligned uses; users: 3 of 3 paired campaign users use 0x82BA342C in MP (access lwz,stw vs lwz,stw))
+shadows::kTestShadowCvar	82A11C4C	82BA342C	mp			map: verified (2 of 3 aligned uses; users: 3 of 3 paired campaign users use 0x82BA342C in MP)
 prompts::kFEManager	82A8DF2C	82C6B1FC	mp			map: verified (68 of 72 aligned uses)
 prompts::kTokenGlyph	824C68E0	824DF350	mp			map: verified (91% equal, 91% same instruction kinds (234 vs 214 instructions); pair table: strings (5); aligned calls: 2 of )
 prompts::kLayoutLine	824D7650	824EBF20	later			button prompts in cod3mp
@@ -372,25 +435,25 @@ prompts::kActionText	824DD9A8	825011E8	later			button prompts in cod3mp
 prompts::kTitleUpdate	824EFB18		dead			hand check: update (slot 16): the campaign's title screen (TitleMenu, "Press Start"): no TitleMenu in MP; its first page is PressStartMenu (vtable 0x82083F3C: s
 prompts::kTitlePressStartKey	8206FAE0		dead			hand check: FEMENU_TITLE_PRESS_START_XBOX (not in MP): the campaign's title screen (TitleMenu, "Press Start"): no TitleMenu in MP; its first page is PressStartM
 crossref::kSvRunningPtr	829BAB18	82B36B88	mp			map: verified (12 of 12 aligned uses)
-crossref::kComMaxFpsPtr	829C2514	82B3E8F8	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82B3E8F8 in MP (access lwz,stw vs lwz,stw))
+crossref::kComMaxFpsPtr	829C2514	82B3E8F8	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82B3E8F8 in MP)
 crossref::kTimescalePtr	829BAB0C	82B36B7C	mp			map: verified (9 of 9 aligned uses)
-crossref::kRLodScalePtr	82A11B5C	82BA333C	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82BA333C in MP (access lwz,stw vs lwz,stw))
+crossref::kRLodScalePtr	82A11B5C	82BA333C	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82BA333C in MP)
 crossref::kComFrameTime	829C2518	82B3E8FC	mp			map: verified (6 of 6 aligned uses)
-crossref::kComFrameLastTime	82BE3CA8	82DD556C	mp			map: verified (hand check: Com_Frame's lastTime: in the frame-limiter wait loop (lwz r11,15528(r31) with r31 = 0x82BE0000; MP)
+crossref::kComFrameLastTime	82BE3CA8	82DD556C	mp			map: verified (hand check: Com_Frame's lastTime, read in the frame-limiter wait loop in both programs)
 crossref::kCmdText	829F1BB8	82B93444	mp			map: verified (11 of 11 aligned uses)
 crossref::kCgCvarTable	825CDBF0	825D6A40	mp			map: verified (4 of 4 aligned uses)
 crossref::kGameCvarTable	825F3940	825FD138	mp			map: verified (6 of 6 aligned uses)
 crossref::kCgSubtitlesVmCvar	82A0DF60	82B9F160	mp			map: verified (hand check: cg_subtitles vmCvar: the first word of MP's cgame table entry for cg_subtitles (0x825D6FA0) is 0x8)
-crossref::kVBlankCounter	8290F290	82A8C1A4	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x82A8C1A4 in MP (access lwz vs lwz))
-crossref::kFrameStartVBlanks	8290F294	82A8C1A8	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82A8C1A8 in MP (access lwz,stw vs lwz,stw))
+crossref::kVBlankCounter	8290F290	82A8C1A4	mp			map: verified (1 of 1 aligned uses; users: 1 of 1 paired campaign users use 0x82A8C1A4 in MP)
+crossref::kFrameStartVBlanks	8290F294	82A8C1A8	mp			map: verified (2 of 2 aligned uses; users: 2 of 2 paired campaign users use 0x82A8C1A8 in MP)
 ns:cvar			same			Cvar_Get / Cvar_Set2 / Cvar_FindVar are the same code: the Q3 cvar_t layout
 ns:cvar_flag			same			Cvar_Set2's flag checks are the same code
-midasm:Cod3GameplayItemCount@824DBC0C	824DBC0C		dead			hand check: li r5,4 (item count) in the campaign's OptionsGameplayMenu constructor; MP has no such constructor. The same instruction in MP's page constructor MP
-midasm:Cod3CrosshairHook@82444BB8	82444BB8	8245DD8C	mp		8245DEE0	hand check: the block after the crosshair color call in CG_DrawCrosshair (MP bl 0x8244A260 with the color at r1+96, campaign r1+112); f29 the aim fraction in both; the jump is the function's own early-out target. MP: only with one local player (game/mp/hud_mp.cpp)	Cod3MpCrosshairHook
+midasm:Cod3GameplayItemCount@824DBC0C	824DBC0C		dead			hand check: the item count (4) set in the campaign's OptionsGameplayMenu constructor; MP has no such constructor. The same instruction in MP's page constructor MP
+midasm:Cod3CrosshairHook@82444BB8	82444BB8	8245DD8C	mp		8245DEE0	hand check: the block after the crosshair color call in CG_DrawCrosshair (MP's call of 0x8244A260 with the color at r1+96, campaign r1+112); f29 the aim fraction in both; the jump is the function's own early-out target. MP: only with one local player (game/mp/hud_mp.cpp)	Cod3MpCrosshairHook
 midasm:Cod3MountedCrosshairHook@824396D4	824396D4	82452E38	mp		82452F90	hand check: the block after the first return (cg_crosshairAlpha 0x82B9F8C0 stored at r1+156 = rgb r1+144 + 12; campaign r1+140 = 128 + 12); the jump is the epilogue. MP: only with one local player (game/mp/hud_mp.cpp)	Cod3MpMountedCrosshairHook
 midasm:Cod3SceneAspectHook@82430340	82430340	82448538	mp	f1		hand check: MP's first bl nglSetAspect (0x82143F10) in the scene setup, f1 = cg_widescreen ? 16:9 : 4:3, or the split-screen shapes for layouts 3/4; the hook changes only an f1 of 16:9
 midasm:Cod3VoiceMovieLanguage@824EEDD0	824EEDD0		dead			hand check: Cod3VoiceMovieLanguage hook in the movie start: campaign only (MP plays no films); +0xB0 in sub_824EED20: its function has no MP pair (rejected 0x82
-midasm:Cod3FrameLimiterHook@82536EE0	82536EE0	82557E98	mp	r11, r29		hand check: the same wait loop; MP's minimum msec is r29 (li r29,1; divw r29,1000,com_maxfps), the campaign's r30
+midasm:Cod3FrameLimiterHook@82536EE0	82536EE0	82557E98	mp	r11, r29		hand check: the same wait loop; MP's minimum msec is r29 (1, or 1000 / com_maxfps), the campaign's r30
 midasm:cod3_script_resume_prepare@824A63AC	824A63AC	824C54F4	mp-code			codmp.toml has it (0x824C54F4)
 midasm:cod3_script_resume@824A6480	824A6480	824C55C8	mp-code		824C53F0	codmp.toml has it (0x824C55C8, jump 0x824C53F0)
 lit:game/watchdog.cpp:823494F8	823494F8	82319200	mp			map: verified (the call site lined up in the paired function; 13 instructions around it equal)
@@ -426,31 +489,31 @@ lit:game/print_hooks.cpp:82000000	82000000	82000000	same			the program's image (
 lit:game/print_hooks.cpp:00C30000	00C30000	00E20000	mp			the program's image (REX_IMAGE_BASE / REX_IMAGE_SIZE / REX_CODE_BASE + REX_CODE_SIZE of its generated pch)
 lit:game/print_hooks.cpp:8259B1B8	8259B1B8	825A21D4	mp			the program's image (REX_IMAGE_BASE / REX_IMAGE_SIZE / REX_CODE_BASE + REX_CODE_SIZE of its generated pch)
 midasm:Cod3SceneAspectHook@82430340	82430340	82448558	mp	f1		hand check: MP's second bl nglSetAspect: f1 = f27 when the dvar at 0x82BA13E4 is set (the campaign's other branch to its one call); the same hook
-crosshair::kColorOnStack		96	mp			hand check: CG_DrawCrosshair's color array: addi r5,r1,96 before MP's color call (campaign r1+112)
-crosshair::kMountedColorOnStack		144	mp			hand check: the mounted crosshair's rgb: addi r7,r1,144 and the alpha stored at r1+156 (campaign 128 / 140)
+crosshair::kColorOnStack		96	mp			hand check: CG_DrawCrosshair's color array on the stack at +96 before MP's color call (campaign +112)
+crosshair::kMountedColorOnStack		144	mp			hand check: the mounted crosshair's rgb on the stack at +144 and its alpha at +156 (campaign 128 / 140)
 crosshair::kVmCvarValue			same			vmCvar_t value at +8 (MP reads cg_crosshairAlpha's +8 at 0x82452E40)
-interact::kState			same			hand check: MP's interaction end clears +4 (stw r25,4(r30)) as the campaign's does
-interact::kSavedFov		116	mp			hand check: MP's interaction end restores lfs f0,116(r30) into cg_fov's vmCvar (campaign 176)
-kVmCvarValue			same			vmCvar_t value at +8 (MP's CG_GetViewFov: lfs f1,8(cg_fov vmCvar))
+interact::kState			same			hand check: MP's interaction end clears +4 as the campaign's does
+interact::kSavedFov		116	mp			hand check: MP's interaction end restores +116 into cg_fov's vmCvar (campaign 176)
+kVmCvarValue			same			vmCvar_t value at +8 (MP's CG_GetViewFov reads cg_fov's vmCvar there)
 kVmCvarInteger			same			vmCvar_t integer at +12 (Q3 layout; CheatsOk reads +12 in both)
-kClientActiveStride		6352	mp			hand check: MP's CL_CreateCmd: mulli r11,r11,6352 (campaign 7280)
-kViewAnglesOffset		1668	mp			hand check: MP's CL_CreateCmd: addi r10,r31,1668 for the pitch, 1672 the yaw (campaign 5732)
-cheats::kEntClient		512	mp			hand check: MP's Cmd_Noclip_f / Cmd_Ufo_f: lwz rX,512(ent) for the client (campaign 528)
-cheats::kEntFlags		620	mp			hand check: MP's Cmd_God_f / Cmd_Notarget_f: lwz/stw r11,620(ent) (campaign 632)
-cheats::kFlagGod			same			hand check: the same xori in MP's Cmd_God_f
-cheats::kFlagNoTarget			same			hand check: the same xori in MP's Cmd_Notarget_f
-cheats::kClientNoclip		2040	mp			hand check: MP's Cmd_Noclip_f: lwz/stw 2040(client) (campaign 1452)
-cheats::kClientUfo		2044	mp			hand check: MP's Cmd_Ufo_f: lwz/stw 2044(client) (campaign 1456)
+kClientActiveStride		6352	mp			hand check: MP's CL_CreateCmd steps the clients by 6352 (campaign 7280)
+kViewAnglesOffset		1668	mp			hand check: MP's CL_CreateCmd: +1668 the pitch, 1672 the yaw (campaign 5732)
+cheats::kEntClient		512	mp			hand check: MP's Cmd_Noclip_f / Cmd_Ufo_f read the client at +512 (campaign 528)
+cheats::kEntFlags		620	mp			hand check: MP's Cmd_God_f / Cmd_Notarget_f read and write the flags at +620 (campaign 632)
+cheats::kFlagGod			same			hand check: MP's Cmd_God_f flips the same bit
+cheats::kFlagNoTarget			same			hand check: MP's Cmd_Notarget_f flips the same bit
+cheats::kClientNoclip		2040	mp			hand check: MP's Cmd_Noclip_f reads and writes +2040 (campaign 1452)
+cheats::kClientUfo		2044	mp			hand check: MP's Cmd_Ufo_f reads and writes +2044 (campaign 1456)
 cheats::kVmCvarInteger			same			vmCvar_t integer at +12 (MP's CheatsOk reads +12 of 0x82B322A0)
-controls::kInvertAim			same			hand check: MP's stick turning (0x8252B578) reads lbzx +65 of the profile's block (0x82C6B730 + profile * 6984)
-controls::kHorizontalSens			same			hand check: MP's stick turning reads lwzx +68 of the profile's block, times 0.04 (0x820852B0)
-controls::kVerticalSens			same			hand check: MP's stick turning reads lwzx +72 of the profile's block
+controls::kInvertAim			same			hand check: MP's stick turning (0x8252B578) reads byte +65 of the profile's block (0x82C6B730 + profile * 6984)
+controls::kHorizontalSens			same			hand check: MP's stick turning reads +68 of the profile's block, times 0.04 (0x820852B0)
+controls::kVerticalSens			same			hand check: MP's stick turning reads +72 of the profile's block
 controls::kSensScale			same			hand check: MP's stick turning multiplies by 0x820852B0 = 0.04
 controls::kSensZero			same			the same 0.1 in MP (0x820019C8, map); used the same way for a 0 setting
 controls::kCrosshair			same			the profile block's crosshair byte +57 (map hand check: the same field offsets); written only when cg_drawCrosshair exists (MP has no such dvar)
-fe::kQuadName			same			hand check (10-20, [mp-menus] research A): FindQuad SP 0x824DFC70 / MP 0x824EE308 identical (lwz 11,72(11)); MP PanelQuad ctor addi 3,31,72
-fe::kQuadSize			same			hand check (10-20, [mp-menus] research A): 80 bytes in both (li 3,80 before the PanelQuad ctor)
-fe::kTextSize			same			hand check (10-20, [mp-menus] research A): 112 bytes in both (li 3,112 before the FEText ctor)
+fe::kQuadName			same			hand check (10-20, [mp-menus] research A): FindQuad SP 0x824DFC70 / MP 0x824EE308 read the name at +72 the same way; MP's PanelQuad ctor fills it there
+fe::kQuadSize			same			hand check (10-20, [mp-menus] research A): 80 bytes in both (allocated before the PanelQuad ctor)
+fe::kTextSize			same			hand check (10-20, [mp-menus] research A): 112 bytes in both (allocated before the FEText ctor)
 fe::kElemAssign			same			hand check (10-20, [mp-menus] research A): FEText Assign SP 0x824C7038 / MP 0x824E0280 identical; PanelQuad SP 0x824C8348 / MP 0x824E18C8 identical; the clone calls +72 in both
 fe::kElemSetVisible		60	mp			hand check (10-20, [mp-menus] research A): PanelAnimObject slot 15 identical (SP 0x820AC9C0 / MP 0x820BB7A8), the same slot in FEText and PanelQuad
 fe::kElemSetAlpha		136	mp			hand check (10-20, [mp-menus] research A): PanelQuad slot 34 SP 0x824D3BE0 / MP 0x824F84A0 identical
@@ -461,46 +524,46 @@ fe::kItemSetDisabled		64	mp			hand check (10-20, [mp-menus] research A): = pc_me
 fe::kItemSetLabelKey		48	mp			hand check (10-20, [mp-menus] research A): = pc_menu::kEntrySetLabelKey (FEMenuEntry slot 12)
 pc_menu::kStringChars			same			the game's refcounted String: chars at +12 (MP's FEText draw reads +12 of its String* as the campaign's)
 live_video::kRecordTexture			same			ngl texture records: the same nglCreateTexture / release code (+20 the D3D texture)
-live_video::kEffectsColorFlags			same			hand check: MP's effects targets (0x8243BD38): li r3,81; 0x18280186
-live_video::kEffectsColorFormat			same			hand check: MP's effects targets: lis r4,6184; ori 390 (0x18280186)
-live_video::kEffectsDepthFlags			same			hand check: MP's effects targets: li r3,32; 0x1A220197
-live_video::kDepthFormat			same			hand check: MP's effects depth and full depth (0x82431510): lis r4,6690; ori 407
+live_video::kEffectsColorFlags			same			hand check: MP's effects targets (0x8243BD38) use flags 81 with format 0x18280186
+live_video::kEffectsColorFormat			same			hand check: MP's effects targets use format 0x18280186
+live_video::kEffectsDepthFlags			same			hand check: MP's effects targets use flags 32 with format 0x1A220197
+live_video::kDepthFormat			same			hand check: MP's effects depth and full depth (0x82431510) use format 0x1A220197
 shadows::kShadowNode			same			hand check: MP's 0x8243D590 stores the node at +144 at the same places
-ultrawide::kListTarget			same			hand check: MP's 2D code reads list+808 then target+24 & 0x2000 (rlwinm 18,18) at the same places (0x82144C7C ...)
+ultrawide::kListTarget			same			hand check: MP's 2D code reads list+808, then the target's +24 and tests 0x2000, at the same places (0x82144C7C ...)
 ultrawide::kTargetFlags			same			hand check: see ultrawide::kListTarget
 ultrawide::kTargetVirtual			same			hand check: see ultrawide::kListTarget
 ultrawide::kQuadVertexStride			same			hand check: MP's nglListAddQuad copies the same 104-byte quad
 lit:game/thread_profiler.cpp:8212A780	8212A780	821424B0	mp			map: verified (the job worker thread entry, identical code)
 lit:game/thread_profiler.cpp:82302C80	82302C80	822D1870	mp			map: verified (the Direct3D thread entry, identical code)
-brightness::kValue	825CDAA4		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kMax	825CE628		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kStep	826A13CC		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kProfile	82A8E610		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kPageVtable	82072434		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kPageOnLeft	824BC2C0		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kPageOnRight	824BC248		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kAdvSwapProfile	824E5DF8		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-brightness::kSetFill	824C0588		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)	
-sub_82522138	82522138	82543340	mp			hand check [keybinds]: the pad poll: in_joystick test first (lwz +32 of 0x82B3ED7C), input+28/+24, 16 pad entries, Sys_Milliseconds for the sticks, entry 15 (BACK) held test; once per frame from 0x82417F78+0x47C (the campaign's from Sys_Main). MP runs it once per local client with that client's kbuttons copied in (0x82B3FFD0 + cl*696)
+brightness::kValue	825CDAA4		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kMax	825CE628		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kStep	826A13CC		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kProfile	82A8E610		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kPageVtable	82072434		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kPageOnLeft	824BC2C0		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kPageOnRight	824BC248		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kAdvSwapProfile	824E5DF8		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+brightness::kSetFill	824C0588		later			the campaign's brightness page (pc_menu.cpp, campaign only in cod3mp; MP's option pages are its MP* classes)
+sub_82522138	82522138	82543340	mp			hand check [keybinds]: the pad poll: in_joystick test first (its +32, at 0x82B3ED7C), input+28/+24, 16 pad entries, Sys_Milliseconds for the sticks, entry 15 (BACK) held test; once per frame from 0x82417F78+0x47C (the campaign's from Sys_Main). MP runs it once per local client with that client's kbuttons copied in (0x82B3FFD0 + cl*696)
 keybinds::kSysMilliseconds	82468510	82484D60	mp			hand check: called by the MP pad poll and IN_* (names_mp.toml Sys_Milliseconds)
-keybinds::kInJoystick	829C295C	82B3ED7C	mp			hand check: the pad poll's first test (lis -32076 / lwz -4740); symbols_mp.toml in_joystick
+keybinds::kInJoystick	829C295C	82B3ED7C	mp			hand check: the pad poll's first test; symbols_mp.toml in_joystick
 keybinds::kPadPollOff	82A2A17D	0	dead			the campaign pad poll's 'do nothing' byte: MP's poll has no such test
-keybinds::kKeys	82A59570	82C35030	mp			hand check: Key_SetBinding 0x82528550: lis -32061 / addi 20528, clientActiveIndex*2052 + key*8
-keybinds::kKeysStride			same			Key_SetBinding: mulli 2052 in both
-keybinds::kInput	8290A910	82A875A0	mp			hand check: the input object getter 0x820F9CA8 (lis -32088 / lwz 30112; the campaign's 0x820E7C68); the pad poll reads +28 and +24 in both
-keybinds::kLocalClients	82A98CD0	82C7A270	mp			hand check: the MP pad poll's per-client loop: lis -32056 / addi -23952, +180 the client's controller
+keybinds::kKeys	82A59570	82C35030	mp			hand check: Key_SetBinding 0x82528550 indexes it by clientActiveIndex*2052 + key*8
+keybinds::kKeysStride			same			Key_SetBinding: a 2052-byte stride in both
+keybinds::kInput	8290A910	82A875A0	mp			hand check: the input object getter 0x820F9CA8 (the campaign's 0x820E7C68); the pad poll reads +28 and +24 in both
+keybinds::kLocalClients	82A98CD0	82C7A270	mp			hand check: the MP pad poll's per-client loop; +180 the client's controller
 keybinds::kLocalClientPad			same			the client's controller at +180 in both pad polls
 keybinds::kLocalClientState		184	mp			hand check: the MP pad poll passes (*(0x82C7A270 + 184 + cl*3208) == 2) to its press and release paths (0x82543290 / 0x825430A0), which run the bound command only then and give the key to CL_KeyEvent otherwise; Com_Frame counts clients in state 2 the same way
-keybinds::kLocalClientStride		3208	mp			hand check: the MP pad poll steps the clients by 3208 (addi r19,r19,3208; the campaign's 188)
-keybinds::kKbuttons	829C8E68	82B53E20	mp			hand check: IN_GrenadeattackDown 0x8252BC78: lis -32075 / addi 15904, +336 grenadeattack, +456 activatereload (as the campaign's 0x829C8E68)
+keybinds::kLocalClientStride		3208	mp			hand check: the MP pad poll steps the clients by 3208 (the campaign's 188)
+keybinds::kKbuttons	829C8E68	82B53E20	mp			hand check: IN_GrenadeattackDown 0x8252BC78: +336 grenadeattack, +456 activatereload (as the campaign's 0x829C8E68)
 keybinds::kActivateReloadButton			same			IN_GrenadeattackDown's throw-back presses kbuttons+456 with key 211 in both
-keybinds::kSavedKbuttons		0x82B3FFD0	mp			hand check: the MP pad poll and Com_Frame copy 696 bytes between it + cl*696 and the kbuttons around each client (lis -32076 / addi -48)
-keybinds::kSavedKbuttonsSize			same			696 bytes per client (li r5,696)
-keybinds::kPadSkip		0x82B3EDB8	mp			hand check: the MP pad poll skips a client whose controller's byte here is set (lis -32076 / addi -4680; lbzx with the client's +180)
+keybinds::kSavedKbuttons		0x82B3FFD0	mp			hand check: the MP pad poll and Com_Frame copy 696 bytes between it + cl*696 and the kbuttons around each client
+keybinds::kSavedKbuttonsSize			same			696 bytes per client
+keybinds::kPadSkip		0x82B3EDB8	mp			hand check: the MP pad poll skips a client whose controller's byte here is set (indexed by the client's +180)
 keybinds::kFeBlock	32	0	dead			the campaign pad poll's front-end block (*(g_FEManager+32) +28+cl / +12); MP's poll has its own (kFeInputOn, kFePerClient)
-keybinds::kFeInputOn		50	mp			hand check: the MP pad poll presses and releases pad entries only while byte g_FEManager+50 is set (lbz r11,50(r22))
-keybinds::kFePerClient		208	mp			hand check: the MP pad poll: lwz r3,208+cl*4 of g_FEManager; non-null -> its vfunc at +92 (bctrl), a non-zero byte skips the sticks and the presses
-keybinds::kFeBlockedVfunc		92	mp			see keybinds::kFePerClient (lwz r11,92(r11); mtctr; bctrl; clrlwi r23,r3,24)
+keybinds::kFeInputOn		50	mp			hand check: the MP pad poll presses and releases pad entries only while byte g_FEManager+50 is set
+keybinds::kFePerClient		208	mp			hand check: the MP pad poll reads g_FEManager+208+cl*4; non-null -> its vfunc at +92, a non-zero byte skips the sticks and the presses
+keybinds::kFeBlockedVfunc		92	mp			see keybinds::kFePerClient (the vfunc at +92; its result's low byte)
 memcpy_guest	8234F460	8231E8C0	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's memcpy, names_mp.toml has it at 0x8231E8C0; crt_native.cpp's start-up self-check compares it with the native version
 memset_guest	8234EBA0	8231E0E0	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's memset, names_mp.toml has it at 0x8231E0E0; crt_native.cpp's start-up self-check compares it with the native version
 memmove_guest	8234E220	8231D880	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's memmove, names_mp.toml has it at 0x8231D880; crt_native.cpp's start-up self-check compares it with the native version
@@ -510,23 +573,23 @@ strcpy_guest	8234EB30	8231E070	same			crt_native.cpp (claude-setup 2026-10-20): 
 strncpy_guest	8234C7F0	8231C540	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's strncpy, names_mp.toml has it at 0x8231C540; crt_native.cpp's start-up self-check compares it with the native version
 strchr_guest	8234C2A0	8231BFF0	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's strchr, names_mp.toml has it at 0x8231BFF0; crt_native.cpp's start-up self-check compares it with the native version
 strstr_guest	8234BB48	8231B778	same			crt_native.cpp (claude-setup 2026-10-20): the C runtime's strstr, names_mp.toml has it at 0x8231B778; crt_native.cpp's start-up self-check compares it with the native version
-sub_82343548	82343548	82312698	mp			crt_native.cpp (claude-setup 2026-10-20): XMemCpy; hand check: the same instructions as the campaign's with addresses masked (one global's lis/lwz differs); crt_native.cpp's start-up self-check compares it with the native version
+sub_82343548	82343548	82312698	mp			crt_native.cpp (claude-setup 2026-10-20): XMemCpy; hand check: the same instructions as the campaign's with addresses masked (one global's address differs); crt_native.cpp's start-up self-check compares it with the native version
 sub_823A65A8	823A65A8	82375C30	mp			fmod_native.cpp (claude-setup 2026-10-20): FMOD's SFX reverb kernel; hand check: the same 916 instructions as the campaign's (generated code compared) apart from branch targets and two constant loads (the input offset at 0x8205EA40, 0.0 at 0x82001574); its mono mix 0x82375770 the same as 0x823A60E8 apart from 1.0 / 0.0 at 0x82001570 / 0x82001574; fmod_native.cpp's own check compares it with the native version
 sub_82392B50	82392B50	82362220	mp			fmod_native.cpp (claude-setup 2026-10-20): DSPSfxReverb_read, the reverb unit's read callback around sub_823A65A8; hand check: the same 177 instructions as the campaign's (generated code compared, branch targets aside; the same dsp offsets 0x154, 0xA10, 0xA14, 0x8A18); fmod_native.cpp's own check compares it with the native version
 sub_821258C8	821258C8	82137910	mp			lzo_native.cpp (claude-setup 2026-10-20): lzo1x_decompress (LZO's fast decoder, one byte at a time), called by the NCH block job; hand check: the same 202 instructions as the campaign's (generated code compared, branch targets as offsets: the same); lzo_native.cpp's own check compares it with the native version
-lit:game/fmod_native.cpp:82060018	82060018	8205EA40	mp			hand check: the reverb's input offset (lis r11,-32250; lfs f0,-5568(r11) in sub_82375C30, lfs f0,24(r11) in the campaign's)
-lit:game/fmod_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0 in the mono mix (lfs f0,5488(r10) in sub_82375770, 5328 in the campaign's sub_823A60E8)
-lit:game/fmod_native.cpp:820014D4	820014D4	82001574	mp			hand check: 0.0 (lfs f13,5492(r10) in sub_82375770 and lfs f27,5492(r11) in sub_82375C30; 5332 in the campaign's)
+lit:game/fmod_native.cpp:82060018	82060018	8205EA40	mp			hand check: the reverb's input offset (read in sub_82375C30, and in the campaign's)
+lit:game/fmod_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0 in the mono mix (read in sub_82375770, likewise in the campaign's sub_823A60E8)
+lit:game/fmod_native.cpp:820014D4	820014D4	82001574	mp			hand check: 0.0 (read in sub_82375770 and in sub_82375C30; likewise in the campaign's)
 sin_guest	8234B538	8231AA78	same			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's sin; names_mp.toml has it at 0x8231AA78; hand check: the same 54 instructions as the campaign's (generated code compared) apart from where its three constants sit (lit rows below); crt_math_native.cpp's start-up self-check compares it with the native version
 cos_guest	8234B610	8231AB50	same			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's cos; names_mp.toml has it at 0x8231AB50; hand check: the same 53 instructions as the campaign's apart from its three constants' addresses; crt_math_native.cpp's start-up self-check compares it with the native version
 fmod_guest	8234C850	8231C5A0	same			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's fmod; names_mp.toml has it at 0x8231C5A0; hand check: the same 97 instructions as the campaign's apart from its NaN constant's address; crt_math_native.cpp's start-up self-check compares it with the native version
 isalpha_guest	8234BFD8	8231BD28	same			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's isalpha; names_mp.toml has it at 0x8231BD28; hand check: the same 7 instructions as the campaign's apart from the locale data's address; crt_math_native.cpp's start-up self-check compares it with the native version
-tolower_guest	8234BFC0	8231BBF0	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's tolower; hand check: the only function of cod3mp with its 5 instructions (addi r11,r3,-65; cmplwi cr6,r11,25; bgtlr; addi r3,r3,32; blr), the same as the campaign's; crt_math_native.cpp's start-up self-check compares it with the native version
-toupper_guest	8234D410	8231D160	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's toupper; hand check: the only function of cod3mp with its 5 instructions (addi r11,r3,-97; cmplwi cr6,r11,25; bgtlr; addi r3,r3,-32; blr), the same as the campaign's; crt_math_native.cpp's start-up self-check compares it with the native version
-lit:game/crt_math_native.cpp:825C67E0	825C67E0	825CBD00	mp			hand check: sin's and cos's constant table (lis r11,-32163; addi r11,r11,-17152 in cod3mp's sin_guest and cos_guest, lis r11,-32164; addi r11,r11,26592 in the campaign's)
-lit:game/crt_math_native.cpp:8207C9F8	8207C9F8	82085408	mp			hand check: 1.0, the polynomial's last term (lis r10,-32248; lfd f11,21512(r10) in cod3mp's sin_guest, lfd f10 in its cos_guest; -13832 in the campaign's)
-lit:game/crt_math_native.cpp:825C6E58	825C6E58	825CC368	mp			hand check: the NaN sin, cos and fmod return (lis r10,-32163; lfd f0,-15512(r10) in cod3mp's sin_guest, lfd f13 in cos_guest, lfd f1,-15512(r11) in fmod_guest; 28248 in the campaign's)
-lit:game/crt_math_native.cpp:825C6F68	825C6F68	825CC478	mp			hand check: the locale data isalpha reads the ctype table's address from (+200) (lis r11,-32163; addi r11,r11,-15240 in cod3mp's isalpha_guest, 28520 in the campaign's)
+tolower_guest	8234BFC0	8231BBF0	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's tolower; hand check: the only function of cod3mp with its 5 instructions (c - 65 compared with 25, then 32 added when within), the same as the campaign's; crt_math_native.cpp's start-up self-check compares it with the native version
+toupper_guest	8234D410	8231D160	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's toupper; hand check: the only function of cod3mp with its 5 instructions (c - 97 compared with 25, then 32 subtracted when within), the same as the campaign's; crt_math_native.cpp's start-up self-check compares it with the native version
+lit:game/crt_math_native.cpp:825C67E0	825C67E0	825CBD00	mp			hand check: sin's and cos's constant table (read in cod3mp's sin_guest and cos_guest, and in the campaign's)
+lit:game/crt_math_native.cpp:8207C9F8	8207C9F8	82085408	mp			hand check: 1.0, the polynomial's last term (read in cod3mp's sin_guest, in its cos_guest; likewise in the campaign's)
+lit:game/crt_math_native.cpp:825C6E58	825C6E58	825CC368	mp			hand check: the NaN sin, cos and fmod return (read in cod3mp's sin_guest, in cos_guest, in fmod_guest; likewise in the campaign's)
+lit:game/crt_math_native.cpp:825C6F68	825C6F68	825CC478	mp			hand check: the locale data isalpha reads the ctype table's address from (+200) (read in cod3mp's isalpha_guest, likewise in the campaign's)
 sub_8234E468	8234E468	8231DAC8	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's _fpclass; hand check: the same 53 instructions as the campaign's (generated code compared, branch targets aside) apart from the 0.0 constant's address (lit row below); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_82355AF8	82355AF8	823256F8	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's _sptype; hand check: the same 33 instructions as the campaign's; crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234F0E0	8234F0E0	8231E620	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's floor; hand check: the same 15 instructions as the campaign's apart from its two constants' addresses (1.0 and 1e18; lit rows); crt_math_native.cpp's start-up self-check compares it with the native version
@@ -534,71 +597,71 @@ sub_8234B740	8234B740	8231AC80	mp			crt_math_native.cpp (claude-setup 2026-10-20
 sub_8234EC40	8234EC40	8231E180	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's atan; hand check: the same 58 instructions as the campaign's apart from its table's address (lit row); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234ED28	8234ED28	8231E268	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's atan2; hand check: the same 76 instructions as the campaign's apart from its table's address (atan's); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234D010	8234D010	8231CD60	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's asin; hand check: the same 50 instructions as the campaign's apart from its table's address (lit row); crt_math_native.cpp's start-up self-check compares it with the native version
-sub_8234CF18	8234CF18	8231CC68	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's _asincos (acos 0x8234D0D8 / cod3mp 0x8231CE28 is li r4,1; b _asincos, the same 2 instructions); hand check: the same 61 instructions as the campaign's apart from its table's address (asin's); crt_math_native.cpp's start-up self-check compares it with the native version
+sub_8234CF18	8234CF18	8231CC68	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's _asincos (acos 0x8234D0D8 / cod3mp 0x8231CE28 is a jump to _asincos, the same 2 instructions); hand check: the same 61 instructions as the campaign's apart from its table's address (asin's); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234E430	8234E430	8231DA90	mp			crt_math_native.cpp (claude-setup 2026-10-20): the C runtime's _copysign; hand check: the same 13 instructions as the campaign's apart from a 0.0 constant's address (loaded, then overwritten); crt_math_native.cpp's start-up self-check compares it with the native version
-lit:game/crt_math_native.cpp:825C6910	825C6910	825CBE20	mp			hand check: atan's and atan2's constant table (lis r11,-32163; addi r11,r11,-16864 in cod3mp's sub_8231E180 and sub_8231E268, lis r11,-32164; addi r11,r11,26896 in the campaign's)
-lit:game/crt_math_native.cpp:825C6880	825C6880	825CBDA0	mp			hand check: asin's and _asincos's constant table (lis r11,-32163; addi r11,r11,-16992 in cod3mp's sub_8231CD60 and sub_8231CC68, 26752 in the campaign's)
-lit:game/crt_math_native.cpp:8205B148	8205B148	82059BD0	mp			hand check: floor's and ceil's 1e18 limit (lis r11,-32250; lfd f12,-25648(r11) in cod3mp's sub_8231E620 and sub_8231AC80, -20152 in the campaign's)
-lit:game/crt_math_native.cpp:8207C8D8	8207C8D8	82085410	mp			hand check: 0.0 (lis r10,-32248; lfd f0,21520(r10) in cod3mp's _fpclass sub_8231DAC8 and lfd f0,21520(r11) in _copysign sub_8231DA90; -14120 in the campaign's)
+lit:game/crt_math_native.cpp:825C6910	825C6910	825CBE20	mp			hand check: atan's and atan2's constant table (read in cod3mp's sub_8231E180 and sub_8231E268, and in the campaign's)
+lit:game/crt_math_native.cpp:825C6880	825C6880	825CBDA0	mp			hand check: asin's and _asincos's constant table (read in cod3mp's sub_8231CD60 and sub_8231CC68, likewise in the campaign's)
+lit:game/crt_math_native.cpp:8205B148	8205B148	82059BD0	mp			hand check: floor's and ceil's 1e18 limit (read in cod3mp's sub_8231E620 and sub_8231AC80, likewise in the campaign's)
+lit:game/crt_math_native.cpp:8207C8D8	8207C8D8	82085410	mp			hand check: 0.0 (read in cod3mp's _fpclass sub_8231DAC8 and in _copysign sub_8231DA90; likewise in the campaign's)
 sub_82353B58	82353B58	82323758	mp			crt_printf_native.cpp (claude-setup 2026-10-20): the C runtime's _output_l (under sprintf, _vsnprintf, vsprintf, printf); hand check: the only function of cod3mp with the same 737 instructions (immediates, offsets and branch targets masked), its helpers too (write_char sub_82323628, write_string sub_823236C0, _isleadbyte sub_8232C758, _vsnprintf_l sub_8231E518); only its tables' addresses differ (lit rows below); crt_printf_native.cpp's start-up check compares it with the native version
-lit:game/crt_printf_native.cpp:8205BCB8	8205BCB8	8205A740	mp			hand check: __lookuptable, the format characters' classes and the state table (lis r11,-32250; addi r19,r11,-22720 in cod3mp's sub_82323758, -17224 in the campaign's sub_82353B58)
-lit:game/crt_printf_native.cpp:8205BCB0	8205BCB0	8205A738	mp			hand check: the address of "(null)" for a null %s (lis r18,-32250; lwz r28,-22728(r18) in cod3mp's sub_82323758, -17232 in the campaign's)
-lit:game/crt_printf_native.cpp:825C7048	825C7048	825CC558	mp			hand check: the locale data's address, +200 the ctype table _isleadbyte reads (lis r11,-32163; lwz r11,-15016(r11) in cod3mp's sub_8232C758 and addi r22,r11,-15016 in sub_82323758; 28744 in the campaign's)
-lit:game/crt_printf_native.cpp:825C6B50	825C6B50	825CC060	mp			hand check: _iob (stdout +32, stderr +64): cod3mp's __iob_func sub_8231F7F0 is lis r11,-32163; addi r3,r11,-16288 (the campaign's sub_82350390: 27472)
+lit:game/crt_printf_native.cpp:8205BCB8	8205BCB8	8205A740	mp			hand check: __lookuptable, the format characters' classes and the state table (read in cod3mp's sub_82323758, likewise in the campaign's sub_82353B58)
+lit:game/crt_printf_native.cpp:8205BCB0	8205BCB0	8205A738	mp			hand check: the address of "(null)" for a null %s (read in cod3mp's sub_82323758, likewise in the campaign's)
+lit:game/crt_printf_native.cpp:825C7048	825C7048	825CC558	mp			hand check: the locale data's address, +200 the ctype table _isleadbyte reads (read in cod3mp's sub_8232C758 and in sub_82323758; likewise in the campaign's)
+lit:game/crt_printf_native.cpp:825C6B50	825C6B50	825CC060	mp			hand check: _iob (stdout +32, stderr +64): cod3mp's __iob_func sub_8231F7F0 returns it (the campaign's sub_82350390 likewise)
 sub_82350BA8	82350BA8	82320008	mp			crt_strtol_native.cpp (claude-setup 2026-10-20): the C runtime's strtoxl (under atoi, strtol, strtoul); hand check: the only function of cod3mp with the same 189 instructions (immediates, offsets and branch targets masked); only the locale data's address differs (lit row below); crt_strtol_native.cpp's start-up check compares it with the native version
-lit:game/crt_strtol_native.cpp:825C7048	825C7048	825CC558	mp			hand check: the locale data's address strtoxl reads (+172 multibyte length, +200 ctype table) (lis r11,-32163; addi r30,r11,-15016 in cod3mp's sub_82320008; 28744 in the campaign's)
+lit:game/crt_strtol_native.cpp:825C7048	825C7048	825CC558	mp			hand check: the locale data's address strtoxl reads (+172 multibyte length, +200 ctype table) (read in cod3mp's sub_82320008; likewise in the campaign's)
 sub_82353618	82353618	82323220	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's _strnicmp (its checks, then its core sub_823535B8, cod3mp sub_823231C0, 24 instructions, the same); hand check: the only function of cod3mp with the same 43 instructions (immediates, offsets and branch targets masked); crt_native.cpp's start-up self-check compares it with the native version
 sub_8234E890	8234E890	8231DDD0	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's strrchr; hand check: the only function of cod3mp with the same 22 instructions (masked); crt_native.cpp's start-up self-check compares it with the native version
 sub_8234E600	8234E600	8231DC60	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's strncat; hand check: the only function of cod3mp with the same 19 instructions (masked); crt_native.cpp's start-up self-check compares it with the native version
 sub_8234E650	8234E650	8231DCB0	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's memchr; hand check: the only function of cod3mp with the same 15 instructions (masked); crt_native.cpp's start-up self-check compares it with the native version
 sub_8234E8E8	8234E8E8	8231DE28	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's strcspn; hand check: the only function of cod3mp with the same 37 instructions (masked); crt_native.cpp's start-up self-check compares it with the native version
-sub_82353528	82353528	82323130	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's _strlwr; hand check: two functions of cod3mp have its 36 instructions masked, this one with cmpwi 65 and 90 and addi +32 like the campaign's (the other is _strupr); crt_native.cpp's start-up self-check compares it with the native version
-sub_82353728	82353728	82323328	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's _strupr; hand check: two functions of cod3mp have its 36 instructions masked, this one with cmpwi 97 and 122 and addi -32 like the campaign's (the other is _strlwr); crt_native.cpp's start-up self-check compares it with the native version
-sub_8234BFF8	8234BFF8	8231BD48	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isdigit; hand check: three functions of cod3mp have its 7 instructions masked, this one with rlwinm r3,r11,0,29,29 like the campaign's, reading the locale data at 0x825CC478 (lit row of isalpha's); crt_math_native.cpp's start-up self-check compares it with the native version
-sub_8234C038	8234C038	8231BD88	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isspace; hand check: three functions of cod3mp have its 7 instructions masked, this one with rlwinm r3,r11,0,28,28 like the campaign's (locale data at 0x825CC478); crt_math_native.cpp's start-up self-check compares it with the native version
-sub_8234C058	8234C058	8231BDA8	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isalnum; hand check: the same 7 instructions as the campaign's, andi. r3,r11,263 (locale data at 0x825CC478); crt_math_native.cpp's start-up self-check compares it with the native version
+sub_82353528	82353528	82323130	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's _strlwr; hand check: two functions of cod3mp have its 36 instructions masked, this one comparing with 65 and 90 and adding 32 like the campaign's (the other is _strupr); crt_native.cpp's start-up self-check compares it with the native version
+sub_82353728	82353728	82323328	mp			crt_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's _strupr; hand check: two functions of cod3mp have its 36 instructions masked, this one comparing with 97 and 122 and subtracting 32 like the campaign's (the other is _strlwr); crt_native.cpp's start-up self-check compares it with the native version
+sub_8234BFF8	8234BFF8	8231BD48	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isdigit; hand check: three functions of cod3mp have its 7 instructions masked, this one with mask 4 like the campaign's, reading the locale data at 0x825CC478 (lit row of isalpha's); crt_math_native.cpp's start-up self-check compares it with the native version
+sub_8234C038	8234C038	8231BD88	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isspace; hand check: three functions of cod3mp have its 7 instructions masked, this one with mask 8 like the campaign's (locale data at 0x825CC478); crt_math_native.cpp's start-up self-check compares it with the native version
+sub_8234C058	8234C058	8231BDA8	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.7): the C runtime's isalnum; hand check: the same 7 instructions as the campaign's, mask 0x107 (locale data at 0x825CC478); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234F180	8234F180	823204E8	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.8): the C runtime's exp; hand check: the same 56 instructions as the campaign's (generated code compared, branch targets aside) apart from its constants' addresses (its table, +inf and 0.0; lit rows); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_8234E980	8234E980	8231DEC0	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.8): the C runtime's log (log10 0x8234EB00 / cod3mp 0x8231E040 calls it, the same 11 instructions); hand check: the same 95 instructions as the campaign's apart from its constants' addresses (its table, 1.0, 0.0, 0.5, +inf and the NaN; lit rows); crt_math_native.cpp's start-up self-check compares it with the native version
 sub_823F04B0	823F04B0	8240A0C0	mp			speedtree_fix.cpp (claude-setup 2026-10-20): SpeedTreeWrapper's geometry release (the tree manager's shutdown sub_823F0828 and the wrapper's destructors call it); hand check: the same 79 instructions as the campaign's (twin.py: one match; generated code compared, branch targets aside), the same field offsets (+24, +68, +72, +84, +172, +244, +456 ... +480); the branch setup that fills them, sub_823EFB80, is cod3mp's sub_824097A0 (the same code apart from one null test)
 sub_822F1340	822F1340	822C0060	mp			speedtree_fix.cpp (claude-setup 2026-10-20): D3DResource_Release (live_video::kResourceRelease's row: map: verified); hand check: the same 32 instructions as the campaign's (twin.py: one match)
-lit:game/crt_math_native.cpp:8205B3B8	8205B3B8	82059E58	mp			hand check: exp's constant table (lis r11,-32250; addi r11,r11,-25000 in cod3mp's sub_823204E8, -19528 in the campaign's; ln 2 at +96: lfd f13,-24904(r10), -19432 in the campaign's)
-lit:game/crt_math_native.cpp:8205B328	8205B328	82059DB8	mp			hand check: log's constant table (lis r11,-32250; addi r11,r11,-25160 in cod3mp's sub_8231DEC0, -19672 in the campaign's; +0x50..+0x88 read as lfd -25080..-25024, -19592..-19536 in the campaign's)
-lit:game/crt_math_native.cpp:825C6E50	825C6E50	825CC360	mp			hand check: +inf, next to the NaN (lis r10,-32163; lfd f13,-15520(r10) in cod3mp's exp sub_823204E8, lfd f0,-15520(r11) in its log sub_8231DEC0; lis -32164 and 28240 in the campaign's)
-lit:game/crt_math_native.cpp:8207C838	8207C838	82085560	mp			hand check: 0.5 (lis r9,-32248; lfd f13,21856(r9) in cod3mp's log sub_8231DEC0, -14280 in the campaign's)
+lit:game/crt_math_native.cpp:8205B3B8	8205B3B8	82059E58	mp			hand check: exp's constant table (read in cod3mp's sub_823204E8, likewise in the campaign's; ln 2 at +96)
+lit:game/crt_math_native.cpp:8205B328	8205B328	82059DB8	mp			hand check: log's constant table (read in cod3mp's sub_8231DEC0, likewise in the campaign's; +0x50..+0x88 read too)
+lit:game/crt_math_native.cpp:825C6E50	825C6E50	825CC360	mp			hand check: +inf, next to the NaN (read in cod3mp's exp sub_823204E8, in its log sub_8231DEC0; the campaign's likewise)
+lit:game/crt_math_native.cpp:8207C838	8207C838	82085560	mp			hand check: 0.5 (read in cod3mp's log sub_8231DEC0, likewise in the campaign's)
 sub_8234DD18	8234DD18	8231B278	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.11): the C runtime's pow (cod3mp also calls it through a (float)pow wrapper, 0x820B0028); hand check: the same 320 instructions as the campaign's (disassembly compared, branch targets aside) apart from its constants' addresses (lit rows); so are its helpers (the integer test 0x8234DB28 / 0x8231B088, frexp 0x82355B80 / 0x82325780, the exponent's get and set 0x82355AA8 / 0x823256A8 and 0x82355A80 / 0x82325680, the infinities 0x8234DB98 / 0x8231B0F8), which the native version writes out inside it; crt_math_native.cpp's start-up self-check compares it with the native version
-lit:game/crt_math_native.cpp:8205B1D0	8205B1D0	82059BD8	mp			hand check: pow's constant table (lis r10,-32250; addi r31,r10,-25640 in cod3mp's sub_8231B278, -20016 in the campaign's; its 344 bytes are the same in both programs; 1/16 at +336: lfd f31,-25304(r10), -19680 in the campaign's)
-lit:game/crt_math_native.cpp:8207CC58	8207CC58	82085AA8	mp			hand check: -1.0, pow's result sign for an odd y (lis r11,-32248; lfd f25,23208(r11) in cod3mp's sub_8231B278, -13224 in the campaign's)
-lit:game/crt_math_native.cpp:825C6900	825C6900	825CBD80	mp			hand check: 1e20, pow's limit for |y| (lis r11,-32163; lfd f13,-17024(r11) in cod3mp's sub_8231B278, lis -32164 and 26880 in the campaign's)
-lit:game/crt_math_native.cpp:82040098	82040098	82059D30	mp			hand check: 128.0, pow's largest y for the squaring way (lis r11,-32250; lfd f0,-25296(r11) in cod3mp's sub_8231B278, lis -32252 and 152 in the campaign's)
-lit:game/crt_math_native.cpp:8207CD80	8207CD80	820859F8	mp			hand check: 2.0 (lis r11,-32248; lfd f0,23032(r11) in cod3mp's sub_8231B278, -12928 in the campaign's)
-lit:game/crt_math_native.cpp:8204CEB0	8204CEB0	8204B870	mp			hand check: 16.0 (lis r11,-32251; lfd f0,-18320(r11) in cod3mp's sub_8231B278, -12624 in the campaign's)
-lit:game/crt_math_native.cpp:825C6E70	825C6E70	825CC380	mp			hand check: -0.0, pow(-inf, y) for an odd negative y (lis r11,-32163; lfd f0,-15488(r11) in cod3mp's sub_8231B0F8, lis -32164 and 28272 in the campaign's sub_8234DB98)
+lit:game/crt_math_native.cpp:8205B1D0	8205B1D0	82059BD8	mp			hand check: pow's constant table (read in cod3mp's sub_8231B278, likewise in the campaign's; its 344 bytes are the same in both programs; 1/16 at +336)
+lit:game/crt_math_native.cpp:8207CC58	8207CC58	82085AA8	mp			hand check: -1.0, pow's result sign for an odd y (read in cod3mp's sub_8231B278, likewise in the campaign's)
+lit:game/crt_math_native.cpp:825C6900	825C6900	825CBD80	mp			hand check: 1e20, pow's limit for |y| (read in cod3mp's sub_8231B278, the campaign's likewise)
+lit:game/crt_math_native.cpp:82040098	82040098	82059D30	mp			hand check: 128.0, pow's largest y for the squaring way (read in cod3mp's sub_8231B278, the campaign's likewise)
+lit:game/crt_math_native.cpp:8207CD80	8207CD80	820859F8	mp			hand check: 2.0 (read in cod3mp's sub_8231B278, likewise in the campaign's)
+lit:game/crt_math_native.cpp:8204CEB0	8204CEB0	8204B870	mp			hand check: 16.0 (read in cod3mp's sub_8231B278, likewise in the campaign's)
+lit:game/crt_math_native.cpp:825C6E70	825C6E70	825CC380	mp			hand check: -0.0, pow(-inf, y) for an odd negative y (read in cod3mp's sub_8231B0F8, the campaign's sub_8234DB98 likewise)
 sub_823BA518	823BA518	82389BA0	mp			fmod_resampler_native.cpp (claude-setup 2026-10-20, setup tool 2.12.12): FMOD's linear resampler (the software mixer's, for every playing sound); hand check: the same 3,119 instructions as the campaign's (disassembly compared, branch targets and the jump table aside) apart from its constants' and FMOD's words' addresses (lit rows); the generated code's twin search finds it alone (3,114 instructions); fmod_resampler_native.cpp's start-up self-check compares it with the native version
-lit:game/fmod_resampler_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0 (lis r11,-32256; lfs f13,5488(r11) in cod3mp's sub_82389BA0, 5328 in the campaign's)
-lit:game/fmod_resampler_native.cpp:820014D8	820014D8	82001578	mp			hand check: 0.5, the VMX fraction's last step (lfs f0,5496(r11) in cod3mp's sub_82389BA0, 5336 in the campaign's)
-lit:game/fmod_resampler_native.cpp:82018B28	82018B28	82019FC4	mp			hand check: 2^-32, the fraction's scale (lis r11,-32254; lfs f9,-24636(r11) in cod3mp's sub_82389BA0, -29912 in the campaign's)
-lit:game/fmod_resampler_native.cpp:8207C868	8207C868	8208552C	mp			hand check: 1/128, PCM8's scale (lis r10,-32248; lfs f0,21804(r10) in cod3mp's sub_82389BA0, -14232 in the campaign's)
-lit:game/fmod_resampler_native.cpp:8207C768	8207C768	820853F4	mp			hand check: 1/32768, PCM16's scale (lis r9,-32248; lfs f0,21492(r9) in cod3mp's sub_82389BA0, -14488 in the campaign's)
-lit:game/fmod_resampler_native.cpp:82017738	82017738	82017438	mp			hand check: 2^-23, PCM24's scale (lis r9,-32255; lfs f13,29752(r9) in cod3mp's sub_82389BA0, 30520 in the campaign's)
-lit:game/fmod_resampler_native.cpp:82060284	82060284	8205ECB4	mp			hand check: -2^-31, PCM32's scale (sic) (lis r8,-32250; lfs f0,-4940(r8) in cod3mp's sub_82389BA0, 644 in the campaign's)
-lit:game/fmod_resampler_native.cpp:829AFBDC	829AFBDC	82B2BD04	mp			hand check: FMOD's lowest allowed speed high word, s32 (lis r11,-32077; lwz r11,-17148(r11) in cod3mp's sub_82389BA0, lis -32101 and -1060 in the campaign's)
-lit:game/fmod_resampler_native.cpp:825CC054	825CC054	825D1564	mp			hand check: FMOD's highest allowed speed high word, s32, 2 (lis r11,-32163; lwz r11,5476(r11) in cod3mp's sub_82389BA0, -16300 in the campaign's)
+lit:game/fmod_resampler_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0 (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:820014D8	820014D8	82001578	mp			hand check: 0.5, the VMX fraction's last step (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:82018B28	82018B28	82019FC4	mp			hand check: 2^-32, the fraction's scale (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:8207C868	8207C868	8208552C	mp			hand check: 1/128, PCM8's scale (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:8207C768	8207C768	820853F4	mp			hand check: 1/32768, PCM16's scale (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:82017738	82017738	82017438	mp			hand check: 2^-23, PCM24's scale (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:82060284	82060284	8205ECB4	mp			hand check: -2^-31, PCM32's scale (sic) (read in cod3mp's sub_82389BA0, likewise in the campaign's)
+lit:game/fmod_resampler_native.cpp:829AFBDC	829AFBDC	82B2BD04	mp			hand check: FMOD's lowest allowed speed high word, s32 (read in cod3mp's sub_82389BA0, the campaign's likewise)
+lit:game/fmod_resampler_native.cpp:825CC054	825CC054	825D1564	mp			hand check: FMOD's highest allowed speed high word, s32, 2 (read in cod3mp's sub_82389BA0, likewise in the campaign's)
 sub_823BD5D8	823BD5D8	8238CC60	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.13): FMOD's mix kernel, mono into stereo (out += in * f1 / f2; called from its connection mix sub_823B07C8, cod3mp sub_8237FE50); hand check: the same instructions apart from branch targets (no constants), the only cod3mp function with that sequence
 sub_823BD6C0	823BD6C0	8238CD48	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.13): FMOD's mix kernel, stereo into stereo (out += in * f1 / f2); hand check: the same instructions apart from branch targets (no constants), the only cod3mp function with that sequence
 sub_823BD7C0	823BD7C0	8238CE48	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.13): FMOD's mix kernel, mono into 6 channels (gains at r6 / r7 / r8); hand check: the same instructions apart from branch targets (no constants), the only cod3mp function with that sequence
 sub_823BD998	823BD998	8238D020	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.13): FMOD's mix kernel, 6 channels into 6 (gains at r6 / r7 / r8); hand check: the same instructions apart from branch targets (no constants), the only cod3mp function with that sequence
 sub_823AF9E0	823AF9E0	8237F068	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.14): FMOD's ramped matrix mix (out += sum of in * level, each level stepped every frame; called from its connection mix sub_823B07C8 while a volume or pan changes); hand check: the same instructions apart from branch targets and the 0.0 constant's address, the only cod3mp function with that sequence
 sub_823AFB68	823AFB68	8237F1F0	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.14): the ramp's setup (each level's step from its target, the volume and the level now; a 64-frame ramp when they moved); hand check: the same instructions apart from branch targets and its three constants' addresses, the only cod3mp function with that sequence
-lit:game/fmod_mix_native.cpp:820014D4	820014D4	82001574	mp			hand check: 0.0f, where the ramp's sums start (lis r11,-32256; lfs f8,5492(r11) in cod3mp's sub_8237F068, 5332 in the campaign's; lfs f13 the same in sub_8237F1F0)
-lit:game/fmod_mix_native.cpp:8204D178	8204D178	820857AC	mp			hand check: the ramp's step scale (lis r10,-32248; lfs f0,22444(r10) in cod3mp's sub_8237F1F0; lis r10,-32251; lfs f0,-11912(r10) in the campaign's)
-lit:game/fmod_mix_native.cpp:820164B0	820164B0	820161A0	mp			hand check: the ramp's "levels moved" threshold (lis r10,-32255; lfs f0,24992(r10) in cod3mp's sub_8237F1F0, 25776 in the campaign's)
+lit:game/fmod_mix_native.cpp:820014D4	820014D4	82001574	mp			hand check: 0.0f, where the ramp's sums start (read in cod3mp's sub_8237F068, likewise in the campaign's; the same in sub_8237F1F0)
+lit:game/fmod_mix_native.cpp:8204D178	8204D178	820857AC	mp			hand check: the ramp's step scale (read in cod3mp's sub_8237F1F0; and in the campaign's)
+lit:game/fmod_mix_native.cpp:820164B0	820164B0	820161A0	mp			hand check: the ramp's "levels moved" threshold (read in cod3mp's sub_8237F1F0, likewise in the campaign's)
 sub_823B07C8	823B07C8	8237FE50	mp			fmod_mix_native.cpp (claude-setup 2026-10-20, setup tool 2.12.15): FMOD's connection mix (a ramp in progress first, then by output and input count: one frame at a time to a 16-byte boundary and a kernel, or the full 2x2 / 2x6 sums, or the general matrix sum); hand check: the same instructions apart from branch targets and its three constants' addresses, the only cod3mp function with that sequence (its identity test sub_823AFD30, cod3mp sub_8237F3B8, is written out inside it)
-lit:game/fmod_mix_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0f, the identity test's volume and diagonal (lis r11,-32256; lfs f13,5488(r11) in cod3mp's sub_8237F3B8, 5328 in the campaign's sub_823AFD30)
-lit:game/fmod_mix_native.cpp:8207C880	8207C880	82016F40	mp			hand check: the connection mix's cross-level threshold (lis r11,-32255; lfs f13,28480(r11) in cod3mp's sub_8237FE50; lis r11,-32248; lfs f13,-14208(r11) in the campaign's)
+lit:game/fmod_mix_native.cpp:820014D0	820014D0	82001570	mp			hand check: 1.0f, the identity test's volume and diagonal (read in cod3mp's sub_8237F3B8, likewise in the campaign's sub_823AFD30)
+lit:game/fmod_mix_native.cpp:8207C880	8207C880	82016F40	mp			hand check: the connection mix's cross-level threshold (read in cod3mp's sub_8237FE50; and in the campaign's)
 sub_8234BBD8	8234BBD8	8231B808	mp			crt_math_native.cpp (claude-setup 2026-10-20, setup tool 2.12.16): the C runtime's tan; hand check: the same 147 instructions as the campaign's (generated code compared with immediates, offsets and branch targets masked: the only cod3mp function with that sequence) apart from its constants' addresses (lit rows); it calls cod3mp's copies of the same helpers (_ctrlfp sub_82326380, _sptype sub_823256F8, its rounding helper sub_82326330, the only function with the campaign's sub_82356730 sequence, and _handle_qnan1 / _except1 sub_82326060 / sub_82326168); crt_math_native.cpp's start-up self-check compares it with the native version
-lit:game/crt_math_native.cpp:8205B150	8205B150	82059D38	mp			hand check: tan's constant table (lis r11,-32250; addi r31,r11,-25288 in cod3mp's sub_8231B808, -20144 in the campaign's; its polynomial at +88..+112 read as lfd -25200..-25176, -20056..-20032 in the campaign's)
-lit:game/crt_math_native.cpp:825C6860	825C6860	825CBD88	mp			hand check: pi/2 in two parts, tan's reduction (lis r11,-32163; addi r11,r11,-17016 in cod3mp's sub_8231B808, lis -32164 and 26720 in the campaign's)
-lit:game/crt_math_native.cpp:8205BF50	8205BF50	8205A9E0	mp			hand check: the two constants of tan's rounding helper (lis r12,-32250; lfd f4,-22048(r12) and lfd f5,-22040(r12) in cod3mp's sub_82326330, -16560 and -16552 in the campaign's sub_82356730)
+lit:game/crt_math_native.cpp:8205B150	8205B150	82059D38	mp			hand check: tan's constant table (read in cod3mp's sub_8231B808, likewise in the campaign's; its polynomial at +88..+112)
+lit:game/crt_math_native.cpp:825C6860	825C6860	825CBD88	mp			hand check: pi/2 in two parts, tan's reduction (read in cod3mp's sub_8231B808, the campaign's likewise)
+lit:game/crt_math_native.cpp:8205BF50	8205BF50	8205A9E0	mp			hand check: the two constants of tan's rounding helper (read in cod3mp's sub_82326330, likewise in the campaign's sub_82356730)
 lit:game/post_effects.cpp:829128C4	829128C4	82A8F7D4	mp			hand check (10-20, [post-effects]): depth of field on: read by the DOF pass (SP 0x82149C80 / MP 0x82161B28), written by its setter (SP 0x82147098 / MP 0x8215EEA0) with the distances
 lit:game/post_effects.cpp:825B3070	825B3070	825C3410	mp			hand check (10-20, [post-effects]): depth of field near distance: read by the DOF pass and written by its setter at the same places in both
 lit:game/post_effects.cpp:825B3074	825B3074	825C3414	mp			hand check (10-20, [post-effects]): depth of field far distance: read by the DOF pass and written by its setter at the same places in both
@@ -607,10 +670,10 @@ lit:game/post_effects.cpp:822E91F0	822E91F0	822B7FC0	mp			hand check (10-20, [po
 lit:game/post_effects.cpp:822E8FC8	822E8FC8	822B7D98	mp			hand check (10-20, [post-effects]): Direct3D SetViewport: called three times by the motion blur pass in both
 lit:game/post_effects.cpp:82149C80	82149C80	82161B28	mp			hand check (10-20, [post-effects]): the depth of field pass (as sub_82149C80's row); the test switch calls it in the campaign only
 lit:game/post_effects.cpp:82A2AB40	82A2AB40	82BCC7FC	mp			hand check (10-20, [post-effects]): the entity list, as lit:game/aim_sensitivity.cpp:82A2AB40 (0x8253D290 reads it for the aiming test); the test switch reads it in the campaign only
-pc_menu::kSysPages			same			hand check (10-20, [mp-menus] research A): HandleButton SP 0x824C48F8 / MP 0x824D5A44 both lwz 10,4(31): the pages at +4
-pc_menu::kSysButton		112	mp			hand check (10-20, [mp-menus] research A): HandleButton slot 28: ProcessInput SP 0x824C4F38 lwz 11,68(11) / MP 0x824DCFC8 lwz 11,112(11)
+pc_menu::kSysPages			same			hand check (10-20, [mp-menus] research A): HandleButton SP 0x824C48F8 / MP 0x824D5A44 both read the pages at +4
+pc_menu::kSysButton		112	mp			hand check (10-20, [mp-menus] research A): HandleButton slot 28: ProcessInput SP 0x824C4F38 (slot +68) / MP 0x824DCFC8 (slot +112)
 pc_menu::kSysRelease		116	mp			hand check (10-20, [mp-menus] research A): Release slot 29: ProcessInput SP 0x824C4E8C / MP 0x824DCF1C
-pc_menu::kSysPlayer		108	mp			hand check (10-20, [mp-menus] research A): slot 27: ProcessInput's first call SP 0x824C4DD4 lwz 11,88(11) / MP 0x824DCE64 lwz 11,108(11)
+pc_menu::kSysPlayer		108	mp			hand check (10-20, [mp-menus] research A): slot 27: ProcessInput's first call SP 0x824C4DD4 (slot +88) / MP 0x824DCE64 (slot +108)
 pc_menu::kCodeBack			same			hand check (10-20, [mp-menus] research A): the code -> pad button maps SP 0x824BE118 / MP 0x824D5468 have the same compare chains and jump targets
 pc_menu::kCodeStart			same			hand check (10-20, [mp-menus] research A): the code -> pad button maps SP 0x824BE118 / MP 0x824D5468 have the same compare chains and jump targets
 pc_menu::kCodeUp			same			hand check (10-20, [mp-menus] research A): the code -> pad button maps SP 0x824BE118 / MP 0x824D5468 have the same compare chains and jump targets
@@ -628,18 +691,18 @@ pc_menu::kPageCount			same			hand check (10-20, [mp-menus] research A): FEMenu c
 pc_menu::kPageScrollShown			same			hand check (10-20, [mp-menus] research A): FEMenu ctor SP 0x824CE638 / MP 0x824E9640 store the same fields +0..+52 (DrawItems, MoveUp read them alike)
 pc_menu::kPageFlags			same			hand check (10-20, [mp-menus] research A): FEMenu ctor SP 0x824CE638 / MP 0x824E9640 store the same fields +0..+52 (DrawItems, MoveUp read them alike)
 pc_menu::kPageLocked			same			hand check (10-20, [mp-menus] research A): FEMenu ctor SP 0x824CE638 / MP 0x824E9640 store the same fields +0..+52 (DrawItems, MoveUp read them alike)
-pc_menu::kPageMoveUp		128	mp			hand check (10-20, [mp-menus] research A): HandleButton code 4: SP 0x824C4AB4 lwz 11,100(11) / MP 0x824D5C00 lwz 11,128(11)
+pc_menu::kPageMoveUp		128	mp			hand check (10-20, [mp-menus] research A): HandleButton code 4: SP 0x824C4AB4 (slot +100) / MP 0x824D5C00 (slot +128)
 pc_menu::kPageMoveDown		132	mp			hand check (10-20, [mp-menus] research A): HandleButton code 8: SP 0x824C4ADC / MP 0x824D5C28
 pc_menu::kPageOnLeft		136	mp			hand check (10-20, [mp-menus] research A): HandleButton code 16: SP 0x824C4B04 / MP 0x824D5C50
 pc_menu::kPageBack		148	mp			hand check (10-20, [mp-menus] research A): HandleButton code 128 (second call): SP 0x824C4B98 / MP 0x824D5CE4
-pc_menu::kPageSetSelection		192	mp			hand check (10-20, [mp-menus] research A): the end of MoveUp: SP 0x824C60B8 li 5,1; lwz 11,164(11) / MP 0x824DE1C0 li 5,1; lwz 11,192(11)
-pc_menu::kPageSelectionChanged			same			hand check (10-20, [mp-menus] research A): the end of MoveUp: SP 0x824C609C / MP 0x824DE1A4 lwz 11,28(11)
+pc_menu::kPageSetSelection		192	mp			hand check (10-20, [mp-menus] research A): the end of MoveUp: SP 0x824C60B8 (slot +164) / MP 0x824DE1C0 (slot +192), both with selection 1
+pc_menu::kPageSelectionChanged			same			hand check (10-20, [mp-menus] research A): the end of MoveUp: SP 0x824C609C / MP 0x824DE1A4 (slot +28 in both)
 pc_menu::kEntryLabel			same			hand check (10-20, [mp-menus] research A): FEMenuEntry: 24 bytes in both (AddItem new(24)); label +16, selected +21, disabled +22 read alike
 pc_menu::kEntryDisabled			same			hand check (10-20, [mp-menus] research A): FEMenuEntry: 24 bytes in both (AddItem new(24)); label +16, selected +21, disabled +22 read alike
 pc_menu::kEntryDrawnSelected			same			hand check (10-20, [mp-menus] research A): FEMenuEntry: 24 bytes in both (AddItem new(24)); label +16, selected +21, disabled +22 read alike
-pc_menu::kEntrySetLabelKey			same			hand check (10-20, [mp-menus] research A): AddButton SP 0x824C4454 / MP 0x824DBC7C lwz 11,48(11) (key in r4)
+pc_menu::kEntrySetLabelKey			same			hand check (10-20, [mp-menus] research A): AddButton SP 0x824C4454 / MP 0x824DBC7C (slot +48, the key as its argument)
 pc_menu::kEntrySetVisible		56	mp			hand check (10-20, [mp-menus] research A): SP slot 6 0x820AD650 / MP slot 14 0x820BC4A8: the same body label(+16)->vfunc(+60)(r4)
-pc_menu::kEntrySetDisabled		64	mp			hand check (10-20, [mp-menus] research A): AddButton SP 0x824C4488 lwz 11,32(11) / MP 0x824DBCB0 lwz 11,64(11), both li 4,0
+pc_menu::kEntrySetDisabled		64	mp			hand check (10-20, [mp-menus] research A): AddButton SP 0x824C4488 (slot +32) / MP 0x824DBCB0 (slot +64), both passing 0
 pc_menu::kTextVisibility			same			hand check (10-20, [mp-menus] research A): FEText ctors SP 0x820ACA38 / MP 0x820BB820 store the same fields; Draw SP 0x824CFD58 / MP 0x824ECCA0 read them alike
 pc_menu::kTextX			same			hand check (10-20, [mp-menus] research A): FEText ctors SP 0x820ACA38 / MP 0x820BB820 store the same fields; Draw SP 0x824CFD58 / MP 0x824ECCA0 read them alike
 pc_menu::kTextY			same			hand check (10-20, [mp-menus] research A): FEText ctors SP 0x820ACA38 / MP 0x820BB820 store the same fields; Draw SP 0x824CFD58 / MP 0x824ECCA0 read them alike
@@ -649,10 +712,10 @@ pc_menu::kTextScaleSelected			same			hand check (10-20, [mp-menus] research A): 
 pc_menu::kTextScaleNormal			same			hand check (10-20, [mp-menus] research A): FEText ctors SP 0x820ACA38 / MP 0x820BB820 store the same fields; Draw SP 0x824CFD58 / MP 0x824ECCA0 read them alike
 pc_menu::kTextName			same			hand check (10-20, [mp-menus] research A): FEText ctors SP 0x820ACA38 / MP 0x820BB820 store the same fields; Draw SP 0x824CFD58 / MP 0x824ECCA0 read them alike
 pc_menu::kTextAlign			same			hand check (10-20, [mp-menus] research A): the alignment SP 0x824BF4A8 / MP 0x824D7440 is the same code (96%, relocations): +108 and its bits
-pc_menu::kAlignLeft			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (lhz 11,108(3); and r4)
-pc_menu::kAlignRight			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (lhz 11,108(3); and r4)
-pc_menu::kAlignTop			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (lhz 11,108(3); and r4)
-pc_menu::kAlignBottom			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (lhz 11,108(3); and r4)
+pc_menu::kAlignLeft			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (the flags at +108)
+pc_menu::kAlignRight			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (the flags at +108)
+pc_menu::kAlignTop			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (the flags at +108)
+pc_menu::kAlignBottom			same			hand check (10-20, [mp-menus] research A): the flag test SP 0x820ACF88 / MP 0x820BBD30 is the same code (the flags at +108)
 pc_menu::kTextWidth			same			hand check (10-20, [mp-menus] research A): called by the alignment at the same places (SP 0x824BF4D8 / MP 0x824D7470); MP's width also counts ~X button tokens
 pc_menu::kTextHeight			same			hand check (10-20, [mp-menus] research A): called by the alignment at the same places (SP 0x824BF4F4 / MP 0x824D748C); bodies identical
 pc_menu::kFontTexture			same			hand check (10-20, [mp-menus] research A): the text measure SP 0x82134B90 / MP 0x8214CA50 is the same code (248 vs 248 instructions)
@@ -682,52 +745,56 @@ fe::kTextY			same			hand check (10-20, [mp-menus] research A): FEText / PanelQua
 fe::kQuadY			same			hand check (10-20, [mp-menus] research A): FEText / PanelQuad ctors and draws read them alike (SP 0x824CFE98 / MP 0x824ECDA0; PanelQuad draw identical)
 fe::kElemDraw			same			hand check (10-20, [mp-menus] research A): FEText slot 1 SP 0x820ACB28 / MP 0x820BB8E0 identical; the panel draw calls +4 in both
 fe::kPageAddItem			same			hand check (10-20, [mp-menus] research A): FEMenu slot 4 SP 0x824C6360 / MP 0x824E95C8: new(24), entry ctor, flags +23, items[index]; MP then links neighbors (0x824DE410)
-fe::kPageSystem			same			hand check (10-20, [mp-menus] research A): FEMenu ctor stw 4,8(31) in both
+fe::kPageSystem			same			hand check (10-20, [mp-menus] research A): the FEMenu ctor stores it at +8 in both
 prompts::kFonts		0x82C6B200	mp			hand check (10-20, [mp-menus] research C): the line font SP 0x824D7E24 / MP 0x824EC4F8 (FEManager + 4); the font register stores at +4+4i in both
 prompts::kFontCount			same			hand check (10-20, [mp-menus] research C): the font lookup scans 4 names in both (SP 0x824C6554 / MP 0x824DEEDC)
 PanelQuad__vfunc_1	824C80D0	824E1698	mp			hand check (10-20, [mp-menus] research A): PanelQuad draw identical (70 vs 70)
-prompts::kButtonFont			same			hand check (10-20, [mp-menus] research C): button segments use FEManager+8 (font 1) in both: draw SP 0x824D7EF4 / MP 0x824EC5C4 lwz r3,8(r26)
+prompts::kButtonFont			same			hand check (10-20, [mp-menus] research C): button segments use FEManager+8 (font 1) in both: draw SP 0x824D7EF4 / MP 0x824EC5C4
 prompts::kFontBaseline			same			hand check (10-20, [mp-menus] research C): the fonts' +0x20 baseline (MP global.cod fonts byte-identical to the campaign's apart from pointers)
-prompts::kLineFont			same			hand check (10-20, [mp-menus] research C): SP 0x824D7E04 / MP 0x824EC4D8 lwz r11,0(r31): the line's font index at +0
+prompts::kLineFont			same			hand check (10-20, [mp-menus] research C): SP 0x824D7E04 / MP 0x824EC4D8: the line's font index at +0
 prompts::kSetText			same			hand check (10-20, [mp-menus] research C): FEMultiLineText slot 36 in both (MP 0x824F76A0, 96% equal to SP 0x824E8180)
 prompts::kSetWrapped		388	mp			hand check (10-20, [mp-menus] research C): slot 91 -> 97 (MP 0x824F75A8): byte 364 -> 388
 prompts::kSetLines		392	mp			hand check (10-20, [mp-menus] research C): slot 92 -> 98 (MP 0x824F7410, identical): byte 368 -> 392
 prompts::kSetWrappedRaw		396	mp			hand check (10-20, [mp-menus] research C): slot 93 -> 99 (MP 0x824F72B0, identical): byte 372 -> 396 (MP's byte 372 is its [ACTION] pass)
-prompts::kStringChars			same			hand check (10-20, [mp-menus] research C): layout SP 0x824D76E8 / MP 0x824EBFB4 addi r3,r11,12
+prompts::kStringChars			same			hand check (10-20, [mp-menus] research C): layout SP 0x824D76E8 / MP 0x824EBFB4 take the chars at +12
 sub_82445118	82445118	8245E3A8	mp			hand check ([claude-9b] weapon offsets): the view weapon's place (refEntity r3: origin +60/+64/+68 from the view, AngleVectors, the gclient +44 bit test, then origin += cg_gunX/Y/Z along the camera axes); same shape, 222 vs 202 instructions; its one caller sub_82468D58 (campaign sub_8244F1D8)
-lit:game/viewmodel.cpp:82A0E5A0	82A0E5A0	82B9F830	mp			hand check ([claude-9b]): cg_gunX's vmCvar (value +8) times the camera's forward axis at the end of sub_8245E3A8: lis r11,-32070; addi r11,r11,-2000; lfs f0,8(r11)
-lit:game/viewmodel.cpp:82A0CBB0	82A0CBB0	82B9DDB0	mp			hand check ([claude-9b]): cg_gunY's vmCvar times the left axis in sub_8245E3A8: addi r11,r11,-8784; lfs f13,8(r11)
-lit:game/viewmodel.cpp:82A0D8A0	82A0D8A0	82B9EA10	mp			hand check ([claude-9b]): cg_gunZ's vmCvar times the up axis in sub_8245E3A8: addi r10,r10,-5616; lfs f12,8(r10)
-lit:game/viewmodel.cpp:82A2AB40	82A2AB40	82BCC7FC	mp			hand check ([claude-9b]): the entity list read at [client + 1] in sub_8245E3A8 and CG_DrawCrosshair sub_8245D9F8 (lis -32067; lwz -14340); the client at +512 (campaign +528), the aim fraction +172 (campaign +140)
+lit:game/viewmodel.cpp:82A0E5A0	82A0E5A0	82B9F830	mp			hand check ([claude-9b]): cg_gunX's vmCvar (value +8) times the camera's forward axis at the end of sub_8245E3A8 (the vmCvar's value at +8)
+lit:game/viewmodel.cpp:82A0CBB0	82A0CBB0	82B9DDB0	mp			hand check ([claude-9b]): cg_gunY's vmCvar times the left axis in sub_8245E3A8 (the vmCvar's value at +8)
+lit:game/viewmodel.cpp:82A0D8A0	82A0D8A0	82B9EA10	mp			hand check ([claude-9b]): cg_gunZ's vmCvar times the up axis in sub_8245E3A8 (the vmCvar's value at +8)
+lit:game/viewmodel.cpp:82A2AB40	82A2AB40	82BCC7FC	mp			hand check ([claude-9b]): the entity list read at [client + 1] in sub_8245E3A8 and CG_DrawCrosshair sub_8245D9F8; the client at +512 (campaign +528), the aim fraction +172 (campaign +140)
 sub_82467710	82467710	824829C0	mp			hand check [keybinds]: ButtonAlias_Value: the same 96 bytes (r3 table + pad*68, 16 entries compared with the alias id r5; MP calls 0x820F9CA8 / 0x820F9E50 for the campaign's 0x820E7C68 / 0x820E7E10); the tank's machine-gun read passes the table pointer + 0x148 (VehicleTank) and 4 (FireCoax) in both (campaign 0x8256A2A8, MP 0x82591450)
 keybinds::kAliasContexts	82A2AB44	82BCC800	mp			hand check [keybinds]: ButtonAlias_Value's table pointer: the tank's machine-gun read adds 0x148 (VehicleTank) to it in both (campaign 0x8256A2A8 DAT_82a2ab44, MP 0x82591450 DAT_82bcc800 in the decompiled C); 12 of 13 global votes in dev/waw-decomp/cod3/mp/globals_sp_to_mp.tsv
-midasm:Cod3VehicleViewPressed@82448084	82448084	82462F48	mp			hand check [keybinds]: right after bl of the pad's pressed-edge read (campaign 0x820E86A8, MP 0x820FA6E8) with li r5,12 (the right stick click) in the camera select (campaign 0x82447D48, MP 0x82462C68), before clrlwi r11,r3,24 in both; MP's r29+480 is the local client (lwz r10,480(r29); mulli 3208; +180)
+midasm:Cod3VehicleViewPressed@82448084	82448084	82462F48	mp			hand check [keybinds]: right after the call of the pad's pressed-edge read (campaign 0x820E86A8, MP 0x820FA6E8) for entry 12 (the right stick click) in the camera select (campaign 0x82447D48, MP 0x82462C68), before its result's low byte is taken in both; MP's r29+480 is the local client (times 3208, +180)
 lit:game/aim_sensitivity.cpp:82A2AB40	82A2AB40	82BCC7FC	mp			hand check ([claude-9b] sensitivity per weapon): the same entity list as lit:game/viewmodel.cpp:82A2AB40 (sub_8245E3A8, CG_DrawCrosshair sub_8245D9F8)
-lit:game/aim_sensitivity.cpp:82A2A2E0	82A2A2E0	82BCBF9C	mp			hand check ([claude-9b]): the weapon definitions table, read as defs[held weapon] -> +176 weaponClass in sub_8245E3A8 (lis r11,-32067; lwz r11,-16484(r11); campaign sub_82445118 lis -32093, lwz -23840)
-midasm:Cod3SoundStallCheck@8211ABF4	8211ABF4	8212CFEC	mp			hand check [voice]: the start of nslFmodUpdate's stuck-sound check (MP 0x8212C600): lis r11 / lwz r10,0x60(r31) / lwz r11,0x199C(r11); r31 the sound's FMOD data in both
-lit:game/sound_stall.cpp:825A1800	825A1800	825B199C	mp			hand check [voice]: the stuck-sound limit, 32 ms (lwz r11,0x1800 / 0x199C after lis r11 in the check); the 4 updates are the next word in both
-lit:game/sound_stall.cpp:8290CA30	8290CA30	82A898BC	mp			hand check [voice]: nslUpdate's milliseconds clock, read in the check as lwz -0x35D0(r19) / -0x6744(r20); its update count is the next word in both
+lit:game/aim_sensitivity.cpp:82A2A2E0	82A2A2E0	82BCBF9C	mp			hand check ([claude-9b]): the weapon definitions table, read as defs[held weapon] -> +176 weaponClass in sub_8245E3A8 (likewise in the campaign's sub_82445118)
+midasm:Cod3SoundStallCheck@8211ABF4	8211ABF4	8212CFEC	mp			hand check [voice]: the start of nslFmodUpdate's stuck-sound check (MP 0x8212C600): it reads the sound's FMOD data at +0x60 and the limit (0x1800 / 0x199C); r31 the sound's FMOD data in both
+lit:game/sound_stall.cpp:825A1800	825A1800	825B199C	mp			hand check [voice]: the stuck-sound limit, 32 ms (read in the check at 0x1800 / 0x199C); the 4 updates are the next word in both
+lit:game/sound_stall.cpp:8290CA30	8290CA30	82A898BC	mp			hand check [voice]: nslUpdate's milliseconds clock, read in the check (-0x35D0 / -0x6744 from its base register); its update count is the next word in both
 lit:game/list_memory.cpp:8290E9B8	8290E9B8	82A8C140	mp			hand check [claude-9b-think] 2026-11-02 list memory: the open frame's list buffer, the word before live_video::kListCursor in both (campaign 0x8290E9BC / cod3mp 0x82A8C144)
 lit:game/list_memory.cpp:8290E9BC	8290E9BC	82A8C144	mp			hand check [claude-9b-think] 2026-11-02 list memory: the list cursor, as live_video::kListCursor (map: verified, 158 of 158 aligned uses)
 lit:game/list_memory.cpp:8290E9C0	8290E9C0	82A8C148	mp			hand check [claude-9b-think] 2026-11-02 list memory: the game's size of a list buffer, the word after the cursor in both
-lit:game/list_memory.cpp:82912D00	82912D00	82A8FC10	mp			hand check [claude-9b-think] 2026-11-02 list memory: the first list buffer's address, stored by the list init (campaign 0x821542F8 at +11520 off 0x82910000; cod3mp 0x8216C1F0 as stw -1008 off 0x82A90000)
+lit:game/list_memory.cpp:82912D00	82912D00	82A8FC10	mp			hand check [claude-9b-think] 2026-11-02 list memory: the first list buffer's address, stored by the list init (campaign 0x821542F8 at +11520 off 0x82910000; cod3mp 0x8216C1F0 at -1008 off 0x82A90000)
 lit:game/list_memory.cpp:82912D04	82912D04	82A8FC14	mp			hand check [claude-9b-think] 2026-11-02 list memory: the second list buffer's address (+11524 / -1004), the next word in both
-lit:game/list_memory.cpp:8290E9AC	8290E9AC	82A8C134	mp			hand check [claude-9b-think] 2026-11-02 list memory: the scene node the render back end draws (campaign 0x8214F770 / cod3mp 0x82167688 read it: cod3mp lwz -16076 off 0x82A90000)
+lit:game/list_memory.cpp:8290E9AC	8290E9AC	82A8C134	mp			hand check [claude-9b-think] 2026-11-02 list memory: the scene node the render back end draws (campaign 0x8214F770 / cod3mp 0x82167688 read it: cod3mp at -16076 off 0x82A90000)
 lit:game/list_memory.cpp:821542C4	821542C4	8216C1BC	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the size setter (campaign 0x821540E8 / cod3mp 0x8216BFE0, +0x1DC in both)
 lit:game/list_memory.cpp:821542D8	821542D8	8216C1D0	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the size setter (campaign 0x821540E8 / cod3mp 0x8216BFE0, +0x1F0 in both)
 lit:game/list_memory.cpp:821543BC	821543BC	8216C2B4	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the list init (campaign 0x821542F8 / cod3mp 0x8216C1F0, +0xC4 in both)
 lit:game/list_memory.cpp:821543D0	821543D0	8216C2C8	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the list init (campaign 0x821542F8 / cod3mp 0x8216C1F0, +0xD8 in both)
 lit:game/list_memory.cpp:821544FC	821544FC	8216C3F4	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the list init (campaign 0x821542F8 / cod3mp 0x8216C1F0, +0x204 in both)
 lit:game/list_memory.cpp:82154510	82154510	8216C408	mp			hand check [claude-9b-think] 2026-11-02 list memory: a list buffer allocation's return address in the list init (campaign 0x821542F8 / cod3mp 0x8216C1F0, +0x218 in both)
-sub_82134B90	82134B90	8214CA50	mp			hand check [acct2-ocr] 2026-11-05 the text measure (font, text, f1/f2 scale, r5/r6 width/height out): 478 vs 478 words to the first blr, 446 the same with branch and load offsets masked; the line layout calls it at SP 0x824D79FC (pc_menu rows above: the same code); ui/text_native.cpp measures our lines with it
-midasm:Cod3UseHoldTime@8254A4F8	8254A4F8	8256B57C	mp-code			codmp.toml has it (0x8256B57C): hand check [acct2-decomp] 2026-11-05: the server's Use hold check (campaign 0x8254A460, MP 0x8256B478: the same code after the first block, client +1616/+1620 -> +2208/+2212, level.time +156 of 0x82A4E790 -> 0x82C281D0): lis/addi g_useholdtime's vmCvar, lwz r11,12(r11), then cmpw cr6,r10,r11 (7F0A5800 at both addresses), bltlr, b use
-lit:game/use_hold.cpp:829B7AB0	829B7AB0	82B33DF0	mp			hand check [acct2-decomp] 2026-11-05: g_useholdtime's vmCvar, the one address the hold check builds (campaign lis -32101 / addi 31408, MP lis -32077 / addi 15856) before lwz r11,12(r11); MP's g_useholdtime name 0x82060A78 is in the game cvar table 0x825FD4E0 with it
+sub_82134B90	82134B90	8214CA50	mp			hand check [acct2-ocr] 2026-11-05 the text measure (font, text, f1/f2 scale, r5/r6 width/height out): 478 vs 478 words to the first return, 446 the same with branch and load offsets masked; the line layout calls it at SP 0x824D79FC (pc_menu rows above: the same code); ui/text_native.cpp measures our lines with it
+midasm:Cod3UseHoldTime@8254A4F8	8254A4F8	8256B57C	mp-code			codmp.toml has it (0x8256B57C): hand check [acct2-decomp] 2026-11-05: the server's Use hold check (campaign 0x8254A460, MP 0x8256B478: the same code after the first block, client +1616/+1620 -> +2208/+2212, level.time +156 of 0x82A4E790 -> 0x82C281D0): it builds g_useholdtime's vmCvar address, reads its integer (+12), compares (the same instruction word at both addresses), returns when below, else goes on to the use
+lit:game/use_hold.cpp:829B7AB0	829B7AB0	82B33DF0	mp			hand check [acct2-decomp] 2026-11-05: g_useholdtime's vmCvar, the one address the hold check builds (campaign and MP alike) before it reads the integer at +12; MP's g_useholdtime name 0x82060A78 is in the game cvar table 0x825FD4E0 with it
 lit:game/movement/hooks_mp.cpp:82A98D90	82A98D90	82C7D490	mp			hand check: [rexglue-native-mp] 2026-11-11 cg_t of local client 0 (5840 bytes a client in the campaign, 6368 in cod3mp); the same pair as game/coronas.cpp's COD3_MP block (kCg); acct2-main's 11-05 camera check in hooks_mp.cpp
 lit:game/movement/hooks_mp.cpp:82A2A1C8	82A2A1C8	82BCBE9C	mp			map: verified (255 of 265 aligned uses); the active local client, as kActiveLocalClient and program_mp.h client_active_index [rexglue-native-mp] 2026-11-11
 sub_8213C9F8	8213C9F8	82155A80	mp			hand check [acct2-bro] 2026-11-05: nglDrawMeshSection (ngl_census.cpp; ngl_side.cpp's kMeshSectionStart): the pair in cod3_relatives.tsv (R_ChangeIndices by WaW PC), 204 bytes in both, the bodies 93% alike with addresses masked
+sub_8213D120	8213D120	821561A8	mp			hand check [rexglue-native thread2] 2026-12-08: the render lock's release (B2 root, ngl_census.cpp): the same body (depth at 0x8290F934 -> 0x82A8CC78 minus 1; at 0: 0x822EC348 -> 0x822BB090 on the device 0x8290F24C -> 0x82A8C0FC, then ReleaseMutex 0x82344FC0 -> 0x82314390 on the handle at 0x8290F900 -> 0x82A8CC44); its acquire is 0x8213D0C0 -> 0x82156148 (KeWait r4=-1, depth plus 1, 0x822EC308 -> 0x822BB050 at the first level); cod3mp core stacks 2026-12-08 (t3-hang) show the render job 0x821439B0 blocked in 0x82156148
+lit:game/ngl_census.cpp:8290F934	8290F934	82A8CC78	mp			hand check [rexglue-native thread2] 2026-12-08: the render lock's depth count (kRenderLockDepth), read by the paired lock bodies sub_8213D0C0/sub_8213D120 -> sub_82156148/sub_821561A8 (same offset from the lock handle 0x8290F900 -> 0x82A8CC44)
 sub_8213DAA0	8213DAA0	82156B28	mp			hand check [acct2-bro] 2026-11-05: nglListSend (ngl_census.cpp counts frames by it): not in the pair table; the same body (render job group 0x8290F8FC -> 0x82A8CC40, scenes 0x8290E9A4/A8/AC -> 0x82A8C12C/30/34, calls 0x8212A110 -> 0x82141E50 and 0x821304E0 -> 0x82143510, then the job's list) plus MP's empty-scene warning; addresses_mp.h's kRenderJobGroup names the same pair
 sub_8213EB90	8213EB90	8214E010	mp			hand check [acct2-bro] 2026-11-05: nglSetTexture(stage, texture) (ngl_census.cpp): the pair in cod3_relatives.tsv, 204 bytes in both, 98% alike with addresses masked
 sub_82142F20	82142F20	8215ACD8	mp			hand check [acct2-bro] 2026-11-05: the generic surface draw's shader state fill (ngl_census.cpp): the pair in cod3_relatives.tsv, 3812 vs 3892 bytes, 96% alike with addresses masked; color_output.cpp's 0x8214360C is in it (+0x6EC -> +0x6F8)
+sub_82142360	82142360	8215A118	mp			hand check [rexglue-native thread2] 2026-12-01 tr8: the model light (fix A parity hook, ngl_census.cpp): fixa-p1/MP-DIFF.md, the same 751 instructions differing only in addresses
+sub_824171A0	824171A0	8242F208	mp			hand check [rexglue-native thread2] 2026-12-01 A2: shadow shutdown, which clears the kept sun record (0x82911238 / 0x82A8E148): fixa-a2/A2.md section 5 (names.tsv relatives; its store)
 sub_822F3620	822F3620	822C2340	mp			hand check [acct2-bro] 2026-11-05: Direct3D's plain draw (ngl_census.cpp counts its call sites): the pair in cod3_relatives.tsv, 1028 bytes in both, the same with addresses masked
 sub_822F3A28	822F3A28	822C2748	mp			hand check [acct2-bro] 2026-11-05: Direct3D's indexed draw (ngl_census.cpp counts its call sites): the pair in cod3_relatives.tsv, 1140 bytes in both, the same with addresses masked
 lit:game/native_memory.cpp:829099CC	829099CC	82A8665C	mp			hand check [memory-360] 2026-11-11 memory: arena 0's start, written by the arena maker (mp decomp FUN_820e0158: DAT_82a8665c; globals_sp_to_mp.tsv 4 of 4)
@@ -748,3 +815,34 @@ lit:game/native_memory.cpp:82BEB000	82BEB000	82DD6000	mp			hand check [memory-36
 lit:game/native_memory_shadow.cpp:82907490	82907490	82A84120	mp			hand check [memory-360] 2026-11-11 memory shadow: arena 0's header (as in native_memory.cpp; globals map 8 of 8)
 lit:game/native_memory_shadow.cpp:82909940	82909940	82A865D0	mp			hand check [memory-360] 2026-11-11 memory shadow: the current arena, read by the allocate function in both (mp FUN_820de188; globals map 10 of 10)
 lit:game/native_memory_shadow.cpp:82909930	82909930	82A865C0	mp			hand check [memory-360] 2026-11-11 memory move: the arenas' set-up flag (the first free address; nonzero once 0x820CB890 / 0x820DDDD8 has set the eight headers up; mp decomp FUN_820dddd8 reads DAT_82a865c0 where the campaign reads DAT_82909930)
+lit:game/aim_sensitivity.cpp:829C41E4	829C41E4	82B40CBC	mp			hand check [rexglue-native thread2] 11-30: kStickFrameMsec, the client frame msec (DAT_829c41e4 / DAT_82b40cbc): the same four users in both (IN_KeyUp 8250A110/82523530, 160 bytes each; 8250F648/8252B2E0 616 bytes, paired; CL_MouseMove 8250FF48/8252B578; CL_CreateNewCommands 82510980/8252C9E0), the same code (frame msec as float divides the stick time, msec >> 1 added)
+midasm:Cod3GunAnglesApproach@824373A0	824373A0	82450760	mp			hand check [rexglue-native thread2] 2026-12-01 V2: in 0x824504B8 (twin of 0x82437108, cod3_relatives.tsv), the same five instructions before the hook (fcfid f13; fcmpu cr6 f11 f12; frsp f13; fmuls f0 f0 f13; fmuls f0 f0 f9) and the bge on cr6 at the hook address; the same registers
+midasm:Cod3GunPositionApproach@824377CC	824377CC	82450B9C	mp			hand check [rexglue-native thread2] 2026-12-01 V2: in 0x82450850 (twin of 0x82437490: same stance flags, Move fields +1260/+1284/+1320/+1356, rates +1380/+1384, loop over cg +4640+68), the same five instructions before the hook (fcfid f13; fcmpu cr6 f11 f12; frsp f13; fmuls f0 f0 f13; fmuls f0 f0 f9) and the bge on cr6 at the hook address; the same registers
+SV_Reboot_f	82514710	82531E20	same			hand check [rexglue-native thread2 land] 2026-12-01: the reboot command, hooked in both programs by game/cheat_watch.cpp (stuck0fix S1 level-exit fence; stuck0fix README 5: campaign 0x82514710, cod3mp 0x82531E20); names_mp.toml names 0x82531E20 SV_Reboot_f
+InteractStateVehicleBase__vfunc_11	824F5580	82510800	same			hand check [rexglue-native thread2 land] 2026-12-01: the vehicle seat's turn, hooked in both programs by game/seat_yaw.cpp (VEHICLES V5; fix-v5v1 README hook-name table: campaign 0x824F5580, cod3mp 0x82510800); names_mp.toml names 0x82510800 the same
+sub_822F2CF0	822F2CF0	822C1A10	mp			hand check [native1201] 2026-12-01 C-bypass v2: the D3D ring init, hooked by game/d3d_bypass.cpp (native1201 handoff C-bypass-v2 README and its mp_aliases.h line, d3d_mp_twins.tsv); row added at the land merge [rexglue-native thread2 land]
+lit:game/d3d_bypass.cpp:8290F24C	8290F24C	82A8C0FC	mp			hand check [native1201] 2026-12-01 C-bypass v2: the IDirect3DDevice9 pointer d3d_bypass.cpp reads (its COD3_ADDR(0x8290F24C, 0x82A8C0FC), from the draft); row added at the land merge [rexglue-native thread2 land]
+sub_82130CC8	82130CC8	82143CF8	mp			hand check [native1201] 2026-12-01 C-bypass H2: live_video::kUnbindAndIdle (this table's own row: map verified), hooked by game/d3d_bypass.cpp; row added at the land merge [rexglue-native thread2 land]
+lit:game/d3d_bypass.cpp:8290F28C	8290F28C	82A8C1A0	mp			hand check [native1201] 2026-12-01 C-bypass H2: the guest frame counter (the draft's COD3_ADDR(0x8290F28C, 0x82A8C1A0)); row added at the land merge [rexglue-native thread2 land]
+sub_82130570	82130570	821435A0	mp			hand check [native1201] 2026-12-01 C-bypass PROOF check (PROOF ONLY, removed at landing): the frame's end, hooked by game/d3d_bypass_check.cpp (the draft's mp_aliases line); row added at the land merge [rexglue-native thread2 land]
+lit:game/d3d_bypass_check.cpp:8290F24C	8290F24C	82A8C0FC	mp			hand check [native1201] 2026-12-01 C-bypass PROOF check (PROOF ONLY): the device pointer, as d3d_bypass.cpp's row; row added at the land merge [rexglue-native thread2 land]
+sub_822F0DA0	822F0DA0	822BFAC0	mp			hand check [native1201] 2026-12-01 C-bypass H2b: D3D_DestroyResource, hooked by game/d3d_bypass.cpp (H2b.diff's mp_aliases.h line); row added at the land merge [rexglue-native thread2 land]
+sub_82128F20	82128F20	82140C80	mp			hand check [native1201] 2026-12-01 C-bypass H2b: the pack unload, hooked by game/d3d_bypass.cpp (H2b.diff's mp_aliases.h line); row added at the land merge [rexglue-native thread2 land]
+sub_8213F8A0	8213F8A0	82157680	mp			hand check [native1201] 2026-12-01 C-bypass H2b: live_video::kReleaseTexture (this table's own row: map verified), hooked by game/d3d_bypass.cpp (H2b.diff's mp_aliases.h line); row added at the land merge [rexglue-native thread2 land]
+RE_Shutdown	82419700	824316B0	same			hand check [native1201] 2026-12-01 C-bypass H2b: RE_Shutdown (names.toml / names_mp.toml), hooked by game/d3d_bypass.cpp (H2b.diff's mp_aliases.h line); row added at the land merge [rexglue-native thread2 land]
+sub_8214CD00	8214CD00	82164BA8	mp			hand check [native1201] 2026-12-01 addmesh_native.cpp: nglListAddMesh (D/cod3_relatives.tsv pair); generated bodies (cod3_recomp.89.cpp / cod3mp twin) the same 356 lines with addresses masked (only globals/constants differ: scene 0x8290E9A4/0x82A8C12C, frame top 0x8290E9BC/0x82A8C144, ...); callees 0x8214C808/0x821646B0, 0x821605F8/0x82178338, 0x820C1A18/0x820D2080, 0x8214C708/0x821645B0, 0x8212D0E8/0x82146150 likewise; host test runs both programs bodies
+sub_8214C2B8	8214C2B8	82164160	mp			hand check [native1201] 2026-12-01 addmesh_native.cpp: the list submit (D/cod3_relatives.tsv pair); generated bodies the same 58 lines with addresses masked (stats 0x8290F3F8/0x82A8C308, frame 0x8290F28C/0x82A8C1A0)
+sub_82344F90	82344F90	82314358	mp			[native1201] 2026-12-01 native_input.cpp: the game's XamInputGetCapabilities thunk (a lone 'b __imp__XamInputGetCapabilities': campaign 0x82578A4C, cod3mp 0x825A1D44), right before the XamInputGetState wrapper in both (0x82344F98 / 0x82314360); hand check of the generated code
+lit:game/effects_clock.cpp:82A2ACD8	82A2ACD8	82BCCA20	mp			hand check [clock-effects-audit] 2026-12-22: the effects' clock, seconds as a float: the twins 0x82430108 / 0x824481C0 add the picture's time to it (at most 0.05)
+lit:game/effects_clock.cpp:825F4E14	825F4E14	825FEBE0	mp			hand check [clock-effects-audit] 2026-12-22: the picture's seconds: Com_Frame (0x82536DD0 / 0x82557D60) writes the milliseconds x 0.001 there; the effects' twins read it
+lit:game/flickering_lights.cpp:826A2760	826A2760	82680F88	mp			hand check [clock-effects-audit] 2026-12-22: the lowest strength of a flickering light, a float read by the step of the moving lights (0x82423BA8 / 0x82432B30)
+lit:game/split_screen/local_players.cpp:82A2AB40	82A2AB40	82BCC7FC	mp			hand check [clock-effects-audit] 2026-12-22: points at the local players' list (+4: each one's entity); the same pair as game/viewmodel.cpp's row
+lit:game/split_screen/local_players.cpp:82A2DCD0	82A2DCD0	82BD1FC0	mp			hand check [clock-effects-audit] 2026-12-22: the entities by number, 8 bytes each (address, count): 0x820A7D90 / 0x820B6F88, SceneAnimClient vfunc_1 0x820AA830 / 0x820B9680 and vfunc_3
+lit:game/vehicle_camera.cpp:829B1950	829B1950	82B2DC90	mp			hand check [clock-effects-audit] 2026-12-22: the list of the vehicle kinds: indexed by the vehicle record's +0x178 in the vehicle camera (0x82445440 / 0x8245F400)
+lit:game/vehicle_camera.cpp:0000021C	0000021C	0000020C	mp			hand check [clock-effects-audit] 2026-12-22: an entity's vehicle record, as the vehicle camera reads it (0x82445440 / 0x8245F400)
+lit:game/vehicle_camera.cpp:000001AC	000001AC	000001BC	mp			hand check [clock-effects-audit] 2026-12-22: a vehicle kind's share per picture, the factor of the camera's height (0x82445440 / 0x8245F400)
+lit:game/vehicle_camera.cpp:82AB52F4	82AB52F4	82CA1B14	mp			hand check [clock-effects-audit] 2026-12-22: the vehicle camera's height, kept from picture to picture (0x82445440 / 0x8245F400)
+lit:game/vehicle_camera.cpp:82AB52FC	82AB52FC	82CA1B1C	mp			hand check [clock-effects-audit] 2026-12-22: which of the vehicle camera's kept values are set, bits 1 and 2 (0x82445440 / 0x8245F400)
+lit:game/test_player_mover.cpp:8253D020	8253D020	8255E118	mp			hand check [world-gaps] 2026-12-22: puts a player at a place: the first call of Cmd_SetViewpos_f 0x82543048 and of cod3mp's Scr_setviewpos 0x82565688 (as in game/ride_test.cpp); played in cod3mp with 3 players
+lit:game/test_player_mover.cpp:82540168	82540168	82560C28	mp			hand check [world-gaps] 2026-12-22: SetClientViewAngle: the second call of Cmd_SetViewpos_f 0x82543048 and of cod3mp's Scr_setviewpos 0x82565688 (as in game/ride_test.cpp); played in cod3mp with 3 players
+lit:game/test_player_mover.cpp:82513198	82513198	82530720	mp			hand check [world-gaps] 2026-12-22: SV_LinkEntity: the third call of Cmd_SetViewpos_f 0x82543048 and of cod3mp's Scr_setviewpos 0x82565688, with the entity still in r3 (as in game/ride_test.cpp); played in cod3mp with 3 players

@@ -1,0 +1,2629 @@
+[native1201] SDK 0336, 2026-12-01 UNTESTED as numbered (claimed on the board by the native1201 coordinator).
+rex::audio::HostMovie: a film decoded on the PC (picture threads, the sound into 0334's host stream, the clock, a
+film ends with its pictures). It is claude-9b-think's 0138 in acct2-ocr's v4 (2026-11-14, 06a949cc: CMake, install,
+the interface), with acct2-decomp's implementation on the shared film player in place of 0138's own decoder
+(owner 2026-11-14 14:00: "One shared player"): include/rex/audio/host_movie.h = acct2-decomp cm1 44b6d873
+(SwitchSound, silent_sound_output), src/audio/host_movie.cpp = host_movie_shared.cpp a64a2094, src/audio/movies/ =
+the shared player's C files (acct2-decomp mv1; mv5b 10/10, w9b 5/5), added to rexaudio as acct2-decomp's fm2 did
+(cm1/audiocmake.py's edit, comments reworded for landing). In the game: fm2 (Linux) and fm3 (Wine), the boot films
+and saint_lo's briefing at caps 20/30/60/144/none, 0 film errors (dev/agents/acct2-decomp/MOVIES.md).
+Bases: src/audio/CMakeLists.txt a1df1347, cmake/rexglue_install.cmake 6fb7494c (after 0334 and 0335).
+
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index d9a64eb..554bfab 100755
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -19,6 +19,10 @@ set(REXGLUE_INSTALL_TARGETS
+     aes128 mspack o1heap disasm xxhash
+     libavcodec libavutil
+ )
++# [claude-9b-think] 0137: the film demuxers (x86-64 builds only).
++if(TARGET libavformat)
++    list(APPEND REXGLUE_INSTALL_TARGETS libavformat)
++endif()
+ 
+ if(REXGLUE_USE_VULKAN)
+     list(APPEND REXGLUE_INSTALL_TARGETS
+diff --git a/include/rex/audio/host_movie.h b/include/rex/audio/host_movie.h
+new file mode 100644
+index 0000000..15f91bd
+--- /dev/null
++++ b/include/rex/audio/host_movie.h
+@@ -0,0 +1,75 @@
++/**
++ * [claude-9b-think] 2026-10-27 0138 UNTESTED: a film decoded on the PC with FFmpeg (0137): its pictures as RGBA
++ * for the host to show, its sound through a host stream (0136), the pictures following the sound's clock.
++ * Used by a title's own film player (the CoD3 port's native films: FINDINGS-NATIVE-MOVIES); no guest code here.
++ */
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace rex::audio {
++
++struct HostMovieFrame {
++  uint32_t width = 0;
++  uint32_t height = 0;
++  std::vector<uint8_t> rgba;  // width x height x 4, rows top to bottom
++  double pts = 0.0;           // seconds from the film's start
++  uint64_t serial = 0;        // grows with every new picture (0: none yet)
++};
++
++struct HostMovieOpen {
++  std::filesystem::path video;  // ASF (.wmv: WMV3, VC-1, WMV2) or IVF (VP9)
++  std::vector<uint8_t> audio;   // the sound file's bytes (ASF .wma: WMA v2), or empty
++  float volume = 1.0f;
++  // [acct2-decomp] 2026-11-14 with `audio` empty (this copy of the game has no sound file for the film in the
++  // language asked for): true keeps the film's sound output, playing silence, so SwitchSound can bring sound in
++  // when the language changes; false (as before) plays the film with no sound output at all.
++  bool silent_sound_output = false;
++};
++
++class HostMovie {
++ public:
++  enum class State { kPrerolling, kPlaying, kEnded, kFailed };
++
++  /// Whether this build can decode films (the decoders are built for x86-64 only).
++  static bool Available();
++  /// Opens and checks both files (headers and decoders) on the calling thread; nullptr and `error` when it
++  /// can't play them. Decoding starts at once on threads of its own; the clock starts with Start().
++  static std::unique_ptr<HostMovie> Open(const HostMovieOpen& open, std::string* error);
++  /// For a test without a picture or sound: open, decode `frames` pictures and `audio_seconds` of sound, and
++  /// say what was found.
++  static std::string Probe(const HostMovieOpen& open, int frames, double audio_seconds);
++
++  virtual ~HostMovie() = default;
++
++  virtual void Start() = 0;
++  virtual void Stop() = 0;  // the sound stops at once; the threads end (the object stays usable until destroyed)
++  virtual void SetVolume(float volume) = 0;
++
++  virtual State state() const = 0;
++  /// Seconds played: the sound's clock while there is sound, else the wall clock since Start().
++  virtual double Clock() const = 0;
++  /// Seconds until the next picture is due (negative: late), for the caller's pacing.
++  virtual double NextPictureIn() const = 0;
++  /// The picture to show at Clock(): copied into `out` when it is newer than `have_serial`.
++  virtual bool TakePicture(uint64_t have_serial, HostMovieFrame& out) const = 0;
++
++  /// [acct2-decomp] 2026-11-14 the film's sound from `file` from now on (a language changed while the film plays),
++  /// at the same place in the film and blended in, the picture and the clock going on. False when this player
++  /// can't (0138's own decoder) or the film has no sound output; a file that turns out unreadable changes nothing.
++  virtual bool SwitchSound(const std::filesystem::path& file) {
++    (void)file;
++    return false;
++  }
++
++  virtual uint32_t width() const = 0;
++  virtual uint32_t height() const = 0;
++  virtual double frame_rate() const = 0;
++  virtual double duration() const = 0;  // seconds (0: unknown)
++};
++
++}  // namespace rex::audio
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index d55f16a..c7f0955 100755
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -14,6 +14,13 @@ add_library(rexaudio OBJECT
+     # SDL backend
+     sdl/sdl_audio_system.cpp
+     sdl/sdl_audio_driver.cpp
++    # [claude-9b-think] 0138: a film decoded on the PC (rex/audio/host_movie.h)
++    host_movie.cpp
++    # [acct2-decomp] the shared film player (movies.h), host_movie.cpp's decoder; [native1201] 0336
++    movies/movies.c
++    movies/movies_picture.c
++    movies/movies_sound.c
++    movies/movies_source.c
+ )
+ add_library(rex::audio ALIAS rexaudio)
+ 
+@@ -39,3 +46,13 @@ target_link_libraries(rexaudio
+     PUBLIC rexcore SDL3::SDL3
+     PRIVATE libavcodec libavutil
+ )
++# [claude-9b-think] 0137/0138: the demuxers (x86-64 builds; host_movie.cpp compiles to "no decoders" elsewhere).
++if(TARGET libavformat)
++    target_link_libraries(rexaudio PRIVATE libavformat)
++endif()
++
++# [acct2-decomp] 2026-11-14, landed as 0336 by [native1201] 2026-12-01: the shared film player's header for
++# host_movie.cpp. Its C files are checked with -Wall -Wextra in the player's own build (acct2-decomp mv5b);
++# here the SDK's C++ warning switches are left off them, and rexaudio's precompiled header (C++) is not used.
++target_include_directories(rexaudio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/movies)
++set_source_files_properties(movies/movies.c movies/movies_picture.c movies/movies_sound.c movies/movies_source.c PROPERTIES COMPILE_OPTIONS "-w" SKIP_PRECOMPILE_HEADERS ON)
+diff --git a/src/audio/host_movie.cpp b/src/audio/host_movie.cpp
+new file mode 100644
+index 0000000..a1f6d53
+--- /dev/null
++++ b/src/audio/host_movie.cpp
+@@ -0,0 +1,351 @@
++/**
++ * [acct2-decomp] 2026-11-14 host_movie_shared.cpp: rex::audio::HostMovie (0138's interface, rex/audio/host_movie.h)
++ * played by the shared film player (movies/include/movies.h; dev/agents/acct2-decomp/MOVIES.md), in place of 0138's
++ * own decoder (src/audio/host_movie.cpp). The game's side (game/native_movies.cpp) works with it unchanged, and can
++ * do one thing more: SwitchSound, the film's sound from another file from now on (the Voices setting or the console
++ * language changed while a film plays).
++ *
++ * As 0138 has it:
++ *   - the clock is the sound's as the device plays it ((FramesPut - FramesQueued) / rate of the host stream, 0136),
++ *     the PC's clock when there is no sound output;
++ *   - a film ends with its last picture, not with its sound (0138 v4; four films' sound files run 0.5 to 1.9 s on);
++ *   - pictures as RGBA, BT.601 or BT.709 as the film says.
++ * What the shared player adds:
++ *   - a sound switch: the new file is sought to where the old sound was and blended in over 50 ms, while the picture
++ *     and the clock go on;
++ *   - a sound file that can't be read, or none given with HostMovieOpen::silent_sound_output set, leaves the film
++ *     silent with its sound output and its clock running, until a switch brings sound;
++ *   - it decodes with the SDK's FFmpeg (0137's decoders), so the program has one copy of FFmpeg.
++ *
++ * Threads: the player's two (pictures, sound) and one here that keeps the host stream a little ahead of the device,
++ * silence included when the sound is short or over, so the clock never stops while the film plays. The film's time
++ * is set from the clock whenever the game or the picture layer asks something (MOVIES_CLOCK_CALLER).
++ */
++#include <rex/audio/host_movie.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <rex/audio/host_stream.h>
++
++#include <fmt/format.h>
++
++#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
++#define REX_SHARED_MOVIE 1   // the SDK's FFmpeg has the films' decoders on x86-64 only (0137)
++#include "movies.h"
++#else
++#define REX_SHARED_MOVIE 0
++#endif
++
++namespace rex::audio {
++
++#if REX_SHARED_MOVIE
++namespace {
++
++constexpr uint32_t kChannels = 2;                        // the films' sound, mixed down to stereo if it has more
++constexpr double kFedAhead = 0.15;                       // seconds of sound in the host stream before the device
++constexpr uint32_t kChunk = 512;                         // frames handed from the player to the stream at a time
++constexpr auto kFeedPause = std::chrono::milliseconds(5);
++
++using SteadyClock = std::chrono::steady_clock;   // (HostMovie has a Clock() of its own)
++
++double Seconds(SteadyClock::duration d) { return std::chrono::duration<double>(d).count(); }
++
++// A path as the player wants it: UTF-8. (u8string() gives a std::u8string, or a std::string in a build that turns
++// char8_t off, as the SDK's does; either way its bytes are the text.)
++std::string PathText(const std::filesystem::path& path) {
++  const auto text = path.u8string();
++  return std::string(text.begin(), text.end());
++}
++
++// A file held in memory: the film's sound track, which the game reads itself and hands over (0138's open.audio).
++struct MemoryFile {
++  std::vector<uint8_t> bytes;
++};
++
++int64_t ReadMemory(void* opaque, int64_t offset, void* buffer, int64_t size) {
++  const auto* file = static_cast<const MemoryFile*>(opaque);
++  const int64_t total = int64_t(file->bytes.size());
++  if (offset < 0 || offset >= total || size <= 0) return 0;
++  const int64_t n = std::min(size, total - offset);
++  std::memcpy(buffer, file->bytes.data() + offset, size_t(n));
++  return n;
++}
++
++void ReleaseMemory(void* opaque) { delete static_cast<MemoryFile*>(opaque); }
++
++// The player's input for bytes in memory. From movies_open on, the film owns them (it releases them when closed,
++// also when the open fails).
++movies_input MemoryInput(const std::vector<uint8_t>& bytes) {
++  auto* file = new MemoryFile{bytes};
++  movies_input input{};
++  input.reader.opaque = file;
++  input.reader.read_at = ReadMemory;
++  input.reader.size = int64_t(file->bytes.size());
++  input.reader.release = ReleaseMemory;
++  return input;
++}
++
++class SharedMovie final : public HostMovie {
++ public:
++  SharedMovie(movies_film* film, const movies_info& info, std::unique_ptr<HostStream> stream)
++      : film_(film), info_(info), stream_(std::move(stream)) {
++    frame_seconds_ = info_.frame_rate > 0 ? 1.0 / info_.frame_rate : 1.0 / 30.0;
++  }
++
++  ~SharedMovie() override {
++    Stop();
++    movies_close(film_);
++  }
++
++  void Start() override {
++    std::lock_guard lock(clock_mutex_);
++    if (started_ || stopped_) return;
++    started_ = true;
++    started_at_ = SteadyClock::now();
++    movies_start(film_);
++    if (stream_) {
++      stream_->SetPaused(false);
++      feeder_ = std::thread([this] { Feed(); });
++    }
++  }
++
++  void Stop() override {
++    {
++      std::lock_guard lock(clock_mutex_);
++      if (stopped_) return;
++      stopped_at_ = ClockLocked();   // the clock as the game stops the film; it stays there
++      stopped_ = true;
++    }
++    quit_ = true;
++    if (feeder_.joinable()) feeder_.join();
++    if (stream_) {
++      stream_->SetPaused(true);
++      stream_->Clear();
++    }
++    movies_pause(film_, 1);
++  }
++
++  void SetVolume(float volume) override {
++    // The host stream applies the game's output gain and audio_mute on top (0136).
++    if (stream_) stream_->SetGain(volume);
++  }
++
++  State state() const override {
++    Drive();
++    switch (movies_state(film_)) {
++      case MOVIES_FAILED:
++        return State::kFailed;
++      case MOVIES_ENDED:
++        return State::kEnded;
++      default:
++        break;
++    }
++    movies_stats stats{};
++    movies_get_stats(film_, &stats);
++    return stats.pictures_decoded > 0 ? State::kPlaying : State::kPrerolling;
++  }
++
++  double Clock() const override {
++    std::lock_guard lock(clock_mutex_);
++    return ClockLocked();
++  }
++
++  // Until the clock reaches the next picture's time. By the clock alone, not by what the picture layer has taken:
++  // the layer may not draw (a window out of sight), and the game's film loop would then never sleep.
++  double NextPictureIn() const override {
++    const double now = Clock();
++    return frame_seconds_ - std::fmod(now, frame_seconds_);
++  }
++
++  bool TakePicture(uint64_t have_serial, HostMovieFrame& out) const override {
++    Drive();
++    // movies_picture_now's picture stays valid until the next call for this film: one caller at a time.
++    std::lock_guard lock(picture_mutex_);
++    movies_picture picture{};
++    if (movies_picture_now(film_, &picture) != 1) return false;
++    const uint64_t serial = uint64_t(picture.number) + 1;   // 0 means "none yet" to the caller
++    if (serial <= have_serial) return false;
++    out.width = uint32_t(picture.width);
++    out.height = uint32_t(picture.height);
++    out.rgba.resize(size_t(out.width) * out.height * 4);
++    movies_picture_to_pixels(&picture, out.rgba.data(), picture.width * 4, MOVIES_RGBA);
++    out.pts = picture.time;
++    out.serial = serial;
++    return true;
++  }
++
++  bool SwitchSound(const std::filesystem::path& file) override {
++    if (!stream_) return false;   // no sound device, or a film opened with no sound output
++    const std::string text = PathText(file);
++    movies_input input{};
++    input.path = text.c_str();    // the player copies it
++    return movies_set_sound(film_, &input) == 0;
++  }
++
++  uint32_t width() const override { return uint32_t(info_.width); }
++  uint32_t height() const override { return uint32_t(info_.height); }
++  double frame_rate() const override { return info_.frame_rate; }
++  double duration() const override { return info_.duration; }
++
++ private:
++  double ClockLocked() const {
++    if (!started_) return 0.0;
++    if (stopped_) return stopped_at_;
++    if (stream_) {
++      const uint64_t put = stream_->FramesPut(), queued = stream_->FramesQueued();
++      return put > queued ? double(put - queued) / double(stream_->rate()) : 0.0;
++    }
++    return Seconds(SteadyClock::now() - started_at_);
++  }
++
++  // The film's time from the clock, before every question about pictures or the state. The game's thread and the
++  // picture layer's both drive it; under the clock's lock and never back, so the two can't set it out of order.
++  void Drive() const {
++    std::lock_guard lock(clock_mutex_);
++    driven_ = std::max(driven_, ClockLocked());
++    movies_set_time(film_, driven_);
++  }
++
++  // Keeps the host stream fed kFedAhead ahead of the device. movies_read_sound hands out silence where the sound
++  // isn't decoded yet or is over, and counts it as played, so the stream's clock and the player's place in the
++  // sound move on together (a later switch starts where the device is).
++  void Feed() {
++    std::vector<float> chunk(size_t(kChunk) * kChannels);
++    const uint64_t ahead = uint64_t(kFedAhead * stream_->rate());
++    while (!quit_) {
++      if (stream_->FramesQueued() < ahead) {
++        movies_read_sound(film_, chunk.data(), kChunk);
++        stream_->Put(chunk.data(), kChunk);
++        continue;
++      }
++      std::this_thread::sleep_for(kFeedPause);
++    }
++  }
++
++  movies_film* const film_;
++  const movies_info info_;
++  const std::unique_ptr<HostStream> stream_;
++  double frame_seconds_ = 1.0 / 30.0;
++
++  mutable std::mutex clock_mutex_;
++  bool started_ = false;
++  bool stopped_ = false;
++  SteadyClock::time_point started_at_{};
++  double stopped_at_ = 0.0;
++  mutable double driven_ = 0.0;   // the film's time as last set (under clock_mutex_)
++
++  mutable std::mutex picture_mutex_;
++
++  std::atomic<bool> quit_{false};
++  std::thread feeder_;
++};
++
++// Opens a film with the player; nullptr and the reason when it can't.
++movies_film* OpenFilm(const HostMovieOpen& open, int clock, movies_info& info, std::string* error) {
++  movies_options options{};
++  const std::string video = PathText(open.video);
++  options.pictures.path = video.c_str();   // the player copies it
++  if (open.audio.empty() && !open.silent_sound_output) {
++    options.sound.track = MOVIES_NO_SOUND;
++  } else {
++    // With no bytes the player finds nothing to read and opens the film silent (movies_info.sound_missing), its
++    // sound output at the player's default rate: what silent_sound_output asks for.
++    options.sound = MemoryInput(open.audio);
++  }
++  options.clock = clock;
++  options.sound_channels = int(kChannels);
++  char why[256] = "";
++  movies_film* film = movies_open(&options, why, sizeof why);
++  if (!film) {
++    if (error) *error = why[0] ? why : "the film player couldn't open it";
++    return nullptr;
++  }
++  movies_get_info(film, &info);
++  if (info.width <= 0 || info.height <= 0) {
++    if (error) *error = "the file has no pictures";
++    movies_close(film);
++    return nullptr;
++  }
++  return film;
++}
++
++}  // namespace
++
++bool HostMovie::Available() { return true; }
++
++std::unique_ptr<HostMovie> HostMovie::Open(const HostMovieOpen& open, std::string* error) {
++  movies_info info{};
++  movies_film* film = OpenFilm(open, MOVIES_CLOCK_CALLER, info, error);
++  if (!film) return nullptr;
++  std::unique_ptr<HostStream> stream;
++  if (info.sound_rate > 0) {   // 0: a film opened with no sound output
++    stream = OpenHostStream(kChannels, uint32_t(info.sound_rate));   // none without a sound device
++  }
++  if (stream) {
++    stream->SetGain(open.volume);
++    stream->SetPaused(true);   // until Start
++  }
++  return std::make_unique<SharedMovie>(film, info, std::move(stream));
++}
++
++std::string HostMovie::Probe(const HostMovieOpen& open, int frames, double audio_seconds) {
++  movies_info info{};
++  std::string error;
++  movies_film* film = OpenFilm(open, MOVIES_CLOCK_CALLER, info, &error);
++  if (!film) return "can't open: " + error;
++  movies_start(film);
++  int shown = 0;
++  double last = 0.0;
++  movies_picture picture{};
++  while (shown < frames && movies_next_picture(film, &picture) == 1) {
++    ++shown;
++    last = picture.time;
++  }
++  // The sound, as fast as it decodes (what is ready each time, so no silence is taken for sound).
++  const size_t want = info.sound_rate > 0 ? size_t(audio_seconds * info.sound_rate) : 0;
++  std::vector<float> chunk(size_t(kChunk) * kChannels);
++  size_t sound = 0;
++  const auto give_up = SteadyClock::now() + std::chrono::seconds(10);
++  while (sound < want && !movies_sound_done(film) && SteadyClock::now() < give_up) {
++    const size_t ready = std::min<size_t>(movies_sound_ready(film), kChunk);
++    if (!ready) {
++      std::this_thread::sleep_for(kFeedPause);
++      continue;
++    }
++    sound += movies_read_sound(film, chunk.data(), ready);
++  }
++  movies_stats stats{};
++  movies_get_stats(film, &stats);
++  std::string text = fmt::format(
++      "{}x{} at {:.3f} fps, {:.1f} s ({}); {} pictures decoded, the last at {:.2f} s; sound {} ({} Hz, {} ch{}): "
++      "{:.2f} s decoded; {} decode errors",
++      info.width, info.height, info.frame_rate, info.duration, info.picture_codec, shown, last,
++      info.sound_codec[0] ? info.sound_codec : "none", info.sound_rate, info.sound_channels,
++      info.sound_missing ? ", missing" : "", info.sound_rate > 0 ? double(sound) / info.sound_rate : 0.0,
++      stats.decode_errors);
++  movies_close(film);
++  return text;
++}
++
++#else  // not x86-64: no film decoders in the SDK's FFmpeg
++
++bool HostMovie::Available() { return false; }
++
++std::unique_ptr<HostMovie> HostMovie::Open(const HostMovieOpen&, std::string* error) {
++  if (error) *error = "this build has no film decoders";
++  return nullptr;
++}
++
++std::string HostMovie::Probe(const HostMovieOpen&, int, double) { return "this build has no film decoders"; }
++
++#endif
++
++}  // namespace rex::audio
+diff --git a/src/audio/movies/movies.c b/src/audio/movies/movies.c
+new file mode 100644
+index 0000000..1935fd5
+--- /dev/null
++++ b/src/audio/movies/movies.c
+@@ -0,0 +1,194 @@
++/* [acct2-decomp] 2026-11-14 movies.c: a film's life (open, start, pause, close), its clock, and what it reports.
++ * The pictures are movies_picture.c's, the sound movies_sound.c's, the file reading movies_source.c's. */
++#include "movies_internal.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++char *film_copy_text(const char *text) {
++    if (!text || !text[0]) return NULL;
++    size_t n = strlen(text) + 1;
++    char *c = (char *)malloc(n);
++    if (c) memcpy(c, text, n);
++    return c;
++}
++
++void film_keep_reader(movies_film *film, const movies_reader *reader) {
++    if (!reader->release) return;
++    for (int i = 0; i < film->reader_count; i++) {
++        if (film->readers[i].opaque == reader->opaque && film->readers[i].release == reader->release) return;
++    }
++    movies_reader *grown = (movies_reader *)realloc(film->readers, (size_t)(film->reader_count + 1) * sizeof *grown);
++    if (!grown) return;
++    film->readers = grown;
++    film->readers[film->reader_count++] = *reader;
++}
++
++void film_fail_locked(movies_film *film, const char *why) {
++    if (!film->error[0]) snprintf(film->error, sizeof film->error, "%s", why);
++}
++
++movies_film *movies_open(const movies_options *options, char *error, size_t error_size) {
++    char why[160] = "";
++    movies_film *film = (movies_film *)calloc(1, sizeof *film);
++    if (!film) {
++        if (error && error_size) snprintf(error, error_size, "out of memory");
++        return NULL;
++    }
++    mt_lock_init(&film->lock);
++    mt_wait_init(&film->changed);
++
++    /* the options, with the defaults filled in and the paths copied (the game's strings needn't outlive the call) */
++    film->options = *options;
++    movies_options *o = &film->options;
++    if (o->pictures_ahead <= 0) o->pictures_ahead = 8;
++    if (o->sound_ahead <= 0) o->sound_ahead = 1.0;
++    if (o->crossfade == 0) o->crossfade = 0.05;
++    if (o->crossfade < 0) o->crossfade = 0;
++    if (o->decoder_threads <= 0) o->decoder_threads = 1;
++    if (o->clock < MOVIES_CLOCK_SOUND || o->clock > MOVIES_CLOCK_CALLER) o->clock = MOVIES_CLOCK_SOUND;
++    film->pictures_path = film_copy_text(options->pictures.path);
++    film->sound_path = film_copy_text(options->sound.path);
++    o->pictures.path = film->pictures_path;
++    o->sound.path = film->sound_path;
++    if (!o->pictures.path && o->pictures.reader.read_at) film_keep_reader(film, &o->pictures.reader);
++    if (!o->sound.path && o->sound.reader.read_at) film_keep_reader(film, &o->sound.reader);
++    film->volume = 1.0f;
++    film->stats.last_switch_time = -1.0;
++    film->stats.last_picture_switch_time = -1.0;
++
++    if (!o->pictures.path && !o->pictures.reader.read_at && !o->sound.path && !o->sound.reader.read_at) {
++        snprintf(why, sizeof why, "no file given");
++    } else if (pictures_open(film, why, sizeof why) == 0 && sound_open(film, why, sizeof why) == 0) {
++        return film;
++    }
++    if (error && error_size) snprintf(error, error_size, "%s", why);
++    movies_close(film);
++    return NULL;
++}
++
++void movies_close(movies_film *film) {
++    if (!film) return;
++    mt_lock_take(&film->lock);
++    film->quit = 1;
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++    pictures_close(film);
++    sound_close(film);
++    for (int i = 0; i < film->reader_count; i++) film->readers[i].release(film->readers[i].opaque);
++    free(film->readers);
++    free(film->pictures_path);
++    free(film->sound_path);
++    free(film->switch_path);
++    free(film->pictures_switch_path);
++    mt_wait_free(&film->changed);
++    mt_lock_free(&film->lock);
++    free(film);
++}
++
++void movies_get_info(const movies_film *film, movies_info *info) { *info = film->info; }
++
++/* ---- the clock ---- */
++
++double film_time_locked(movies_film *film) {
++    double t;
++    if (film->options.clock == MOVIES_CLOCK_CALLER) {
++        return film->caller_time;
++    } else if (!film->started) {
++        t = 0.0;
++    } else {
++        const double now = film->paused ? film->paused_at : mt_now();
++        if (film->options.clock == MOVIES_CLOCK_SOUND && film->anchor_wall > 0) {
++            /* the sound the game has taken, and the PC's clock since then (between two of its sound calls, and if
++             * its sound output stops taking) */
++            t = film->anchor_time + (now - film->anchor_wall);
++        } else {
++            t = now - film->wall_start;
++        }
++    }
++    if (t < film->last_time) t = film->last_time;   /* never back */
++    film->last_time = t;
++    return t;
++}
++
++void movies_start(movies_film *film) {
++    mt_lock_take(&film->lock);
++    if (!film->started) {
++        film->started = 1;
++        film->wall_start = mt_now();
++    }
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++}
++
++void movies_pause(movies_film *film, int paused) {
++    mt_lock_take(&film->lock);
++    const double now = mt_now();
++    if (paused && !film->paused) {
++        film->paused = 1;
++        film->paused_at = now;
++    } else if (!paused && film->paused) {
++        const double held = now - film->paused_at;
++        film->paused = 0;
++        film->wall_start += held;
++        if (film->anchor_wall > 0) film->anchor_wall += held;
++    }
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++}
++
++void movies_set_time(movies_film *film, double seconds) {
++    mt_lock_take(&film->lock);
++    film->caller_time = seconds;
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++}
++
++double movies_time(movies_film *film) {
++    mt_lock_take(&film->lock);
++    double t = film_time_locked(film);
++    mt_lock_give(&film->lock);
++    return t;
++}
++
++int movies_state(movies_film *film) {
++    mt_lock_take(&film->lock);
++    int state;
++    if (film->error[0]) state = MOVIES_FAILED;
++    else if (film_ended_locked(film)) state = MOVIES_ENDED;
++    else if (!film->started) state = MOVIES_READY;
++    else if (film->paused) state = MOVIES_PAUSED;
++    else state = MOVIES_PLAYING;
++    mt_lock_give(&film->lock);
++    return state;
++}
++
++const char *movies_error(movies_film *film) { return film->error; }
++
++void movies_get_stats(movies_film *film, movies_stats *stats) {
++    mt_lock_take(&film->lock);
++    *stats = film->stats;
++    stats->decode_errors = film->picture_errors + film->picture_errors_closed + film->sound_errors +
++                           film->sound_errors_live;
++    stats->sound_at_end = !film->has_sound || (film->sound_done && !film->switch_asked);
++    mt_lock_give(&film->lock);
++}
++
++/* ---- FFmpeg's messages ---- */
++
++static void (*g_log)(int level, const char *text);
++
++static void forward_log(void *object, int level, const char *format, va_list args) {
++    (void)object;
++    if (level > av_log_get_level() || !g_log) return;
++    char text[512];
++    vsnprintf(text, sizeof text, format, args);
++    g_log(level, text);
++}
++
++void movies_capture_ffmpeg_log(void (*log)(int level, const char *text)) {
++    g_log = log;
++    av_log_set_callback(log ? forward_log : av_log_default_callback);
++}
+diff --git a/src/audio/movies/movies.h b/src/audio/movies/movies.h
+new file mode 100644
+index 0000000..ec797aa
+--- /dev/null
++++ b/src/audio/movies/movies.h
+@@ -0,0 +1,202 @@
++/* [acct2-decomp] 2026-11-14 movies.h: one film player for the games of this project (Call of Duty 3, Big Red One,
++ * Finest Hour, and later the other ports). Owner 2026-11-14: "Please also start work on in-game ffmpeg movies. This
++ * will be needed for BRO and finest hour as well", "One shared player", "Please also account for switching
++ * languages on the fly", "Also console language too". The plan: dev/agents/acct2-decomp/MOVIES.md.
++ *
++ * What it does. A film is opened from a file on the PC or from bytes the game hands over. Two threads of its own
++ * decode it with FFmpeg: one the pictures, a few ahead, one the sound, up to a second ahead. The game asks for
++ * the picture due now (or the next one, if it steps its films a frame at a time) and pulls the sound into its own
++ * sound output, so its volume and mute settings keep working. The sound can be switched to another file or track in
++ * the middle of a film: the new sound starts where the old one was, the picture doesn't stop and the clock keeps
++ * running. That is how a language changed while a film plays takes effect at once. Where another language is a
++ * whole other film (Finest Hour), the pictures can be switched to it too.
++ *
++ * What it keeps from the players before it: acct2-ocr's 0138 (rex::audio::HostMovie, Call of Duty 3): the clock
++ * follows the sound, and a film ends with its last picture even when its sound runs on; its YUV to RGB conversion.
++ * acct2-fh's fh_movie.c (Finest Hour): Bink through FFmpeg 4.4 built from the SDK's own source, and films stepped a
++ * frame at a time.
++ *
++ * Plain C (C11), so the C++ and the C games call it the same way. Every function may be called from the game's
++ * threads; a film is not to be closed while another thread still uses it. */
++#ifndef MOVIES_H
++#define MOVIES_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct movies_film movies_film;
++
++/* Bytes the game hands over instead of a file on the PC (a file inside its own archives, say). */
++typedef struct movies_reader {
++    void *opaque;
++    /* Reads up to `size` bytes at `offset` into `buffer`. Returns the bytes read, 0 at the end, below 0 on an error.
++     * The pictures and the sound read at the same time from two threads, so it must not keep a position of its own. */
++    int64_t (*read_at)(void *opaque, int64_t offset, void *buffer, int64_t size);
++    int64_t size;                   /* the whole file's size in bytes */
++    /* Called once, from movies_close, for every reader the film was given. May be NULL. */
++    void (*release)(void *opaque);
++} movies_reader;
++
++/* A file to read: a path, or a reader when `path` is NULL. */
++typedef struct movies_input {
++    const char *path;               /* UTF-8 */
++    movies_reader reader;
++    int track;                      /* for sound: which sound track of the file, 0 the first */
++} movies_input;
++
++#define MOVIES_NO_SOUND (-1)        /* movies_options.sound.track: a film without sound */
++#define MOVIES_DEFAULT_RATE 48000   /* the sound's rate when the game names none and the film's sound isn't there */
++
++/* What the film's time follows. */
++enum movies_clock {
++    MOVIES_CLOCK_SOUND = 0,         /* the sound the game has taken (movies_read_sound); the PC's clock in between */
++    MOVIES_CLOCK_WALL = 1,          /* the PC's clock from movies_start */
++    MOVIES_CLOCK_CALLER = 2         /* the game's own: it sets the time with movies_set_time */
++};
++
++typedef struct movies_options {
++    movies_input pictures;          /* the file with the pictures */
++    /* The sound: another file (path or reader set), or, with neither set, the track `sound.track` of the pictures'
++     * file. sound.track = MOVIES_NO_SOUND: none. A sound that isn't there (a language this copy of the game doesn't
++     * have) or can't be read doesn't stop a film with pictures: it opens silent (movies_info.sound_missing), its
++     * sound output works, and movies_set_sound can bring sound in later. */
++    movies_input sound;
++    int clock;                      /* enum movies_clock */
++    int sound_rate;                 /* the rate the game wants (samples a second); 0: the film's own, or
++                                     * MOVIES_DEFAULT_RATE when the film's sound isn't there */
++    int sound_channels;             /* 1 or 2; 0: 2 (a film with more channels is mixed down to these) */
++    int pictures_ahead;             /* decoded pictures kept ready; 0: 8 */
++    double sound_ahead;             /* seconds of sound kept ready; 0: 1 (a switch finds its moment meanwhile) */
++    double crossfade;               /* seconds a sound switch blends over; 0: 0.05; below 0: a hard cut */
++    int decoder_threads;            /* FFmpeg's threads for the pictures; 0: 1 (WMV3 doesn't use more in 4.4) */
++} movies_options;
++
++typedef struct movies_info {
++    int width, height;              /* of the pictures; 0 without */
++    double frame_rate;              /* pictures a second, as the file says; 0 if it doesn't */
++    double duration;                /* seconds, as the file says; 0 if it doesn't */
++    int64_t picture_count;          /* pictures in the film, as the file says (its own count, else its pictures'
++                                     * length at their rate); 0 if it doesn't. Exact for Bink films, whose file
++                                     * holds the count: a game that ends a film by its picture number needs it. */
++    int sound_tracks;               /* sound tracks in the pictures' file */
++    int sound_rate, sound_channels; /* what movies_read_sound hands out; 0 without sound */
++    int sound_missing;              /* 1: the sound asked for couldn't be opened; the film plays silent until
++                                     * movies_set_sound gives it one */
++    char picture_codec[24], sound_codec[24];  /* FFmpeg's names, "" without */
++} movies_info;
++
++/* A decoded picture: 8-bit Y, U and V planes, U and V at half the width and height (4:2:0). */
++typedef struct movies_picture {
++    int width, height;
++    const uint8_t *y, *u, *v;
++    int y_stride, u_stride, v_stride;
++    const uint8_t *alpha;           /* the picture's alpha plane at full size, where the film has one (some Bink
++                                     * films); NULL without. movies_picture_to_pixels doesn't use it. */
++    int alpha_stride;
++    int bt709;                      /* 1: BT.709 colors, 0: BT.601 */
++    int full_range;                 /* 1: 0-255, 0: the usual 16-235 */
++    double time;                    /* seconds from the film's start, when it is shown */
++    int64_t number;                 /* 0 for the first picture */
++} movies_picture;
++
++enum movies_state {
++    MOVIES_READY = 0,               /* opened, not started */
++    MOVIES_PLAYING = 1,
++    MOVIES_PAUSED = 2,
++    MOVIES_ENDED = 3,               /* the last picture has had its time */
++    MOVIES_FAILED = 4               /* nothing more can be decoded (movies_error says why) */
++};
++
++enum movies_pixel_order { MOVIES_RGBA = 0, MOVIES_BGRA = 1 };
++
++typedef struct movies_stats {
++    int64_t pictures_decoded;
++    double picture_seconds;         /* the picture thread's processor time, decoding */
++    double picture_worst;           /* the longest one picture took */
++    int64_t pictures_skipped;       /* not 4:2:0 8-bit, so not handed out */
++    int64_t sound_frames_decoded;   /* samples per channel, before any rate change */
++    double sound_seconds;           /* the sound thread's processor time, decoding */
++    int64_t sound_frames_missed;    /* silence handed out because the sound wasn't ready (underruns) */
++    int decode_errors;              /* packets FFmpeg refused or frames it failed on */
++    int sound_switches;             /* done */
++    int sound_switch_failures;      /* asked for but the new sound couldn't be opened (the old one plays on) */
++    double last_switch_time;        /* the film's time the last switch took effect at; -1 never */
++    int sound_at_end;               /* the sound is decoded to its end (what is left waits for the game) */
++    int picture_switches;           /* movies_set_pictures done */
++    int picture_switch_failures;    /* asked for but the new file couldn't be opened or read that far */
++    double last_picture_switch_time;/* the time of the first picture from the new file; -1 never */
++    double picture_switch_seconds;  /* processor time spent reading new files up to the film's time */
++} movies_stats;
++
++/* Opens a film and starts decoding it, so its first picture and sound are ready by movies_start. NULL on failure,
++ * with the reason in `error` (may be NULL). */
++movies_film *movies_open(const movies_options *options, char *error, size_t error_size);
++void movies_close(movies_film *film);
++void movies_get_info(const movies_film *film, movies_info *info);
++
++/* The film's time starts with movies_start; a pause holds it. */
++void movies_start(movies_film *film);
++void movies_pause(movies_film *film, int paused);
++void movies_set_time(movies_film *film, double seconds);   /* MOVIES_CLOCK_CALLER only */
++double movies_time(movies_film *film);
++int movies_state(movies_film *film);                        /* enum movies_state */
++const char *movies_error(movies_film *film);                /* "" while all is well */
++
++/* The picture due now by the film's time. 1: *picture is filled (the same picture as last time if no newer one is
++ * due); 0: none is due yet; -1: the film has ended. The picture stays valid until the next call for this film. */
++int movies_picture_now(movies_film *film, movies_picture *picture);
++/* The next picture in order, whatever the time: for games that step their films themselves, and for tests. Waits for
++ * it to be decoded. 1, or -1 at the end. Valid until the next call that returns 1 (at the end the last picture
++ * handed out stays as it is). */
++int movies_next_picture(movies_film *film, movies_picture *picture);
++/* A picture as 32-bit pixels (alpha 255), `pitch` bytes from one row to the next. */
++void movies_picture_to_pixels(const movies_picture *picture, void *pixels, int pitch, int order);
++
++/* Fills `frames` frames (one sample per channel each) of interleaved float sound at the rate and channels of
++ * movies_get_info, from the game's sound thread. What isn't decoded yet, and everything before movies_start, during
++ * a pause and after the sound's end, is silence. Returns the frames that were sound, not silence. */
++size_t movies_read_sound(movies_film *film, float *samples, size_t frames);
++/* Frames of sound decoded and waiting (tests use it so they never take silence for sound). */
++size_t movies_sound_ready(movies_film *film);
++/* 1 when the sound has been decoded to its end and all of it handed out (or there is none). */
++int movies_sound_done(movies_film *film);
++void movies_set_volume(movies_film *film, float gain);     /* 1 as recorded; applied in movies_read_sound */
++
++/* Switches the sound in the middle of the film, to another file or another track (a language changed while the film
++ * plays). The new sound is opened on the sound thread, sought to where the old one was, and blended in over
++ * `crossfade` seconds; the picture and the clock carry on. Returns 0 when the switch is on its way; a failure to open
++ * the new sound (a language this copy of the game doesn't have) shows in movies_stats, and the old sound plays on.
++ * The player keeps no list of languages: the game asks for a file it has found, and checks first that it is there.
++ * A track "of the film" (no path, no reader) is a track of the file the pictures come from now. -1 for a film opened
++ * with MOVIES_NO_SOUND. */
++int movies_set_sound(movies_film *film, const movies_input *sound);
++
++/* Switches the pictures in the middle of the film to another file of the same film, the same size and rate (Finest
++ * Hour's films in another language are whole other films, and some of its French ones have other pictures). A thread
++ * of its own reads the new file from its start (FFmpeg 4.4 seeks a Bink film only to its start) up to the first
++ * picture the game hasn't seen yet (for a film shown by its clock, a little past the clock) while the old pictures
++ * go on; then the new file's pictures follow from there. A game that steps its films a picture at a time
++ * (MOVIES_CLOCK_CALLER without movies_set_time) gets the picture after the one it has, from the new file, also when
++ * it stepped on while the new file was being read. Reading a Bink film that far takes about a third of a
++ * millisecond a picture, so a second for a minute in. Pictures shown so far keep their numbers; numbers may skip at
++ * the switch. A newer call while one is on its way replaces it. For a language, call movies_set_sound with the same
++ * file too. Returns 0 when the switch is on its way; a failure (the file isn't there, or isn't the same size) shows
++ * in movies_stats, and the old pictures go on. From one thread at a time, as a game's language setting calls it; a
++ * switch asked for after the old file's last picture is decoded changes nothing. */
++int movies_set_pictures(movies_film *film, const movies_input *pictures);
++
++void movies_get_stats(movies_film *film, movies_stats *stats);
++
++/* FFmpeg's own messages for the whole program, handed to `log` (NULL: FFmpeg's default). The player doesn't change
++ * them unless this is called, as a game whose SDK also uses FFmpeg may have its own. */
++void movies_capture_ffmpeg_log(void (*log)(int level, const char *text));
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MOVIES_H */
+diff --git a/src/audio/movies/movies_internal.h b/src/audio/movies/movies_internal.h
+new file mode 100644
+index 0000000..07d6dff
+--- /dev/null
++++ b/src/audio/movies/movies_internal.h
+@@ -0,0 +1,163 @@
++/* [acct2-decomp] 2026-11-14 movies_internal.h: what the film player's own files share (not for the games: they use
++ * movies.h). One film is a movies_film: the pictures' source and the sound's source, each a file read through
++ * FFmpeg with a thread of its own, and what those threads hand to the game. */
++#ifndef MOVIES_INTERNAL_H
++#define MOVIES_INTERNAL_H
++
++#include <stdint.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++
++#include "movies.h"
++#include "movies_thread.h"
++
++/* ---- movies_source.c: one stream of one file, read and decoded ---- */
++
++typedef struct source {
++    movies_reader reader;           /* where the bytes come from (for a path: a file of this source's own) */
++    int own_reader;                 /* 1: made here from a path, released by source_close */
++    int64_t position;               /* where FFmpeg reads next */
++    AVIOContext *io;
++    AVFormatContext *format;
++    AVCodecContext *codec;
++    AVPacket *packet;
++    int stream;                     /* the stream decoded, an index into format->streams */
++    double seconds_per_tick;        /* the stream's time base */
++    int64_t first_tick;             /* the stream's start time (0 if the file gives none) */
++    double next_time;               /* a guess for a frame without a time: after the last one */
++    int draining;                   /* the file is read to its end; the decoder hands out what it still holds */
++    int errors;                     /* packets refused and frames failed */
++} source;
++
++/* Opens `input` and the decoder for its picture stream (`type` AVMEDIA_TYPE_VIDEO) or its sound track number
++ * `track` (AVMEDIA_TYPE_AUDIO). 0, or below 0 with the reason in `error`. */
++int source_open(source *s, const movies_input *input, enum AVMediaType type, int track, int threads, char *error,
++                size_t error_size);
++/* The next decoded frame into `frame`: 1, 0 at the end, below 0 when nothing more can be decoded. */
++int source_next(source *s, AVFrame *frame);
++/* The frame's time in seconds from the stream's start (a frame without one: right after the one before). */
++double source_frame_time(source *s, const AVFrame *frame);
++/* Moves to at or before `seconds`; the caller then drops what comes before. 0, or below 0 if the file can't seek. */
++int source_seek(source *s, double seconds);
++void source_close(source *s);
++/* How many sound tracks a file has (0 if it can't be read). */
++int source_count_sound_tracks(source *pictures);
++
++/* ---- the film ---- */
++
++/* A decoded picture waiting to be shown, or the one shown. */
++typedef struct queued_picture {
++    AVFrame *frame;
++    double time;                    /* seconds from the film's start */
++    int64_t number;                 /* 0 for the first */
++} queued_picture;
++
++/* The most channels the player hands out: movies_options.sound_channels is 1 or 2 (a film with more is mixed down). */
++#define MOVIES_OUT_CHANNELS_MAX 2
++
++/* A change of sample rate by straight lines between neighboring samples (movies_sound.c). */
++typedef struct resampler {
++    int from_rate, to_rate;
++    double step;                    /* source samples for one output sample */
++    double position;                /* the next output sample's place in the source block; -1 is `last` */
++    float last[MOVIES_OUT_CHANNELS_MAX];  /* the previous block's last frame, in the output's channels */
++} resampler;
++
++struct movies_film {
++    mt_lock lock;                   /* guards everything below that both sides or the game touch */
++    mt_wait changed;                /* woken whenever a queue, a request or the state changes */
++    int quit;                       /* movies_close: the threads stop */
++    char error[160];
++
++    movies_options options;
++    movies_info info;
++    movies_stats stats;
++
++    /* the clock */
++    int started, paused;
++    double wall_start;              /* mt_now() at movies_start, moved on by pauses */
++    double paused_at;               /* mt_now() when the pause began */
++    double caller_time;             /* MOVIES_CLOCK_CALLER */
++    double anchor_time, anchor_wall;/* MOVIES_CLOCK_SOUND: the time at the last movies_read_sound, and when */
++    double last_time;               /* the clock never goes back */
++
++    /* pictures (movies_picture.c) */
++    source *pictures;               /* the picture thread's alone once it runs; a picture switch hands it a new one
++                                     * (FFmpeg's reads hold a source's address, so a source is never copied) */
++    int has_pictures;
++    mt_thread picture_thread;
++    int picture_thread_running;
++    queued_picture *queue;          /* decoded, not yet shown; a ring of options.pictures_ahead */
++    int queue_first, queue_count;
++    queued_picture shown;           /* the picture handed out last (frame NULL before the first) */
++    int64_t pictures_numbered;      /* pictures put into the queue so far */
++    int pictures_done;              /* the picture thread has reached the end */
++    int picture_errors;             /* the open picture source's, for movies_stats */
++    int picture_errors_closed;      /* the picture sources closed so far (a switch closes the old one) */
++    double frame_seconds;           /* one picture's time, for the end */
++    double last_picture_time;
++
++    /* a picture switch (movies_set_pictures): a thread of its own reads the new file up to a little past the film's
++     * time while the old pictures go on; the picture thread then takes the new file over */
++    int pictures_switch_state;      /* enum picture_switch_state (movies_picture.c) */
++    int pictures_switch_again;      /* a newer switch was asked for while one was on its way */
++    movies_input pictures_switch_to;
++    char *pictures_switch_path;     /* its path, copied */
++    movies_input pictures_now;      /* the file the pictures come from now (a sound track "of the film" is its) */
++    char *pictures_now_path;        /* its path after a switch, owned here (before, the options' copy) */
++    source *pictures_next;          /* the new file, read up to its first picture after the switch */
++    movies_input pictures_next_input;
++    char *pictures_next_path;       /* its path, owned here until the picture thread takes the file over */
++    AVFrame *pictures_next_frame;   /* that picture */
++    double pictures_next_time;      /* and its time */
++    mt_thread switcher;
++    int switcher_running;           /* started and not yet joined */
++    int switcher_alive;             /* it still looks for work: a new request needs no new thread */
++
++    /* sound (movies_sound.c) */
++    int has_sound;                  /* the film has a sound output (movies_read_sound), with or without a source */
++    source *sound;                  /* the sound thread's alone once it runs; a switch makes a new one (FFmpeg's
++                                     * reads hold its address, so a source is never copied). NULL while the film
++                                     * plays silent because its sound isn't there (movies_info.sound_missing) */
++    resampler resample;
++    mt_thread sound_thread;
++    int sound_thread_running;
++    float *ring;                    /* interleaved, info.sound_channels a frame */
++    int64_t ring_frames;            /* its size in frames */
++    int64_t frames_written;         /* frames put in since the start (the ring holds written - read of them) */
++    int64_t frames_read;            /* frames handed out since the start, silence included */
++    int sound_done;                 /* the sound thread has reached the end of its source */
++    int sound_errors;               /* the sound sources closed so far, for movies_stats */
++    int sound_errors_live;          /* the open one's */
++    float volume;
++    movies_input switch_to;         /* a sound switch asked for */
++    char *switch_path;              /* its path, copied (the sound thread takes it over) */
++    int switch_asked;
++
++    /* copies of what the game handed over, for the film's life */
++    char *pictures_path, *sound_path;
++    movies_reader *readers;         /* every reader the film was given, released at the close */
++    int reader_count;
++};
++
++/* movies_picture.c */
++int pictures_open(movies_film *film, char *error, size_t error_size);
++void pictures_close(movies_film *film);
++
++/* movies_sound.c */
++int sound_open(movies_film *film, char *error, size_t error_size);
++void sound_close(movies_film *film);
++
++/* movies_picture.c: 1 once the last picture has had its time; with film->lock held */
++int film_ended_locked(movies_film *film);
++/* movies.c: a copy of `text` (NULL for none or ""), as movies_open copies the game's paths; freed with free() */
++char *film_copy_text(const char *text);
++
++/* movies.c: the film's time, with film->lock held */
++double film_time_locked(movies_film *film);
++/* Notes a reader given by the game, so movies_close releases it once; with film->lock held. */
++void film_keep_reader(movies_film *film, const movies_reader *reader);
++void film_fail_locked(movies_film *film, const char *why);
++
++#endif /* MOVIES_INTERNAL_H */
+diff --git a/src/audio/movies/movies_picture.c b/src/audio/movies/movies_picture.c
+new file mode 100644
+index 0000000..af526c2
+--- /dev/null
++++ b/src/audio/movies/movies_picture.c
+@@ -0,0 +1,524 @@
++/* [acct2-decomp] 2026-11-14 movies_picture.c: the film's pictures. A thread of their own decodes them a few ahead
++ * into a queue; the game takes the one due by the film's time (movies_picture_now) or the next in order
++ * (movies_next_picture), and can turn it into 32-bit pixels (movies_picture_to_pixels, 0138's conversion).
++ *
++ * A picture switch (movies_set_pictures; Finest Hour's languages are whole other films): a second thread, the
++ * switcher, opens the new file and reads it from its start up to the first picture the game hasn't seen yet (just
++ * past the last picture handed out, and for a film shown by its clock a little past the clock: LEAD), while the
++ * picture thread goes on with the old file. Then the picture thread takes the new file over: the old pictures
++ * queued for that time or later are dropped, and the new file's pictures follow from there. A game that steps its
++ * films a picture at a time (MOVIES_CLOCK_CALLER, its time never set) goes on with the picture after the one it
++ * has, in the new file. */
++#include "movies_internal.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <libavutil/pixfmt.h>
++
++/* The pictures the player hands out: 8-bit 4:2:0 (an alpha plane, as some Bink films have, is handed out beside
++ * them: movies_picture.alpha). */
++static int is_420(const AVFrame *f) {
++    return f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVA420P;
++}
++
++#define LEAD 0.1                        /* seconds past the film's time a picture switch reads the new file to */
++
++enum picture_switch_state {
++    SWITCH_NONE = 0,
++    SWITCH_READING = 1,                 /* the switcher reads the new file up to the film's time */
++    SWITCH_READY = 2,                   /* film->pictures_next waits for the picture thread */
++    SWITCH_FAILED = 3                   /* the new file couldn't be opened or read that far; the old goes on */
++};
++
++static void free_queued(queued_picture *q) {
++    if (q->frame) av_frame_free(&q->frame);
++    memset(q, 0, sizeof *q);
++}
++
++/* The picture thread takes over the file the switcher made ready, with film->lock held: the old pictures queued for
++ * the new one's time or later are dropped (from the queue's end), and the new file becomes the film's. The old
++ * source is returned, to be closed without the lock; the new file's first picture and its time in *first. */
++static source *take_over_locked(movies_film *film, AVFrame **first, double *first_time) {
++    const double t = film->pictures_next_time;
++    const int ring = film->options.pictures_ahead;
++    while (film->queue_count > 0) {
++        queued_picture *last = &film->queue[(film->queue_first + film->queue_count - 1) % ring];
++        if (last->time < t) break;
++        free_queued(last);
++        film->queue_count--;
++    }
++    if (film->queue_count > 0) {
++        film->last_picture_time = film->queue[(film->queue_first + film->queue_count - 1) % ring].time;
++    } else {
++        film->last_picture_time = film->shown.frame && film->shown.time < t ? film->shown.time : t;
++    }
++    source *old = film->pictures;
++    film->picture_errors_closed += old->errors;
++    film->picture_errors = 0;
++    film->pictures = film->pictures_next;
++    film->pictures_next = NULL;
++    free(film->pictures_now_path);
++    film->pictures_now_path = film->pictures_next_path;
++    film->pictures_next_path = NULL;
++    film->pictures_now = film->pictures_next_input;
++    film->pictures_now.path = film->pictures_now_path;
++    *first = film->pictures_next_frame;
++    film->pictures_next_frame = NULL;
++    *first_time = t;
++    film->pictures_switch_state = SWITCH_NONE;
++    film->stats.picture_switches++;
++    film->stats.last_picture_switch_time = t;
++    return old;
++}
++
++static void picture_thread(void *arg) {
++    movies_film *film = (movies_film *)arg;
++    /* After a switch: the new file's pictures before this time are dropped, as the game is past them already (it
++     * stepped on while the new file was being made ready); -1 when there is nothing to drop. */
++    double skip_before = -1.0;
++    for (;;) {
++        mt_lock_take(&film->lock);
++        while (!film->quit && film->queue_count >= film->options.pictures_ahead &&
++               film->pictures_switch_state != SWITCH_READY) {
++            mt_wait_for(&film->changed, &film->lock, 100);
++        }
++        int quit = film->quit;
++        AVFrame *first = NULL;
++        double first_time = 0.0;
++        source *old = !quit && film->pictures_switch_state == SWITCH_READY ?
++            take_over_locked(film, &first, &first_time) : NULL;
++        if (old) {
++            skip_before = film->shown.frame ? film->shown.time + 0.5 * film->frame_seconds : -1.0;
++            mt_wake_all(&film->changed);
++        }
++        mt_lock_give(&film->lock);
++        if (old) {
++            source_close(old);
++            free(old);
++        }
++        if (quit) break;
++
++        AVFrame *frame = first;
++        int r = 1;
++        double spent = 0.0, time = first_time;
++        if (!frame) {
++            frame = av_frame_alloc();
++            if (!frame) {
++                mt_lock_take(&film->lock);
++                film_fail_locked(film, "out of memory");
++                film->pictures_done = 1;
++                mt_wake_all(&film->changed);
++                mt_lock_give(&film->lock);
++                break;
++            }
++            double before = mt_thread_cpu();
++            r = source_next(film->pictures, frame);
++            spent = mt_thread_cpu() - before;
++            time = r > 0 ? source_frame_time(film->pictures, frame) : 0.0;
++        }
++
++        mt_lock_take(&film->lock);
++        film->picture_errors = film->pictures->errors;
++        if (r <= 0) {
++            film->pictures_done = 1;
++            if (r < 0 && film->stats.pictures_decoded == 0) film_fail_locked(film, "the pictures can't be decoded");
++            mt_wake_all(&film->changed);
++            mt_lock_give(&film->lock);
++            av_frame_free(&frame);
++            break;
++        }
++        if (!first) {
++            film->stats.pictures_decoded++;
++            film->stats.picture_seconds += spent;
++            if (spent > film->stats.picture_worst) film->stats.picture_worst = spent;
++        }
++        if (!is_420(frame)) {
++            film->stats.pictures_skipped++;
++            mt_lock_give(&film->lock);
++            av_frame_free(&frame);
++            continue;
++        }
++        if (skip_before >= 0.0 && time < skip_before) {
++            mt_lock_give(&film->lock);
++            av_frame_free(&frame);
++            continue;
++        }
++        skip_before = -1.0;
++        /* a picture's time never goes back: one that would is shown right after the one before */
++        if (film->pictures_numbered > 0 && time < film->last_picture_time) time = film->last_picture_time;
++        if (film->pictures_numbered > 0 && time > film->last_picture_time && film->info.frame_rate <= 0) {
++            film->frame_seconds = time - film->last_picture_time;
++        }
++        /* after a switch the queue can still be full of old pictures due before the new one: room is waited for */
++        while (!film->quit && film->queue_count >= film->options.pictures_ahead) {
++            mt_wait_for(&film->changed, &film->lock, 100);
++        }
++        if (film->quit) {
++            mt_lock_give(&film->lock);
++            av_frame_free(&frame);
++            break;
++        }
++        int slot = (film->queue_first + film->queue_count) % film->options.pictures_ahead;
++        film->queue[slot].frame = frame;
++        film->queue[slot].time = time;
++        film->queue[slot].number = film->pictures_numbered++;
++        film->queue_count++;
++        film->last_picture_time = time;
++        mt_wake_all(&film->changed);
++        mt_lock_give(&film->lock);
++    }
++}
++
++int pictures_open(movies_film *film, char *error, size_t error_size) {
++    const movies_input *in = &film->options.pictures;
++    if (!(in->path && in->path[0]) && !in->reader.read_at) return 0;   /* a film of sound alone */
++    film->pictures = (source *)calloc(1, sizeof *film->pictures);
++    if (!film->pictures) { snprintf(error, error_size, "out of memory"); return -1; }
++    if (source_open(film->pictures, in, AVMEDIA_TYPE_VIDEO, 0, film->options.decoder_threads, error,
++                    error_size) < 0) {
++        return -1;
++    }
++    film->has_pictures = 1;
++    film->pictures_now = *in;   /* its path is the options' copy, which lives as long as the film */
++
++    const AVFormatContext *format = film->pictures->format;
++    const AVStream *st = format->streams[film->pictures->stream];
++    AVRational rate = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
++    film->info.width = film->pictures->codec->width;
++    film->info.height = film->pictures->codec->height;
++    film->info.frame_rate = rate.num && rate.den ? av_q2d(rate) : 0.0;
++    film->info.duration = format->duration > 0 ? (double)format->duration / AV_TIME_BASE : 0.0;
++    /* the pictures the file says it has: its own count, else its picture stream's length in pictures (a Bink
++     * file's length is its count: one tick a picture) */
++    if (st->nb_frames > 0) {
++        film->info.picture_count = st->nb_frames;
++    } else if (st->duration > 0 && film->info.frame_rate > 0) {
++        film->info.picture_count = llround((double)st->duration * av_q2d(st->time_base) * film->info.frame_rate);
++    }
++    film->info.sound_tracks = source_count_sound_tracks(film->pictures);
++    snprintf(film->info.picture_codec, sizeof film->info.picture_codec, "%s", film->pictures->codec->codec->name);
++    film->frame_seconds = film->info.frame_rate > 0 ? 1.0 / film->info.frame_rate : 1.0 / 30.0;
++
++    film->queue = (queued_picture *)calloc((size_t)film->options.pictures_ahead, sizeof *film->queue);
++    if (!film->queue) { snprintf(error, error_size, "out of memory"); return -1; }
++    if (mt_thread_start(&film->picture_thread, picture_thread, film) != 0) {
++        snprintf(error, error_size, "the picture thread can't be started");
++        return -1;
++    }
++    film->picture_thread_running = 1;
++    return 0;
++}
++
++void pictures_close(movies_film *film) {
++    if (film->picture_thread_running) mt_thread_join(film->picture_thread);
++    film->picture_thread_running = 0;
++    if (film->switcher_running) mt_thread_join(film->switcher);
++    film->switcher_running = 0;
++    if (film->pictures_next) {
++        source_close(film->pictures_next);
++        free(film->pictures_next);
++        film->pictures_next = NULL;
++    }
++    if (film->pictures_next_frame) av_frame_free(&film->pictures_next_frame);
++    free(film->pictures_next_path);
++    film->pictures_next_path = NULL;
++    free(film->pictures_now_path);
++    film->pictures_now_path = NULL;
++    if (film->queue) {
++        for (int i = 0; i < film->options.pictures_ahead; i++) free_queued(&film->queue[i]);
++        free(film->queue);
++        film->queue = NULL;
++    }
++    free_queued(&film->shown);
++    if (film->pictures) {
++        source_close(film->pictures);
++        free(film->pictures);
++        film->pictures = NULL;
++    }
++}
++
++/* ---- a picture switch ---- */
++
++/* With film->lock held: the time of the first picture the game hasn't seen yet. Past the picture handed out last (half
++ * a picture's time on, so its own time doesn't count), or the film's start if none was; and for a film shown by its
++ * clock (it has started and its time runs: the sound's or the PC's clock, or a caller that sets it), LEAD past the
++ * clock, as the new file must be ready before that time comes. */
++static double switch_target_locked(movies_film *film) {
++    double t = film->shown.frame ? film->shown.time + 0.5 * film->frame_seconds : 0.0;
++    const int by_clock = film->started && (film->options.clock != MOVIES_CLOCK_CALLER || film->caller_time > 0.0);
++    if (by_clock) {
++        const double clock = film_time_locked(film) + LEAD;
++        if (clock > t) t = clock;
++    }
++    return t;
++}
++
++/* Reads `s` from its start up to its first 4:2:0 picture at or past switch_target_locked (which moves on while it
++ * reads). 1 with that picture in `frame` and its time in *time; 0 when the file ends first or is unreadable, -1 when
++ * the reading was called off (the film closes, or a newer switch was asked for). */
++static int read_up_to_now(movies_film *film, source *s, AVFrame *frame, double *time) {
++    for (;;) {
++        double before = mt_thread_cpu();
++        int r = source_next(s, frame);
++        double spent = mt_thread_cpu() - before;
++        double t = r > 0 ? source_frame_time(s, frame) : 0.0;
++        mt_lock_take(&film->lock);
++        film->stats.picture_switch_seconds += spent;
++        const int off = film->quit || film->pictures_switch_again;
++        const double target = switch_target_locked(film);
++        mt_lock_give(&film->lock);
++        if (off) { av_frame_unref(frame); return -1; }
++        if (r <= 0) return 0;
++        if (t >= target && is_420(frame)) {
++            *time = t;
++            return 1;
++        }
++        av_frame_unref(frame);
++    }
++}
++
++/* The switcher: one new file after another, as they are asked for, until none is waiting. */
++static void switcher_thread(void *arg) {
++    movies_film *film = (movies_film *)arg;
++    for (;;) {
++        mt_lock_take(&film->lock);
++        if (film->quit || !film->pictures_switch_again) {
++            film->switcher_alive = 0;   /* in the same hold as the look, so no request is missed */
++            mt_lock_give(&film->lock);
++            break;
++        }
++        film->pictures_switch_again = 0;
++        movies_input in = film->pictures_switch_to;
++        char *path = film->pictures_switch_path;   /* the switcher's now: a newer request makes a new copy */
++        film->pictures_switch_path = NULL;
++        film->pictures_switch_state = SWITCH_READING;
++        mt_lock_give(&film->lock);
++
++        char why[160] = "";
++        source *fresh = (source *)calloc(1, sizeof *fresh);
++        AVFrame *frame = av_frame_alloc();
++        int r = 0;
++        double t = 0.0;
++        if (fresh && frame &&
++            source_open(fresh, &in, AVMEDIA_TYPE_VIDEO, 0, film->options.decoder_threads, why, sizeof why) == 0) {
++            /* the same film in another language: the same size, or the game's surface wouldn't fit it */
++            if (fresh->codec->width == film->info.width && fresh->codec->height == film->info.height) {
++                r = read_up_to_now(film, fresh, frame, &t);
++            }
++        }
++        mt_lock_take(&film->lock);
++        if (r == 1 && !film->quit && !film->pictures_switch_again) {
++            film->pictures_next = fresh;
++            film->pictures_next_frame = frame;
++            film->pictures_next_time = t;
++            film->pictures_next_input = in;
++            film->pictures_next_input.path = path;
++            film->pictures_next_path = path;   /* the film's now, until the picture thread takes the file over */
++            film->pictures_switch_state = SWITCH_READY;
++            fresh = NULL;
++            frame = NULL;
++            path = NULL;
++        } else if (r == 0) {
++            film->stats.picture_switch_failures++;
++            film->pictures_switch_state = SWITCH_FAILED;
++        }
++        mt_wake_all(&film->changed);
++        mt_lock_give(&film->lock);
++        free(path);
++        if (frame) av_frame_free(&frame);
++        if (fresh) {
++            source_close(fresh);
++            free(fresh);
++        }
++    }
++}
++
++int movies_set_pictures(movies_film *film, const movies_input *pictures) {
++    mt_lock_take(&film->lock);
++    if (!film->has_pictures || film->quit) { mt_lock_give(&film->lock); return -1; }
++    char *path = film_copy_text(pictures->path);
++    if (pictures->path && pictures->path[0] && !path) { mt_lock_give(&film->lock); return -1; }
++    /* a switch made ready and not yet taken over gives way to this one */
++    if (film->pictures_switch_state == SWITCH_READY) {
++        source *ready = film->pictures_next;
++        film->pictures_next = NULL;
++        if (film->pictures_next_frame) av_frame_free(&film->pictures_next_frame);
++        free(film->pictures_next_path);
++        film->pictures_next_path = NULL;
++        film->pictures_switch_state = SWITCH_NONE;
++        mt_lock_give(&film->lock);
++        source_close(ready);
++        free(ready);
++        mt_lock_take(&film->lock);
++    }
++    free(film->pictures_switch_path);
++    film->pictures_switch_path = path;
++    film->pictures_switch_to = *pictures;
++    film->pictures_switch_to.path = path;
++    if (!path && pictures->reader.read_at) film_keep_reader(film, &pictures->reader);
++    film->pictures_switch_again = 1;
++    /* a switcher still looking for work takes it; otherwise one is started (the last one, gone, joined first) */
++    const int alive = film->switcher_alive;
++    film->switcher_alive = 1;
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++    if (alive) return 0;
++    if (film->switcher_running) mt_thread_join(film->switcher);
++    film->switcher_running = 0;
++    if (mt_thread_start(&film->switcher, switcher_thread, film) != 0) {
++        mt_lock_take(&film->lock);
++        film->switcher_alive = 0;
++        mt_lock_give(&film->lock);
++        return -1;
++    }
++    film->switcher_running = 1;
++    return 0;
++}
++
++/* ---- what the game asks for ---- */
++
++/* The end, with film->lock held: the last picture has had its time (a film of sound alone: its sound is over). */
++static int ended_locked(movies_film *film, double now) {
++    if (!film->has_pictures) {
++        return !film->has_sound || (film->sound_done && film->frames_written <= film->frames_read);
++    }
++    if (!film->pictures_done || film->queue_count > 0) return 0;
++    if (!film->shown.frame) return 1;   /* nothing was ever shown and nothing more comes */
++    return now >= film->shown.time + film->frame_seconds;
++}
++
++int film_ended_locked(movies_film *film) { return ended_locked(film, film_time_locked(film)); }
++
++static void show_next_locked(movies_film *film) {
++    free_queued(&film->shown);
++    film->shown = film->queue[film->queue_first];
++    memset(&film->queue[film->queue_first], 0, sizeof *film->queue);
++    film->queue_first = (film->queue_first + 1) % film->options.pictures_ahead;
++    film->queue_count--;
++}
++
++/* A 4:2:0 frame's planes in FFmpeg's order, for all three formats is_420 takes (YUVA's alpha plane comes after). */
++enum yuv_plane { PLANE_Y = 0, PLANE_U = 1, PLANE_V = 2, PLANE_ALPHA = 3 };
++
++static void fill(const queued_picture *q, movies_picture *out) {
++    const AVFrame *f = q->frame;
++    out->width = f->width;
++    out->height = f->height;
++    out->y = f->data[PLANE_Y];
++    out->u = f->data[PLANE_U];
++    out->v = f->data[PLANE_V];
++    out->y_stride = f->linesize[PLANE_Y];
++    out->u_stride = f->linesize[PLANE_U];
++    out->v_stride = f->linesize[PLANE_V];
++    const int has_alpha = f->format == AV_PIX_FMT_YUVA420P;
++    out->alpha = has_alpha ? f->data[PLANE_ALPHA] : NULL;
++    out->alpha_stride = has_alpha ? f->linesize[PLANE_ALPHA] : 0;
++    out->bt709 = f->colorspace == AVCOL_SPC_BT709;
++    out->full_range = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
++    out->time = q->time;
++    out->number = q->number;
++}
++
++int movies_picture_now(movies_film *film, movies_picture *picture) {
++    mt_lock_take(&film->lock);
++    if (!film->has_pictures) { mt_lock_give(&film->lock); return -1; }
++    double now = film_time_locked(film);
++    int took = 0;
++    /* every picture due by now: the newest of them is shown, the older ones are passed over */
++    while (film->queue_count > 0 && film->queue[film->queue_first].time <= now) {
++        show_next_locked(film);
++        took = 1;
++    }
++    if (took) mt_wake_all(&film->changed);
++    int result;
++    if (ended_locked(film, now)) {
++        result = -1;
++    } else if (film->shown.frame) {
++        fill(&film->shown, picture);
++        result = 1;
++    } else {
++        result = 0;
++    }
++    mt_lock_give(&film->lock);
++    return result;
++}
++
++int movies_next_picture(movies_film *film, movies_picture *picture) {
++    mt_lock_take(&film->lock);
++    while (film->has_pictures && !film->quit && film->queue_count == 0 && !film->pictures_done) {
++        mt_wait_for(&film->changed, &film->lock, 100);
++    }
++    if (!film->has_pictures || film->queue_count == 0) {
++        mt_lock_give(&film->lock);
++        return -1;
++    }
++    show_next_locked(film);
++    mt_wake_all(&film->changed);
++    fill(&film->shown, picture);
++    mt_lock_give(&film->lock);
++    return 1;
++}
++
++/* ---- to pixels ---- */
++
++/* YUV to RGB in 16.16 fixed point, as 0138's ToRgba does it (its numbers for BT.601 and BT.709 at 16-235 come out
++ * of this exactly), with full-range pictures too. */
++typedef struct color_matrix {
++    int y_scale;                    /* what Y is multiplied by */
++    int red_from_v;                 /* what V adds to red */
++    int green_from_u, green_from_v; /* what U and V take from green */
++    int blue_from_u;                /* what U adds to blue */
++} color_matrix;
++
++static color_matrix matrix_for(int bt709, int full_range) {
++    const double kr = bt709 ? 0.2126 : 0.299, kb = bt709 ? 0.0722 : 0.114, kg = 1.0 - kr - kb;
++    const double y_scale = full_range ? 1.0 : 255.0 / 219.0, c_scale = full_range ? 1.0 : 255.0 / 224.0;
++    color_matrix m;
++    m.y_scale = (int)lround(y_scale * 65536.0);
++    m.red_from_v = (int)lround(2.0 * (1.0 - kr) * c_scale * 65536.0);
++    m.green_from_u = (int)lround(2.0 * (1.0 - kb) * kb / kg * c_scale * 65536.0);
++    m.green_from_v = (int)lround(2.0 * (1.0 - kr) * kr / kg * c_scale * 65536.0);
++    m.blue_from_u = (int)lround(2.0 * (1.0 - kb) * c_scale * 65536.0);
++    return m;
++}
++
++static inline uint8_t to_byte(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
++
++/* Where each color goes in a 32-bit pixel, by the order the game's surface wants. */
++typedef struct pixel_layout {
++    int red, green, blue, alpha;    /* byte offsets in the pixel */
++} pixel_layout;
++
++static pixel_layout layout_for(int order) {
++    pixel_layout l;
++    l.red = order == MOVIES_BGRA ? 2 : 0;
++    l.green = 1;
++    l.blue = order == MOVIES_BGRA ? 0 : 2;
++    l.alpha = 3;
++    return l;
++}
++
++void movies_picture_to_pixels(const movies_picture *p, void *pixels, int pitch, int order) {
++    const color_matrix m = matrix_for(p->bt709, p->full_range);
++    const pixel_layout at = layout_for(order);
++    const int y_black = p->full_range ? 0 : 16;
++    const int bytes_per_pixel = 4;
++    for (int row = 0; row < p->height; row++) {
++        const uint8_t *py = p->y + (size_t)row * (size_t)p->y_stride;
++        const uint8_t *pu = p->u + (size_t)(row >> 1) * (size_t)p->u_stride;
++        const uint8_t *pv = p->v + (size_t)(row >> 1) * (size_t)p->v_stride;
++        uint8_t *out = (uint8_t *)pixels + (size_t)row * (size_t)pitch;
++        for (int x = 0; x < p->width; x++) {
++            const int y = ((int)py[x] - y_black) * m.y_scale;
++            const int u = (int)pu[x >> 1] - 128, v = (int)pv[x >> 1] - 128;
++            out[at.red] = to_byte((y + m.red_from_v * v + 32768) >> 16);
++            out[at.green] = to_byte((y - m.green_from_u * u - m.green_from_v * v + 32768) >> 16);
++            out[at.blue] = to_byte((y + m.blue_from_u * u + 32768) >> 16);
++            out[at.alpha] = 255;
++            out += bytes_per_pixel;
++        }
++    }
++}
+diff --git a/src/audio/movies/movies_sound.c b/src/audio/movies/movies_sound.c
+new file mode 100644
+index 0000000..e8c5c9c
+--- /dev/null
++++ b/src/audio/movies/movies_sound.c
+@@ -0,0 +1,606 @@
++/* [acct2-decomp] 2026-11-14 movies_sound.c: the film's sound. A thread of its own decodes it into a ring of float
++ * samples, up to options.sound_ahead seconds ahead (1 unless the game says), at the rate and channels the game wants;
++ * the game's own sound thread takes from it (movies_read_sound), so the sound goes out through the game's mixer,
++ * volume and mute.
++ *
++ * Switching the sound in the middle of a film (movies_set_sound; a language changed while it plays, owner
++ * 2026-11-14 "switching languages on the fly"): the sound thread opens the new file or track and finds the moment
++ * the game is at while the old sound plays on, then keeps the old sound the game is about to hear (MARGIN seconds of
++ * it), cuts the rest out of the ring and blends from old to new over options.crossfade seconds (do_switch). The
++ * pictures and the clock don't notice. A film whose languages are whole other files (Finest Hour's) switches the
++ * same way: the sound is taken from the other language's file (movies_set_pictures switches its pictures). A
++ * switch to a sound that isn't there (a language this copy of the game doesn't have) changes nothing: the sound so
++ * far plays on. A film whose own sound wasn't there opens silent, and a switch brings sound in the same way.
++ *
++ * Positions are counted in output frames from the film's start (frame k is at k / rate seconds), so the new sound
++ * is found by its sample count, not by the file's time stamps: a small file is decoded from its start to that count
++ * (exact; Call of Duty 3's sound files are 1 to 2 MB), a big one is sought first and placed by the time stamp of the
++ * first frame after the seek (Bink's are counted in samples, so exact too). A new sound at another rate than the
++ * game's is resampled from the same place between its samples as it would have been from the film's start. */
++#include "movies_internal.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <libavutil/channel_layout.h>
++
++#define MARGIN 0.05                     /* seconds of the old sound kept ahead of the game at a switch */
++#define SMALL_FILE_BYTES (16 << 20)     /* decoded from the start at a switch, not sought */
++
++/* ---- one sample of a decoded frame, whatever its format, as a float ---- */
++
++/* FFmpeg's sound buffers: a planar format has one a channel (extended_data[channel]); a packed one keeps every
++ * channel, interleaved, in its only buffer. */
++#define PACKED_BUFFER 0
++
++static float sample_at(const AVFrame *f, int channel, int i) {
++    const uint8_t *packed = f->extended_data[PACKED_BUFFER];
++    const int packed_at = i * f->channels + channel;   /* the sample's place in a packed format's buffer */
++    switch (f->format) {
++    case AV_SAMPLE_FMT_FLTP: return ((const float *)f->extended_data[channel])[i];
++    case AV_SAMPLE_FMT_FLT: return ((const float *)packed)[packed_at];
++    case AV_SAMPLE_FMT_S16P: return ((const int16_t *)f->extended_data[channel])[i] * (1.0f / 32768.0f);
++    case AV_SAMPLE_FMT_S16: return ((const int16_t *)packed)[packed_at] * (1.0f / 32768.0f);
++    case AV_SAMPLE_FMT_S32P: return (float)(((const int32_t *)f->extended_data[channel])[i] / 2147483648.0);
++    case AV_SAMPLE_FMT_S32: return (float)(((const int32_t *)packed)[packed_at] / 2147483648.0);
++    case AV_SAMPLE_FMT_DBLP: return (float)((const double *)f->extended_data[channel])[i];
++    case AV_SAMPLE_FMT_DBL: return (float)((const double *)packed)[packed_at];
++    case AV_SAMPLE_FMT_U8P: return (((const uint8_t *)f->extended_data[channel])[i] - 128) * (1.0f / 128.0f);
++    case AV_SAMPLE_FMT_U8: return (packed[packed_at] - 128) * (1.0f / 128.0f);
++    default: return 0.0f;
++    }
++}
++
++/* ---- a frame's channels, mixed down to the game's one or two ---- */
++
++/* How much of channel `c` of a frame goes to the left and to the right, from the frame's channel layout (FFmpeg's
++ * default layout for its channel count when it names none). Left-hand speakers to the left, right-hand ones to the
++ * right, the middle ones (centers) to both at 0.7071 (-3 dB, as ITU-R BS.775's mix down has it); the low-frequency
++ * channel is left out, as that mix does. A single channel goes to both sides whole. */
++static void channel_weights(const AVFrame *f, int c, float *left, float *right) {
++    *left = *right = 0.0f;
++    if (f->channels == 1) {
++        *left = *right = 1.0f;
++        return;
++    }
++    uint64_t layout = f->channel_layout;
++    if (!layout || av_get_channel_layout_nb_channels(layout) != f->channels) {
++        layout = (uint64_t)av_get_default_channel_layout(f->channels);
++    }
++    const uint64_t speaker = layout ? av_channel_layout_extract_channel(layout, c) : 0;
++    const uint64_t left_side = AV_CH_FRONT_LEFT | AV_CH_BACK_LEFT | AV_CH_FRONT_LEFT_OF_CENTER | AV_CH_SIDE_LEFT |
++                               AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_BACK_LEFT | AV_CH_STEREO_LEFT | AV_CH_WIDE_LEFT |
++                               AV_CH_SURROUND_DIRECT_LEFT;
++    const uint64_t right_side = AV_CH_FRONT_RIGHT | AV_CH_BACK_RIGHT | AV_CH_FRONT_RIGHT_OF_CENTER |
++                                AV_CH_SIDE_RIGHT | AV_CH_TOP_FRONT_RIGHT | AV_CH_TOP_BACK_RIGHT | AV_CH_STEREO_RIGHT |
++                                AV_CH_WIDE_RIGHT | AV_CH_SURROUND_DIRECT_RIGHT;
++    const uint64_t middle = AV_CH_FRONT_CENTER | AV_CH_BACK_CENTER | AV_CH_TOP_CENTER | AV_CH_TOP_FRONT_CENTER |
++                            AV_CH_TOP_BACK_CENTER;
++    if (speaker & left_side) {
++        *left = 1.0f;
++    } else if (speaker & right_side) {
++        *right = 1.0f;
++    } else if (speaker & middle) {
++        *left = *right = 0.70710678f;
++    } else if (!speaker) {
++        /* a channel the layout doesn't name: even ones left, odd ones right */
++        if (c % 2 == 0) *left = 1.0f;
++        else *right = 1.0f;
++    }
++}
++
++/* A decoded frame's samples from `skip` on, interleaved, in the game's channels (1 or 2). Every channel of the frame
++ * counts by channel_weights; the weights are scaled so that a side never gets more than all of its loudest input (no
++ * mix louder than the film). Mono out is the two sides' mean. Channel by channel, so each one's weights are found
++ * once a frame. */
++enum stereo_side { LEFT = 0, RIGHT = 1 };   /* a stereo frame's samples, interleaved: left, then right */
++
++static size_t to_channels(const AVFrame *f, int skip, int out_channels, float *out) {
++    const int n = f->nb_samples - skip;
++    const int in_channels = f->channels;
++    if (n <= 0 || in_channels <= 0) return 0;
++    float left_sum = 0.0f, right_sum = 0.0f;
++    for (int c = 0; c < in_channels; c++) {
++        float l, r;
++        channel_weights(f, c, &l, &r);
++        left_sum += l;
++        right_sum += r;
++    }
++    const float biggest = left_sum > right_sum ? left_sum : right_sum;
++    const float scale = biggest > 1.0f ? 1.0f / biggest : 1.0f;
++    memset(out, 0, (size_t)n * (size_t)out_channels * sizeof(float));
++    for (int c = 0; c < in_channels; c++) {
++        float l, r;
++        channel_weights(f, c, &l, &r);
++        l *= scale;
++        r *= scale;
++        if (l == 0.0f && r == 0.0f) continue;
++        for (int i = 0; i < n; i++) {
++            const float v = sample_at(f, c, skip + i);
++            if (out_channels == 1) {
++                out[i] += 0.5f * (v * l + v * r);
++            } else {
++                out[2 * i + LEFT] += v * l;
++                out[2 * i + RIGHT] += v * r;
++            }
++        }
++    }
++    return (size_t)n;
++}
++
++/* ---- a change of rate, by straight lines between neighboring samples ---- */
++
++static void resampler_reset(resampler *r, int from_rate, int to_rate) {
++    memset(r, 0, sizeof *r);
++    r->from_rate = from_rate;
++    r->to_rate = to_rate;
++    r->step = (double)from_rate / (double)to_rate;
++}
++
++/* `n` frames at the source rate in, at most `room` frames at the game's rate out; the frames made. */
++static size_t resample(resampler *r, const float *in, size_t n, int channels, float *out, size_t room) {
++    size_t made = 0;
++    if (n == 0) return 0;
++    while (r->position < (double)(n - 1) && made < room) {
++        const double whole = floor(r->position);
++        const int i = (int)whole;
++        const float f = (float)(r->position - whole);
++        for (int c = 0; c < channels; c++) {
++            const float a = i < 0 ? r->last[c] : in[(size_t)i * channels + c];
++            const float b = in[(size_t)(i + 1) * channels + c];
++            out[made * channels + c] = a + (b - a) * f;
++        }
++        made++;
++        r->position += r->step;
++    }
++    r->position -= (double)n;
++    for (int c = 0; c < channels; c++) r->last[c] = in[(n - 1) * channels + c];
++    return made;
++}
++
++/* ---- the sound thread's work buffers ---- */
++
++typedef struct work {
++    float *frames;                  /* one decoded frame in the game's channels */
++    size_t frames_room;
++    float *changed;                 /* the same at the game's rate */
++    size_t changed_room;
++    float *tail;                    /* the old sound blended out at a switch */
++    int64_t tail_frames, tail_used;
++    /* Frames decoded but not yet in the ring when a switch was asked: if the switch fails they go in first, so the
++     * sound goes on with no gap; if it is done they are dropped (they lie after the cut). */
++    float *pending;
++    size_t pending_room;
++    int64_t pending_frames;
++} work;
++
++static int grow(float **buffer, size_t *room, size_t frames, int channels) {
++    if (frames <= *room) return 0;
++    float *b = (float *)realloc(*buffer, frames * (size_t)channels * sizeof(float));
++    if (!b) return -1;
++    *buffer = b;
++    *room = frames;
++    return 0;
++}
++
++/* Puts `n` frames into the ring, waiting for room. With film->lock held. Returns the frames not put: 0 when all went
++ * in, more when it stopped for a quit or a switch. */
++static int64_t put_locked(movies_film *film, const float *in, int64_t n) {
++    const int ch = film->info.sound_channels;
++    while (n > 0) {
++        if (film->quit || film->switch_asked) return n;
++        if (film->frames_written < film->frames_read) {
++            /* the game has already taken silence for these (it ran short): they would come too late */
++            int64_t late = film->frames_read - film->frames_written;
++            if (late > n) late = n;
++            film->frames_written += late;
++            in += late * ch;
++            n -= late;
++            continue;
++        }
++        int64_t room = film->ring_frames - (film->frames_written - film->frames_read);
++        if (room <= 0) {
++            mt_wait_for(&film->changed, &film->lock, 50);
++            continue;
++        }
++        int64_t k = n < room ? n : room;
++        int64_t at = film->frames_written % film->ring_frames;
++        int64_t first = k < film->ring_frames - at ? k : film->ring_frames - at;
++        memcpy(film->ring + at * ch, in, (size_t)(first * ch) * sizeof(float));
++        if (k > first) memcpy(film->ring, in + first * ch, (size_t)((k - first) * ch) * sizeof(float));
++        film->frames_written += k;
++        in += k * ch;
++        n -= k;
++        mt_wake_all(&film->changed);
++    }
++    return 0;
++}
++
++/* Keeps the `left` frames at `from` that a switch stopped from going in (work.pending). 0, or -1 out of memory (the
++ * frames are lost then, as before). */
++static int keep_pending(movies_film *film, work *w, const float *from, int64_t left) {
++    const int ch = film->info.sound_channels;
++    if (grow(&w->pending, &w->pending_room, (size_t)left, ch) < 0) {
++        w->pending_frames = 0;
++        return -1;
++    }
++    memmove(w->pending, from, (size_t)(left * ch) * sizeof(float));
++    w->pending_frames = left;
++    return 0;
++}
++
++/* Turns one decoded frame into the game's channels and rate (from its `skip`th sample), blends in the old sound's
++ * tail after a switch, and puts it in the ring. 1 when all went in. */
++static int put_frame(movies_film *film, work *w, const AVFrame *frame, int skip) {
++    const int ch = film->info.sound_channels;
++    if (skip >= frame->nb_samples) return 1;
++    if (grow(&w->frames, &w->frames_room, (size_t)(frame->nb_samples - skip), ch) < 0) return 0;
++    size_t n = to_channels(frame, skip, ch, w->frames);
++    const float *out = w->frames;
++    if (film->resample.from_rate != film->resample.to_rate) {
++        size_t room = (size_t)ceil((double)n / film->resample.step) + 2;
++        if (grow(&w->changed, &w->changed_room, room, ch) < 0) return 0;
++        n = resample(&film->resample, w->frames, n, ch, w->changed, room);
++        out = w->changed;
++    }
++    /* the switch's blend: old to new along a straight line */
++    float *blend = (float *)out;
++    for (size_t i = 0; i < n && w->tail_used < w->tail_frames; i++, w->tail_used++) {
++        const float a = (float)(w->tail_used + 1) / (float)(w->tail_frames + 1);
++        for (int c = 0; c < ch; c++) {
++            blend[i * ch + c] = w->tail[w->tail_used * ch + c] * (1.0f - a) + blend[i * ch + c] * a;
++        }
++    }
++    mt_lock_take(&film->lock);
++    const int64_t left = put_locked(film, out, (int64_t)n);
++    const int stopped_for_switch = left > 0 && !film->quit;
++    film->stats.sound_frames_decoded += frame->nb_samples - skip;
++    mt_lock_give(&film->lock);
++    if (stopped_for_switch) keep_pending(film, w, out + ((int64_t)n - left) * film->info.sound_channels, left);
++    return left == 0;
++}
++
++/* ---- the switch ---- */
++
++/* Decodes `s` up to the frame that holds output frame `target` (counted from the film's start at the game's rate):
++ * that frame stays in `frame`, and *made is the source samples before it. `have`: `frame` already holds the frame to
++ * start from. *sought: the next frame is the first after a seek and places itself by its time stamp. 1, or 0 when
++ * the sound ends first. */
++static int find_frame(movies_film *film, source *s, AVFrame *frame, int64_t target, int64_t *made, int *sought,
++                      int have) {
++    const double seconds = (double)target / film->info.sound_rate;
++    for (;;) {
++        if (!have) {
++            double before = mt_thread_cpu();
++            int r = source_next(s, frame);
++            double spent = mt_thread_cpu() - before;
++            mt_lock_take(&film->lock);
++            film->stats.sound_seconds += spent;
++            mt_lock_give(&film->lock);
++            if (r <= 0) return 0;
++            if (*sought) {
++                *made = (int64_t)llround(source_frame_time(s, frame) * frame->sample_rate);
++                *sought = 0;
++            }
++        }
++        have = 0;
++        /* the source sample at or just before the moment (a hair added, so a moment that falls on a sample isn't
++         * taken for the one before it by rounding) */
++        const int64_t wanted = (int64_t)floor(seconds * frame->sample_rate + 1e-6);
++        if (*made + frame->nb_samples > wanted) return 1;
++        *made += frame->nb_samples;
++        av_frame_unref(frame);
++    }
++}
++
++/* The switch, in three steps, so the game hears the old sound until the new one is ready (finding the moment in a
++ * Bink file means reading it from its start: FFmpeg 4.4's Bink reader only seeks to the beginning):
++ *   1. the new file is opened and decoded up to where the game is now, while the old sound plays on from the ring;
++ *   2. the cut: MARGIN seconds after what the game has taken by then (or where the ring ends, if sooner); the old
++ *      sound after it comes out of the ring, its first `crossfade` seconds kept to blend out;
++ *   3. the new sound from the cut on goes in, blended from the old. */
++static void do_switch(movies_film *film, work *w, movies_input *to, AVFrame *frame) {
++    char why[160] = "";
++    const int track = to->track;
++    movies_input in = *to;
++    char *film_path = NULL;
++    if (!(in.path && in.path[0]) && !in.reader.read_at) {
++        /* a track of the film: of the file its pictures come from now (a picture switch may have changed it) */
++        mt_lock_take(&film->lock);
++        in = film->pictures_now;
++        film_path = film_copy_text(in.path);
++        mt_lock_give(&film->lock);
++        in.path = film_path;
++    }
++    in.track = track;
++    source *fresh = (source *)calloc(1, sizeof *fresh);
++    const int opened = fresh && source_open(fresh, &in, AVMEDIA_TYPE_AUDIO, track, 1, why, sizeof why) == 0;
++    free(film_path);
++    if (!opened) {
++        /* not there (a language this copy doesn't have) or unreadable: the sound so far goes on */
++        free(fresh);
++        mt_lock_take(&film->lock);
++        film->stats.sound_switch_failures++;
++        mt_lock_give(&film->lock);
++        return;
++    }
++
++    /* 1. */
++    const double rate = film->info.sound_rate;
++    mt_lock_take(&film->lock);
++    const int64_t now = film->frames_read;
++    mt_lock_give(&film->lock);
++    int64_t made = 0;
++    int sought = 0;
++    if (fresh->reader.size > SMALL_FILE_BYTES && now / rate > 1.0 && source_seek(fresh, now / rate) == 0) sought = 1;
++    int found = find_frame(film, fresh, frame, now, &made, &sought, 0);
++
++    /* 2. */
++    const int ch = film->info.sound_channels;
++    mt_lock_take(&film->lock);
++    int64_t buffered = film->frames_written - film->frames_read;
++    if (buffered < 0) buffered = 0;
++    int64_t margin = (int64_t)(MARGIN * rate);
++    if (margin > buffered) margin = buffered;
++    const int64_t at = film->frames_read + margin;   /* never before what the game has already taken */
++    int64_t tail = film->options.crossfade > 0 ? (int64_t)(film->options.crossfade * rate) : 0;
++    if (tail > film->frames_written - at) tail = film->frames_written - at;
++    if (tail < 0) tail = 0;
++    w->tail_frames = 0;
++    w->tail_used = 0;
++    float *kept = tail > 0 ? (float *)realloc(w->tail, (size_t)(tail * ch) * sizeof(float)) : NULL;
++    if (kept) {
++        w->tail = kept;
++        for (int64_t i = 0; i < tail; i++) {
++            memcpy(w->tail + i * ch, film->ring + ((at + i) % film->ring_frames) * ch, (size_t)ch * sizeof(float));
++        }
++        w->tail_frames = tail;
++    }
++    film->frames_written = at;
++    w->pending_frames = 0;   /* the old sound's frames not yet put lie after the cut too */
++    film->sound_done = 0;
++    if (film->sound) film->sound_errors += film->sound->errors;
++    film->sound_errors_live = 0;
++    mt_lock_give(&film->lock);
++    if (film->sound) {
++        source_close(film->sound);
++        free(film->sound);
++    }
++    film->sound = fresh;
++    resampler_reset(&film->resample, fresh->codec->sample_rate, film->info.sound_rate);
++
++    /* 3. The new sound starts at the cut exactly: at a source sample, and when its rate isn't the game's (one
++     * language's film can be 44.1 kHz where the others are 48), at the right place between two of its samples, so
++     * the resampler goes on just as it would have from the film's start. */
++    if (found) found = find_frame(film, fresh, frame, at, &made, &sought, 1);
++    if (found) {
++        const double exact = (double)at / rate * frame->sample_rate;
++        const int64_t first = (int64_t)floor(exact + 1e-6);
++        double between = exact - (double)first;
++        if (between < 0.0) between = 0.0;
++        if (film->resample.from_rate != film->resample.to_rate) film->resample.position = between;
++        put_frame(film, w, frame, first > made ? (int)(first - made) : 0);
++        av_frame_unref(frame);
++    }
++
++    mt_lock_take(&film->lock);
++    film->stats.sound_switches++;
++    film->stats.last_switch_time = (double)at / rate;
++    if (!found) film->sound_done = 1;   /* the new sound is shorter than the film so far */
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++}
++
++/* ---- the thread ---- */
++
++static void sound_thread(void *arg) {
++    movies_film *film = (movies_film *)arg;
++    work w;
++    memset(&w, 0, sizeof w);
++    AVFrame *frame = av_frame_alloc();
++    for (;;) {
++        mt_lock_take(&film->lock);
++        while (!film->quit && !film->switch_asked && film->sound_done) {
++            mt_wait_for(&film->changed, &film->lock, 100);
++        }
++        if (film->quit) { mt_lock_give(&film->lock); break; }
++        movies_input to;
++        char *path = NULL;
++        int asked = film->switch_asked;
++        if (asked) {
++            to = film->switch_to;
++            path = film->switch_path;   /* the thread's now: a newer request makes a new copy */
++            film->switch_path = NULL;
++            film->switch_asked = 0;
++        }
++        mt_lock_give(&film->lock);
++        if (!frame) { free(path); break; }
++        if (asked) {
++            do_switch(film, &w, &to, frame);
++            free(path);
++            continue;
++        }
++        if (w.pending_frames > 0) {
++            /* a switch that failed stopped these from going in: they go on where the sound was */
++            mt_lock_take(&film->lock);
++            const int64_t left = put_locked(film, w.pending, w.pending_frames);
++            const int quit = film->quit;
++            mt_lock_give(&film->lock);
++            if (left > 0 && !quit) {
++                keep_pending(film, &w, w.pending + (w.pending_frames - left) * film->info.sound_channels, left);
++            } else {
++                w.pending_frames = 0;
++            }
++            continue;
++        }
++
++        double before = mt_thread_cpu();
++        int r = source_next(film->sound, frame);
++        double spent = mt_thread_cpu() - before;
++        if (r <= 0) {
++            mt_lock_take(&film->lock);
++            film->stats.sound_seconds += spent;
++            film->sound_errors_live = film->sound->errors;
++            film->sound_done = 1;
++            mt_wake_all(&film->changed);
++            mt_lock_give(&film->lock);
++            continue;
++        }
++        mt_lock_take(&film->lock);
++        film->stats.sound_seconds += spent;
++        film->sound_errors_live = film->sound->errors;
++        mt_lock_give(&film->lock);
++        put_frame(film, &w, frame, 0);
++        av_frame_unref(frame);
++    }
++    av_frame_free(&frame);
++    free(w.frames);
++    free(w.changed);
++    free(w.tail);
++    free(w.pending);
++}
++
++/* The film's sound output, and its first sound if it is there. Unless the game asked for none (MOVIES_NO_SOUND),
++ * a film has a sound output; a sound that isn't there (a language this copy of the game doesn't have, a file that
++ * can't be read, a track the film lacks) leaves a film with pictures silent (info.sound_missing) until
++ * movies_set_sound gives it one. Only a film of sound alone fails without its sound. */
++int sound_open(movies_film *film, char *error, size_t error_size) {
++    movies_input in = film->options.sound;
++    if (in.track == MOVIES_NO_SOUND) return 0;
++    const int own_file = (in.path && in.path[0]) || in.reader.read_at;
++    char why[160] = "";
++    int missing = 0;
++    if (!own_file) {
++        /* a track of the pictures' file */
++        if (!film->has_pictures || film->info.sound_tracks <= in.track) {
++            snprintf(why, sizeof why, "the film has no sound track %d", in.track);
++            missing = 1;
++        } else {
++            const int track = in.track;
++            in = film->options.pictures;
++            in.track = track;
++        }
++    }
++    if (!missing) {
++        film->sound = (source *)calloc(1, sizeof *film->sound);
++        if (!film->sound) { snprintf(error, error_size, "out of memory"); return -1; }
++        if (source_open(film->sound, &in, AVMEDIA_TYPE_AUDIO, in.track, 1, why, sizeof why) < 0) {
++            free(film->sound);
++            film->sound = NULL;
++            missing = 1;
++        }
++    }
++    if (missing && !film->has_pictures) {
++        snprintf(error, error_size, "%s", why);
++        return -1;
++    }
++    film->has_sound = 1;
++    film->info.sound_missing = missing;
++    film->sound_done = missing;
++    const int source_rate = film->sound ? film->sound->codec->sample_rate : 0;
++    film->info.sound_rate = film->options.sound_rate > 0 ? film->options.sound_rate
++                          : source_rate > 0 ? source_rate : MOVIES_DEFAULT_RATE;
++    film->info.sound_channels = film->options.sound_channels == 1 ? 1 : 2;
++    if (film->sound) {
++        snprintf(film->info.sound_codec, sizeof film->info.sound_codec, "%s", film->sound->codec->codec->name);
++    }
++    resampler_reset(&film->resample, source_rate > 0 ? source_rate : film->info.sound_rate, film->info.sound_rate);
++
++    film->ring_frames = (int64_t)ceil(film->options.sound_ahead * film->info.sound_rate);
++    if (film->ring_frames < 4096) film->ring_frames = 4096;
++    film->ring = (float *)calloc((size_t)(film->ring_frames * film->info.sound_channels), sizeof(float));
++    if (!film->ring) { snprintf(error, error_size, "out of memory"); return -1; }
++    if (mt_thread_start(&film->sound_thread, sound_thread, film) != 0) {
++        snprintf(error, error_size, "the sound thread can't be started");
++        return -1;
++    }
++    film->sound_thread_running = 1;
++    return 0;
++}
++
++void sound_close(movies_film *film) {
++    if (film->sound_thread_running) mt_thread_join(film->sound_thread);
++    film->sound_thread_running = 0;
++    if (film->sound) {
++        source_close(film->sound);
++        free(film->sound);
++        film->sound = NULL;
++    }
++    free(film->ring);
++    film->ring = NULL;
++}
++
++/* ---- what the game asks for ---- */
++
++size_t movies_read_sound(movies_film *film, float *samples, size_t frames) {
++    mt_lock_take(&film->lock);
++    const int ch = film->has_sound ? film->info.sound_channels : film->options.sound_channels == 1 ? 1 : 2;
++    size_t taken = 0;
++    if (film->started && !film->paused) {
++        int64_t ready = film->has_sound ? film->frames_written - film->frames_read : 0;
++        if (ready < 0) ready = 0;
++        taken = (size_t)ready < frames ? (size_t)ready : frames;
++        for (size_t i = 0; i < taken; i++) {
++            const float *from = film->ring + ((film->frames_read + (int64_t)i) % film->ring_frames) * ch;
++            for (int c = 0; c < ch; c++) samples[i * ch + c] = from[c] * film->volume;
++        }
++        if (taken < frames && film->has_sound && !film->sound_done) {
++            film->stats.sound_frames_missed += (int64_t)(frames - taken);
++        }
++        film->frames_read += (int64_t)frames;   /* silence counts: the game's sound went on */
++        if (film->has_sound) {
++            film->anchor_time = (double)film->frames_read / film->info.sound_rate;
++            film->anchor_wall = mt_now();
++        }
++        mt_wake_all(&film->changed);
++    }
++    memset(samples + taken * ch, 0, (frames - taken) * (size_t)ch * sizeof(float));
++    mt_lock_give(&film->lock);
++    return taken;
++}
++
++size_t movies_sound_ready(movies_film *film) {
++    mt_lock_take(&film->lock);
++    int64_t ready = film->has_sound ? film->frames_written - film->frames_read : 0;
++    mt_lock_give(&film->lock);
++    return ready > 0 ? (size_t)ready : 0;
++}
++
++int movies_sound_done(movies_film *film) {
++    mt_lock_take(&film->lock);
++    int done = !film->has_sound || (film->sound_done && !film->switch_asked &&
++                                    film->frames_written <= film->frames_read);
++    mt_lock_give(&film->lock);
++    return done;
++}
++
++void movies_set_volume(movies_film *film, float gain) {
++    mt_lock_take(&film->lock);
++    film->volume = gain;
++    mt_lock_give(&film->lock);
++}
++
++int movies_set_sound(movies_film *film, const movies_input *sound) {
++    mt_lock_take(&film->lock);
++    if (!film->has_sound) { mt_lock_give(&film->lock); return -1; }
++    /* the path copied first: if that fails, a switch asked for earlier and not yet taken stays as it was */
++    char *copy = NULL;
++    if (sound->path && sound->path[0]) {
++        copy = film_copy_text(sound->path);
++        if (!copy) { mt_lock_give(&film->lock); return -1; }
++    }
++    free(film->switch_path);   /* a switch asked for earlier and not yet taken is replaced */
++    film->switch_path = copy;
++    film->switch_to = *sound;
++    if (copy) {
++        film->switch_to.path = copy;
++    } else if (sound->reader.read_at) {
++        film_keep_reader(film, &sound->reader);
++    }
++    film->switch_asked = 1;
++    mt_wake_all(&film->changed);
++    mt_lock_give(&film->lock);
++    return 0;
++}
+diff --git a/src/audio/movies/movies_source.c b/src/audio/movies/movies_source.c
+new file mode 100644
+index 0000000..5b8c4cb
+--- /dev/null
++++ b/src/audio/movies/movies_source.c
+@@ -0,0 +1,275 @@
++/* [acct2-decomp] 2026-11-14 movies_source.c: one stream of one file, read and decoded with FFmpeg. The film player
++ * has two of these at a time, one for the pictures and one for the sound, each used by one thread only. They read
++ * through FFmpeg's custom I/O (an AVIOContext), so a file on the PC and the bytes a game hands over are read the
++ * same way, and each keeps its own read position. The decoding loop is 0138's Decoder::Next (acct2-ocr), with
++ * refused packets counted and stepped over instead of ending the film. */
++#include "movies_internal.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define IO_BUFFER_BYTES (64 * 1024)
++#define ERRORS_IN_A_ROW 64          /* a decoder that refuses this many in a row has nothing more to give */
++
++static int fail(char *error, size_t error_size, const char *format, ...) {
++    if (error && error_size) {
++        va_list args;
++        va_start(args, format);
++        vsnprintf(error, error_size, format, args);
++        va_end(args);
++    }
++    return -1;
++}
++
++/* ---- a file on the PC, read at an offset ---- */
++
++typedef struct path_file {
++    FILE *file;
++} path_file;
++
++static FILE *open_utf8(const char *path) {
++#ifdef _WIN32
++    /* the path as Windows' own wide characters, however long it is */
++    const int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
++    if (n <= 0) return NULL;
++    wchar_t *wide = (wchar_t *)malloc((size_t)n * sizeof *wide);
++    if (!wide) return NULL;
++    FILE *f = MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, n) ? _wfopen(wide, L"rb") : NULL;
++    free(wide);
++    return f;
++#else
++    return fopen(path, "rb");
++#endif
++}
++
++static int seek_to(FILE *file, int64_t offset, int whence) {
++#ifdef _WIN32
++    return _fseeki64(file, offset, whence);
++#else
++    return fseeko(file, (off_t)offset, whence);
++#endif
++}
++
++static int64_t tell(FILE *file) {
++#ifdef _WIN32
++    return _ftelli64(file);
++#else
++    return (int64_t)ftello(file);
++#endif
++}
++
++static int64_t path_read_at(void *opaque, int64_t offset, void *buffer, int64_t size) {
++    path_file *p = (path_file *)opaque;
++    if (seek_to(p->file, offset, SEEK_SET) != 0) return -1;
++    size_t got = fread(buffer, 1, (size_t)size, p->file);
++    if (got == 0 && ferror(p->file)) return -1;
++    return (int64_t)got;
++}
++
++static void path_release(void *opaque) {
++    path_file *p = (path_file *)opaque;
++    fclose(p->file);
++    free(p);
++}
++
++/* ---- FFmpeg's reads, through the source's reader ---- */
++
++static int io_read(void *opaque, uint8_t *buffer, int size) {
++    source *s = (source *)opaque;
++    int64_t got = s->reader.read_at(s->reader.opaque, s->position, buffer, size);
++    if (got < 0) return AVERROR(EIO);
++    if (got == 0) return AVERROR_EOF;
++    s->position += got;
++    return (int)got;
++}
++
++static int64_t io_seek(void *opaque, int64_t offset, int whence) {
++    source *s = (source *)opaque;
++    int64_t to;
++    switch (whence & ~AVSEEK_FORCE) {
++    case AVSEEK_SIZE: return s->reader.size;
++    case SEEK_SET: to = offset; break;
++    case SEEK_CUR: to = s->position + offset; break;
++    case SEEK_END: to = s->reader.size + offset; break;
++    default: return -1;
++    }
++    if (to < 0) return -1;
++    s->position = to;
++    return to;
++}
++
++/* ---- opening ---- */
++
++/* The stream to decode: the first picture stream (a cover picture doesn't count), or the sound track number
++ * `track`, counting the file's sound streams in order. -1 if there is none. */
++static int find_stream(const AVFormatContext *format, enum AVMediaType type, int track) {
++    int sound_seen = 0;
++    for (unsigned i = 0; i < format->nb_streams; i++) {
++        const AVStream *st = format->streams[i];
++        if (st->codecpar->codec_type != type) continue;
++        if (type == AVMEDIA_TYPE_VIDEO) {
++            if (!(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) return (int)i;
++        } else if (sound_seen++ == track) {
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++int source_open(source *s, const movies_input *input, enum AVMediaType type, int track, int threads, char *error,
++                size_t error_size) {
++    memset(s, 0, sizeof *s);
++    s->stream = -1;
++
++    if (input->path && input->path[0]) {
++        FILE *file = open_utf8(input->path);
++        if (!file) return fail(error, error_size, "the file can't be opened");
++        path_file *p = (path_file *)malloc(sizeof *p);
++        if (!p) { fclose(file); return fail(error, error_size, "out of memory"); }
++        p->file = file;
++        seek_to(file, 0, SEEK_END);
++        s->reader.size = tell(file);
++        s->reader.opaque = p;
++        s->reader.read_at = path_read_at;
++        s->reader.release = path_release;
++        s->own_reader = 1;
++    } else if (input->reader.read_at) {
++        s->reader = input->reader;   /* released by the film, at its close */
++    } else {
++        return fail(error, error_size, "no file given");
++    }
++
++    uint8_t *buffer = (uint8_t *)av_malloc(IO_BUFFER_BYTES);
++    s->io = buffer ? avio_alloc_context(buffer, IO_BUFFER_BYTES, 0, s, io_read, NULL, io_seek) : NULL;
++    if (!s->io) { av_free(buffer); source_close(s); return fail(error, error_size, "out of memory"); }
++    s->format = avformat_alloc_context();
++    if (!s->format) { source_close(s); return fail(error, error_size, "out of memory"); }
++    s->format->pb = s->io;
++    s->format->flags |= AVFMT_FLAG_CUSTOM_IO;
++    if (avformat_open_input(&s->format, "", NULL, NULL) < 0) {
++        s->format = NULL;   /* freed by avformat_open_input */
++        source_close(s);
++        return fail(error, error_size, "FFmpeg doesn't read this file");
++    }
++    if (avformat_find_stream_info(s->format, NULL) < 0) {
++        source_close(s);
++        return fail(error, error_size, "the file's streams can't be read");
++    }
++
++    s->stream = find_stream(s->format, type, track);
++    if (s->stream < 0) {
++        source_close(s);
++        return fail(error, error_size, type == AVMEDIA_TYPE_VIDEO ? "the file has no pictures"
++                                                                  : "the file has no sound track %d", track);
++    }
++    for (unsigned i = 0; i < s->format->nb_streams; i++) {
++        if ((int)i != s->stream) s->format->streams[i]->discard = AVDISCARD_ALL;
++    }
++    AVStream *st = s->format->streams[s->stream];
++    const AVCodec *decoder = avcodec_find_decoder(st->codecpar->codec_id);
++    if (!decoder) {
++        const char *name = avcodec_get_name(st->codecpar->codec_id);
++        source_close(s);
++        return fail(error, error_size, "no decoder for %s", name);
++    }
++    s->codec = avcodec_alloc_context3(decoder);
++    if (!s->codec || avcodec_parameters_to_context(s->codec, st->codecpar) < 0) {
++        source_close(s);
++        return fail(error, error_size, "the decoder can't be set up");
++    }
++    s->codec->thread_count = threads > 0 ? threads : 1;
++    s->codec->pkt_timebase = st->time_base;
++    if (avcodec_open2(s->codec, decoder, NULL) < 0) {
++        source_close(s);
++        return fail(error, error_size, "the %s decoder can't be opened", decoder->name);
++    }
++    s->packet = av_packet_alloc();
++    if (!s->packet) { source_close(s); return fail(error, error_size, "out of memory"); }
++    s->seconds_per_tick = av_q2d(st->time_base);
++    s->first_tick = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
++    return 0;
++}
++
++int source_count_sound_tracks(source *pictures) {
++    int n = 0;
++    if (!pictures->format) return 0;
++    for (unsigned i = 0; i < pictures->format->nb_streams; i++) {
++        if (pictures->format->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) n++;
++    }
++    return n;
++}
++
++/* ---- decoding ---- */
++
++int source_next(source *s, AVFrame *frame) {
++    int refused_in_a_row = 0;
++    for (;;) {
++        int r = avcodec_receive_frame(s->codec, frame);
++        if (r == 0) return 1;
++        if (r == AVERROR_EOF) return 0;
++        if (r != AVERROR(EAGAIN)) {
++            /* this frame failed; the decoder goes on with the next packet */
++            s->errors++;
++            if (++refused_in_a_row > ERRORS_IN_A_ROW) return -1;
++            continue;
++        }
++        if (s->draining) return 0;
++        r = av_read_frame(s->format, s->packet);
++        if (r < 0) {
++            /* the end of the file (a read error ends it too): the decoder hands out what it still holds */
++            s->draining = 1;
++            avcodec_send_packet(s->codec, NULL);
++            continue;
++        }
++        if (s->packet->stream_index == s->stream) {
++            if (avcodec_send_packet(s->codec, s->packet) < 0) {
++                s->errors++;
++                if (++refused_in_a_row > ERRORS_IN_A_ROW) { av_packet_unref(s->packet); return -1; }
++            } else {
++                refused_in_a_row = 0;
++            }
++        }
++        av_packet_unref(s->packet);
++    }
++}
++
++double source_frame_time(source *s, const AVFrame *frame) {
++    int64_t tick = frame->best_effort_timestamp;
++    if (tick == AV_NOPTS_VALUE) tick = frame->pts;
++    double t = tick != AV_NOPTS_VALUE ? (double)(tick - s->first_tick) * s->seconds_per_tick : s->next_time;
++    /* the guess for a next frame without a time */
++    double length = 0.0;
++    if (s->codec->codec_type == AVMEDIA_TYPE_AUDIO && frame->sample_rate > 0) {
++        length = (double)frame->nb_samples / frame->sample_rate;
++    } else if (frame->pkt_duration > 0) {
++        length = (double)frame->pkt_duration * s->seconds_per_tick;
++    } else if (s->codec->framerate.num > 0) {
++        length = 1.0 / av_q2d(s->codec->framerate);
++    }
++    s->next_time = t + length;
++    return t;
++}
++
++int source_seek(source *s, double seconds) {
++    int64_t tick = s->first_tick + (int64_t)(seconds / s->seconds_per_tick);
++    if (av_seek_frame(s->format, s->stream, tick, AVSEEK_FLAG_BACKWARD) < 0) return -1;
++    avcodec_flush_buffers(s->codec);
++    s->draining = 0;
++    s->next_time = seconds;
++    return 0;
++}
++
++void source_close(source *s) {
++    if (s->packet) av_packet_free(&s->packet);
++    if (s->codec) avcodec_free_context(&s->codec);
++    if (s->format) avformat_close_input(&s->format);   /* leaves our I/O alone (AVFMT_FLAG_CUSTOM_IO) */
++    if (s->io) {
++        av_freep(&s->io->buffer);
++        avio_context_free(&s->io);
++    }
++    if (s->own_reader && s->reader.release) s->reader.release(s->reader.opaque);
++    memset(s, 0, sizeof *s);
++    s->stream = -1;
++}
+diff --git a/src/audio/movies/movies_thread.h b/src/audio/movies/movies_thread.h
+new file mode 100644
+index 0000000..6502b7b
+--- /dev/null
++++ b/src/audio/movies/movies_thread.h
+@@ -0,0 +1,127 @@
++/* [acct2-decomp] 2026-11-14 movies_thread.h: the few thread tools the film player needs (a lock, a wait, a thread,
++ * two clocks), written once for Windows and once for everything else, so the rest of the player reads the same on
++ * both. Only the player includes it. */
++#ifndef MOVIES_THREAD_H
++#define MOVIES_THREAD_H
++
++#include <stdint.h>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++
++typedef SRWLOCK mt_lock;
++typedef CONDITION_VARIABLE mt_wait;
++typedef HANDLE mt_thread;
++
++static inline void mt_lock_init(mt_lock *l) { InitializeSRWLock(l); }
++static inline void mt_lock_free(mt_lock *l) { (void)l; }
++static inline void mt_lock_take(mt_lock *l) { AcquireSRWLockExclusive(l); }
++static inline void mt_lock_give(mt_lock *l) { ReleaseSRWLockExclusive(l); }
++
++static inline void mt_wait_init(mt_wait *w) { InitializeConditionVariable(w); }
++static inline void mt_wait_free(mt_wait *w) { (void)w; }
++/* Waits on `w` with `l` held (it is let go while waiting and held again after); at most `ms` milliseconds. */
++static inline void mt_wait_for(mt_wait *w, mt_lock *l, int ms) { SleepConditionVariableSRW(w, l, (DWORD)ms, 0); }
++static inline void mt_wake_all(mt_wait *w) { WakeAllConditionVariable(w); }
++
++typedef struct mt_start { void (*run)(void *); void *arg; } mt_start;
++static inline DWORD WINAPI mt_thread_main(LPVOID p) {
++    mt_start s = *(mt_start *)p;
++    HeapFree(GetProcessHeap(), 0, p);
++    s.run(s.arg);
++    return 0;
++}
++static inline int mt_thread_start(mt_thread *t, void (*run)(void *), void *arg) {
++    mt_start *s = (mt_start *)HeapAlloc(GetProcessHeap(), 0, sizeof *s);
++    if (!s) return -1;
++    s->run = run;
++    s->arg = arg;
++    *t = CreateThread(NULL, 0, mt_thread_main, s, 0, NULL);
++    if (!*t) { HeapFree(GetProcessHeap(), 0, s); return -1; }
++    return 0;
++}
++static inline void mt_thread_join(mt_thread t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
++
++/* Seconds on a clock that only goes forward. */
++static inline double mt_now(void) {
++    static LARGE_INTEGER frequency;
++    LARGE_INTEGER now;
++    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
++    QueryPerformanceCounter(&now);
++    return (double)now.QuadPart / (double)frequency.QuadPart;
++}
++/* Seconds of processor time the calling thread has used. */
++static inline double mt_thread_cpu(void) {
++    FILETIME created, ended, kernel, user;
++    if (!GetThreadTimes(GetCurrentThread(), &created, &ended, &kernel, &user)) return 0.0;
++    uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
++    uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
++    return (double)(k + u) * 1e-7;  /* 100 ns units */
++}
++
++#else
++#include <pthread.h>
++#include <stdlib.h>
++#include <time.h>
++
++typedef pthread_mutex_t mt_lock;
++typedef pthread_cond_t mt_wait;
++typedef pthread_t mt_thread;
++
++static inline void mt_lock_init(mt_lock *l) { pthread_mutex_init(l, NULL); }
++static inline void mt_lock_free(mt_lock *l) { pthread_mutex_destroy(l); }
++static inline void mt_lock_take(mt_lock *l) { pthread_mutex_lock(l); }
++static inline void mt_lock_give(mt_lock *l) { pthread_mutex_unlock(l); }
++
++static inline void mt_wait_init(mt_wait *w) {
++    pthread_condattr_t a;
++    pthread_condattr_init(&a);
++    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
++    pthread_cond_init(w, &a);
++    pthread_condattr_destroy(&a);
++}
++static inline void mt_wait_free(mt_wait *w) { pthread_cond_destroy(w); }
++/* Waits on `w` with `l` held (it is let go while waiting and held again after); at most `ms` milliseconds. */
++static inline void mt_wait_for(mt_wait *w, mt_lock *l, int ms) {
++    struct timespec until;
++    clock_gettime(CLOCK_MONOTONIC, &until);
++    until.tv_sec += ms / 1000;
++    until.tv_nsec += (long)(ms % 1000) * 1000000L;
++    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
++    pthread_cond_timedwait(w, l, &until);
++}
++static inline void mt_wake_all(mt_wait *w) { pthread_cond_broadcast(w); }
++
++typedef struct mt_start { void (*run)(void *); void *arg; } mt_start;
++static inline void *mt_thread_main(void *p) {
++    mt_start s = *(mt_start *)p;
++    free(p);
++    s.run(s.arg);
++    return NULL;
++}
++static inline int mt_thread_start(mt_thread *t, void (*run)(void *), void *arg) {
++    mt_start *s = (mt_start *)malloc(sizeof *s);
++    if (!s) return -1;
++    s->run = run;
++    s->arg = arg;
++    if (pthread_create(t, NULL, mt_thread_main, s) != 0) { free(s); return -1; }
++    return 0;
++}
++static inline void mt_thread_join(mt_thread t) { pthread_join(t, NULL); }
++
++static inline double mt_now(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
++}
++static inline double mt_thread_cpu(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
++}
++#endif
++
++#endif /* MOVIES_THREAD_H */

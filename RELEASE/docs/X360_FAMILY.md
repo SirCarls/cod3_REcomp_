@@ -52,10 +52,10 @@ version, region mask, ratings and signature (build dates are the link times, UTC
 What it means:
 
 - **Setup tool:** a German or Fr/Es/It disc compiles into exactly the same campaign as the supported
-  one, but `KNOWN_XEX` (`c3w/pipeline.py`) only lists the USA file's SHA-1, so the tool refuses those
-  discs today. Accepting the two SHA-1s above for the campaign is safe for the code; the game then
-  picks its speech from the disc's region tag (Fr/Es/It: by the console language the runtime
-  reports; not tried yet). Their voices work in the supported build already: see below.
+  one, so the tool builds from those discs too (`KNOWN_XEX`, `c3w/pipeline.py`), and a game built from one
+  of the three runs with the files of another. The game picks its speech from the disc's region tag
+  (Fr/Es/It: by the console language the runtime reports). Their voices also work in a game built from
+  the USA/Europe disc: see below. Which edition holds which code, for every game: `c3w/disc_programs.tsv`.
 - **cod3mp:** `KNOWN_MP_XEX` refuses the German and Fr/Es/It multiplayer programs, which is right:
   their code addresses above 0x8239A578 differ. `build_diff.py --addresses` carries every address of
   `recomp/mp/config/names_mp.toml` and `codmp.toml` to either build (2,300 of 2,300 real addresses

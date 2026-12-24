@@ -34,4 +34,8 @@ namespace cod3::rumble {
 // comes back.
 void OnPadRead(PPCContext& ctx, uint8_t* base);
 
+// [native1201] 2026-12-01 (E-input): the game's XInputSetState wrapper's call (r3 user, r4 XINPUT_VIBRATION*), from
+// game/native_input.cpp's hook: user 0's speeds kept and held back as above, then sent (native_input::SetStateRaw).
+void OnSetState(PPCContext& ctx, uint8_t* base);
+
 }  // namespace cod3::rumble

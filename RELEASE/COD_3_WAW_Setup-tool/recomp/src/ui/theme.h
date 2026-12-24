@@ -55,4 +55,8 @@ void ApplyThemeIfChanged();
 // A section heading in F2: the bold font in the accent color, with a rule.
 void Section(const char* title);
 
+// [menus-native] 2026-12-07 f2colors (owner 22:04): F2 > INTERFACE > This window, under Theme: the window's
+// four colors and "Reset colors" (cod3_ui_colors). True when the setting changed.
+bool DrawColorRows();
+
 }  // namespace cod3::ui

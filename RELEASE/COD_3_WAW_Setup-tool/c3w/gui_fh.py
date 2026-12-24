@@ -16,12 +16,12 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Optional
 
-from . import common, disc_hd, fh, upscale, widgets
+from . import common, disc_hd, fh, games, upscale, widgets
 from .common import IS_WINDOWS
 from .pipeline import TOOL_VERSION
 from .widgets import hint, px, section, tip
 
-DISC_TYPES = [("Disc images", "*.iso *.ISO")]
+DISC_TYPES = [("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip")]
 DEFAULT_SIZE = "As in fh.toml"   # the window size list's first entry: fh.toml's own
 
 
@@ -108,15 +108,22 @@ class FhPages:
         b = section(t, "The build", 5, columns=1)
         hint(b, "Big Red One's steps: your disc is checked and its files copied; xboxrecomp (the recompiler, MIT) "
                 "and Capstone are downloaded once, after you approve them (Big Red One uses the same ones); "
-                "default.xbe is turned into C (mostly on one core); then it is built with Vulkan graphics and SDL3 "
-                "for the window, sound and pads. With Call of Duty 3 built in the same work folder, its SDK's SDL3, "
-                "FFmpeg (the films) and the F2 window come along. A build that stops goes on where it stopped."
+                "default.xbe is turned into C (mostly on one core); then it is built with Vulkan graphics. The "
+                "window, sound, controllers and films come from the ReXGlue SDK, which is built once in the work "
+                "folder and shared by every game. A build that stops goes on where it stopped."
              ).pack(anchor="w")
         opts = ttk.Frame(b)
         opts.pack(anchor="w", pady=(px(8), 0))
+        # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options"): the same
+        # Windows and Linux choices as the other tabs
+        if not IS_WINDOWS:
+            tip(ttk.Checkbutton(opts, text="Windows version too (fh.exe, made with llvm-mingw)", variable=self.v_windows),
+                "The same setting as Call of Duty 3's.").pack(anchor="w")
+            tip(ttk.Checkbutton(opts, text="Linux version as one AppImage (else a plain bin/ folder)",
+                                variable=self.v_appimage), "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).").pack(anchor="w")
         tip(ttk.Checkbutton(opts, text="Install what's missing (listed for approval first)", variable=self.v_install),
-            "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL3, Vulkan, glslc, "
-            "OpenSSL) through your package manager.").pack(anchor="w")
+            "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, Vulkan, glslc, OpenSSL "
+            "and what the ReXGlue SDK needs) through your package manager.").pack(anchor="w")
         tip(ttk.Checkbutton(opts, text="Delete the build files when done", variable=self.v_cleanup),
             "The same setting as Call of Duty 3's. The recompiled C is the game's code; it stays in the work "
             "folder only while it is needed.").pack(anchor="w")
@@ -156,7 +163,7 @@ class FhPages:
         self._fh_show_status("Checking...", "Hint.TLabel")
 
         def work():
-            disc, line = fh.check_disc(text)
+            disc, line = self.my_games.check_packed(games.FH, text) or fh.check_disc(text)
 
             def done():
                 if gen != self._fh_gen:
@@ -195,6 +202,8 @@ class FhPages:
                                jobs=self._jobs(), install_deps=bool(self.v_install.get()),
                                cleanup=bool(self.v_cleanup.get()), tool_version=TOOL_VERSION,
                                clear_lift_cache=self._take_clear_lift_cache(),   # [waw-decomp/speed1] 2026-11-23
+                               windows=bool(self.v_windows.get()),   # [pkg-1215] every game: both systems
+                               appimage=bool(self.v_appimage.get()),   # [pkg-1215] AppImage or bin/
                                hd_build=bool(self.v_fh_hd_build.get()),   # [setup-layout] 2026-11-24
                                upscale_settings=upscale.Settings(self._upscale_model_key(),
                                                                  self._upscale_noise_level(), self._upscale_scale()))
@@ -202,8 +211,9 @@ class FhPages:
         common.APPROVAL.reset()
 
         def work(runner: common.Runner) -> str:
-            return fh.run_build(opts, runner, self.log, self.cancel,
-                                on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
+            with self.my_games.readable_disc(opts.source) as opts.source:
+                return fh.run_build(opts, runner, self.log, self.cancel,
+                                    on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
         self.show_page("log")
         self._start_task("Build Finest Hour", work, [("Play", lambda: self.show_page("fh_play")),
                                                      ("Open game folder", lambda: self._open(str(self._fh_out())))])

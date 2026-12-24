@@ -1,0 +1,99 @@
+diff --git a/include/rex/ppc/context.h b/include/rex/ppc/context.h
+--- a/include/rex/ppc/context.h
++++ b/include/rex/ppc/context.h
+@@ -145,6 +145,13 @@
+ constexpr uint32_t kRoundMask = 0x03;
+ 
+ struct FPSCRRegister {
++  // The host's MXCSR (FPCR on ARM) as last written, plus the guest's rounding mode FPSCR[RN] in bits 28-29, which
++  // the host register doesn't have (they are reserved there and masked off before every write).
++  // The VMX unit always rounds to nearest, whatever FPSCR[RN] says; scalar float code follows FPSCR[RN]. The
++  // generated code already switches the host register between the two (the flush mode, DAZ/FTZ, on for VMX, off
++  // for scalar code) only where the kind of code changes, so the rounding mode rides on the same switch: in VMX
++  // mode the host rounds to nearest, in scalar mode it rounds as the guest's RN says. No switch is added.
++  // [rexglue-native thread2 sdkcheck, patch 0360]
+   uint32_t csr;
+ 
+   static constexpr size_t HostToGuest[] = {kRoundNearest, kRoundDown, kRoundUp, kRoundTowardZero};
+@@ -153,57 +160,70 @@
+   static constexpr size_t RoundShift = Platform::RoundShift;
+   static constexpr size_t RoundMaskVal = Platform::RoundMaskVal;
+   static constexpr size_t FlushMask = Platform::FlushMask;
++  static constexpr uint32_t GuestRoundShift = 28;
++  static constexpr uint32_t GuestRoundBits = kRoundMask << GuestRoundShift;
+ 
+   // Bits the guest owns; the rest is host policy seeded by InitHost.
+-  static constexpr uint32_t GuestMask = uint32_t(RoundMaskVal) | uint32_t(FlushMask);
++  static constexpr uint32_t GuestMask = uint32_t(RoundMaskVal) | uint32_t(FlushMask) | GuestRoundBits;
+ 
+   inline uint32_t getcsr() noexcept { return Platform::getcsr(); }
+-  inline void setcsr(uint32_t csr) noexcept { Platform::setcsr(csr); }
++  inline void setcsr(uint32_t value) noexcept { Platform::setcsr(value & ~GuestRoundBits); }
++
++  inline uint32_t guestRound() const noexcept { return (csr >> GuestRoundShift) & kRoundMask; }
++  // The host rounding mode for the current kind of code: nearest for VMX (flush mode on), the guest's for scalar.
++  inline uint32_t hostRoundFor(uint32_t value) const noexcept {
++    return (value & FlushMask) ? uint32_t(Platform::GuestToHost[kRoundNearest])
++                               : uint32_t(Platform::GuestToHost[(value >> GuestRoundShift) & kRoundMask]);
++  }
+ 
+   // Restoring the whole word would unmask every FP exception when csr is 0.
+   inline void restoreGuestBits(uint32_t saved) noexcept {
+     csr = (getcsr() & ~GuestMask) | (saved & GuestMask);
++    csr = (csr & ~uint32_t(RoundMaskVal)) | hostRoundFor(csr);
+     setcsr(csr);
+   }
+ 
+   inline uint32_t loadFromHost() noexcept {
+-    csr = getcsr();
+-    return HostToGuest[(csr & RoundMaskVal) >> RoundShift];
++    csr = (getcsr() & ~GuestRoundBits) | (csr & GuestRoundBits);
++    return guestRound();
+   }
+ 
+   inline void storeFromGuest(uint32_t value) noexcept {
+-    csr &= ~RoundMaskVal;
+-    csr |= Platform::GuestToHost[value & kRoundMask];
++    csr = (csr & ~GuestRoundBits) | ((value & kRoundMask) << GuestRoundShift);
++    csr = (csr & ~uint32_t(RoundMaskVal)) | hostRoundFor(csr);
+     setcsr(csr);
+   }
+ 
+   inline void enableFlushModeUnconditional() noexcept {
+-    csr |= FlushMask;
++    csr = (csr & ~uint32_t(RoundMaskVal)) | FlushMask | Platform::GuestToHost[kRoundNearest];
+     setcsr(csr);
+   }
+ 
+   inline void disableFlushModeUnconditional() noexcept {
+     csr &= ~FlushMask;
++    csr = (csr & ~uint32_t(RoundMaskVal)) | hostRoundFor(csr);
+     setcsr(csr);
+   }
+ 
++  // Flush mode on implies the host rounds to nearest, and off implies the guest's mode, so testing the flush bits
++  // is enough, as before.
+   inline void enableFlushMode() noexcept {
+     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
+-      csr |= FlushMask;
+-      setcsr(csr);
++      enableFlushModeUnconditional();
+     }
+   }
+ 
+   inline void disableFlushMode() noexcept {
+     if ((csr & FlushMask) != 0) [[unlikely]] {
+-      csr &= ~FlushMask;
+-      setcsr(csr);
++      disableFlushModeUnconditional();
+     }
+   }
+ 
+   inline void InitHost() noexcept {
+     csr = getcsr();
+     Platform::InitHostExceptions(csr);
++    // The guest starts in the host's current mode (nearest unless the host was set otherwise).
++    csr = (csr & ~GuestRoundBits) | (uint32_t(HostToGuest[(csr & RoundMaskVal) >> RoundShift]) << GuestRoundShift);
+     setcsr(csr);
+   }
+ };

@@ -1,71 +1,58 @@
-// [acct2-bro] 2026-11-23 Camo lane (the gloves): Black Ops first-person arms, and the glove skins of the player's own
-// camo pack, drawn by the native renderer in place of the game's own arms. Off by default (cod3_arms empty).
+// The game's door to its gloves: another Call of Duty's first-person arms, sleeves and gloves alike, drawn in place
+// of the game's own, and the lists and choices of the F2 menu.
 //
-// The files are ours, made by the setup tool from the player's own files: data/cod3/arms/<id>.c3arms (an arm model,
-// ngl_arms.h) and data/cod3/gloves/<id>/<image>.c3camo (a skin's colour map per Black Ops colour image, the camo
-// reader's format). They are read and checked on a thread of their own, never in a frame; a texture is made on the
-// drawing thread at most one a frame; the arms show only when the model and every texture it wants are ready (a
-// surface whose image the skin lacks, or can't be read, is drawn in one flat tint), so a change never stalls a frame
-// and the arms never appear half made. Nothing is sent to other players and the game itself is unchanged: this file
-// never reads the game's memory; ngl_side hands it what it read (GameArms).
+// The setup tool turns arms from the player's own games into checked files: <game folder>/data/cod3/arms/<id>.c3arms
+// with their pictures beside them (docs/CONVERTERS.md). The game reads only those. Nothing of the game is changed: the
+// native renderer asks DrawInstead() at a surface of the first-person arms and, when it says so, leaves the game's
+// surface out. No answer (no choice, switched off, not loaded yet, a file that can't be used) means the game's own
+// arms, exactly as before. The worn arms are moved by the game's own animation, picture by picture, so they keep up
+// at any frame rate.
+//
+// This file is only the door. The work is done by the small classes in game/gloves/ (start at gloves_system.h); this
+// door hands them the settings, the frame's real time and the renderer.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#if defined(COD3_NGL_VK) || defined(NGL_GLOVES_TEST)  // the drawing needs ngl_vk (F2's lists don't)
-extern "C" {
-#include "ngl_vk.h"
-}
-#define NGL_GLOVES_DRAWS 1
-#endif
-#include "game/ngl_arms.h"
-#include "game/ngl_arms_rig.h"
+#include "game/camo/camo_index.h"
+#include "game/gloves/game_arms.h"
+
+struct ngl_vk_mesh_draw;
 
 namespace cod3::ngl_gloves {
 
-// One front-scene skinned object, as ngl_side read it: the model, its skeleton and its colour map's own name (the
-// arms are known by "arms" in it: w_usarms_new_c, w_canarms_new_c), and ngl_side's two readers, called only when
-// wanted (the bones once per skeleton, the skin matrices once per object a frame).
-struct GameArms {
-  uint32_t object = 0, model = 0, skeleton = 0;
-  std::string color_map;
-  void* ctx = nullptr;
-  bool (*read_bones)(void* ctx, std::vector<ngl_arms::GameBone>* out) = nullptr;
-  bool (*read_skin)(void* ctx, size_t count, std::vector<ngl_arms::Mat4>* out) = nullptr;
-};
+// The drawing thread, once a frame after ngl_camo::BeginFrame: takes the frame's copy of the settings, moves moving
+// pictures on by the same real time, and loads what the last frame's arms wore.
+void BeginFrame();
 
-// Cheap: is cod3_arms set (with the native renderer). The caller skips everything else when not.
-bool On();
+// The drawing thread: whether anyone wears other arms at all. Cheap; when not, nothing else needs asking.
+bool AnyoneWearsArms();
 
-// The drawing thread, once a frame before the first front-scene draw: takes the settings, hands new files to the
-// reading thread and makes at most one waiting texture.
-void BeginFrame(uint64_t frame);
+// The drawing thread, for a surface of the front scene that a skeleton moves, in the view of split-screen player
+// `player` (1 to 4): true when the caller leaves the game's draw `d` out. The worn arms are then in `draws` (added at
+// the first of the arms' surfaces, at most `room` draws), with `d`'s place, light, fog and part of the screen.
+bool DrawInstead(int player, const gloves::GameSurface& surface, const gloves::GameArms& game,
+                 const ngl_vk_mesh_draw& d, size_t room, std::vector<ngl_vk_mesh_draw>* draws);
 
-// The drawing thread: true when our arms stand for this object (the caller leaves the game's surface `d` out). Ours
-// go into `draws` the first time in a frame, with `d`'s matrices, fog, light and split-screen part, if `room` allows.
-#if defined(NGL_GLOVES_DRAWS)
-bool DrawInstead(const GameArms& game, const ngl_vk_mesh_draw& d, size_t room, std::vector<ngl_vk_mesh_draw>* draws);
-#endif
-
-// ngl_vk's meshes and textures went (a level change): made again when wanted.
+// After ngl_vk_forget (a new level): every number here is gone; arms are loaded again when worn.
 void Forget();
 
-// F2 (its own thread): the arm models and glove skins found (id, name shown), read again by Rescan.
-struct Choice {
-  std::string id, name;
-};
-std::vector<Choice> ArmsList();
-std::vector<Choice> GloveList();
+// The menu: the pairs of arms the setup tool imported (never null), read once; Rescan() reads the folder again.
+camo::CamoList List();
 void Rescan();
+// The menu: the choice for one player and gun ("*" = all guns; "" = none), kept in cod3_glove_choices.
+std::string Choice(int player, std::string_view weapon);
+void SetChoice(int player, std::string_view weapon, std::string_view arms_id);
 
-// F2: what happened, for its status line.
+// For the menu, as they stood at the start of the last frame.
 struct Counts {
-  bool model_ready = false;
-  int textures = 0, flat = 0, rigs = 0, refused = 0;
-  std::string last_refusal;
+  uint32_t refused = 0;       // arms files and pictures refused this session
+  uint32_t waiting = 0;       // pictures being read, or waiting to become textures
+  uint64_t loaded_bytes = 0;  // video memory the arms' pictures take now
 };
 Counts GetCounts();
 

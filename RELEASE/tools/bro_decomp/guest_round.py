@@ -213,7 +213,7 @@ def main(argv):
                 print(f"guest_round: {name} is a symlink into the lift: copy it first", file=sys.stderr)
                 return 2
             tmp = name + ".guest_round.tmp"
-            with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+            with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:   # LF on Windows too
                 f.write(result)
             os.replace(tmp, name)
     for key in sorted(total):

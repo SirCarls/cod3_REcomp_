@@ -1,0 +1,45 @@
+SDK patch 0331 (rexglue-native thread2, mousehz M2): MouseEvent::timestamp_ns(), the motion event's own time.
+Rebased for the land overlay from helpers/mousehz/fix/m289/diffs/sdk-03xx-mouse-event-timestamp.patch (b196d12a):
+renumbered 03xx -> 0331, and the window_sdl.cpp line moved onto 0328's form of the motion event (applies after 0328).
+
+diff -ruN a/include/rex/ui/ui_event.h b/include/rex/ui/ui_event.h
+--- a/include/rex/ui/ui_event.h	2026-12-01 04:00:06.835753549 -0800
++++ b/include/rex/ui/ui_event.h	2026-12-01 04:00:06.843601307 -0800
+@@ -154,6 +154,15 @@
+   // Fractional, so accumulate before rounding.
+   float dx() const { return dx_; }
+   float dy() const { return dy_; }
++  // [cod3 0331] The platform's timestamp of a motion event, as SDL gives it
++  // (SDL_Event::common.timestamp): nanoseconds on SDL's tick clock
++  // (SDL_GetTicksNS) on Windows and Wayland; on X11 SDL passes XInput2 raw
++  // motion's X server time (milliseconds) unchanged. 0 = not known (button and
++  // wheel events, other backends). A game that measures the mouse's speed
++  // (acceleration) reads it, so the speed follows the device, not when the UI
++  // thread got to the event.
++  uint64_t timestamp_ns() const { return timestamp_ns_; }
++  void set_timestamp_ns(uint64_t value) { timestamp_ns_ = value; }
+ 
+  private:
+   bool handled_ = false;
+@@ -165,7 +174,10 @@
+   int32_t scroll_y_ = 0;
+   float dx_ = 0.0f;
+   float dy_ = 0.0f;
++  uint64_t timestamp_ns_ = 0;  // [cod3 0331]
+ };
++// [cod3 0331] MouseEvent::timestamp_ns() is there (a game builds with or without the patch).
++#define REX_UI_MOUSE_EVENT_TIMESTAMP 1
+ 
+ class TouchEvent : public UIEvent {
+  public:
+diff -ruN a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+--- a/src/ui/window_sdl.cpp	2026-12-01 04:00:06.835949426 -0800
++++ b/src/ui/window_sdl.cpp	2026-12-01 04:00:19.232363831 -0800
+@@ -1006,6 +1006,7 @@
+       MouseEvent e(this, MouseEvent::Button::kNone, int32_t(event.motion.x * density),
+                    int32_t(event.motion.y * density), 0, 0, event.motion.xrel * motion_scale,
+                    event.motion.yrel * motion_scale);
++      e.set_timestamp_ns(event.motion.timestamp);  // [cod3 0331]
+       OnMouseMove(e, destruction_receiver);
+       break;
+     }

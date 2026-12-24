@@ -408,7 +408,10 @@ void ReplayFlare(PPCContext& ctx, uint8_t* base, uint32_t handle, const std::str
   g::Call c(ctx, base);
   const uint32_t slot = (c.PushString("........") + 3) & ~3u;  // the string ref the call reads, on this call's stack
   g::WriteU32(base, slot, FlareName(base));
-  const uint32_t r = static_cast<uint32_t>(c.Invoke(0x824B3270, {handle, slot, 0}));
+  // [rexglue-native thread2 mpcrash] 2026-12-07: all five of EffectEventPlay's arguments, as the level scripts pass
+  // them (forest 0x89035668: li r5,0 / li r6,0 / li r7,0 before the interface's +0xB8). r7 goes on to 0x82535668 as
+  // a flag byte; unset, it was whatever the Call's register file held.
+  const uint32_t r = static_cast<uint32_t>(c.Invoke(0x824B3270, {handle, slot, 0, 0, 0}));
   t_replaying = false;
   REXLOG_INFO("cod3: effects: replayed 'flare_light_loop' on the stepping soldier (handle {:08X}) -> {}", handle,
               static_cast<int32_t>(r));
@@ -536,7 +539,7 @@ void WatchMarkers(PPCContext& ctx, uint8_t* base) {
     g::Call c(ctx, base);
     const uint32_t slot = (c.PushString("........") + 3) & ~3u;
     g::WriteU32(base, slot, FlareName(base));
-    const uint32_t r = static_cast<uint32_t>(c.Invoke(0x824B3270, {replay[i], slot, 0}));
+    const uint32_t r = static_cast<uint32_t>(c.Invoke(0x824B3270, {replay[i], slot, 0, 0, 0}));  // as above
     t_replaying = false;
     REXLOG_INFO("cod3: effects: replayed 'flare_light_loop' on the flare marker (handle {:08X}) -> {}", replay[i],
                 static_cast<int32_t>(r));

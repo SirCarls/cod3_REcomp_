@@ -7,9 +7,10 @@ pictures go into a **user texture pack**, which the setup tool builds and the
 game reads after the HD texture pack, so your picture wins over the upscaled
 one. Nothing is downloaded and nothing of the game's own files is changed.
 
-No pictures of your own? On the **Textures** page, tick **Cover the Nazi flags
-and insignia** and pick a design for the flags and one for the insignia (pride
-flags, plain colours, or "blend in"), then press **Build texture pack**. A
+No pictures of your own? On the **Textures & censoring** page, under **Nazi
+flags and insignia**, choose **Cover them** and pick a design for the flags and
+one for the insignia (pride flags, plain colours, or "blend in"). It is used
+from the next Play. A
 picture of your own with the same name wins over the design.
 
 ## Quick start

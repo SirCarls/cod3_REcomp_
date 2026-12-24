@@ -38,6 +38,8 @@
 #include <rex/logging.h>
 
 #include "game/guest.h"
+#include "game/pose_blend.h"  // [acct2-main] 2026-11-28 round K: cod3_blend_pose_bones (the node draw below)
+#include "game/ride_bones.h"  // [rexglue-native thread2] 2026-12-01 VEHICLES V4: cod3_debug_ride_bones' draw counts
 
 REXCVAR_DEFINE_BOOL(cod3_debug_pose_mp, false, "cod3",
                     "Log once a second how often drawn models' poses go back and forth (A-B-A) or change between "
@@ -419,6 +421,11 @@ void OnDraw(uint8_t* base, uint32_t node) {
 
 REX_EXTERN(__imp__sub_82446458);
 REX_HOOK_RAW(sub_82446458) {
+  // [acct2-main] 2026-11-28 round K (FRAMERATE-AUDIT-2026-11-28 G5 in cod3mp): on a host, the node's model drawn
+  // between the last two updates at its first draw of the frame (game/pose_blend.cpp); before the measurements, so
+  // they see what is drawn
+  cod3::ride_bones::AtDraw(base, ctx.r3.u32);  // [rexglue-native thread2] V4: drawn inside the blend? (counts only)
+  cod3::pose_blend::AtDraw(base, ctx.r3.u32);
   if (REXCVAR_GET(cod3_debug_pose_mp) || REXCVAR_GET(cod3_debug_pose_motion_mp)) OnDraw(base, ctx.r3.u32);
   if ((g_ride_setting != 0 || REXCVAR_GET(cod3_debug_ride_mp) != 0) && Valid(ctx.r3.u32)) {  // [acct2-main]
     std::lock_guard<std::mutex> lock(g_mutex);

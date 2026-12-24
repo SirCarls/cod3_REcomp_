@@ -1,0 +1,40 @@
+The runtime's global lock has its cache lines to itself. [console-math-games] 2026-12-23
+
+The lock was a plain static variable, so the linker put it wherever it came out, and that place moved whenever a source
+before it got a new variable. A processor passes memory between its cores in lines of 64 bytes. In the Windows runtime
+the lock had ended up at byte 48 of a line: its count on one line, its owner on the next, beside variables that every
+call reads. Each try of a waiting thread then moved two contended lines instead of one. Black Ops' threads wait for this
+lock about half of each frame, so the game lost 8 to 18 % of its frame rate under Wine against a runtime that had the
+lock at byte 0 by chance. Now the lock is aligned to 128 bytes and fills them. The lock itself works as before.
+
+--- a/src/core/mutex.cpp
++++ b/src/core/mutex.cpp
+@@ -30,10 +30,26 @@
+ 
+ namespace rex::thread {
+ 
++namespace {
++
++// A processor hands memory from core to core in lines of 64 bytes (128 on Apple's, and Intel's fetch two at a time).
++constexpr size_t kCacheLinePair = 128;
++
++// The global lock with nothing else on its cache lines. Every waiting thread keeps writing to the lock's line, so a
++// lock that lies across two lines costs each try two transfers instead of one, and whatever lies beside the lock is
++// slowed down with it. Where the linker puts a plain static mutex changes with every variable that is added to the
++// program before it.
++struct alignas(kCacheLinePair) LockOnItsOwnCacheLine {
++  std::recursive_mutex mutex;
++};
++static_assert(sizeof(LockOnItsOwnCacheLine) == kCacheLinePair);
++
++}  // namespace
++
+ std::recursive_mutex& global_critical_region::mutex() {
+-  static std::recursive_mutex global_mutex;
+-  return global_mutex;
++  static LockOnItsOwnCacheLine global_mutex;
++  return global_mutex.mutex;
+ }
+ 
+ namespace {
+ 

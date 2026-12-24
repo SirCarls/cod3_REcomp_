@@ -78,7 +78,11 @@ struct Choice {
 
 // The same choices as F2 > Video and the setup tool (game/render_resolution.h).
 const auto& kResolutions = cod3::kResolutionChoices;
-constexpr Choice kAAChoices[] = {{"none", "OFF"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA EXTREME"}};
+// [rexglue-native thread2] 2026-12-07 lowspec round 3: the native renderer's MSAA (game/ngl_side.cpp cod3_native_msaa), the setting F2 > VIDEO >
+// Quality's MSAA row and the setup tool use, so all three agree. It was swap_post_effect (FXAA), which ran only in the
+// emulated GPU's swap and is retired. Same row, label and look; the values are the F2 row's, in the menu's capitals.
+constexpr const char* kAntiAliasingCvar = "cod3_native_msaa";
+constexpr Choice kAAChoices[] = {{"1", "OFF"}, {"2", "2X"}, {"4", "4X"}, {"8", "8X"}};
 // Left is less: off, the game's own.
 constexpr Choice kShadowQuality[] = {{"off", "OFF"}, {"original", "ORIGINAL"}};
 // com_maxfps steps, low to high; 0 (no limit) last.
@@ -153,7 +157,7 @@ bool VsyncPending() {
 
 bool AntiAliasingPending() {
   std::lock_guard lock(g_start_mutex);
-  return g_start_noted && RestartOnly("swap_post_effect") && Get("swap_post_effect") != g_start_aa;
+  return g_start_noted && RestartOnly(kAntiAliasingCvar) && Get(kAntiAliasingCvar) != g_start_aa;
 }
 
 bool HdTexturesPending() {
@@ -242,10 +246,12 @@ std::string RowHelpText(int row) {
       t += AfterRestart(VsyncPending());
       break;
     case cod3::videomenu::kAntiAliasing:
-      t = Say("COD3_PORT_VH_AA",  // [acct2-bro Text lane] 2026-11-22
-              "Smooths jagged edges after the picture is drawn. Extreme smooths more and softens the "
-              "picture a little.");
-      t += RestartOnly("swap_post_effect") ? AfterRestart(AntiAliasingPending()) : AtOnce();
+      // [rexglue-native thread2] 2026-12-07 lowspec round 3: a new key, as the text is new (COD3_PORT_VH_AA's translations describe FXAA): English
+      // until the port's words (text_port_words.inc, generated) get a row for it
+      t = Say("COD3_PORT_VH_AA_MSAA",
+              "Smooths jagged edges on guns, soldiers and the world (MSAA). 4X is a good balance; 8X costs "
+              "more on slower graphics cards.");
+      t += RestartOnly(kAntiAliasingCvar) ? AfterRestart(AntiAliasingPending()) : AtOnce();
       break;
     case cod3::videomenu::kShadows:
       t = Say("COD3_PORT_VH_SHADOWS",  // [acct2-bro Text lane] 2026-11-22
@@ -297,7 +303,8 @@ std::string Value(int row) {
   switch (row) {
     case kResolution: {
       const std::string cur = Get("cod3_render_resolution");
-      const int i = FindChoice(kResolutions, cur);
+      // [win-builds] 2026-11-30 res-fix C6: an alias (4k, 8k) or another case (1080P) shows as its listed row.
+      const int i = FindChoice(kResolutions, ListedResolutionChoice(NormalizedResolutionChoice(cur)));
       if (i >= 0) return Shown(kResolutions[i].text);  // [acct2-bro Text lane] 2026-11-22
       uint32_t w = 0, h = 0;  // a size typed in the console ("1600x900", r_mode)
       if (ParseResolutionChoice(cur, &w, &h)) return std::to_string(w) + " X " + std::to_string(h);
@@ -308,7 +315,7 @@ std::string Value(int row) {
     case kVsync:
       return Shown(VsyncOn() ? "ON" : "OFF");  // [acct2-bro Text lane] 2026-11-22
     case kAntiAliasing: {
-      const std::string cur = Get("swap_post_effect");
+      const std::string cur = Get(kAntiAliasingCvar);
       const int i = FindChoice(kAAChoices, cur);
       return i >= 0 ? Shown(kAAChoices[i].text) : Upper(cur);  // [acct2-bro Text lane] 2026-11-22
     }
@@ -345,7 +352,7 @@ std::string Note(int row) {
     case kHdTextures:
       return kAfterRestart;
     case kAntiAliasing:
-      return RestartOnly("swap_post_effect") ? kAfterRestart : "";
+      return RestartOnly(kAntiAliasingCvar) ? kAfterRestart : "";
     case kShadows:
       return "";
     case kBattleActions:
@@ -366,7 +373,8 @@ std::string Step(PPCContext& ctx, uint8_t* base, int row, bool right) {
     case kResolution: {
       std::vector<int> order;
       for (int i = 0; i < int(std::size(kResolutions)); ++i) order.push_back(i);
-      const int at = FindChoice(kResolutions, Get("cod3_render_resolution"));
+      const int at =
+          FindChoice(kResolutions, ListedResolutionChoice(NormalizedResolutionChoice(Get("cod3_render_resolution"))));
       const int next = StepIndex(order, at, right);
       if (next < 0 || next == at) return Value(row);
       rex::cvar::SetFlagByName("cod3_render_resolution", kResolutions[next].value);
@@ -412,13 +420,16 @@ std::string Step(PPCContext& ctx, uint8_t* base, int row, bool right) {
       return Value(row);
     }
     case kAntiAliasing: {
-      if (!Has("swap_post_effect")) return Value(row);
-      const std::vector<int> order = Allowed(kAAChoices, "swap_post_effect");
-      const int at = FindChoice(kAAChoices, Get("swap_post_effect"));
+      if (!Has(kAntiAliasingCvar)) return Value(row);
+      const std::vector<int> order = Allowed(kAAChoices, kAntiAliasingCvar);
+      const int at = FindChoice(kAAChoices, Get(kAntiAliasingCvar));
       const int next = StepIndex(order, at, right);
       if (next < 0 || next == at) return Value(row);
-      rex::cvar::SetFlagByName("swap_post_effect", kAAChoices[next].value);
-      REXLOG_INFO("cod3: video options: swap_post_effect {}", kAAChoices[next].value);
+      rex::cvar::SetFlagByName(kAntiAliasingCvar, kAAChoices[next].value);
+      // [rexglue-native thread2] 2026-12-07 lowspec round 3: the older cod3_native_antialiasing asks for MSAA too and the larger wins (ngl_side.cpp
+      // MsaaAsked), so it goes back to 1 (none) as the setup tool writes it; else OFF could still draw 4x
+      if (Has("cod3_native_antialiasing")) rex::cvar::SetFlagByName("cod3_native_antialiasing", "1");
+      REXLOG_INFO("cod3: video options: cod3_native_msaa {} (after a restart)", kAAChoices[next].value);
       Save();
       return Value(row);
     }
@@ -463,7 +474,7 @@ void NoteStartValues() {
   if (g_start_noted) return;
   g_start_noted = true;
   g_start_vsync = VsyncOn();
-  g_start_aa = Get("swap_post_effect");
+  g_start_aa = Get(kAntiAliasingCvar);
 }
 
 void SetSaveHandler(std::function<void()> save) {

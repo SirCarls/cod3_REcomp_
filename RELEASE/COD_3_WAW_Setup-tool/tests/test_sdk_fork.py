@@ -196,11 +196,12 @@ class CheckoutTests(unittest.TestCase):
         p = SimpleNamespace(log=log, runner=runner, sdk_src=self.work / "rexglue-sdk", work=self.work,
                             work_real=self.work, protected=[], patches=self.patches,
                             tc=SimpleNamespace(git=Path(GIT), env=self.env, cxx=None),
-                            native=True, cross_windows=False, _sdk_built=lambda cxx: False,
+                            native=True, cross_windows=False, _sdk_built=lambda: False,
                             FORK_REMOTE=pipeline.Pipeline.FORK_REMOTE,
                             _SUBMODULE_ERROR=pipeline.Pipeline._SUBMODULE_ERROR)
         for name in ("_git", "_git_config", "_repair_submodules", "_fetch_submodules", "_clean_checkout",
                      "_apply_patches", "_sdk_source", "_sdk_has_commit", "_fetch_fork", "_checkout_sdk",
+                     "_checkout_sdk_source", "_start_submodules_over",
                      "_sdk_install", "_ask_sdk_download_early"):
             setattr(p, name, getattr(pipeline.Pipeline, name).__get__(p))
         return p
@@ -295,7 +296,7 @@ class CheckoutTests(unittest.TestCase):
         q = self.fake_pipeline()
         q.sdk_src = self.work / "other"
         (q.sdk_src / ".git").mkdir(parents=True)
-        q._sdk_built = lambda cxx: True
+        q._sdk_built = lambda: True
         q._ask_sdk_download_early()
         self.assertEqual(asked, [])
 

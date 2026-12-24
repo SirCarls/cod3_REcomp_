@@ -9,6 +9,7 @@
 
 #include <rex/cvar.h>
 
+#include "f2/f2_custom_colors.h"  // [menus-native] f2colors
 #include "ui/text_overlay.h"  // [acct2-ocr]
 
 REXCVAR_DEFINE_STRING(cod3_ui_theme, "cod3", "cod3/Interface",
@@ -22,6 +23,10 @@ REXCVAR_DEFINE_DOUBLE(cod3_ui_opacity, 0.94, "cod3/Interface",
                       "How solid the F2 settings window is (0.6 = see the game through it, 1 = "
                       "solid)")
     .range(0.6, 1.0);
+// [menus-native] 2026-12-07 f2colors (owner 22:04: "the F2 menu colors should be able to be changed")
+REXCVAR_DEFINE_STRING(cod3_ui_colors, "", "cod3/Interface",
+                      "The F2 window's own colors over the theme: background, panels, highlight and text "
+                      "as RRGGBB,RRGGBB,RRGGBB,RRGGBB (an empty one is the theme's; empty = the theme)");
 
 // Barlow Semi Condensed, Medium and SemiBold (SIL OFL 1.1, ui/fonts/OFL.txt).
 #include "ui/fonts/barlow_medium.inc"
@@ -107,11 +112,25 @@ const ThemeInfo kThemes[] = {
 };
 const Colors* const kThemeColors[] = {&kCod3, &kOlive, &kParchment, &kContrast};
 
-const Colors& CurrentColors() {
+const Colors& ThemeOnlyColors() {
   const std::string id = REXCVAR_GET(cod3_ui_theme);
   for (size_t i = 0; i < std::size(kThemes); ++i)
     if (id == kThemes[i].id) return *kThemeColors[i];
   return kCod3;
+}
+
+// [menus-native] 2026-12-07 f2colors: the theme with the player's own colors in it
+const Colors& CurrentColors() {
+  static Colors live;
+  static std::string live_key;
+  const std::string colors = REXCVAR_GET(cod3_ui_colors);
+  if (colors.empty()) return ThemeOnlyColors();
+  const std::string key = std::string(REXCVAR_GET(cod3_ui_theme)) + "|" + colors;
+  if (key != live_key) {
+    live = f2::custom_colors::Derive(ThemeOnlyColors(), colors);
+    live_key = key;
+  }
+  return live;
 }
 
 ImVec4 WithAlpha(ImVec4 c, float a) { return ImVec4(c.x, c.y, c.z, a); }
@@ -136,7 +155,7 @@ int TextSizeIndex() {
 
 std::string AppliedKey() {
   return std::string(REXCVAR_GET(cod3_ui_theme)) + "|" + std::to_string(REXCVAR_GET(cod3_ui_text_size)) +
-         "|" + std::to_string(REXCVAR_GET(cod3_ui_opacity));
+         "|" + std::to_string(REXCVAR_GET(cod3_ui_opacity)) + "|" + std::string(REXCVAR_GET(cod3_ui_colors));
 }
 
 }  // namespace
@@ -296,6 +315,13 @@ void ApplyTheme(ImGuiStyle& style) {
   style.FontSizeBase = kTextSizes[i];
   style._NextFrameFontSizeBase = kTextSizes[i];
   g_applied = AppliedKey();
+}
+
+bool DrawColorRows() {  // [menus-native] f2colors
+  std::string next;
+  if (!f2::custom_colors::DrawRows(ThemeOnlyColors(), std::string(REXCVAR_GET(cod3_ui_colors)), &next))
+    return false;
+  return rex::cvar::SetFlagByName("cod3_ui_colors", next);
 }
 
 void ApplyThemeIfChanged() {

@@ -59,9 +59,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>  // [acct2-bro] 2026-11-29 KbmSlots
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <rex/input/device_assignment.h>  // [acct2-bro] 2026-11-29 KbmSlots
 
 namespace rex::ui {
 class Window;
@@ -98,6 +102,34 @@ bool InPlay();
 // Split-screen players on other controllers keep theirs (the PC menus and
 // the button prompts follow this too).
 uint32_t KeyboardClient(uint8_t* base);
+// How long ago (ms) a Use key went up whose release the game hasn't been told yet: keys are handed over once a frame,
+// and a hold ends with the finger. `key` is the key number the game got with the press. Nothing: no such release is
+// waiting. The game thread (it is the one that takes the keys).
+std::optional<int64_t> MsSinceWaitingUseRelease(int key);
+// [acct2-bro] 2026-11-29 (owner 02:18: "mouse and keyboard should be able to be switched to alternate players";
+// split screen with one controller and the keyboard and mouse) cod3_kbm_player: the keyboard and mouse play as
+// player N. 1 (the default): player 1, with controller 1 as before. 2-4: controller N's place, a controller of its
+// own (a pad there too plays the same player); the pads keep their places. KeyboardClient is then the local client on
+// controller N, or kNoKeyboardClient while players are in the game and none plays it (no one gets the keys, the
+// mouse or the key caps; nothing indexes a client by it). The front end (no player in yet) keeps player 1.
+inline constexpr uint32_t kNoKeyboardClient = 4;
+// The guest user (controller place, 0-3) the keyboard and mouse feed: cod3_kbm_player - 1 once KbmSlots routes
+// them, else 0 (the SDK's own: with controller 1); 0 in the campaign. Any thread.
+uint32_t KbmPad();
+// The SDK's SlotAssignment (controller N plays as player N, input_player_order), with the keyboard and mouse
+// (the synthetic device of family kKeyboardMouse) moved from user 0 to KbmPad()'s user, at once when the setting
+// changes. KbmPad() 0: exactly the SDK's. For the one DeviceAssignment the input system holds (button_prompts.cpp
+// NamedSlots keeps one in place of a SlotAssignment). Any thread.
+class KbmSlots {
+ public:
+  void OnDevicesChanged(const std::vector<rex::input::DeviceInfo>& devices);
+  void DevicesForUser(uint32_t user_index, std::vector<rex::input::DeviceId>& out) const;
+
+ private:
+  mutable std::mutex mutex_;
+  rex::input::SlotAssignment slots_;
+  std::vector<rex::input::DeviceId> kbm_;
+};
 // [mp-menus] The controller (guest user index, 0-3) a local client plays
 // with: cod3mp's client's controller; the campaign's player is on 0.
 uint32_t ClientPad(uint8_t* base, uint32_t client);

@@ -119,7 +119,7 @@ class Wsl:
             # Registered but broken (its disk was deleted, say): set it up again.
             self.log.warn(f"The build Ubuntu in WSL ({DISTRO}) doesn't start; setting it up again.")
             self.unregister()
-        image = deps.fetch_wsl_image(downloads, self.log, self.cancel)
+        image = deps.fetch_wsl_image(downloads, store, self.log, self.cancel)
         store.mkdir(parents=True, exist_ok=True)
         self.log.info(f"Setting up a private Ubuntu in WSL 2 for the build ({DISTRO}, stored in {store})...")
         rc = self.runner.run([self.exe, "--import", DISTRO, str(store), str(image), "--version", "2"],

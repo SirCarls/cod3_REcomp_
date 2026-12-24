@@ -61,6 +61,7 @@
 #include "game/addresses.h"  // cvar_flag::kUserCreated
 #include "game/game_api.h"   // CvarFind, CvarGet
 #include "game/guest.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 native-only: NativeStarted
 #include "game/program.h"  // COD3_ADDR
 #include "game/render_resolution.h"  // ScreenBufferBytes
 
@@ -80,8 +81,8 @@ REXCVAR_DEFINE_INT32(cod3_native_stream_banks_extra, 0, "cod3/Debug",
     .range(0, 16)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-// The native renderer's switch (game/ngl_side.cpp). Stage 2 acts only when it is on.
-REXCVAR_DECLARE(bool, cod3_native_vulkan);
+// [rexglue-native thread2] 2026-12-01 native-only: stage 2 acts only when the native renderer started
+// (cod3::ngl_side::NativeStarted; false only with cod3_no_gpu), not by the retired cod3_native_vulkan setting.
 
 namespace {
 
@@ -191,12 +192,12 @@ BankPlan PlanExtraBanks() {
   // console memory, so a game left at its own count gets the most its masks hold (kMaxBanks): the campaign's 80 and
   // cod3mp's 88 were what the console's 512 MB allowed.
   if (asked == 0 && rex::cvar::GetFlagSource("cod3_native_stream_banks_extra") == rex::cvar::Source::kDefault &&
-      REXCVAR_GET(cod3_native_vulkan) && cod3::native_memory::MovePoolOn())
+      cod3::ngl_side::NativeStarted() && cod3::native_memory::MovePoolOn())
     asked = int(kMaxBanks - kGameBanks);
   if (asked == 0) return plan;
-  if (!REXCVAR_GET(cod3_native_vulkan)) {
+  if (!cod3::ngl_side::NativeStarted()) {
     REXLOG_INFO("cod3: memory: cod3_native_stream_banks_extra {} left unused: it works with the native renderer "
-                "only (cod3_native_vulkan)",
+                "only (not started: cod3_no_gpu)",
                 asked);
     return plan;
   }
@@ -377,7 +378,7 @@ void LogSample(const Sample& s, const char* why, uint32_t banks_peak, uint64_t p
               "{}); arena 2 {:.1f} of {:.1f} MB; console memory free {:.0f} MB (lowest {:.0f}); effects pools {} "
               "(fullest {} of {} blocks of {} bytes; {} reached their size); effect pool most {} of {}; particles "
               "this frame {} of {}{}; guest virtual memory at 0x40000000 {:.0f} MB{}",
-              why, REXCVAR_GET(cod3_native_vulkan) ? "native renderer" : "emulated GPU", Mb(s.arena0_used),
+              why, cod3::ngl_side::NativeStarted() ? "native renderer" : "no GPU", Mb(s.arena0_used),
               Mb(s.arena0_size), Mb(s.arena0_peak), s.banks - s.banks_free, s.banks, banks_peak, Mb(s.arena2_used),
               Mb(s.arena2_size), Mb(s.physical_free), Mb(physical_lowest), s.aps_pools, s.aps_worst_peak,
               s.aps_worst_blocks, s.aps_worst_size, s.aps_full, s.effect_peak, s.effect_blocks, s.particles_frame,

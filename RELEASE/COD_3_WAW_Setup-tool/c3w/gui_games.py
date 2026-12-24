@@ -29,10 +29,12 @@ from typing import Dict, List, Optional
 
 from . import bro, common, disc_hd, games, gui_art, pc_games, theme, upscale, waw, widgets
 from .common import IS_WINDOWS, SetupError
+from .menu_lettering import MenuLetterings
 from .pipeline import TOOL_VERSION
+from .small_window import ActionButtons
 from .widgets import hint, px, section, tip
 
-DISC_TYPES = [("Disc images", "*.iso *.ISO")]
+DISC_TYPES = [("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip")]
 HERO_H = games.HERO_H                   # the header's usual height, for the first window size
 # The main buttons in the bottom bar: (key, label). Upper case, like a launcher's.
 ACTION_LABELS = {"build": "BUILD", "play": "PLAY", "rip": "RIP CONTENT", "copy": "MAKE A NEW COPY",
@@ -122,10 +124,9 @@ class Games:
         if key == self._hero_size and not force:
             return
         self._hero_size = key
-        ui = tkfont.nametofont("TkDefaultFont", root=self.root).actual("family")
-        small = self._chrome_font[0] if self._chrome_font else ui
-        gui_art.draw_hero(cv, g.id, g.wordmark, g.tagline, theme.current, self._display_font, small, ui,
-                          strong=strong)
+        ui = tkfont.Font(root=self.root, name="TkDefaultFont", exists=True).actual("family")
+        gui_art.draw_hero(cv, g.id, g.wordmark, g.tagline, theme.current, self._title_fonts.of_game(g.id), ui,
+                          MenuLetterings.of_game(g.id).mark, strong=strong)
 
     def _color_tabs(self, c: Dict[str, str]) -> None:
         """Each tab's line in its own game's accent (dim unless selected)."""
@@ -172,11 +173,11 @@ class Games:
         return "break"
 
     def _apply_look(self) -> None:
-        """The current tab's colors, accent and title type."""
+        """The current tab's colors and accent."""
         gid = self.tabs.game
         self.accent = self.tabs.accent_for(gid)
         self.v_theme.set(theme.picker_label(self.tabs.theme_for(gid), games.game(gid).palette))
-        self._display_font = theme.set_game_fonts(self.root, gid)
+        theme.set_title_font(self.root, self._title_fonts.of_game(gid))
         theme.apply(self.root, self.tabs.theme_for(gid), self.accent, px)
         self._redraw_hero(force=True)
 
@@ -258,12 +259,7 @@ class Games:
         """In a narrow or low window the bottom bar's buttons are the usual
         size (all of them, so they stay one height)."""
         self._actions_compact = compact
-        for b in self._action_buttons():
-            style = str(b.cget("style"))
-            if compact and style.startswith("Big."):
-                b.configure(style=style[4:])
-            elif not compact and not style.startswith("Big."):
-                b.configure(style="Big." + style)
+        ActionButtons.set_small(self._action_buttons(), compact)
 
     def _action_buttons(self) -> List[ttk.Button]:
         out = [self.btn_build, self.btn_play_bar, self.btn_rip, self.btn_cancel, self.btn_open_out]
@@ -361,8 +357,7 @@ class Games:
         gid = self.tabs.game
         self.show_page({games.COD3: "setup", games.BRO: "bro_setup",   # [acct2-bro]
                         games.FH: "fh_setup",   # [acct2-decomp] 2026-11-21
-                        games.WAW: "waw_setup", games.COD2: "cod2_setup",   # [waw-decomp]
-                        games.COD4: "cod4_setup"}.get(gid, f"{gid}_copy"))
+                        **{port: f"{port}_setup" for port in games.X360_PORTS}}.get(gid, f"{gid}_copy"))
 
 
     # ------------------------------------------------------------------ Big Red One [acct2-bro] (c3w/bro.py)
@@ -466,6 +461,13 @@ class Games:
                 "A build that stops goes on where it stopped.").pack(anchor="w")
         opts = ttk.Frame(b)
         opts.pack(anchor="w", pady=(px(8), 0))
+        # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options"): the same
+        # Windows and Linux choices as the other tabs
+        if not IS_WINDOWS:
+            tip(ttk.Checkbutton(opts, text="Windows version too (bro.exe, made with llvm-mingw)", variable=self.v_windows),
+                "The same setting as Call of Duty 3's.").pack(anchor="w")
+            tip(ttk.Checkbutton(opts, text="Linux version as one AppImage (else a plain bin/ folder)",
+                                variable=self.v_appimage), "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).").pack(anchor="w")
         tip(ttk.Checkbutton(opts, text="Install what's missing (listed for approval first)", variable=self.v_install),
             "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL2, Vulkan, glslc, "
             "OpenSSL) through your package manager.").pack(anchor="w")
@@ -509,7 +511,7 @@ class Games:
         self._bro_show_status("Checking...", "Hint.TLabel")
 
         def work():
-            disc, line = bro.check_disc(text)
+            disc, line = self.my_games.check_packed(games.BRO, text) or bro.check_disc(text)
 
             def done():
                 if gen != self._bro_gen:
@@ -557,6 +559,8 @@ class Games:
                                 jobs=self._jobs(), install_deps=bool(self.v_install.get()),
                                 cleanup=bool(self.v_cleanup.get()), tool_version=TOOL_VERSION,
                                 clear_lift_cache=self._take_clear_lift_cache(),   # [waw-decomp/speed1] 2026-11-23
+                                windows=bool(self.v_windows.get()),   # [pkg-1215] every game: both systems
+                                appimage=bool(self.v_appimage.get()),   # [pkg-1215] AppImage or bin/
                                 hd_build=bool(self.v_bro_hd_build.get()),   # [setup-layout] 2026-11-25
                                 upscale_settings=upscale.Settings(self._upscale_model_key(),
                                                                   self._upscale_noise_level(), self._upscale_scale()))
@@ -564,8 +568,9 @@ class Games:
         common.APPROVAL.reset()
 
         def work(runner: common.Runner) -> str:
-            return bro.run_build(opts, runner, self.log, self.cancel,
-                                 on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
+            with self.my_games.readable_disc(opts.source) as opts.source:
+                return bro.run_build(opts, runner, self.log, self.cancel,
+                                     on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
         self.show_page("log")
         self._start_task("Build Big Red One", work, [("Play", lambda: self.show_page("bro_play")),
                                                      ("Open game folder", lambda: self._open(str(self._bro_out())))])

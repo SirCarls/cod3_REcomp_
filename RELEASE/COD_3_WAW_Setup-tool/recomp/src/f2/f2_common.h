@@ -360,6 +360,15 @@ struct PortSpec {
   const int* game_options = nullptr;      // the kGameOptions rows this game has (by index), each shown at its place
   int game_option_count = 0;
   bool game_brightness = true;            // the game's own brightness row (Call of Duty 2 has none)
+  // [f2-function] 2026-12-08 shared-gamerows: the shared "Use my own ..." number rows (gamma, dynamic lights, bodies,
+  // stick look speed) reach the game only through f2::SendGameNumbers. A port that doesn't call it (Black Ops, Call
+  // of Duty Classic) sets this false and those rows aren't shown.
+  bool game_numbers = true;
+  // The game's mouse sensitivity row (f2_mouse_sens_own, f2_mouse_sens), apart from game_numbers: a port's own mouse
+  // look may read it directly (Black Ops' native mouse look draft does). False where nothing reads it (Call of Duty
+  // Classic until its mouse look lands) or where the port's own row sets the game's sensitivity (Call of Duty 2).
+  bool game_mouse_sensitivity = true;
+  bool game_corpses = true;               // false where the program has no ai_corpseCount (CoD2 and CoD4 multiplayer)
   const char* console_vsync_note = "";    // a line for this game under the console display signal's row
   // VIDEO's subtabs
   Rows display;      // first on Display (the graphics API)

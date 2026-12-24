@@ -429,7 +429,7 @@ bool DrawConsoleTabs(ConsolePage& page, const std::function<void(const std::stri
     changed = DrawLogsPage(restart);
     ImGui::EndTabItem();
   }
-  if (dvars && ImGui::BeginTabItem(layout::console::kDvars)) {
+  if (dvars && ImGui::BeginTabItem(layout::console::kSavedSettings)) {  // [menus-native] f2cheat
     changed |= dvars();
     ImGui::EndTabItem();
   }

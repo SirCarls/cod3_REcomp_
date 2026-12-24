@@ -13,12 +13,16 @@
 #include "f2/f2_rows.h"
 #include "f2/f2_window.h"
 
-REXCVAR_DEFINE_STRING(game_draw_size, "console", "Display",
-    "The size the game draws its 3D scene at: console (1024x600, the Xbox 360's, stretched to the screen) or "
-    "screen (the screen's size the game uses, 1280x720: nothing stretched). Applies after a restart");
-REXCVAR_DEFINE_BOOL(game_draw_msaa, true, "Display",
-    "The game's own 2x MSAA. Left out by itself when the 3D size with it doesn't fit the game's own EDRAM layout "
-    "(1280x720 doesn't). Applies after a restart");
+// [lowspec-1207] 2026-12-07 (owner 21:53: "Nothing should be using the game's MSAA for 2x's"): the game's own 2x MSAA
+// is off by default, and the 3D scene is drawn at the screen's size (1280x720 without MSAA: 720 EDRAM tiles a
+// surface, inside the game's own 975, see Fits below) instead of the console's 1024x600 stretched. Render scale
+// smooths edges instead.
+REXCVAR_DEFINE_STRING(game_draw_size, "screen", "Display",
+    "The size the game draws its 3D scene at: screen (the default: the screen's size the game uses, 1280x720, "
+    "nothing stretched) or console (1024x600, the Xbox 360's, stretched to the screen). Applies after a restart");
+REXCVAR_DEFINE_BOOL(game_draw_msaa, false, "Display",
+    "The game's own 2x MSAA (off by default; render scale smooths edges instead). Left out by itself when the 3D "
+    "size with it doesn't fit the game's own EDRAM layout (1280x720 doesn't). Applies after a restart");
 
 namespace f2 {
 
@@ -26,8 +30,9 @@ const char* const kGameDrawSizeSettings[2] = {"game_draw_size", "game_draw_msaa"
 
 namespace {
 
-std::mutex g_note_mutex;
+std::mutex g_note_mutex;   // for both
 std::string g_note;
+DrawSizes g_sizes;
 
 uint32_t Load32(const uint8_t* base, uint32_t address) {
   const uint8_t* p = base + address;
@@ -112,11 +117,17 @@ void ApplyGameDrawSize(PPCContext& ctx, uint8_t* base, const char* game) {
               SurfaceTiles(w, h, Samples(msaa)), tiles, why);
   std::lock_guard<std::mutex> lock(g_note_mutex);
   g_note = chosen;
+  g_sizes = {int32_t(w), int32_t(h), int32_t(screen_w), int32_t(screen_h)};
 }
 
 std::string GameDrawSizeNote() {
   std::lock_guard<std::mutex> lock(g_note_mutex);
   return g_note;
+}
+
+DrawSizes DrawSizesNow() {
+  std::lock_guard<std::mutex> lock(g_note_mutex);
+  return g_sizes;
 }
 
 void DrawGameDrawSizeRows(PageContext& c) {

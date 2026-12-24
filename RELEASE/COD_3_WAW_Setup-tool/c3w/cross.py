@@ -1,20 +1,24 @@
-"""Building the Windows game (cod3.exe) on Linux, with llvm-mingw.
+"""Building the Windows games (cod3.exe and the others) with llvm-mingw, on Linux and on Windows.
 
 The owner chose the open-source route (2026-10-07): llvm-mingw brings
 clang, lld, the mingw-w64 Windows headers and C runtime and LLVM's libc++, so
-no Microsoft license is involved. See cross/mingw/README.md.
+no Microsoft license is involved and nothing has to be installed. Since
+2026-12-22 a Windows PC builds with it too (its own download of the same
+release), so a Windows program is the same whichever system made it. See
+cross/mingw/README.md.
 
-What's needed beyond the normal Linux build:
+What a Windows build needs:
 
 - the llvm-mingw toolchain (a pinned, checksummed download, deps.PORTABLE);
 - a CMake toolchain file and a header folder (`prepare()`), written into
-  the work folder: the project's own headers from cross/mingw/include, plus
-  links for Windows headers the SDK includes with other capitalization;
-- the SDK built a second time, for Windows (`sdk_configure_args()`);
-- the game configured for Windows with the Linux `rexglue` running the
-  codegen (`game_configure_args()`);
-- packaging with llvm-mingw's C++ runtime DLLs (`runtime_dll_folder()`), and
-  Windows' own DLLs recognized by name (`is_windows_system_dll()`).
+  the work folder: the project's own headers from cross/mingw/include, plus,
+  on Linux, links for Windows headers the SDK includes with other
+  capitalization;
+- the SDK for Windows (`sdk_configure_args()`);
+- the game configured for Windows with this system's own `rexglue` running
+  the codegen, and packed with llvm-mingw's C++ runtime DLLs
+  (game_kit.WindowsKit); Windows' own DLLs are recognized by name
+  (`is_windows_system_dll()`).
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import shutil
 from pathlib import Path
 from typing import Iterable, List
 
+from . import common
 from .common import cmake_quote  # [waw-decomp] 2026-11-16 (rc2-paths) the toolchain file's paths
 
 # Windows DLLs that come with Windows 10 and 11 (the game's minimum). A DLL
@@ -49,6 +54,16 @@ INCLUDE = re.compile(rb'#\s*include\s*[<"]([A-Za-z0-9_./]+\.h)[>"]')
 def is_windows_system_dll(name: str) -> bool:
     low = name.lower()
     return low in WINDOWS_SYSTEM_DLLS or low.startswith(("api-ms-win-", "ext-ms-"))
+
+
+def tool(toolchain_bin: Path, name: str) -> Path:
+    """One of llvm-mingw's programs by its own name ("llvm-objdump"), as this system starts it."""
+    return Path(toolchain_bin) / (name + (".exe" if common.IS_WINDOWS else ""))
+
+
+def program(toolchain_bin: Path, name: str) -> Path:
+    """The one of llvm-mingw's programs that works for 64-bit Windows ("clang", "clang++", "windres", "dlltool")."""
+    return tool(toolchain_bin, f"{TOOLCHAIN_TRIPLE}-{name}")
 
 
 def sysroot(toolchain_bin: Path) -> Path:
@@ -103,8 +118,9 @@ def prepare(work: Path, toolchain_bin: Path, project_headers: Path, sdk_src: Pat
     include.mkdir(parents=True, exist_ok=True)
     for header in Path(project_headers).glob("*.h"):
         shutil.copyfile(header, include / header.name)
-    case_links([sdk_src / "src", sdk_src / "include", sdk_src / "thirdparty"],
-               sysroot(toolchain_bin) / "include", include)
+    if not common.IS_WINDOWS:   # Windows finds a header whatever the capitalization
+        case_links([sdk_src / "src", sdk_src / "include", sdk_src / "thirdparty"],
+                   sysroot(toolchain_bin) / "include", include)
     tc = Path(toolchain_bin)
     toolchain = base / "toolchain.cmake"
     # [waw-decomp] 2026-11-16 (rc2-paths): every path quoted for CMake (common.cmake_quote), so a "$" in a folder's
@@ -115,9 +131,9 @@ def prepare(work: Path, toolchain_bin: Path, project_headers: Path, sdk_src: Pat
     toolchain.write_text(f"""# Written by the COD_3_WAW setup tool: Windows (x86-64) with llvm-mingw.
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
-set(CMAKE_C_COMPILER {q((tc / (TOOLCHAIN_TRIPLE + '-clang')).as_posix())})
-set(CMAKE_CXX_COMPILER {q((tc / (TOOLCHAIN_TRIPLE + '-clang++')).as_posix())})
-set(CMAKE_RC_COMPILER {q((tc / (TOOLCHAIN_TRIPLE + '-windres')).as_posix())})
+set(CMAKE_C_COMPILER {q(program(tc, 'clang').as_posix())})
+set(CMAKE_CXX_COMPILER {q(program(tc, 'clang++').as_posix())})
+set(CMAKE_RC_COMPILER {q(program(tc, 'windres').as_posix())})
 set(CMAKE_FIND_ROOT_PATH {q(sysroot(tc).as_posix())})
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
@@ -143,15 +159,11 @@ def sdk_configure_args(toolchain: Path, install: Path, tracy: bool = False) -> L
         # [acct2-decomp] 2026-11-05: Tracy is only used by the SDK's Debug builds (no TracyClient.dll to ship);
         # on only when asked for (the setup tool's Tracy box).
         f"-DREXGLUE_ENABLE_TRACY={'ON' if tracy else 'OFF'}",
-        # Vulkan next to Direct3D 12, chosen in F2 (cod3_graphics_api).
+        # Vulkan: the game draws with its native Vulkan renderer only ([rexglue-native thread2] 2026-12-01
+        # native-only; the SDK's Direct3D 12 backend is still built, the native thread's item).
         "-DREXGLUE_USE_VULKAN=ON",
         f"-DCMAKE_INSTALL_PREFIX={install}"]
 
 
-def game_configure_args(toolchain: Path, sdk_install: Path, host_rexglue: Path) -> List[str]:
-    """Extra CMake arguments for the game's Windows build."""
-    return common_args(toolchain) + [f"-DCMAKE_PREFIX_PATH={sdk_install}", f"-DREXGLUE_CODEGEN={host_rexglue}"]
-
-
-__all__ = ["WINDOWS_SYSTEM_DLLS", "is_windows_system_dll", "sysroot", "runtime_dll_folder", "case_links",
-           "prepare", "sdk_configure_args", "game_configure_args"]
+__all__ = ["WINDOWS_SYSTEM_DLLS", "is_windows_system_dll", "tool", "program", "sysroot", "runtime_dll_folder",
+           "case_links", "prepare", "common_args", "sdk_configure_args"]

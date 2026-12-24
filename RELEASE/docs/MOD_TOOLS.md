@@ -8,11 +8,12 @@ game's files should be shared.
 |---|---|---|
 | Replace a texture with your own picture (any texture: insignia, flags, signs, weapons) | the **user texture pack** (setup tool, Textures page) | [TEXTURE_REPLACEMENT.md](TEXTURE_REPLACEMENT.md) |
 | Sharper textures for the whole game | the **HD texture pack** (waifu2x upscale, setup tool) | below; `COD_3_WAW_Setup-tool/c3w/upscale.py` |
+| Put camos on the guns, or wear the arms and gloves of another Call of Duty | the setup tool, **Camos & gloves** page | [CONVERTERS.md](CONVERTERS.md) |
 | Look at the game's textures, models and materials in other programs | the ripper: `rip cod3-all` (DDS + PNG, glTF, JSON) | below; [`engine/README.md`](../engine/README.md) |
 | Change a texture inside a `.cod` archive itself | `tools/cod_convert/xtex.py import` | below |
 | Read or rebuild `.cod` archives, change or add items | `tools/cod_convert/` (`kapf.py`, `apkf.py`) | below; [formats/cod3.md](formats/cod3.md) |
-| Add the Xbox 360 map packs | the setup tool's add-ons (Set up, "Your disc") | `COD_3_WAW_Setup-tool/c3w/addons.py` |
-| Switch the German release's censored textures on or off | the setup tool (Set up) | `COD_3_WAW_Setup-tool/c3w/censored.py` |
+| Add the Xbox 360 map packs | the setup tool (Set up, "Your discs and map packs") | `COD_3_WAW_Setup-tool/c3w/my_games/`, `c3w/addons.py` |
+| Switch the German release's censored textures on or off | the setup tool (Textures & censoring, "Nazi flags and insignia") | `COD_3_WAW_Setup-tool/c3w/censored.py` |
 | Change settings, cheats and hidden switches | dvars | [DVARS.md](DVARS.md) |
 | Change keys and controller buttons | the keybinds | [KEYBINDS.md](KEYBINDS.md) |
 | Change how the native renderer draws | `ngl_vk` and each game's NGL code | [NATIVE_RENDERER.md](NATIVE_RENDERER.md) |
@@ -102,7 +103,9 @@ each fact marked verified or observed.
 
 - **Map packs** (Xbox 360 marketplace packages): only packs whose SHA-1 is known are installed; their files go to the
   game's content folder (`userdata/.../415607E1/00000002/<package>/`), where both programs find them as the console
-  did. Removing deletes only what was installed (`userdata/addons.json`).
+  did. Removing deletes only what was installed (`userdata/addons.json`). World at War's go to `waw/userdata/`
+  (`addons_waw.json`) in the same way. Call of Duty 2's and 4's are recognised but not installed yet: whether those
+  games load them is not checked.
 - **Censored textures**: the German release's 84 censored campaign archives, switched on or off by renaming (copied
   once from that disc, checked by MD5).
 - **Texture packs**: the Textures page (HD pack scale, user pack, the built-in designs that cover the Nazi flags and

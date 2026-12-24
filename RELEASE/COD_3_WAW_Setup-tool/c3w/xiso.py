@@ -39,16 +39,21 @@ class Entry:
     size: int
 
 
+MAIN_PROGRAMS = ("default.xex", "default.xbe")   # an Xbox 360 disc's, an Xbox disc's
+
 class XisoImage:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._f: BinaryIO = open(self.path, "rb")
+        self._f: BinaryIO = self._open()
         try:
             self.kind, self.base, root_sector, root_size = self._find_partition()
             self.entries: List[Entry] = list(self._walk(root_sector, root_size, ""))
         except BaseException:
             self._f.close()   # [acct2-decomp] 2026-11-21 not left open (on Windows an open file can't be moved)
             raise
+
+    def _open(self) -> BinaryIO:
+        return open(self.path, "rb")
 
     def close(self) -> None:
         self._f.close()
@@ -94,6 +99,8 @@ class XisoImage:
         # folder in many places: each folder's table is read once, and the
         # folders nest at most MAX_DEPTH deep.
         seen = set() if seen is None else seen
+        if size == 0:
+            return   # [portable-1221] 2026-12-22 an empty folder can name the sector the next folder's table is in
         if sector in seen or prefix.count("/") >= MAX_DEPTH:
             return
         seen.add(sector)
@@ -141,7 +148,8 @@ class XisoImage:
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)
         wanted = [e for e in self.files if only is None or only(e.path)]
-        files = sorted(wanted, key=lambda e: (e.path.lower() != "default.xex", e.path.lower()))
+        # The disc's main program first: it says which disc the files in `dest` are from when a copy was cut off.
+        files = sorted(wanted, key=lambda e: (e.path.lower() not in MAIN_PROGRAMS, e.path.lower()))
         size = sum(e.size for e in files)
         total = size or 1   # progress fractions divide by this
         log.info(f"{self.path.name}: layout {self.kind}, {len(files)} files, {human(size)}")

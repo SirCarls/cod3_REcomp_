@@ -18,11 +18,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import bro_windows, common, cross, wsl  # noqa: E402
+from c3w import bro_windows, common, cross, pipeline, wsl  # noqa: E402
 
 # One folder name with a leading space, a "-" after it, every ASCII punctuation mark Windows allows, the patterns
 # shells, CMake, make, .bat files and configure_file expand, accented letters, other scripts and an emoji outside the
@@ -127,6 +128,35 @@ class AliasTests(unittest.TestCase):
                 self.assertTrue(os.path.samefile(link_two, two))
                 self.assertIn(common.work_link_name(one), link_one.name)
 
+    def test_the_pcs_own_python_gets_its_link_in_the_project(self):
+        """2026-12-22: Python in C:\\Program Files made the tool put a link in the root of C:."""
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "Program Files" / "Python312"
+            python.mkdir(parents=True)
+            (python / "python3").write_text("")
+            project = Path(tmp) / "SetupTool"
+            with mock.patch.dict(os.environ, private_link_places(Path(tmp))), \
+                    mock.patch.object(common, "project_dir", lambda: project), \
+                    mock.patch.object(common.sys, "executable", str(python / "python3")):
+                given = Path(common.console_python())
+                self.assertEqual(given.parent.parent, project / "work" / "tools")
+                self.assertTrue(os.path.samefile(given, python / "python3"))
+                self.assertEqual(Path(common.console_python()), given)              # reused
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["Program Files", "SetupTool"])
+
+    def test_cmake_is_told_which_python_to_use(self):
+        """2026-12-22: on a PC with a Python 3.14 of its own, Call of Duty 3's build ran its scripts with that one."""
+        run = SimpleNamespace(tc=SimpleNamespace(cmake="cmake", ninja="ninja"), _speed_args=lambda *a, **k: [],
+                              _python_setting=pipeline.Pipeline._python_setting)
+        kit = SimpleNamespace(configure_args=lambda: [], compilers=lambda: [], links_for_this_pc=True)
+        command = pipeline.Pipeline._configure_command(run, kit, Path("src"), Path("build"))
+        self.assertIn(f"-DPython3_EXECUTABLE={common.console_python()}", command)
+
+    def test_only_the_build_folders_have_to_be_short(self):
+        tools = "D:\\Games\\Recompiled\\Call_of_Duty_3\\SetupTool\\work\\tools\\python-12345678-link"
+        self.assertTrue(common.awkward_path(tools, windows=True))
+        self.assertFalse(common.awkward_path(tools, windows=True, longest=common.WINDOWS_PATH_LIMIT // 2))
+
     def test_project_link_is_the_project_or_a_plain_link_to_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, private_link_places(Path(tmp))):
@@ -165,7 +195,7 @@ class FilesForCMakeTests(unittest.TestCase):
         text = bro_windows.toolchain_file_text(Path(str(tc_bin)))
         got = cmake_reads(text, "CMAKE_C_COMPILER")
         if got:
-            self.assertEqual(got, bro_windows._prog(Path(str(tc_bin)), "x86_64-w64-mingw32-clang").as_posix())
+            self.assertEqual(got, cross.program(Path(str(tc_bin)), "clang").as_posix())
         self.assertIn("\\${v}", text)
 
     def test_cross_toolchain_file(self):

@@ -10,6 +10,7 @@
 // numbers neutral and keep_depth below any depth (the game's concussion blurs its gun too). rn41g: the motion blur too,
 // in a draw of its own before post effect 7's; both before the quads (the game's crosshair stays sharp).
 #version 450
+#extension GL_GOOGLE_include_directive : require  // [frontband-nets] fb1: depth_band.glsl
 
 layout(location = 0) in vec2 picture_uv;
 layout(location = 0) out vec4 color;
@@ -40,13 +41,14 @@ layout(push_constant) uniform Tint {
 // depth and keep_depth run 1 near to 0 far, so a scene in front is over keep_depth; 0 (the default): under it, as
 // before
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+#include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
 
 // The picture after post effects 1 to 4 at a pixel; front: it is a scene drawn in front of the world (left alone)
 vec3 toned_at(ivec2 at, out bool front)
 {
     vec3 picture = texelFetch(scene, at, 0).rgb;
     float depth = texelFetch(scene_depth, at, 0).r;
-    front = REVERSED_DEPTH != 0 ? depth > tint.tone.a : depth < tint.tone.a;
+    front = depth_nearer(depth, tint.tone.a);  // fb1: depth_band.glsl
     if (front)
         return picture;
     // [waw-decomp] 2026-11-11: Call of Duty 4's and World at War's film (their PC copies' postfx_color.hlsl, compiled

@@ -5,6 +5,7 @@
 
 #include "f2/f2_rows.h"
 #include "f2/f2_page.h"  // [acct2-main] 2026-11-28 DrawSubTabs
+#include "f2/f2_theme.h"  // [menus-native] 2026-12-01 DrawWindowFrame: BoldFont, the warning color
 
 #include <algorithm>
 #include <cstdio>
@@ -15,6 +16,18 @@
 #include <imgui.h>
 
 #include <rex/cvar.h>
+// [waw-decomp] 2026-12-08 the test steps' log lines (TestPick, the "subtab" step) through the SDK's logging only where
+// rex/cvar.h is the SDK's own. Finest Hour and Big Red One build these rows with a stand-in rex/cvar.h (fh/src/f2/shim,
+// bro/src/f2/shim) and have no rex/logging.h: the SDK's header defines REXCVAR_DEFINE_BOOL, Finest Hour's doesn't,
+// and Big Red One's defines it through REXCVAR_SHIM_DEFINE. Elsewhere the lines are left out (no test steps there).
+#if defined(REXCVAR_DEFINE_BOOL) && !defined(REXCVAR_SHIM_DEFINE)
+#include <rex/logging.h>
+#define F2_TEST_LOG_INFO(...) REXLOG_INFO(__VA_ARGS__)
+#define F2_TEST_LOG_WARN(...) REXLOG_WARN(__VA_ARGS__)
+#else
+#define F2_TEST_LOG_INFO(...) static_cast<void>(0)
+#define F2_TEST_LOG_WARN(...) static_cast<void>(0)
+#endif
 
 #include "ui/slider_box.h"  // Call of Duty 3's slider with a number box (header only, Dear ImGui alone)
 
@@ -65,15 +78,51 @@ double GetDouble(const char* name, double fallback) {
   return v.empty() ? fallback : std::strtod(v.c_str(), nullptr);
 }
 
+bool TakeTestPick(const char* name, std::string* value);  // [waw-decomp] 2026-12-08 menus batch (below)
+
 bool Check(const char* label, const char* name, Applies applies, bool* restart) {
   if (!Has(name)) {
     Missing(label);
     return false;
   }
   bool v = GetBool(name);
+  if (std::string want; TakeTestPick(name, &want)) {  // [waw-decomp] 2026-12-08 menus batch: a "pick" step here too
+    const bool to = want == "true" || want == "1";
+    const bool was = v;
+    if (to != v) {
+      rex::cvar::SetFlagByName(name, to ? "true" : "false");
+      Changed(name, applies, restart);
+    }
+    F2_TEST_LOG_INFO("f2: test step: picked {} \"{}\" for {} (now {}){}", label, want, name, Get(name),
+                to == was ? ", it was already" : "");
+    if (to != was) return true;
+  }
   if (!ImGui::Checkbox(label, &v)) return false;
   rex::cvar::SetFlagByName(name, v ? "true" : "false");
   Changed(name, applies, restart);
+  return true;
+}
+
+// [waw-decomp] 2026-12-07 menus batch: one pending "pick" step (UI thread only: the test script runs in the overlay's
+// frame).
+namespace {
+std::string g_test_pick_name;
+std::string g_test_pick_value;
+}  // namespace
+
+std::string g_test_subtab;
+
+void TestPick(const std::string& name, const std::string& value) {
+  g_test_pick_name = name;
+  g_test_pick_value = value;
+}
+
+void TestSubTab(const std::string& label) { g_test_subtab = label; }
+
+bool TakeTestPick(const char* name, std::string* value) {
+  if (g_test_pick_name.empty() || g_test_pick_name != name) return false;
+  *value = g_test_pick_value;
+  g_test_pick_name.clear();
   return true;
 }
 
@@ -104,6 +153,25 @@ bool Choice(const char* label, const char* name, const char* const* values, cons
   const std::string other = "Other: " + current;
   const char* preview = index >= 0 ? names[shown[index]] : other.c_str();
   bool changed = false;
+  if (!g_test_pick_name.empty() && g_test_pick_name == name) {  // [waw-decomp] 2026-12-07 menus batch
+    const std::string want = g_test_pick_value;
+    g_test_pick_name.clear();
+    bool found = false;
+    for (size_t j = 0; j < shown.size() && !found; ++j) {
+      if (want != values[shown[j]]) continue;
+      found = true;
+      if (static_cast<int>(j) != index) {
+        rex::cvar::SetFlagByName(name, values[shown[j]]);
+        Changed(name, applies, restart);
+        changed = true;
+      }
+    }
+    if (found)
+      F2_TEST_LOG_INFO("f2: test step: picked {} \"{}\" for {} (now {}){}", label, want, name, Get(name),
+                  changed ? "" : ", it was already");
+    else
+      F2_TEST_LOG_WARN("f2: test step: {} has no {} in its list", name, want);
+  }
   if (ImGui::BeginCombo(label, preview)) {
     for (size_t j = 0; j < shown.size(); ++j) {
       const bool selected = static_cast<int>(j) == index;
@@ -142,6 +210,20 @@ bool SliderDouble(const char* label, const char* name, double min, double max, c
   if (!cod3::ui::SliderFloatBox(label, &v, static_cast<float>(min), static_cast<float>(max), format)) return false;
   char text[32];
   std::snprintf(text, sizeof(text), "%.4f", static_cast<double>(v));
+  rex::cvar::SetFlagByName(name, text);
+  Changed(name, applies, restart);
+  return true;
+}
+
+bool SliderPercent(const char* label, const char* name, double max, Applies applies, bool* restart) {
+  if (!Has(name)) {
+    Missing(label);
+    return false;
+  }
+  float v = static_cast<float>(std::clamp(GetDouble(name, max), 0.0, max) * 100.0);
+  if (!cod3::ui::SliderFloatBox(label, &v, 0.0f, static_cast<float>(max * 100.0), "%.0f%%")) return false;
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.4f", static_cast<double>(v) / 100.0);
   rex::cvar::SetFlagByName(name, text);
   Changed(name, applies, restart);
   return true;
@@ -200,14 +282,100 @@ bool ResetButton(const char* id, const char* what) {
 }
 
 // [acct2-main] 2026-11-28 Call of Duty 3's subtab bar, for every game (f2_page.h). A subtab without rows is left out.
+// [waw-decomp/bro1] 2026-12-01 test steps (f2_page.h): set by a screenshot run, used by the next bar / page, cleared.
+namespace {
+int g_test_subtab_index = -1;
+float g_test_scroll = -1.0f;
+int g_test_subtab_count = 0;
+}  // namespace
+
+void TestSelectSubTab(int index) { g_test_subtab_index = index; }
+void TestScrollPage(float fraction) { g_test_scroll = fraction; }
+int TestSubTabCount() { return g_test_subtab_count; }
+
 void DrawSubTabs(const char* id, PageContext& c, std::initializer_list<SubTab> tabs) {
   if (!ImGui::BeginTabBar(id)) return;
+  int shown = 0;
+  const int wanted = g_test_subtab_index;
+  g_test_subtab_index = -1;
   for (const SubTab& tab : tabs) {
-    if (!tab.draw || !ImGui::BeginTabItem(tab.label)) continue;
+    if (!tab.draw) continue;
+    ImGuiTabItemFlags flags = shown++ == wanted ? ImGuiTabItemFlags_SetSelected : 0;
+    // [waw-decomp] 2026-12-07 menus batch: the test script's "subtab" step selects it once
+    if (!g_test_subtab.empty() && g_test_subtab == tab.label) {
+      flags = ImGuiTabItemFlags_SetSelected;
+      g_test_subtab.clear();
+      F2_TEST_LOG_INFO("f2: test step: subtab {}", tab.label);
+    }
+    if (!ImGui::BeginTabItem(tab.label, nullptr, flags)) continue;
     tab.draw(c);
     ImGui::EndTabItem();
   }
   ImGui::EndTabBar();
+  g_test_subtab_count = shown;
+}
+
+// [menus-native] 2026-12-01 Call of Duty 3's SettingsWindow::OnDraw frame, line for line (f2_page.h).
+WindowResult DrawWindowFrame(const WindowFrame& f) {
+  WindowResult r;
+  ImGuiIO& io = ImGui::GetIO();
+  const float fs = ImGui::GetStyle().FontSizeBase;
+  ImGui::SetNextWindowSize(ImVec2(std::min(fs * 48.0f, io.DisplaySize.x * 0.9f),
+                                  std::min(fs * 40.0f, io.DisplaySize.y * 0.85f)),
+                           ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver,
+                          ImVec2(0.5f, 0.5f));
+  // The window takes the keyboard and the controller when it opens (it wasn't drawn the frame before).
+  static int last_frame = -2;
+  if (ImGui::GetFrameCount() != last_frame + 1) ImGui::SetNextWindowFocus();
+  last_frame = ImGui::GetFrameCount();
+  // The title (bold, capitals like the games' menus) is drawn by Begin, so the bold font is pushed around it only.
+  ImGui::PushFont(BoldFont(), 0.0f);
+  const bool shown = ImGui::Begin(f.title, &r.keep_open, ImGuiWindowFlags_NoCollapse);
+  ImGui::PopFont();
+  if (shown) {
+    // Tab labels in the bold font; their pages in the regular one.
+    ImGui::PushFont(BoldFont(), 0.0f);
+    if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+      for (int i = 0; i < f.page_count; ++i) {
+        const WindowPage& page = f.pages[i];
+        const ImGuiTabItemFlags flags = i == f.wanted_page ? ImGuiTabItemFlags_SetSelected : 0;
+        if (!ImGui::BeginTabItem(page.label, nullptr, flags)) continue;
+        r.page = i;
+        ImGui::PopFont();
+        // The page scrolls under the tabs; the Save row stays: its real height (the spacing, the separator, the
+        // spacing, the button), as Call of Duty 3's.
+        const float save_row = ImGui::GetFrameHeight() + 2.0f * ImGui::GetStyle().ItemSpacing.y + 1.0f;
+        ImGui::BeginChild("##page", ImVec2(0, -save_row));
+        if (page.draw && f.context) page.draw(*f.context);
+        if (g_test_scroll >= 0.0f) {  // [waw-decomp/bro1] a test step: the page at a fraction of its scroll
+          ImGui::SetScrollY(ImGui::GetScrollMaxY() * std::min(g_test_scroll, 1.0f));
+          g_test_scroll = -1.0f;
+        }
+        ImGui::EndChild();
+        ImGui::PushFont(BoldFont(), 0.0f);
+        ImGui::EndTabItem();
+      }
+      ImGui::EndTabBar();
+    }
+    ImGui::PopFont();
+    ImGui::Separator();
+    r.save = ImGui::Button(f.context && f.context->dirty ? "Save *" : "Save");
+    if (f.context && f.context->restart) {
+      ImGui::SameLine();
+      ImGui::TextColored(CurrentColors().warn, "Restart the game to apply some changes.");
+    }
+    if (f.status && *f.status) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("%s", f.status);
+    }
+    if (f.hint && *f.hint) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("  %s", f.hint);
+    }
+  }
+  ImGui::End();
+  return r;
 }
 
 bool ResetSettings(std::initializer_list<const char*> names) {

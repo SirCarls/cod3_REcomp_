@@ -1,6 +1,6 @@
-"""Tests for c3w/x360_ports.py: World at War, Call of Duty 2 and Call of Duty 4 recompiled from their Xbox 360
-discs on Call of Duty 3's SDK [waw-decomp]. No disc, compiler or Tkinter needed: made-up programs stand in for the
-discs' (their SHA-1s are swapped in for the test), and nothing is built.
+"""Tests for c3w/x360_ports.py: World at War, Call of Duty 2, Call of Duty 4 and Black Ops recompiled from their
+Xbox 360 discs on Call of Duty 3's SDK [waw-decomp]. No disc, compiler or Tkinter needed: made-up programs stand in for
+the discs' (their SHA-1s are swapped in for the test), and nothing is built.
 
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
@@ -19,10 +19,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from c3w import game_settings, x360_ports  # noqa: E402
+from c3w import game_settings, inputs, x360_ports  # noqa: E402
 from c3w.common import IS_LINUX, Log, SetupError  # noqa: E402
 from c3w.pipeline import BuildOptions  # noqa: E402
+from test_logic_fixes import make_xiso  # noqa: E402
 
 CAMPAIGN = b"made-up campaign program"
 MULTI = b"made-up multiplayer program"
@@ -37,13 +39,31 @@ def fake_port(base: x360_ports.Port) -> x360_ports.Port:
     return replace(base, programs=tuple(progs))
 
 
+class InputFolderTests(unittest.TestCase):
+    """[portable-1221] 2026-12-22 every game's disc in the one input folder (owner: "so we just give it the setup tool
+    and the isos"): a port's disc with fastfiles in its top folder is not World at War's."""
+
+    def test_another_ports_disc_is_not_world_at_wars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            black_ops, world_at_war = folder / "Black Ops.iso", folder / "World at War.iso"
+            make_xiso(black_ops, {"default.xex": CAMPAIGN, "common.ff": b"IWffu100"})
+            with mock.patch.dict(x360_ports.PORTS, {"bo1": fake_port(x360_ports.BO1)}):
+                self.assertIsNone(inputs.scan(folder, ()).waw_xbox360)
+                make_xiso(world_at_war, {"default.xex": b"another program", "common.ff": b"IWffu100"})
+                self.assertEqual(inputs.scan(folder, ()).waw_xbox360, world_at_war)
+            # A disc nobody knows is still offered, as before: the check of the disc says what it is.
+            self.assertEqual(inputs.scan(folder, ()).waw_xbox360, black_ops)
+
+
 class TableTests(unittest.TestCase):
-    def test_three_ports(self):
-        self.assertEqual(x360_ports.PORT_ORDER, ("cod2", "waw", "cod4"))
+    def test_the_ports(self):
+        self.assertEqual(x360_ports.PORT_ORDER, ("cod2", "waw", "cod4", "bo1"))
+        self.assertEqual(sorted(x360_ports.PORTS), sorted(x360_ports.PORT_ORDER))
         for pid in x360_ports.PORT_ORDER:
             p = x360_ports.port(pid)
             self.assertEqual(p.programs[0].xex, "default.xex")
-            self.assertEqual(p.programs[0].label, "Campaign")
+            self.assertTrue(p.programs[0].label.startswith("Campaign"))   # Black Ops' holds Zombies as well
             for q in p.programs:
                 self.assertRegex(q.sha1, r"^[0-9a-f]{40}$")
                 self.assertEqual(q.codegen_target, q.name + "_codegen")
@@ -73,6 +93,22 @@ class TableTests(unittest.TestCase):
                          "Call of Duty 2 Multiplayer.sh")
         self.assertEqual(x360_ports.launcher_name(x360_ports.WAW, x360_ports.WAW.programs[0]), "Call of Duty.sh")
         self.assertEqual(x360_ports.launcher_name(x360_ports.COD4, x360_ports.COD4.programs[0]), "Call of Duty 4.sh")
+        self.assertEqual(x360_ports.launcher_name(x360_ports.BO1, x360_ports.BO1.programs[0]),
+                         "Call of Duty Black Ops.sh")   # "Call of Duty" alone names no game
+
+    def test_names_on_buttons(self):
+        self.assertEqual([x360_ports.PORTS[pid].short_name for pid in x360_ports.PORT_ORDER],
+                         ["Call of Duty 2", "World at War", "Call of Duty 4", "Black Ops"])
+
+    def test_black_ops_says_what_it_lacks(self):
+        # [portable-1221] 2026-12-22 no native renderer yet: no ngl_vk and no glslc for it, and the page says who draws
+        p = x360_ports.BO1
+        self.assertFalse(p.native_renderer)
+        self.assertIn("emulation", p.graphics)
+        self.assertIn("no multiplayer", p.known_limits)
+        for other in (x360_ports.COD2, x360_ports.WAW, x360_ports.COD4):
+            self.assertIn("native renderer", other.graphics)
+            self.assertEqual(other.known_limits, "")
 
 
 class DiscTests(unittest.TestCase):
@@ -103,7 +139,7 @@ class DiscTests(unittest.TestCase):
         d = self.disc(campaign=b"another release")
         disc, line = x360_ports.check_disc(self.port, str(d))
         self.assertIsNone(disc)
-        self.assertIn("isn't the one the port was made for", line)
+        self.assertIn("isn't from an edition this tool knows", line)
         disc, line = x360_ports.check_disc(self.port, str(d), force_unknown=True)
         self.assertIsNotNone(disc)
         self.assertIn("unknown", line)
@@ -114,7 +150,7 @@ class DiscTests(unittest.TestCase):
         self.assertIn("no default_mp.xex", line)
         self.assertEqual([q.name for q in x360_ports.buildable(self.port, disc)], ["cod2"])
         disc, line = x360_ports.check_disc(self.port, str(self.disc(multi=b"other")))
-        self.assertIn("isn't the known one", line)
+        self.assertIn("no multiplayer: Its default_mp.xex isn't from an edition this tool knows", line)
         self.assertEqual([q.name for q in x360_ports.buildable(self.port, disc)], ["cod2"])
 
     def test_not_a_disc(self):
@@ -483,6 +519,11 @@ class PipelineTests(unittest.TestCase):
             pipe.programs = [x360_ports.COD4.programs[0]]
             self.assertEqual([proj for proj, _ in pipe._projects()], [""])
             self.assertTrue(any(a.startswith("-DCOD3_RECOMP_SRC=") for a in pipe._extra_args()))
+            # [pkg-1215] 2026-12-15 the native renderer's folder (waw-decomp native-gaps a0): a build without it has
+            # no ngl_vk and the emulated GPU draws
+            ngl = [a for a in pipe._extra_args() if a.startswith("-DCOD4_NGL_VK_DIR=")]
+            self.assertEqual(len(ngl), 1)
+            self.assertTrue(ngl[0].endswith("/ngl_vk"))
 
     def test_no_disc_is_refused_before_anything_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -497,8 +538,9 @@ class PipelineTests(unittest.TestCase):
             opts = BuildOptions(cod3_source="x.iso", waw_steam="steam", appimage=True, upscale_textures=True,
                                 output_dir=str(tmp / "out"), work_dir=str(tmp / "work"))
             pipe = x360_ports.PortPipeline(x360_ports.WAW, str(tmp / "disc"), opts, Log(), threading.Event())
+            # [pkg-1215] 2026-12-15 the Linux version's form (AppImage or bin/) is the player's choice for every game
             self.assertEqual((pipe.o.cod3_source, pipe.o.waw_steam, pipe.o.appimage, pipe.o.upscale_textures),
-                             ("", "", False, False))
+                             ("", "", True, False))
             self.assertIsNone(pipe.cod3_src)
 
 

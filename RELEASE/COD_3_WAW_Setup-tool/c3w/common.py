@@ -15,6 +15,7 @@ import json
 import ntpath   # [waw-decomp] 2026-11-16 awkward_path: Windows' rules on any system
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -28,7 +29,7 @@ import zipfile
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime   # [acct2-ocr] 2026-11-22 the detailed log: the date and time zone in its header
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Callable, Iterable, List, Optional, Sequence
 
 IS_WINDOWS = os.name == "nt"
@@ -53,6 +54,19 @@ def wine_version() -> str:
 
 
 UNDER_WINE = bool(wine_version())
+
+
+def _copy_without_copyfile2() -> None:
+    """Python 3.12 and later copy files on Windows with CopyFile2 (shutil.copy2 and copytree). Wine 9 has only a
+    placeholder for it, and calling that ends the program without a word. Python asks whether _winapi has the
+    function before it uses it: without it, it copies the way it did before 3.12."""
+    import _winapi
+    if hasattr(_winapi, "CopyFile2"):
+        del _winapi.CopyFile2
+
+
+if UNDER_WINE:
+    _copy_without_copyfile2()
 
 
 class Cancelled(Exception):
@@ -172,27 +186,31 @@ def work_link_name(work: Path) -> str:
     return "work-" + path_digest(Path(work))
 
 
-def alias_path(target: Path, name: str) -> Path:
+def alias_path(target: Path, name: str, first: Optional[Path] = None) -> Path:
     """[waw-decomp] 2026-11-16 (rc2-paths; owner 14:33 "make sure ANY character that windows supports within a path
     is allowed"): build_path's link, for any folder whose path goes to the build tools (the work folder, the
     project folder, Python's folder). `target` itself when its path is plain (awkward_path), else a link to it with
     a plain name: <cache>/<name>-link or /var/tmp/cod3-waw-setup-<user>-<name> on Linux (symbolic links),
-    %LOCALAPPDATA%\\c3w-<name> or <system drive>\\c3w-<name> on Windows (directory junctions; neither needs admin
-    rights). The folder keeps the name the user gave it; if no link can be made, `target` is used as it is."""
+    c3w-<name> in the first of windows_link_folders() on Windows (directory junctions; neither needs admin
+    rights). The folder keeps the name the user gave it; if no link can be made, `target` is used as it is.
+    `first`: a folder to try before those, for a target outside the project (its link then lies in the project). It
+    only has to have a plain name: such a target is no build folder, so nothing long is added to its path."""
     target = Path(target)
     if not awkward_path(str(target)):
         return target
     if IS_WINDOWS:
-        local = _env_path("LOCALAPPDATA")
-        candidates = [local / f"c3w-{name}"] if local and not store_python() else []
-        candidates.append(Path(os.environ.get("SystemDrive", "C:") + os.sep) / f"c3w-{name}")
+        local = None if store_python() else _env_path("LOCALAPPDATA")   # the Store's Python writes a copy of AppData
+        system = Path(os.environ.get("SystemDrive", "C:") + os.sep)
+        candidates = [folder / f"c3w-{name}" for folder in windows_link_folders(target, local, system)]
     else:
         candidates = [cache_dir() / f"{name}-link"]
         user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
         candidates.append(Path("/var/tmp") / f"{APP_ID}-{user}-{name}")
+    if first and not awkward_path(str(first), longest=WINDOWS_PATH_LIMIT // 2):
+        candidates.insert(0, Path(first) / f"{name}-link")
     target.mkdir(parents=True, exist_ok=True)
     for link in candidates:
-        if awkward_path(str(link)):
+        if awkward_path(str(link)) and link.parent != first:
             continue
         try:
             if _points_to(link, target):
@@ -202,6 +220,7 @@ def alias_path(target: Path, name: str) -> Path:
             elif link.exists():
                 continue   # a real folder of that name: leave it alone
             link.parent.mkdir(parents=True, exist_ok=True)
+            _remove_dead_links(link, name)
             if IS_WINDOWS:
                 import _winapi  # CPython on Windows; junctions need no admin rights
                 _winapi.CreateJunction(str(target), str(link))
@@ -211,6 +230,37 @@ def alias_path(target: Path, name: str) -> Path:
         except (OSError, ImportError, AttributeError):
             continue
     return target
+
+
+def windows_link_folders(target: PurePath, local: Optional[PurePath], system: PurePath) -> List[PurePath]:
+    """Where alias_path may put its link on Windows, the best first. `local`: %LOCALAPPDATA%; `system`: the root of
+    the drive Windows is on. A project on the user's own drive gets it in their AppData folder; one on another drive
+    keeps it there, in the nearest plain folder above it, so a build writes nothing to the drive Windows is on."""
+    folders = [local] if local else []
+    if not local or local.drive.lower() != target.drive.lower():
+        folders = [p for p in target.parents if not awkward_path(str(p), windows=True)][:1] + folders
+    return folders + ([system] if system not in folders else [])
+
+
+def _remove_dead_links(link: Path, name: str) -> None:
+    """Removes this tool's own links beside `link` whose folder is gone: a project folder that was moved or deleted
+    leaves its link behind. Only links, never what is in them, and only names alias_path gives (link's own, with
+    another 8-digit path_digest); never in a drive's root folder."""
+    kind = re.fullmatch(r"(.+)-[0-9a-f]{8}", name)
+    if not kind or link.parent == Path(link.anchor):
+        return
+    before, _, after = link.name.rpartition(name)
+    ours = re.compile(re.escape(before + kind.group(1)) + r"-[0-9a-f]{8}" + re.escape(after))
+    try:
+        beside = [p for p in link.parent.iterdir() if ours.fullmatch(p.name)]
+    except OSError:
+        return
+    for other in beside:
+        try:
+            if (other.is_symlink() or (IS_WINDOWS and _is_junction(other))) and not other.exists():
+                _remove_link(other)
+        except OSError:
+            continue
 
 
 def project_link() -> Path:
@@ -234,11 +284,15 @@ def path_digest(path: Path) -> str:
 PLAIN_PATH_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+~")
 
 
-def awkward_path(text: str, windows: Optional[bool] = None) -> bool:
+LONGEST_BUILD_FOLDER = 60    # on Windows: the build's own paths add up to 200 more
+WINDOWS_PATH_LIMIT = 260
+
+
+def awkward_path(text: str, windows: Optional[bool] = None, longest: int = LONGEST_BUILD_FOLDER) -> bool:
     """A path some build tools choke on: one with an ASCII character outside
     PLAIN_PATH_CHARACTERS (a space included); on Windows also one with any
-    letter outside ASCII or longer than 60 characters (the build's own paths
-    add up to 200 more, and Windows' limit is 260); its drive letter and
+    letter outside ASCII or longer than `longest` characters (the build's own
+    paths add up to 200 more, and Windows' limit is 260); its drive letter and
     backslashes are plain there. [waw-decomp] 2026-11-16: was spaces only
     (and on Windows letters outside ASCII and the length). `windows`: judge
     it by Windows' rules (None: this system's; the tests check both)."""
@@ -246,7 +300,7 @@ def awkward_path(text: str, windows: Optional[bool] = None) -> bool:
     if windows is None:
         windows = IS_WINDOWS
     if windows:
-        if len(text) > 60:
+        if len(text) > longest:
             return True
         drive, text = ntpath.splitdrive(text)
         if drive and not (len(drive) == 2 and drive[1] == ":" and drive[0].isascii() and drive[0].isalpha()):
@@ -261,6 +315,21 @@ def cmake_quote(text: str) -> str:
     files): \\ " and $ escaped, so "${v}" in a folder's name is read back as it is, not as a variable. A ";" still
     makes a list where CMake uses the value: such paths reach CMake through alias_path's links."""
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+
+
+def console_python() -> str:
+    """The Python to hand CMake: on Windows the tool may run under pythonw.exe, which has no console output.
+    [waw-decomp] 2026-11-16: through a link to its folder when that folder's path has characters a build tool chokes
+    on (alias_path): setup.bat's Python lives in the project folder (work\\tools\\python), and this path goes into the
+    build's files and into glslc.bat. The PC's own Python (C:\\Program Files\\Python312, say) gets its link in the
+    project's work/tools, so nothing is written beside it or in the drive's root."""
+    exe = Path(sys.executable)
+    if IS_WINDOWS and exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        exe = exe.with_name("python.exe")
+    if awkward_path(str(exe.parent)):
+        inside_project = project_link() / "work" / "tools"
+        exe = alias_path(exe.parent, "python-" + path_digest(exe.parent), first=inside_project) / exe.name
+    return str(exe)
 
 
 def store_python() -> bool:
@@ -992,7 +1061,7 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
     earlier that matches is used without asking."""
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
-        if not sha256 or _sha256_file(dest) == sha256.lower():
+        if not sha256 or sha256_file(dest) == sha256.lower():
             log.debug(f"{dest.name}: already downloaded ({human(dest.stat().st_size)}"
                       f"{', checksum matches' if sha256 else ', no checksum to compare'}): {dest}")
             return dest
@@ -1008,6 +1077,7 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
     h = hashlib.sha256()
     started = time.monotonic()
     done = 0
+    finished = False
     try:
         with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
@@ -1033,13 +1103,17 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
             # download cut off halfway looked finished (and, without a checksum, was kept as the file).
             if total and done != total:
                 raise ValueError(f"cut off after {human(done)} of {human(total)}")
+        finished = True
     # URLError, timeouts, a dropped connection, no space; [acct2-decomp] 2026-11-21 http.client's own errors too
     # (IncompleteRead when a chunked reply ends early: an HTTPException, not an OSError, so it was a traceback).
     except (OSError, ValueError, http.client.HTTPException) as e:
-        tmp.unlink(missing_ok=True)
         log.debug(f"download stopped after {human(done)} and {time.monotonic() - started:.1f} s: "
                   f"{type(e).__name__}: {e}")
         raise SetupError(f"Download failed: {url} ({e}). Check the internet connection and build again.")
+    finally:
+        # Whatever stopped it, Cancel included, leaves no half file behind.
+        if not finished:
+            tmp.unlink(missing_ok=True)
     took = max(time.monotonic() - started, 1e-3)
     got = h.hexdigest().lower()
     if sha256 and got != sha256.lower():
@@ -1052,7 +1126,7 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
     return dest
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1161,6 +1235,32 @@ def _same_file(a: Path, b: Path) -> bool:
         return False
 
 
+def programs_in_use(folder: Path) -> List[str]:
+    """The programs and libraries in `folder` that Windows won't let anyone replace now, because they run. The files
+    themselves are asked, not the list of running programs: the same game running from another folder (a second copy,
+    a test) isn't in this folder's way. Empty elsewhere: Linux replaces a running program's file."""
+    if not IS_WINDOWS or not folder.is_dir():
+        return []
+    in_use = []
+    for path in sorted(folder.iterdir()):
+        if path.suffix.lower() not in (".exe", ".dll") or not os.access(path, os.W_OK):
+            continue
+        try:
+            with open(path, "r+b"):
+                pass
+        except PermissionError:   # Windows' "used by another process"
+            in_use.append(path.name)
+    return in_use
+
+
+def refuse_running(game: str, folder: Path) -> None:
+    """Stops a build at its start when its game runs from `folder`, where the new programs go at the end."""
+    in_use = programs_in_use(folder)
+    if in_use:
+        raise SetupError(f"{game} is running ({in_use[0]} in {folder} is in use). Close it first: Windows can't "
+                         "replace the game's files while it runs. Then press Build again.")
+
+
 def write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -1220,6 +1320,12 @@ def start_and_collect(args: Sequence[str], on_exit: Optional[Callable[[int], Non
     the exit code (on that thread)."""
     # [acct2-ocr] 2026-11-22 the session log says what was started (the game from Play, a file manager), from
     # where, and how it ended
+    # [pkg-1215] 2026-12-15 a game's AppImage on a PC without FUSE still starts (every game's Play button):
+    # [portable-1221] 2026-12-21 from its unpacked copy beside it, which leaves nothing in the temp folder
+    from .packaging import appimage_start
+    args, start_env = appimage_start(args, kwargs.get("env"), kwargs.get("cwd"))
+    if start_env is not None:
+        kwargs["env"] = start_env
     shown = " ".join(_quote(str(a)) for a in args)
     _session_write("info", f"started: {shown}" + (f"  (in {kwargs['cwd']})" if kwargs.get("cwd") else ""))
     env = kwargs.get("env")

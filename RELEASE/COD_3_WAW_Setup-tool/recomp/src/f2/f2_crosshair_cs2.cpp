@@ -32,7 +32,9 @@ const char* const kStyleNames[kStyleCount] = {
     "Dynamic Cross", "Dynamic Circle", "Dynamic Cross (Legacy)", "Static Circle", "Static Cross",
     "Static Cross (Shot Feedback)", "Dot Only", "Dynamic Quad", "Static Square", "Static Quad"};
 
-const char* const kGrenadeNames[kGrenadeCount] = {"Flash", "Explosive", "Fire", "Smoke", "Decoy"};
+// [acct2-ocr] 2026-11-29 the Call of Duty games' plain names (each game's own come in Caps::grenade_label).
+const char* const kGrenadeNames[kGrenadeCount] = {"Flash grenade", "Frag grenade", "Fire grenade", "Smoke grenade",
+                                                  "Other grenade", "Lure"};
 
 // [acct2-ocr] 2026-11-14 the special crosshairs' rows (owner 17:06 / 17:19).
 const char* const kSpecialNames[kSpecialCount] = {"Weapons with a crosshair of their own", "Turrets and mounted guns",
@@ -237,6 +239,8 @@ void FillColor(const Settings& s, const View& v, float out[4]) {
 const char* StyleName(int style) { return style >= 0 && style < kStyleCount ? kStyleNames[style] : "?"; }
 
 const char* SpecialName(int kind) { return kind >= 0 && kind < kSpecialCount ? kSpecialNames[kind] : "?"; }
+
+const char* GrenadeName(int kind) { return kind >= 0 && kind < kGrenadeCount ? kGrenadeNames[kind] : "?"; }
 
 bool StyleIsDynamic(int style) {
   return style == kDynamicCross || style == kDynamicCircle || style == kDynamicCrossLegacy || style == kDotOnly ||
@@ -1456,6 +1460,12 @@ void Section(const char* text) {
   ImGui::SeparatorText(text);
 }
 
+// [acct2-ocr] 2026-11-29 the game's own name for a kind of grenade, else the plain one.
+const char* GrenadeLabel(const Caps& caps, int kind) {
+  return kind >= 0 && kind < kGrenadeCount && caps.grenade_label[kind] != nullptr ? caps.grenade_label[kind]
+                                                                                  : GrenadeName(kind);
+}
+
 // A row the game can't feed yet: greyed, with the reason.
 struct Greyed {
   bool on;
@@ -1601,13 +1611,35 @@ bool DrawPage(int* selected, const std::function<bool()>& game_rows) {
         ImGui::InputTextWithHint("##code", "CS2 crosshair code (CS... or an old CSGO-...)", code_text,
                                  sizeof(code_text), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if (ImGui::Button("Import") || enter) {
+    auto import_now = [&]() {
       std::string why;
       if (ImportCode(code_text, &s, &why)) {
         edit = true;
         message = "Imported, as in CS2 (and, as CS2 does on an import, Follow recoil is off).";
       } else {
         message = "Not imported: " + why + ".";
+      }
+    };
+    if (ImGui::Button("Import") || enter) import_now();
+    // [acct2-bro] 2026-11-29 (owner 01:13: the code import "doesn't allow for copy and paste from clipboard"): the
+    // clipboard's code into the box and imported at once, without the spaces and line breaks around it (a code copied
+    // from a page or a chat often ends with one). Ctrl+V in the box works too now (hud_overlay.cpp KeepImGuiInput).
+    ImGui::SameLine();
+    if (ImGui::Button("Paste")) {
+      const char* clip = ImGui::GetClipboardText();
+      std::string_view text = clip ? clip : "";
+      const size_t first = text.find_first_not_of(" \t\r\n");
+      text = first == std::string_view::npos ? std::string_view()
+                                             : text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+      if (text.empty()) {
+        message = "Not imported: the clipboard holds no text.";
+      } else if (text.size() >= sizeof(code_text)) {
+        message = "Not imported: the clipboard holds " + std::to_string(text.size()) +
+                  " characters, longer than a code.";
+      } else {
+        std::memcpy(code_text, text.data(), text.size());
+        code_text[text.size()] = '\0';
+        import_now();
       }
     }
     ImGui::SameLine();
@@ -1681,6 +1713,20 @@ bool DrawPage(int* selected, const std::function<bool()>& game_rows) {
       Help("CS2's outline is one pixel.");
     }
   }
+  {  // [menus-native] 2026-12-07 f2colors: the colors alone back to the defaults
+    const Settings d;
+    const bool custom = s.color_from != d.color_from || !(s.color == d.color) ||
+                        s.case_color != d.case_color || !(s.outline_color == d.outline_color);
+    ImGui::BeginDisabled(!custom);
+    if (ImGui::Button("Reset crosshair colors")) {
+      s.color_from = d.color_from;
+      s.color = d.color;
+      s.case_color = d.case_color;
+      s.outline_color = d.outline_color;
+      edit = true;
+    }
+    ImGui::EndDisabled();
+  }
 
   Section("More from CS2");
   {
@@ -1710,12 +1756,15 @@ bool DrawPage(int* selected, const std::function<bool()>& game_rows) {
   {
     Greyed g(caps.grenades, "Needs to know which grenade is out, which this game's hook doesn't give yet.");
     edit |= ImGui::Checkbox("Keep my crosshair while a grenade is out", &s.grenade_keep_mine);
+    Help("A grenade's own crosshair: a mark below the middle to line up a throw, once the grenade has been out for its "
+         "delay. One row for each grenade this game has.");
+    // [acct2-ocr] 2026-11-29 a row for each kind of grenade the game has, by the game's own name (Call of Duty 3: its
+    // frag and smoke grenades); the kinds it lacks have none.
     for (int i = 0; i < kGrenadeCount; ++i) {
+      if (!(caps.grenade_kinds >> i & 1u)) continue;
       ImGui::PushID(i);
-      // [acct2-ocr] 2026-11-22 a kind the game has no grenade of stays greyed (Call of Duty 3: frag and smoke only)
-      Greyed kind(!caps.grenades || (caps.grenade_kinds >> i & 1u), "This game has no grenade of this kind.");
-      char label[48];
-      std::snprintf(label, sizeof(label), "%s grenade crosshair", kGrenadeNames[i]);
+      char label[96];
+      std::snprintf(label, sizeof(label), "%s crosshair", GrenadeLabel(caps, i));
       edit |= ImGui::Checkbox(label, &s.grenade_on[i]);
       if (s.grenade_on[i]) {
         ImGui::SameLine();
@@ -1772,8 +1821,9 @@ bool DrawPage(int* selected, const std::function<bool()>& game_rows) {
              blocked != nullptr ? blocked : "Needs the game's throw, which this game's hook doesn't give yet.");
     edit |= ImGui::Checkbox("Show where my grenade will land", &s.grenade_arc);
     if (s.grenade_arc) edit |= SliderI("Bounces to follow", &s.grenade_arc_bounces, 0, 3);
-    Help("While you hold a grenade: its path as the game will throw it from where you look now, its bounces, and a "
-         "ring where it comes to rest or goes off (a cooked grenade's fuse counts). In this crosshair's colours.");
+    Help("While you hold a grenade: its path as the game will throw it from where you look now, its bounces, a ring "
+         "where it comes to rest and a burst where it goes off in the air (a cooked grenade's fuse counts). It stops at "
+         "the last bounce it follows. In this crosshair's colours.");
   }
 
   ImGui::Spacing();

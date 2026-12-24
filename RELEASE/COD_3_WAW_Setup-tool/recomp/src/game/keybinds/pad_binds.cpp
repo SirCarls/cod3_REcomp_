@@ -374,7 +374,10 @@ void ReleaseHeld(PPCContext& ctx, uint8_t* base, uint32_t cl, uint32_t now) {
 // float, and the shared value goes back right after. Game main thread only, nothing else reads it in
 // between. The player is the active local client (the campaign's: player 1).
 #if defined(COD3_MP)
-constexpr uint32_t kJoyThresholdCvar = 0x82B3ED8C;  // cvar_t* (the dead zone function: lwz -4724 of 0x82B4)
+// [native1201] 2026-12-14: A() like its neighbours, so a non-USA cod3mp build takes its own address from
+// its map (German and Fr/Es/It maps: the same 0x82B3ED8C, same .data layout; a build whose map lacks it
+// stops the compile instead of reading the wrong global).
+constexpr uint32_t kJoyThresholdCvar = A(0x82B3ED8C);  // cvar_t* (the dead zone function: lwz -4724 of 0x82B4)
 #else
 constexpr uint32_t kJoyThresholdCvar = 0x829C2968;  // cvar_t* (config/symbols.toml: joy_threshold)
 #endif

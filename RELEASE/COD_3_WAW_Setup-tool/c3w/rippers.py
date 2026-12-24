@@ -18,7 +18,7 @@ import shutil
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from . import fastfiles
+from . import deps, fastfiles
 from .common import (APPROVAL, IS_WINDOWS, Install, Log, Runner, SetupError, exe_name, host_triple, read_json,
                      write_json)
 
@@ -95,9 +95,9 @@ def get_rip(tool_root: Path, target_dir: Path, cargo: Optional[Path], jobs: int,
     if not cargo:
         raise SetupError("Building the ripper needs Rust. Turn on 'Install missing tools' and run again, "
                          "or install it from https://rustup.rs")
-    APPROVAL.require([crates_install()], log)
+    APPROVAL.require([crates_install(Path(env["CARGO_HOME"]) if env and env.get("CARGO_HOME") else None)], log)
     log.info("Building the ripper (Rust, about a minute the first time)...")
-    build_env = dict(env or {})
+    build_env = dict(os.environ if env is None else env)
     build_env["CARGO_TARGET_DIR"] = str(target_dir)
     # cargo lives next to rustc; make sure that folder is on PATH too.
     build_env["PATH"] = str(Path(cargo).parent) + (";" if IS_WINDOWS else ":") + build_env.get("PATH", "")
@@ -109,21 +109,23 @@ def get_rip(tool_root: Path, target_dir: Path, cargo: Optional[Path], jobs: int,
     return rip
 
 
-WINDOWS_TARGET = "x86_64-pc-windows-gnu"
+WINDOWS_TARGET = deps.WINDOWS_RUST_TARGET
 
 
 def build_windows_rip(tool_root: Path, target_dir: Path, cargo: Path, mingw: Optional[Path], jobs: int,
-                      runner: Runner, log: Log, env: Optional[dict] = None) -> Path:
+                      runner: Runner, log: Log, env: Optional[dict] = None, own_rust: bool = False) -> Path:
     """Builds the Windows ripper (rip.exe) on Linux: Rust's Windows GNU target,
     linked by the MinGW-w64 cross compiler. Returns the .exe."""
     if not mingw:
         raise SetupError("Making Windows .exe files on Linux needs the MinGW-w64 cross compiler "
                          "(x86_64-w64-mingw32-gcc). Turn on 'Install missing tools' and run again.")
-    rustup = Path(cargo).with_name("rustup")
-    if not rustup.is_file():
-        raise SetupError("Making Windows .exe files needs rustup (it adds Rust's Windows target).")
-    log.info(f"Adding Rust's Windows target ({WINDOWS_TARGET})...")
-    runner.run([rustup, "target", "add", WINDOWS_TARGET], env=env)
+    if not deps.has_rust_target(runner, cargo, WINDOWS_TARGET):
+        rustup = Path(cargo).with_name("rustup")
+        if not own_rust or not rustup.is_file():
+            raise SetupError(f"This PC's Rust has no Windows target ({WINDOWS_TARGET}), and the project only adds "
+                             "one to its own Rust. Turn on 'Install missing tools' and run again.")
+        log.info(f"Adding Rust's Windows target ({WINDOWS_TARGET})...")
+        runner.run([rustup, "target", "add", WINDOWS_TARGET], env=env)
     build_env = dict(env or {})
     build_env["CARGO_TARGET_DIR"] = str(target_dir)
     build_env["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = str(mingw)

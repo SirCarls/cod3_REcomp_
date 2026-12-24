@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import pipeline  # noqa: E402
+from c3w import pipeline, sdk_builds  # noqa: E402
 from c3w.common import Log, SetupError  # noqa: E402
 from c3w.pipeline import BuildOptions, Pipeline  # noqa: E402
 
@@ -45,7 +45,8 @@ class SdkBuildTests(unittest.TestCase):
         o = BuildOptions(output_dir=str(self.root / "out"), work_dir=str(self.root / "work"))
         with mock.patch.object(pipeline, "IS_LINUX", True), mock.patch.object(pipeline, "IS_WINDOWS", False):
             p = Pipeline(o, Log(sinks=[]), threading.Event())
-        p.tc = SimpleNamespace(cmake="cmake", cc="clang", cxx="clang++", ninja="ninja", git="git", env={})
+        p.tc = SimpleNamespace(cmake="cmake", cc="clang", cxx="clang++", ninja="ninja", git="git", env={},
+                               libraries_present=lambda: [])
         return p
 
     def test_the_install_lines_name_the_missing_file(self):
@@ -80,7 +81,9 @@ class SdkBuildTests(unittest.TestCase):
         p = self.pipe()
         commands = []
         p.runner = SimpleNamespace(run=lambda cmd, **kw: commands.append([str(c) for c in cmd]) or 0)
-        p._build_sdk([])
+        folder = sdk_builds.FOR_LINUX.build_folder(p.sdk_src)
+        p._configure_linux_sdk(folder)
+        p._compile_sdk(folder, "SDK")
         configure, build = commands
         self.assertIn("-DREXGLUE_ENABLE_TRACY=OFF", configure)
         self.assertIn("-DREXGLUE_ENABLE_FIDELITYFX=OFF", configure)
@@ -127,15 +130,15 @@ class SdkBuildTests(unittest.TestCase):
     def test_the_tracy_box_turns_it_on_and_rebuilds_the_sdk(self):
         self.assertFalse(BuildOptions().tracy)                       # off by default
         p = self.pipe()
-        default = p._sdk_stamp_data("clang++")
+        default = p._sdk_stamp_data(sdk_builds.FOR_LINUX)
         self.assertNotIn("tracy", default)                           # an SDK built before the box still counts
         p.o.tracy = True
         commands = []
         p.runner = SimpleNamespace(run=lambda cmd, **kw: commands.append([str(c) for c in cmd]) or 0)
-        p._build_sdk([])
+        p._configure_linux_sdk(sdk_builds.FOR_LINUX.build_folder(p.sdk_src))
         self.assertIn("-DREXGLUE_ENABLE_TRACY=ON", commands[0])
         self.assertNotIn("-DREXGLUE_ENABLE_TRACY=OFF", commands[0])
-        self.assertEqual(p._sdk_stamp_data("clang++"), {**default, "tracy": True})   # a change rebuilds it
+        self.assertEqual(p._sdk_stamp_data(sdk_builds.FOR_LINUX), {**default, "tracy": True})   # it is rebuilt
         from c3w import cross
         self.assertIn("-DREXGLUE_ENABLE_TRACY=OFF", cross.sdk_configure_args(Path("t.cmake"), Path("i")))
         self.assertIn("-DREXGLUE_ENABLE_TRACY=ON", cross.sdk_configure_args(Path("t.cmake"), Path("i"), tracy=True))

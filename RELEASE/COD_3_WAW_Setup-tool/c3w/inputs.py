@@ -7,7 +7,7 @@ Anything dropped into `input/` (next to setup.sh) is found by itself:
   multiplayer program the recomp knows) and the others are listed in
   cod3_discs (the German disc for the censored campaign, other discs' voices:
   c3w/disc_needs.py) [acct2-decomp];
-- the World at War Xbox 360 disc image (fastfiles in its root folder);
+- the World at War Xbox 360 disc image (fastfiles in its root folder, and not one of the other ports' discs);
 - World at War map pack patches (map_packs.looks_like_patch);
 - mods and custom maps: installers and archives (.exe, .zip, .rar, .7z).
 
@@ -38,6 +38,13 @@ class Inputs:
     mods: List[Path] = field(default_factory=list)
 
 
+def _other_ports_programs() -> Dict[str, str]:
+    """The disc programs' SHA-1s of the ports that aren't World at War: SHA-1 -> the port's id."""
+    from . import x360_ports   # here, not at the top: it needs the build code, which needs this module
+    return {program.sha1: port.id for port in x360_ports.PORTS.values() if port is not x360_ports.WAW
+            for program in port.programs}
+
+
 def _disc_info(path: Path, cod3_xex_sha1: Iterable[str]) -> Tuple[Optional[str], Optional[str]]:
     """("cod3", its default.xex SHA-1), ("waw360", None) or (None, None), from the disc's own files."""
     if not looks_like_xiso(path):
@@ -45,11 +52,16 @@ def _disc_info(path: Path, cod3_xex_sha1: Iterable[str]) -> Tuple[Optional[str],
     try:
         with XisoImage(path) as img:
             names = {e.path.lower() for e in img.files}
-            if "default.xex" in names and any(n.startswith("sp/") for n in names):
+            fastfiles = any(n.endswith(".ff") and "/" not in n for n in names)
+            sha = ""
+            if "default.xex" in names and (fastfiles or any(n.startswith("sp/") for n in names)):
                 sha = hashlib.sha1(img.read("default.xex")).hexdigest()
                 if sha in cod3_xex_sha1:
                     return "cod3", sha
-            if any(n.endswith(".ff") and "/" not in n for n in names):
+            # [portable-1221] 2026-12-22 Call of Duty 2's, Call of Duty 4's and Black Ops' discs have fastfiles in
+            # their root folder too: with every game's disc in the input folder, the first by name was taken for
+            # World at War's
+            if fastfiles and sha not in _other_ports_programs():
                 return "waw360", None
     except (OSError, SetupError, ValueError):
         return None, None

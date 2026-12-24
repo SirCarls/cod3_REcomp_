@@ -5,6 +5,17 @@
 // texture's x scale + offset, not wrapped (camo.frag wraps them); the strength and the camo's mean color passed on.
 #version 450
 
+// [rexglue-native thread2] 2026-12-01 weapon-p1: cross-pass invariance (helpers/weapon/WEAPON.md section 1). This
+// pass draws mesh.vert's corners again and tests them nearer-or-level against the depth mesh.vert wrote. Without
+// `invariant` Vulkan doesn't promise two pipelines the same position bits (a driver may fuse the matrix's
+// multiply-adds differently in each module), so this pass lost pixels where the two depths differed by an ulp.
+// `precise` keeps those multiply-adds unfused (SPIR-V NoContraction) so both modules round them alike on every
+// driver. NGL_VK_LOOSE_POSITION, proof only (removed at landing): the build without them, as before.
+#ifndef NGL_VK_LOOSE_POSITION
+invariant gl_Position;
+precise gl_Position;
+#endif
+
 layout(location = 0) in vec3 position;      // the mesh's own space
 layout(location = 1) in vec2 uv;            // the base texture's coordinates
 

@@ -46,6 +46,7 @@
 #include "game/guest.h"
 #include "game/mouse_look.h"  // [rexglue-native qte] cod3_test_qte_input hands its motion to the mouse aim
 #include "game/qte_math.h"
+#include "game/server_step.h"  // [mouse8k qte] ClientFrameMsec
 
 REXCVAR_DEFINE_STRING(cod3_qte_style, "spinner", "cod3/Battle actions",
                       "Stick battle actions (rotate, toggle, row): spinner (a guide circle for "
@@ -344,15 +345,20 @@ bool Alive(const Action& a, int64_t now) {
   return now - a.last_update_ns < timeout;
 }
 
-void SetCursor(float x, float y) {
+// [rexglue-native thread2 mousehz] 2026-12-01 with g_cursor_mutex held (MoveCursor reads and writes under one lock).
+void SetCursorLocked(float x, float y) {
   const float length = std::sqrt(x * x + y * y);
   if (length > m::kCursorLimit) {
     x *= m::kCursorLimit / length;
     y *= m::kCursorLimit / length;
   }
-  std::lock_guard lock(g_cursor_mutex);
   g_cursor_x = Finite(x);
   g_cursor_y = Finite(y);
+}
+
+void SetCursor(float x, float y) {
+  std::lock_guard lock(g_cursor_mutex);
+  SetCursorLocked(x, y);
 }
 
 // When the mouse takes over, the cursor starts where the stick was, so the
@@ -378,30 +384,36 @@ void SeedCursorFromStick() {
   }
 }
 
-// UI thread: mouse motion counts as the mouse being used once it adds up to
-// a few counts within 0.1 s (a resting mouse or a bump doesn't).
+// Mouse motion counts as the mouse being used once it adds up to a few counts within 0.1 s (a resting mouse or a
+// bump doesn't). [rexglue-native thread2 mousehz] 2026-12-01 any thread: the UI thread, and on Windows SDL's raw-input
+// thread too (game/mouse_filter.h hands the motion over there while aiming), so the window's two values are under a
+// small mutex of their own (no allocation; the cursor's seeding runs after it is let go).
+std::mutex g_note_mutex;
+int64_t g_note_window_start = 0;
+float g_note_window_counts = 0.0f;
+
 void NoteMouseMotion(float dx, float dy) {
-  static int64_t window_start = 0;
-  static float window_counts = 0.0f;
   const int64_t now = NowNs();
-  if (now - window_start > 100 * kMs) {
-    window_start = now;
-    window_counts = 0.0f;
+  {
+    std::lock_guard lock(g_note_mutex);
+    if (now - g_note_window_start > 100 * kMs) {
+      g_note_window_start = now;
+      g_note_window_counts = 0.0f;
+    }
+    g_note_window_counts += std::fabs(dx) + std::fabs(dy);
+    if (g_note_window_counts < 4.0f) return;
+    g_note_window_counts = 0.0f;
   }
-  window_counts += std::fabs(dx) + std::fabs(dy);
-  if (window_counts < 4.0f) return;
-  window_counts = 0.0f;
   if (g_cursor_on.load(std::memory_order_relaxed) && Driving() == Device::kPad) SeedCursorFromStick();
   g_mouse_moved_ns.store(now, std::memory_order_relaxed);
 }
 
+// [rexglue-native thread2 mousehz] 2026-12-01 read, move and write under one lock: the motion may come from SDL's
+// raw-input thread (Windows, while aiming) while the UI thread's pointer demo or the game thread's seeding writes too,
+// and a step taken between a read and a write was lost.
 void MoveCursor(float dx, float dy) {
-  float x, y;
-  {
-    std::lock_guard lock(g_cursor_mutex);
-    x = g_cursor_x + dx;
-    y = g_cursor_y + dy;
-  }
+  std::lock_guard lock(g_cursor_mutex);
+  float x = g_cursor_x + dx, y = g_cursor_y + dy;
   // [rexglue-native qte] 2026-11-09: a toggle (the crowbar's up and down, the left and right ones) reads one
   // axis of the cursor only (ToggleStick). Its other axis used to keep every bit of sideways motion, and the
   // cursor's limit is a circle (kCursorLimit, 1.3 radii), so after a few slanted strokes the cursor sat near the
@@ -419,7 +431,7 @@ void MoveCursor(float dx, float dy) {
     default:
       break;
   }
-  SetCursor(x, y);
+  SetCursorLocked(x, y);
 }
 
 // ---------------------------------------------------------------------------
@@ -1624,7 +1636,8 @@ REX_HOOK_RAW(sub_824F16D8) {
   const float dt = float(ctx.f1.f64);
   cod3::qte::g_game_fps.Add(dt);  // before the step, which may use it (swirl)
   // [rexglue-native qte] 2026-11-09 the drawn frame's milliseconds (the same in every update of one drawn frame).
-  cod3::qte::g_drawn_fps.Add(float(cod3::guest::ReadS32(base, cod3::qte::kFrameMsec)) * 0.001f);
+  // [mouse8k qte] the frame's, also with usercmds between updates (cod3_server_cmd_split; was kFrameMsec)
+  cod3::qte::g_drawn_fps.Add(float(cod3::server_step::ClientFrameMsec(base)) * 0.001f);
   // [rexglue-native qte] 2026-11-09 a mash action: the next waiting press first (Mash presses, above).
   const bool mash = cod3::qte::IsMashReceiver(base, receiver);
   if (mash) cod3::qte::FeedMash(ctx, base, receiver);
@@ -1801,7 +1814,7 @@ REX_HOOK_RAW(sub_8250F648) {
   const uint32_t angle = q::kClientActive + client * q::kClientActiveStride + q::kTurretYaw - 4 * stick;
   const float before = cod3::guest::ReadF32(base, angle);
   __imp__sub_8250F648(ctx, base);
-  if (stick == 0) q::g_turret_fps.Add(float(cod3::guest::ReadS32(base, q::kFrameMsec)) * 0.001f);
+  if (stick == 0) q::g_turret_fps.Add(float(cod3::server_step::ClientFrameMsec(base)) * 0.001f);  // [mouse8k qte]
   const float after = cod3::guest::ReadF32(base, angle);
   const float step = after - before;
   const float fixed = q::m::TurretStep(step, q::g_turret_fps.FramesPerSecond(),
@@ -2419,7 +2432,7 @@ void BenchMeasure(uint8_t* base, double dt) {
   b.last_flags = flags;
   const float value = std::isfinite(out) ? out : 0.0f;
   const double speed = std::clamp(kBenchAnimFactor * value, 0.0f, kBenchAnimMax);
-  const int frame_ms = ReadS32(base, kFrameMsec);
+  const int frame_ms = cod3::server_step::ClientFrameMsec(base);  // [mouse8k qte]
   const double t = b.game_time - b.started_at;  // seconds into this kind
   b.window.Add(dt, value, speed, events, frame_ms, made);
   if (t >= kBenchPhase1[0] && t < kBenchPhase1[1]) b.phase1.Add(dt, value, speed, events, frame_ms, made);

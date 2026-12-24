@@ -324,17 +324,22 @@ constexpr uint32_t kTanRoundAddr = COD3_ADDR(0x8205BF50, A(0x8205A9E0));   // 16
 // The functions, instruction by instruction
 // ---------------------------------------------------------------------------
 
+// fmadd: a * b + c rounded once, by the SDK's own class and not the C library's fma, so that the result does not
+// depend on the system or the CPU. (No NaN goes through this file's arithmetic, so its choice of NaN doesn't matter.)
+inline double Fma(double a, double b, double c) { return rex::ppc::ExactMultiplyAdd::Compute(a, b, c); }
 // fctid / fctidz as the generated code computes them (the current rounding
 // mode for fctid, toward zero for fctidz; NaN gives the smallest integer, too
-// large a value the largest).
+// large a value the largest). 2^63 itself is too large too: double(LLONG_MAX) rounds up to 2^63, so the test is >=,
+// as SDK patch 0353 (codegen float edge cases, checked on a real PPE) makes the generated code do; with > the x86
+// conversion gave 0x8000000000000000 at exactly 2^63.
 inline int64_t Fctid(double v) {
   return std::isnan(v)                ? int64_t(0x8000000000000000ULL)
-         : (v > double(LLONG_MAX))    ? LLONG_MAX
+         : (v >= double(LLONG_MAX))   ? LLONG_MAX
                                       : simde_mm_cvtsd_si64(simde_mm_load_sd(&v));
 }
 inline int64_t Fctidz(double v) {
   return std::isnan(v)                ? int64_t(0x8000000000000000ULL)
-         : (v > double(LLONG_MAX))    ? LLONG_MAX
+         : (v >= double(LLONG_MAX))   ? LLONG_MAX
                                       : simde_mm_cvttsd_si64(simde_mm_load_sd(&v));
 }
 // fctiwz as the generated code computes it (the 32-bit result stfiwx stores).
@@ -347,14 +352,14 @@ inline uint32_t Fctiwz(double v) {
 
 // The polynomial both share: c112 r2^7 + ... + c56, then times r2 plus 1.
 inline double Poly(const uint8_t* t, double r2, double one) {
-  double p = std::fma(LdDv(t + 112), r2, LdDv(t + 104));
-  p = std::fma(p, r2, LdDv(t + 96));
-  p = std::fma(p, r2, LdDv(t + 88));
-  p = std::fma(p, r2, LdDv(t + 80));
-  p = std::fma(p, r2, LdDv(t + 72));
-  p = std::fma(p, r2, LdDv(t + 64));
-  p = std::fma(p, r2, LdDv(t + 56));
-  return std::fma(p, r2, one);
+  double p = Fma(LdDv(t + 112), r2, LdDv(t + 104));
+  p = Fma(p, r2, LdDv(t + 96));
+  p = Fma(p, r2, LdDv(t + 88));
+  p = Fma(p, r2, LdDv(t + 80));
+  p = Fma(p, r2, LdDv(t + 72));
+  p = Fma(p, r2, LdDv(t + 64));
+  p = Fma(p, r2, LdDv(t + 56));
+  return Fma(p, r2, one);
 }
 
 // sin_guest (0x8234B538): f1 in, f1 out (bits). x must not be a NaN.
@@ -367,9 +372,9 @@ uint64_t NativeSin(uint8_t* base, uint64_t xb) {
   const double scaled = LdDv(t + 8) * a;                  // fmul f9,f9,f12
   const int64_t k = Fctid(scaled);                        // fctid f8,f9
   const double n = double(k);                             // fcfid f0,f8
-  double r = -std::fma(LdDv(t + 40), n, -a);              // fnmsub f13,f13,f0,f12
+  double r = -Fma(LdDv(t + 40), n, -a);              // fnmsub f13,f13,f0,f12
   const int64_t q = Fctidz(n);                            // fctidz f8,f0 (its bit 0, below)
-  r = -std::fma(LdDv(t + 48), n, -r);                     // fnmsub f13,f11,f0,f13
+  r = -Fma(LdDv(t + 48), n, -r);                     // fnmsub f13,f11,f0,f13
   const double r2 = r * r;                                // fmul f0,f13,f13
   double s = Poly(t, r2, LdDv(Host(base, kOneAddr)));     // fmadd f10.. / fmadd f0,f10,f0,f11
   s = s * r;                                              // fmul f0,f0,f13
@@ -391,8 +396,8 @@ uint64_t NativeCos(uint8_t* base, uint64_t xb) {
   const double n = double(k);                             // fcfid f0,f0; fmr f7,f0
   const double m = n - LdFs(t + 36);                      // fsub f0,f0,f13
   const int64_t q = Fctidz(n);                            // fctidz f13,f7 (its bit 0, below)
-  double r = -std::fma(LdDv(t + 40), m, -a);              // fnmsub f13,f10,f0,f12
-  r = -std::fma(LdDv(t + 48), m, -r);                     // fnmsub f13,f9,f0,f13
+  double r = -Fma(LdDv(t + 40), m, -a);              // fnmsub f13,f10,f0,f12
+  r = -Fma(LdDv(t + 48), m, -r);                     // fnmsub f13,f9,f0,f13
   const double r2 = r * r;                                // fmul f0,f13,f13
   double s = Poly(t, r2, LdDv(Host(base, kOneAddr)));     // fmadd f9.. / fmadd f0,f9,f0,f10
   s = s * r;                                              // fmul f0,f0,f13
@@ -598,12 +603,12 @@ uint64_t NativeCeil(uint8_t* base, uint64_t xb) {
 inline double AtanTail(const uint8_t* t, double f13, int32_t quadrant) {
   const double r2 = f13 * f13;                                // fmul f0,f13,f13
   double f10 = LdDv(t + 112) + r2;                            // fadd f10,f11,f0
-  double f11 = std::fma(LdDv(t + 80), r2, LdDv(t + 72));
-  f10 = std::fma(f10, r2, LdDv(t + 104));
-  f11 = std::fma(f11, r2, LdDv(t + 64));
-  f10 = std::fma(f10, r2, LdDv(t + 96));
-  f11 = std::fma(f11, r2, LdDv(t + 56));
-  const double f12 = std::fma(f10, r2, LdDv(t + 88));
+  double f11 = Fma(LdDv(t + 80), r2, LdDv(t + 72));
+  f10 = Fma(f10, r2, LdDv(t + 104));
+  f11 = Fma(f11, r2, LdDv(t + 64));
+  f10 = Fma(f10, r2, LdDv(t + 96));
+  f11 = Fma(f11, r2, LdDv(t + 56));
+  const double f12 = Fma(f10, r2, LdDv(t + 88));
   double v = f11 * r2;                                        // fmul f0,f11,f0
   v = v * f13;                                                // fmul f0,f0,f13
   v = v / f12;                                                // fdiv f0,f0,f12
@@ -632,7 +637,7 @@ uint64_t NativeAtan(uint8_t* base, uint64_t xb) {
       const double c40 = LdDv(t + 40);
       quadrant += 1;
       const double f11 = c40 + f13;
-      const double f0 = std::fma(c40, f13, -one);             // fmsub f0,f12,f13,f0
+      const double f0 = Fma(c40, f13, -one);             // fmsub f0,f12,f13,f0
       f13 = f0 / f11;
     }
     res = AtanTail(t, f13, quadrant);                         // loc_8234ECA0
@@ -680,7 +685,7 @@ bool NativeAtan2(uint8_t* base, uint64_t yb, uint64_t xb, uint64_t* out) {
       quadrant += 1;
       const double one = LdFs(t + 176);
       const double f11 = c40 + f13;
-      const double n = std::fma(c40, f13, -one);              // fmsub f0,f0,f13,f12
+      const double n = Fma(c40, f13, -one);              // fmsub f0,f0,f13,f12
       f13 = n / f11;
     }
     f0 = AtanTail(t, f13, quadrant);                          // loc_8234EDCC
@@ -727,14 +732,14 @@ bool NativeAsincos(uint8_t* base, uint64_t xb, uint64_t flag, bool inline_asin, 
   // loc_8234D060 / loc_8234CF70
   const uint32_t off = uint32_t(index << 3) & 0xFFFFFFF8u;    // rlwinm r10,r10,3,0,28
   double f10 = LdDv(t + 120) + f0;                            // fadd f10,f11,f0
-  double f11 = std::fma(LdDv(t + 80), f0, LdDv(t + 72));
-  f10 = std::fma(f10, f0, LdDv(t + 112));
-  f11 = std::fma(f11, f0, LdDv(t + 64));
-  f10 = std::fma(f10, f0, LdDv(t + 104));
-  f11 = std::fma(f11, f0, LdDv(t + 56));
-  f10 = std::fma(f10, f0, LdDv(t + 96));
-  f11 = std::fma(f11, f0, LdDv(t + 48));
-  const double f12 = std::fma(f10, f0, LdDv(t + 88));
+  double f11 = Fma(LdDv(t + 80), f0, LdDv(t + 72));
+  f10 = Fma(f10, f0, LdDv(t + 112));
+  f11 = Fma(f11, f0, LdDv(t + 64));
+  f10 = Fma(f10, f0, LdDv(t + 104));
+  f11 = Fma(f11, f0, LdDv(t + 56));
+  f10 = Fma(f10, f0, LdDv(t + 96));
+  f11 = Fma(f11, f0, LdDv(t + 48));
+  const double f12 = Fma(f10, f0, LdDv(t + 88));
   double v = f11 * f0;                                        // fmul f0,f11,f0
   v = v * f13;                                                // fmul f0,f0,f13
   v = v / f12;                                                // fdiv f0,f0,f12
@@ -767,14 +772,14 @@ uint64_t NativeExp(uint8_t* base, uint64_t xb) {
   const double ln2 = LdDv(t + 96);                        // lfd f13,-19432(r10)
   const double scaled = x * LdDv(t + 24);                 // fmul f0,f1,f0
   const double n = double(Fctid(scaled));                 // fctid; fcfid
-  const double r = -std::fma(n, ln2, -x);                 // fnmsub f13,f0,f13,f1
+  const double r = -Fma(n, ln2, -x);                 // fnmsub f13,f0,f13,f1
   const uint32_t k = Fctiwz(n);                           // fctiwz f10,f0; stfiwx; lwz r10
   const double g = r * r;                                 // fmul f0,f13,f13
-  double p = std::fma(g, LdDv(t + 64), LdDv(t + 56));     // fmadd f10,f0,f12,f10
-  double q = std::fma(g, LdDv(t + 88), LdDv(t + 80));     // fmadd f11,f0,f11,f12
-  p = std::fma(p, g, LdDv(t + 48));                       // fmadd f10,f10,f0,f12
+  double p = Fma(g, LdDv(t + 64), LdDv(t + 56));     // fmadd f10,f0,f12,f10
+  double q = Fma(g, LdDv(t + 88), LdDv(t + 80));     // fmadd f11,f0,f11,f12
+  p = Fma(p, g, LdDv(t + 48));                       // fmadd f10,f10,f0,f12
   const double half = LdDv(t + 72);
-  q = std::fma(q, g, half);                               // fmadd f11,f11,f0,f12
+  q = Fma(q, g, half);                               // fmadd f11,f11,f0,f12
   const double pr = p * r;                                // fmul f0,f10,f13
   const double den = q - pr;                              // fsub f13,f11,f0
   const uint64_t m = uint64_t(k) + 1;                     // addic. r10,r10,1 (64-bit)
@@ -844,15 +849,15 @@ uint64_t NativeLog(uint8_t* base, uint64_t xb) {
   const double w = z * z;                                 // fmul f0,f13,f13
   const double f7a = w - LdDv(t + 0x68);                  // fsub f7,f0,f9
   const double f6 = nd * LdDv(t + 0x60);                  // fmul f6,f12,f9
-  double f9 = -std::fma(w, LdDv(t + 0x70), -LdDv(t + 40));  // fnmsub f9,f0,f11,f9
-  const double f7 = std::fma(f7a, w, LdDv(t + 64));       // fmadd f7,f7,f0,f11
-  f9 = std::fma(f9, w, -LdDv(t + 0x58));                  // fmsub f9,f9,f0,f11
-  const double f11 = std::fma(f7, w, -LdDv(t + 0x50));    // fmsub f11,f7,f0,f11
+  double f9 = -Fma(w, LdDv(t + 0x70), -LdDv(t + 40));  // fnmsub f9,f0,f11,f9
+  const double f7 = Fma(f7a, w, LdDv(t + 64));       // fmadd f7,f7,f0,f11
+  f9 = Fma(f9, w, -LdDv(t + 0x58));                  // fmsub f9,f9,f0,f11
+  const double f11 = Fma(f7, w, -LdDv(t + 0x50));    // fmsub f11,f7,f0,f11
   double r = f9 * w;                                      // fmul f0,f9,f0
   r = r / f11;                                            // fdiv f0,f0,f11
   r = r + one;                                            // fadd f0,f0,f8
-  r = std::fma(r, z, -f6);                                // fmsub f0,f0,f13,f6
-  r = std::fma(nd, LdDv(t + 8), r);                       // fmadd f1,f12,f10,f0
+  r = Fma(r, z, -f6);                                // fmsub f0,f0,f13,f6
+  r = Fma(nd, LdDv(t + 8), r);                       // fmadd f1,f12,f10,f0
   return Bits(r);
 }
 
@@ -1055,12 +1060,12 @@ bool NativePow(uint8_t* base, uint64_t xb, uint64_t yb, bool use_log, uint64_t* 
     const double z = s * LdDv(Host(base, kTwoAddr));      // fmul f0,f13,f0
     const double v = z * z;                               // fmul f13,f0,f0
     const double zf = z * LdDv(t + 224);                  // fmul f8,f0,f9
-    double pl = std::fma(v, LdDv(t + 256), LdDv(t + 248));  // fmadd f9,f13,f12,f9
-    pl = std::fma(pl, v, LdDv(t + 240));                  // fmadd f9,f9,f13,f12
-    pl = std::fma(pl, v, LdDv(t + 232));                  // fmadd f12,f9,f13,f12
+    double pl = Fma(v, LdDv(t + 256), LdDv(t + 248));  // fmadd f9,f13,f12,f9
+    pl = Fma(pl, v, LdDv(t + 240));                  // fmadd f9,f9,f13,f12
+    pl = Fma(pl, v, LdDv(t + 232));                  // fmadd f12,f9,f13,f12
     double w = pl * v;                                    // fmul f13,f12,f13
     w = w * z;                                            // fmul f13,f13,f0
-    w = std::fma(w, LdDv(t + 216), zf);                   // fmadd f13,f13,f11,f8
+    w = Fma(w, LdDv(t + 216), zf);                   // fmadd f13,f13,f11,f8
     u2 = w + z;                                           // fadd f13,f13,f0
   }
   // y log2(x) in sixteenths (0x8234E040), kept exact in pieces.
@@ -1070,11 +1075,11 @@ bool NativePow(uint8_t* base, uint64_t xb, uint64_t yb, bool use_log, uint64_t* 
   double f13 = double(Fctid(f12));                        // fctid; fcfid
   f13 = f13 * sixteenth;                                  // y1
   f12 = y - f13;                                          // y2
-  f12 = std::fma(f12, u1, f11);                           // fmadd f12,f12,f10,f11
+  f12 = Fma(f12, u1, f11);                           // fmadd f12,f12,f10,f11
   f11 = f12 * c16;
   f11 = double(Fctid(f11));
   f11 = f11 * sixteenth;
-  f13 = std::fma(f13, u1, f11);                           // fmadd f13,f13,f10,f11
+  f13 = Fma(f13, u1, f11);                           // fmadd f13,f13,f10,f11
   const double f9 = f12 - f11;                            // fsub f9,f12,f11
   f12 = f13 * c16;
   f12 = double(Fctid(f12));
@@ -1100,12 +1105,12 @@ bool NativePow(uint8_t* base, uint64_t xb, uint64_t yb, bool use_log, uint64_t* 
     iw += 1;                                              // addi r11,r11,1
     f13 = f13 - sixteenth;                                // fsub f13,f13,f31
   }
-  double pe = std::fma(f13, LdDv(t + 312), LdDv(t + 304));  // fmadd f12,f13,f0,f12
-  pe = std::fma(pe, f13, LdDv(t + 296));
-  pe = std::fma(pe, f13, LdDv(t + 288));
-  pe = std::fma(pe, f13, LdDv(t + 280));
-  pe = std::fma(pe, f13, LdDv(t + 272));
-  pe = std::fma(pe, f13, LdDv(t + 264));                  // fmadd f0,f12,f13,f0
+  double pe = Fma(f13, LdDv(t + 312), LdDv(t + 304));  // fmadd f12,f13,f0,f12
+  pe = Fma(pe, f13, LdDv(t + 296));
+  pe = Fma(pe, f13, LdDv(t + 288));
+  pe = Fma(pe, f13, LdDv(t + 280));
+  pe = Fma(pe, f13, LdDv(t + 272));
+  pe = Fma(pe, f13, LdDv(t + 264));                  // fmadd f0,f12,f13,f0
   const int32_t iws = int32_t(iw);
   int32_t mp = iws >> 4;                                  // srawi r9,r11,4
   if (iws < 0 && (iw & 0xF) != 0) mp += 1;                // addze r9,r9 (rounds toward zero)
@@ -1113,7 +1118,7 @@ bool NativePow(uint8_t* base, uint64_t xb, uint64_t yb, bool use_log, uint64_t* 
   const uint32_t pp = (uint32_t(mp) << 4) - iw;           // rlwinm r9,r30,4,0,27; subf r11,r11,r9
   if (pp > 16) return false;                              // (0..16 always: the table's 17 powers)
   const double a = LdDv(t + 8 + pp * 8);                  // lfdx f12,r11,r10 (r31 + 8)
-  pe = std::fma(pe, f13, one);                            // fmadd f0,f0,f13,f26
+  pe = Fma(pe, f13, one);                            // fmadd f0,f0,f13,f26
   const double r = pe * a;                                // fmul f31,f0,f12
   const int32_t e = PowGetExp(Bits(r)) + mp;              // add r4,r3,r30
   *out = PowScale(base, r, e, sign);
@@ -1158,8 +1163,8 @@ bool NativeTan(uint8_t* base, uint64_t xb, uint64_t* out) {
   if (ax > LdDv(t + 16)) return false;                     // lfd f13,16(r31); fcmpu; ble cr6
   const double n = TanRound(base, x * LdDv(t + 0));        // fmul f1,f31,f0; bl sub_82356730
   const uint8_t* h = Host(base, kTanHalfPiAddr);
-  const double f0 = -std::fma(LdDv(h + 0), n, -x);         // fnmsub f0,f0,f1,f31
-  const double r = -std::fma(LdDv(h + 8), n, -f0);         // fnmsub f1,f13,f1,f0 (stfd 88(r1))
+  const double f0 = -Fma(LdDv(h + 0), n, -x);         // fnmsub f0,f0,f1,f31
+  const double r = -Fma(LdDv(h + 8), n, -f0);         // fnmsub f1,f13,f1,f0 (stfd 88(r1))
   const uint32_t q = uint32_t(Fctidz(Dbl(Bits(n) & ~kSign)));  // fabs f12,f1; fctidz; stfiwx 80(r1)
   const double ar = r < zero ? Dbl(Bits(r) ^ kSign) : r;   // fneg f0,f1 / fmr f0,f1
   double num, den;                                         // f12 and f0
@@ -1171,14 +1176,14 @@ bool NativeTan(uint8_t* base, uint64_t xb, uint64_t* out) {
     den = LdDv(t + 48);                                    // lfd f0,48(r31)
   } else {
     const double r2 = r * r;                               // fmul f0,f1,f1
-    double p = -std::fma(r2, LdDv(t + 112), -LdDv(t + 32));  // fnmsub f11,f0,f13,f11
-    double s = std::fma(r2, LdDv(t + 80), -LdDv(t + 104));   // fmsub f12,f0,f12,f13
-    p = std::fma(p, r2, -LdDv(t + 96));                    // fmsub f11,f11,f0,f13
-    s = std::fma(s, r2, LdDv(t + 64));                     // fmadd f10,f12,f0,f13
-    p = std::fma(p, r2, LdDv(t + 48));                     // fmadd f11,f11,f0,f13
-    s = std::fma(s, r2, -LdDv(t + 88));                    // fmsub f10,f10,f0,f12
+    double p = -Fma(r2, LdDv(t + 112), -LdDv(t + 32));  // fnmsub f11,f0,f13,f11
+    double s = Fma(r2, LdDv(t + 80), -LdDv(t + 104));   // fmsub f12,f0,f12,f13
+    p = Fma(p, r2, -LdDv(t + 96));                    // fmsub f11,f11,f0,f13
+    s = Fma(s, r2, LdDv(t + 64));                     // fmadd f10,f12,f0,f13
+    p = Fma(p, r2, LdDv(t + 48));                     // fmadd f11,f11,f0,f13
+    s = Fma(s, r2, -LdDv(t + 88));                    // fmsub f10,f10,f0,f12
     num = p * r;                                           // fmul f12,f11,f1
-    den = std::fma(s, r2, LdDv(t + 48));                   // fmadd f0,f10,f0,f13
+    den = Fma(s, r2, LdDv(t + 48));                   // fmadd f0,f10,f0,f13
   }
   // n odd: -1/tan(r); even: tan(r). Then rlwinm. r11,r30,0,28,28: the old
   // control word's inexact-exception bit, which _ctrlfp hands back inverted

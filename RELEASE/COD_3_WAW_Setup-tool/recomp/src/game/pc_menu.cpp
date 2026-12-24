@@ -42,8 +42,10 @@
 
 #include "game/addresses.h"
 #include "game/guest.h"
+#include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 MenuFit, VirtualScreen: the pointer in the menus' space
 #include "game/button_prompts.h"
 #include "game/keybinds/binds.h"
+#include "game/render_resolution.h"  // [win-builds] 2026-12-01 res-fix rev 3.3: GetWindowPicture
 #if !defined(COD3_MP)
 #include "game/menu_slider.h"  // [claude-9b] the slider rows' number boxes
 #include "game/menu_video.h"
@@ -51,6 +53,9 @@
 #include "game/text_language.h"  // [acct2-ocr] the quit question in the chosen language
 #include "game/ultrawide.h"
 #include "ui/menus/cod3_menukit.h"  // [waw-decomp/menus2] 2026-11-23 native menus
+#if defined(COD3_MP)
+#include "game/mp/test_autojoin_mp.h"  // [rexglue-native thread2] 2026-12-01 tr2: cod3_debug_menu_route
+#endif
 
 REXCVAR_DEFINE_BOOL(cod3_pc_menus, true, "cod3/Mouse",
                     "Mouse and keyboard in the game's menus: the pointer selects, click to choose, "
@@ -70,6 +75,9 @@ REXCVAR_DEFINE_STRING(cod3_test_menu_input, "", "cod3/Debug",
                       "(game/pc_menu.cpp)");
 
 REXCVAR_DECLARE(bool, cod3_ultrawide_hud);
+#if defined(COD3_MP)
+REXCVAR_DECLARE(bool, cod3_debug_menu_route);  // [rexglue-native thread2] 2026-12-01 src3 (test_autojoin_mp.cpp)
+#endif
 
 namespace {
 
@@ -310,17 +318,34 @@ bool ToMenuSpace(rex::ui::Window* window, int32_t px, int32_t py, float* vx, flo
   const float ww = float(window->GetActualPhysicalWidth());
   const float wh = float(window->GetActualPhysicalHeight());
   if (ww < 1.0f || wh < 1.0f) return false;
-  const PictureRect pic = PictureInWindow(ww, wh);
+  PictureRect pic = PictureInWindow(ww, wh);
+  // [win-builds] 2026-12-01 res-fix rev 3.3: with the native renderer the picture is where ngl_side puts it
+  // (cod3::GetWindowPicture: a chosen size scaled into the window by Display scaling, or the presenter's own
+  // placement), in the window's pixels. Rev 3.3.1: the place ngl_vk really draws it now (cod3::ShownPictureRect,
+  // ngl_vk_window_rect)
+  if (cod3::WindowPicture shown; rex::cvar::GetFlagByName("cod3_native_vulkan") == "true" &&
+                                 cod3::GetWindowPicture(&shown) && shown.window_width && shown.window_height) {
+    const float kx = ww / float(shown.window_width), ky = wh / float(shown.window_height);
+    int32_t sx = 0, sy = 0;
+    uint32_t sw = 0, sh = 0;
+    cod3::ShownPictureRect(shown, &sx, &sy, &sw, &sh);
+    pic.x = float(sx) * kx;
+    pic.y = float(sy) * ky;
+    pic.w = float(sw) * kx;
+    pic.h = float(sh) * ky;
+  }
   if (pic.w < 1.0f || pic.h < 1.0f) return false;
   const float u = (float(px) - pic.x) / pic.w;
   const float v = (float(py) - pic.y) / pic.h;
   if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
-  float x = u * 640.0f;
-  const float shape = cod3::DisplayAspect();
-  if (shape > cod3::kSixteenByNine + 0.002f && REXCVAR_GET(cod3_ultrawide_hud))
-    x = 320.0f + (x - 320.0f) * shape / cod3::kSixteenByNine;
-  *vx = x;
-  *vy = v * 480.0f;
+  // [thread2 hudarea] 2026-12-01 round 3: the inverse of the menus' fit, x and y (hud_area.h MenuFit: the largest
+  // rectangle of the game's layout shape, bars at the sides on a wider picture, above and below at 16:10), in the
+  // game's virtual screen (read, not 640 / 480 typed). Was x only, on a wider picture only.
+  const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
+  float fit_x = 1.0f, fit_y = 1.0f;
+  cod3::hud_area::MenuFit(cod3::DisplayAspect(), &fit_x, &fit_y);
+  *vx = 0.5f * screen.w + (u - 0.5f) * screen.w / fit_x;
+  *vy = 0.5f * screen.h + (v - 0.5f) * screen.h / fit_y;
   return true;
 }
 
@@ -1163,14 +1188,32 @@ void Release(PPCContext& ctx, uint8_t* base, uint32_t system, uint32_t code) {
   VCall(ctx, base, system, pm::kSysRelease, code, MenuPlayer(ctx, base, system));
 }
 
+#if defined(COD3_MP)
+// [rexglue-native thread2] 2026-12-01 src3 (cod3_debug_menu_route, debug, off): what sent the press now being made,
+// for the route log: OnMenuInput sets it around its request (a key, or a click) and puts it back after; presses made
+// outside a request (a click's action once the highlight settles, a drag's steps) are the mouse's.
+const char* g_route_source = "mouse (settled click or drag)";  // game thread
+#endif
+
 // A button: pressed, and let go at once unless `hold` (a held arrow key).
 void Press(PPCContext& ctx, uint8_t* base, uint32_t system, uint32_t code, bool hold = false) {
   const uint64_t player = MenuPlayer(ctx, base, system);
   REXLOG_DEBUG("cod3: menu input {} (player {})", code, player);
+#if defined(COD3_MP)
+  // src3: the page before the press, for the route log
+  const bool route = REXCVAR_GET(cod3_debug_menu_route);
+  const uint32_t route_page = route ? CurrentPage(ctx, base, system) : 0;
+  const int32_t route_id = route ? int32_t(ReadU32(base, system + 0x1C)) : -1;
+#endif
   g_pressing_code = code;  // [menus-brightness]
   if (hold && IsDirection(code)) g_holding_code = code;
   VCall(ctx, base, system, pm::kSysButton, code, player);
   g_pressing_code = 0;
+#if defined(COD3_MP)
+  if (route)
+    cod3::mp_test::MenuRoutePress(base, system, code, uint32_t(player), g_route_source, route_page,
+                                  CurrentPage(ctx, base, system), route_id);
+#endif
   if (IsDirection(code) && !hold) Release(ctx, base, system, code);
 }
 
@@ -1771,6 +1814,10 @@ void OnMenuInput(PPCContext& ctx, uint8_t* base, uint32_t system) {
   }
 
   if (request) {
+#if defined(COD3_MP)
+    // src3: the route log's source for this request's presses (put back after the switch)
+    g_route_source = request->ask == Ask::kClick ? "mouse click" : "key";
+#endif
     switch (request->ask) {
       case Ask::kButton:
         Press(ctx, base, system, request->code);
@@ -1788,6 +1835,9 @@ void OnMenuInput(PPCContext& ctx, uint8_t* base, uint32_t system) {
         Click(ctx, base, system, page, request->x, request->y);
         break;
     }
+#if defined(COD3_MP)
+    g_route_source = "mouse (settled click or drag)";  // src3
+#endif
   }
   // [menus-brightness] A gauge being dragged (or going to where it was
   // clicked): at most one step a frame.
@@ -2407,6 +2457,10 @@ bool TakeMove(PPCContext& ctx, uint8_t* base, uint32_t system, uint32_t code);
 // the pad's (from ProcessInput) and ours. Only watched, for cod3_menu_trace.
 REX_EXTERN(__imp__FEMenuSystem__vfunc_17);
 REX_HOOK_RAW(FEMenuSystem__vfunc_17) {
+#if defined(COD3_MP)
+  // [rexglue-native thread2] 2026-12-01 src3 (cod3_debug_menu_route, debug, off): every button, uncapped
+  cod3::mp_test::MenuRouteButton(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+#endif
   if (REXCVAR_GET(cod3_menu_trace))
     REXLOG_INFO("cod3: menu trace: button {} (player {}, system {:08X})", ctx.r4.u32, int32_t(ctx.r5.u32),
                 ReadU32(base, ctx.r3.u32));
@@ -2591,12 +2645,24 @@ REX_HOOK_RAW(FrontEndMenuSystem__vfunc_14) {
 
 REX_EXTERN(__imp__InGameMenuSystem__vfunc_14);
 REX_HOOK_RAW(InGameMenuSystem__vfunc_14) {
+#if defined(COD3_MP)
+  // [rexglue-native thread2] 2026-12-01 tr2 (cod3_debug_menu_route, debug, off): the system's client, the active one
+  const uint32_t route_outer = cod3::mp_test::MenuRouteDrawBegin(base, ctx.r3.u32);
+#endif
   // [waw-decomp/menus2] 2026-11-23 the native menus' page (cod3_native_menus) is drawn by the overlay instead
-  if (cod3::nativemenus::DrawSystem(ctx, base, ctx.r3.u32)) return;
+  if (cod3::nativemenus::DrawSystem(ctx, base, ctx.r3.u32)) {
+#if defined(COD3_MP)
+    cod3::mp_test::MenuRouteDrawEnd(route_outer);  // tr2
+#endif
+    return;
+  }
   const uint32_t outer = t_drawing_system;
   t_drawing_system = ctx.r3.u32;
   __imp__InGameMenuSystem__vfunc_14(ctx, base);
   t_drawing_system = outer;
+#if defined(COD3_MP)
+  cod3::mp_test::MenuRouteDrawEnd(route_outer);  // tr2
+#endif
 }
 
 REX_EXTERN(__imp__DialogMenuSystem__vfunc_14);

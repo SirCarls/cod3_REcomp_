@@ -62,7 +62,7 @@ class GlslcArgsTests(unittest.TestCase):
 class PipelineTests(unittest.TestCase):
     """The Pipeline's own steps, on a stand-in without a build behind it."""
 
-    def make(self, windows: bool, native: bool = True, cod3: bool = True):
+    def make(self, windows: bool, native: bool = True, compiles: bool = True):
         p = pipeline.Pipeline.__new__(pipeline.Pipeline)
         p.tools_dir = Path("/w/tools")
         p.log = mock.Mock()
@@ -71,7 +71,8 @@ class PipelineTests(unittest.TestCase):
                    mock.patch.object(pipeline, "IS_LINUX", not windows),
                    mock.patch.object(pipeline.Pipeline, "native", new_callable=mock.PropertyMock,
                                      return_value=native),
-                   mock.patch.object(pipeline.Pipeline, "_builds_cod3", return_value=cod3)]
+                   mock.patch.object(pipeline.Pipeline, "_glslc_names",
+                                     return_value=pipeline.NGL_VK_GLSLC_NAMES if compiles else ())]
         for m in patches:
             m.start()
             self.addCleanup(m.stop)
@@ -105,7 +106,7 @@ class PipelineTests(unittest.TestCase):
         with mock.patch.object(pipeline, "system_glslc", return_value=None), \
                 mock.patch("c3w.bro_windows.have_download", return_value=False):
             self.assertTrue(self.make(windows=True)._ngl_vk_needs_glslang())
-            self.assertFalse(self.make(windows=True, cod3=False)._ngl_vk_needs_glslang())   # a port's build
+            self.assertFalse(self.make(windows=True, compiles=False)._ngl_vk_needs_glslang())   # no such renderer
             self.assertFalse(self.make(windows=True, native=False)._ngl_vk_needs_glslang())
             self.assertFalse(self.make(windows=False)._ngl_vk_needs_glslang())
         with mock.patch.object(pipeline, "system_glslc", return_value=None), \

@@ -1,0 +1,16 @@
+diff --git a/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c b/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
+--- a/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
++++ b/thirdparty/sdl3/src/audio/pipewire/SDL_pipewire.c
+@@ -1017,6 +1017,12 @@
+     if (device->hidden->stream_init_status != PW_READY_FLAG_ALL_BITS) {
+         int bufsize = 0;
+         Uint8 *buf = PIPEWIRE_GetDeviceBuf(device, &bufsize);
++        // [cod3-port] GetDeviceBuf returns NULL, with hidden->pw_buf left NULL, when PipeWire has no free buffer or
++        // its data isn't mapped; PlayDevice would then read pw_buf->buffer (signal 11 at start-up). Nothing was
++        // dequeued (or it was already queued back) and nothing was mixed, so there is nothing to queue or drop.
++        if (!buf) {
++            return;
++        }
+         if (buf && bufsize) {
+             SDL_memset(buf, device->silence_value, bufsize);
+         }

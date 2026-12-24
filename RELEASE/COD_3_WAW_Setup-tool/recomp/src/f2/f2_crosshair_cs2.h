@@ -70,8 +70,17 @@ enum Outline : int { kOutlineNone = 0, kOutlineFull = 1, kOutlineHalf = 2 };
 enum ColorFrom : int { kColorGame = 0, kColorOwnPerCase = 1, kColorConstant = 2 };
 enum Case : int { kCaseNormal = 0, kCaseEnemy = 1, kCaseFriendly = 2, kCaseDead = 3, kCaseCount = 4 };
 
-// CS2's grenade crosshair: one switch and one delay for each kind.
-enum Grenade : int { kFlash = 0, kExplosive = 1, kFire = 2, kSmoke = 3, kDecoy = 4, kGrenadeCount = 5 };
+// CS2's grenade crosshair: one switch and one delay for each kind of grenade.
+// [acct2-ocr] 2026-11-29 (owner 04:17: "Any mention of decoy grenades or CS2 specific equipment probably shouldn't be
+// mentioned. Find their in-game couterpart.") The kinds are the Call of Duty games' own, each game naming its own
+// grenades (Caps::grenade_label): a flash or stun grenade, a frag (or another that blows up), a fire grenade, a smoke
+// grenade, one more kind of the game's own (Call of Duty 4's stun grenade, Black Ops' concussion and Nova gas), and
+// (owner 05:01: "There's also monkey bombs") a lure, what draws the enemy to it (Zombies' monkey bomb, Black Ops'
+// decoy). The saved text keeps the first five in the places CS2's five had and the lure after them, so older settings
+// read back as they were (the lure off) and an older build reads the first five of newer settings.
+enum Grenade : int { kFlash = 0, kExplosive = 1, kFire = 2, kSmoke = 3, kOther = 4, kLure = 5, kGrenadeCount = 6 };
+// A kind's plain name, for a game that gives none of its own ("Frag grenade").
+const char* GrenadeName(int kind);
 
 struct Rgba {
   uint8_t r = 255, g = 255, b = 255, a = 255;
@@ -192,8 +201,11 @@ struct Caps {
   bool recoil = false;        // the view's kick, for follow recoil
   bool sights = false;        // how far the sights are up, for the iron sight dot
   bool grenades = false;      // which grenade is out
-  // [acct2-ocr] 2026-11-22 the kinds of grenade the game has (1 << Grenade each); a kind it lacks has its row greyed
-  uint32_t grenade_kinds = (1u << kGrenadeCount) - 1u;
+  // [acct2-ocr] 2026-11-22 the kinds of grenade the game has (1 << Grenade each). [acct2-ocr] 2026-11-29 the page has a
+  // row only for these, named as the game names them (grenade_label; nullptr: GrenadeName's); every Call of Duty has a
+  // frag and a smoke grenade.
+  uint32_t grenade_kinds = (1u << kExplosive) | (1u << kSmoke);
+  std::array<const char*, kGrenadeCount> grenade_label{};
   bool scope = false;         // the sniper scope is up
   // [acct2-ocr] 2026-11-22 the game takes the scope down after a shot and up again (CS2's delay unscope and auto
   // rezoom act on that); without it those two rows are greyed while the scope's other rows work
@@ -224,7 +236,7 @@ struct View {
   float recoil_x = 0, recoil_y = 0;  // the kick, in the view's pixels
   float sights = 0;         // 0 hip, 1 the sights up
   bool over_friendly = false;
-  int grenade = -1;         // kFlash..kDecoy while one is out
+  int grenade = -1;         // kFlash..kLure while one is out
   float grenade_seconds = 0;  // since it was taken out
   bool scoped = false;
   // [acct2-ocr] 2026-11-22 how far the scope's picture is up (0 to 1: the game's own fade), and the view's width in the

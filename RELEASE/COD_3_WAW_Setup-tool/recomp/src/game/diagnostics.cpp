@@ -427,7 +427,8 @@ void LevelLoadEnd() {
   }
   g_load_start = {};
   g_avg_frame_s = 0.0;  // a new level: don't compare with the menu's frame times
-  cod3::ngl_side::OnLevelLoaded();  // [acct2-bro] side230: the native renderer may forget the level before
+  // [acct2-bro] side230: the native renderer may forget the level before; 2026-11-28 pools1128: told its name
+  cod3::ngl_side::OnLevelLoaded(g_load_map);
 }
 
 void RecordPerfLine(const std::string& line) {

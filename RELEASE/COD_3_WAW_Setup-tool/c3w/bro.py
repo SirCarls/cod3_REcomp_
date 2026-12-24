@@ -32,9 +32,9 @@ The Big Red One tab (games.py) builds it in the same steps as Call of Duty 3's S
    [waw-decomp/speed1] 2026-11-23 (owner 21:00: "keep the BRO and FH lift cache even with cleanup
    on"): the cache is kept with cleanup on too, compressed, in <work>/tools/lift-cache/bro (LiftCache);
    --clear-lift-cache empties it on purpose.
-5. Build bro/ with CMake against that C: graphics on ../ngl_vk; the window, sound and pads through SDL3, the static
-   SDL3 Call of Duty 3's SDK builds when that SDK is in the same work folder (both games then use one SDL), else the
-   system's own SDL3 (owner 2026-11-07 10:04: "Ok just use what cod3 has").
+5. Build bro/ with CMake against that C: graphics on ../ngl_vk; the window, sound and pads through SDL3, on Linux
+   always the static SDL3 of Call of Duty 3's SDK (owner 2026-11-07 10:04: "Ok just use what cod3 has"). Step 1 makes
+   that SDK in the work folder when it isn't there yet (borrowed_sdk.py).
    [waw-decomp] 2026-11-16: while the recompiler runs (one processor core), what doesn't need its C is built beside
    it (the Windows version's SDL3, both builds' libraries); then the Linux and Windows versions are built side by
    side, sharing the jobs.
@@ -61,12 +61,18 @@ import time
 import zlib   # [waw-decomp/speed1] (zlib.error: a damaged archive)
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from . import bro_windows, common, controller_db, deps, disc_hd, upscale
+from . import bro_windows, common, controller_db, deps, disc_hd, disc_programs, git_folder, sdk_builds, upscale
 from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Install, Log, Runner, SetupError, human, is_within
+from .borrowed_sdk import BorrowedSdk, SdkParts   # [portable-1221] 2026-12-21 SDL3 and Dear ImGui, on Linux
+from .build_result import BuildResult
+from .start_check import START_CHECK   # [missing-deps] why a Linux game can't start
+from .project_paths import BuildCaches
 from .xiso import XisoImage
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 jobs, linker, compiler cache and link pool for this PC
+from .bro_steps import BuildSteps
+from . import xbox_package   # [pkg-1215] 2026-12-15 AppImage or bin/, and the disc's picture as the icon
 
 GAME_NAME = "Call of Duty 2: Big Red One"
 OUTPUT_SUBDIR = "bro"          # <output>/bro: the game, its saves and its launcher
@@ -79,8 +85,19 @@ XBOXRECOMP_URL = "https://github.com/sp00nznet/xboxrecomp.git"
 XBOXRECOMP_VERSION = "0.16.0"
 XBOXRECOMP_COMMIT = "f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b"
 # Capstone, the disassembler xboxrecomp's steps import, from PyPI: a pinned version, wheels only (nothing is
-# built or run to install it).
+# built or run to install it). [portable-1221] 2026-12-22 pip checks the wheel against these SHA-256 values, the ones
+# PyPI publishes for the version's wheels, and installs nothing else.
 CAPSTONE = "capstone==5.0.9"
+CAPSTONE_WHEELS: Dict[str, str] = {
+    "win_amd64": "732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0",
+    "manylinux_2_17_x86_64": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e",
+    "manylinux_2_17_aarch64": "41772ad0c71aa5d3e97d541e802593c2e71fb94ac7e20d4202f97ce2a3eb8ed5",
+    "musllinux_1_2_x86_64": "cfec34e6e01472fe60850c87c5bea9918c274fa2a605b510e6489bf87c0c9960",
+    "musllinux_1_2_aarch64": "69064219c814ad64af35469a7c4ddd19b730cacb96a1a796435ccde0e1567d05",
+    "macosx_10_9_universal2": "58a874d9a6cb15122135b1385a782e5b54c8a4d9396161b6498465046d2e0442",
+    "macosx_10_9_x86_64": "8c4a1d7134d7d5290e5d77066500385f2c7a4bf66835ccbfde5180042d508b3c",
+    "macosx_11_0_arm64": "fc269c5082e17d7f9f265cd6980e2fdc6ab572df913951d76db0357e06b8001d",
+}
 
 # The discs the port builds from, by the MD5 of their default.xbe ([acct2-ocr] 2026-11-12, the owner 18:07: "we need
 # to make sure the setup tool has the MD5s of the discs that can be used"). Each disc's own default.xbe is
@@ -143,19 +160,19 @@ DEFAULT_MOUSE_SPEED = 1600
 MIN_CMAKE = (3, 20)
 PKGCONFIG = {"sdl2": "SDL2", "vulkan": "the Vulkan loader", "libcrypto": "OpenSSL"}
 LINUX_PACKAGES: Dict[str, List[str]] = {
-    "apt": ["git", "cmake", "build-essential", "pkg-config", "libsdl2-dev", "libsdl3-dev", "libvulkan-dev", "glslc",
-            "libssl-dev", "python3-venv"],
-    "dnf": ["git", "cmake", "gcc", "make", "pkgconf-pkg-config", "SDL2-devel", "sdl2-compat-devel", "SDL3-devel",
+    "apt": ["git", "cmake", "build-essential", "pkg-config", "libsdl2-dev", "libvulkan-dev", "glslc", "libssl-dev",
+            "python3-venv"],
+    "dnf": ["git", "cmake", "gcc", "make", "pkgconf-pkg-config", "SDL2-devel", "sdl2-compat-devel",
             "vulkan-loader-devel", "vulkan-headers", "glslc", "openssl-devel"],
-    "pacman": ["git", "cmake", "base-devel", "pkgconf", "sdl2", "sdl3", "vulkan-icd-loader", "vulkan-headers",
-               "shaderc", "openssl"],
-    "zypper": ["git", "cmake", "gcc", "make", "pkg-config", "libSDL2-devel", "SDL3-devel", "vulkan-devel", "shaderc",
+    "pacman": ["git", "cmake", "base-devel", "pkgconf", "sdl2", "vulkan-icd-loader", "vulkan-headers", "shaderc",
+               "openssl"],
+    "zypper": ["git", "cmake", "gcc", "make", "pkg-config", "libSDL2-devel", "vulkan-devel", "shaderc",
                "libopenssl-devel", "python3"],
-    "xbps": ["git", "cmake", "base-devel", "pkg-config", "SDL2-devel", "SDL3-devel", "vulkan-loader-devel",
-             "Vulkan-Headers", "shaderc", "openssl-devel", "python3"],
+    "xbps": ["git", "cmake", "base-devel", "pkg-config", "SDL2-devel", "vulkan-loader-devel", "Vulkan-Headers",
+             "shaderc", "openssl-devel", "python3"],
 }
-# (SDL2: xboxrecomp's input library still looks for it. SDL3: the window, sound and pads, when Call of Duty 3's SDK
-# isn't in the work folder; distributions without an SDL3 package skip the name.)
+# (SDL2: xboxrecomp's input library still looks for it. SDL3 isn't here: it comes from the ReXGlue SDK, whose own
+# packages deps.py has.)
 # Room the build needs besides the game's own files: the recompiler's tables and the C (about 0.6 GB), the build
 # (about 0.4 GB).
 WORK_ROOM = 1_500_000_000
@@ -164,6 +181,11 @@ WINDOWS_ROOM = 1_600_000_000
 # [waw-decomp/speed1] 2026-11-23 a disc's entry in the lift cache besides (LiftCache: the tables and
 # the C, about 0.3 GB, compressed; 400 MB uncompressed before)
 LIFT_CACHE_ROOM = 100_000_000
+# [bro1-native1] 2026-12-15 the multiplayer program (bro_mp.py): its lift, sources and both builds took 456 MB
+MP_ROOM = 600_000_000
+# [portable-1221] 2026-12-21 the ReXGlue SDK in a work folder that has none yet: its source, build and installed files
+# took 1.1 GB on Linux
+SDK_ROOM = 1_300_000_000
 
 # The recompiler's steps: (key, what the log says, share of the build's time).
 STEPS: Tuple[Tuple[str, str, float], ...] = (
@@ -350,11 +372,14 @@ class Layout:
     def python(self) -> Path:
         return self.python_env / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
 
-    # Call of Duty 3's SDK in the same work folder (pipeline.py's sdk_install), when it has been built there
+    # Call of Duty 3's SDK in the same work folder (pipeline.py's sdk_src and sdk_install; borrowed_sdk.py)
+    @property
+    def sdk(self) -> Path:
+        return self.tools.parent / "rexglue-sdk"
+
     @property
     def sdk_sdl3(self) -> Path:
-        preset = "win-amd64" if IS_WINDOWS else "linux-amd64"
-        return self.tools.parent / "rexglue-sdk" / "out" / "install" / preset / "lib" / "cmake" / "SDL3"
+        return sdk_builds.for_system(IS_WINDOWS).install_folder(self.sdk) / "lib" / "cmake" / "SDL3"
 
     # In the work folder (deleted at the end)
     @property
@@ -393,10 +418,40 @@ class Layout:
         return self.work / "xboxrecomp.stamp.json"
 
     @property
+    def steps(self) -> BuildSteps:
+        """What this version of the port asks of the build (bro/config/build_steps.json)."""
+        return BuildSteps.of(self.repo / "bro")
+
+    @property
+    def has_level_scripts(self) -> bool:
+        """Compiled level scripts that call the engine through the script interface's table (iface_direct.py)."""
+        return True
+
+    @property
+    def changed_constants(self) -> Tuple[int, ...]:
+        """Addresses in the xbe's read-only data that bro/src writes at run time, so rdata_constants.py leaves them in
+        memory: the meter drained a second of sprint (SPRINT_DRAIN, bro/src/settings/bro_tweaks.c)."""
+        return (0x0082E908,)
+
+    @property
     def lift_cache(self) -> Path:
         """The recompiler's output kept between builds (LiftCache; [waw-decomp/speed1] 2026-11-23: in tools/, which a
         cleanup keeps, one folder per game: bro, fh)."""
         return self.tools / "lift-cache" / self.work.name
+
+    # [bro1-native1] 2026-12-15 what the multiplayer program (bro_mp.py's layouts) has different
+    @property
+    def program(self) -> str:
+        return "bro"
+
+    @property
+    def title(self) -> str:
+        return "Big Red One"
+
+    @property
+    def cmake_extra(self) -> List[str]:
+        """More of CMake's arguments, for both systems' builds."""
+        return []
 
     # In the project folder
     @property
@@ -424,10 +479,11 @@ def layout(output: Path, work: Path, repo: Optional[Path] = None) -> Layout:
 def check_project(lay: Layout) -> None:
     """The port's sources are next to the setup tool (a copy with only the tool has none)."""
     need = [lay.bro_src / "CMakeLists.txt", lay.stand_ins, lay.seeds, lay.repo / "ngl_vk" / "CMakeLists.txt",
-            lay.repo / "tools" / "bro_decomp" / "ngl_stubs.py",
+            lay.repo / "tools" / "bro_decomp" / "ngl_stubs.py", *(command[0] for command in lift_passes(lay)),
             # [acct2-bro] 2026-11-28: bro/CMakeLists.txt stops without the controls' rules next to bro/ (its
             # INPUTKIT_DIR), and only after the recompiler has run: say so before it does.
-            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake"]
+            lay.repo / "inputkit" / "cmake" / "Inputkit.cmake",
+            lay.repo / "xplat" / "cmake" / "XplatSdl3.cmake"]   # [portable-1221] and without this one
     missing = [str(p.relative_to(lay.repo)) for p in need if not p.is_file()]
     if missing:
         raise SetupError("The Big Red One port's sources aren't in this copy of the project (missing: "
@@ -459,10 +515,10 @@ class Tools:
     missing_modules: List[str] = field(default_factory=list)   # pkg-config names
     venv: bool = True
     cmake_version: Tuple[int, ...] = ()
-    sdl3: Optional[Path] = None     # Call of Duty 3's SDK's SDL3 CMake package, when it is built in the work folder
-    system_sdl3: bool = False       # else the system's SDL3 (pkg-config sdl3)
+    sdl3: Optional[Path] = None     # the SDK's SDL3 for the Linux build (borrowed_sdk.py); Windows: bro_windows.py's
 
     def problems(self) -> List[str]:
+        """What is missing."""
         out = []
         if not self.git:
             out.append("git")
@@ -475,9 +531,6 @@ class Tools:
         if not self.pkgconfig:
             out.append("pkg-config")
         out += [f"{PKGCONFIG.get(m, m)} (development files)" for m in self.missing_modules]
-        if not (self.sdl3 or self.system_sdl3):
-            out.append("SDL3 (development files; or build Call of Duty 3 first with the same work folder, and its "
-                       "SDK's SDL3 is used)")
         if not self.venv:
             out.append("Python's venv module (python3-venv)")
         return out
@@ -488,9 +541,8 @@ def _version(text: str) -> Tuple[int, ...]:
     return tuple(int(x) for x in m.groups() if x is not None) if m else ()
 
 
-def find_tools(runner: Runner, sdk_sdl3: Optional[Path] = None) -> Tools:
-    """What this PC has for the build. sdk_sdl3: where Call of Duty 3's SDK keeps its SDL3 CMake package
-    (Layout.sdk_sdl3), used when it is there."""
+def find_tools(runner: Runner) -> Tools:
+    """What this PC has for the build."""
     which = shutil.which
     t = Tools(git=_path(which("git")), cmake=_path(which("cmake")), ninja=_path(which("ninja")),
               cc=_path(which("cc") or which("gcc") or which("clang")), glslc=_path(which("glslc")),
@@ -501,9 +553,6 @@ def find_tools(runner: Runner, sdk_sdl3: Optional[Path] = None) -> Tools:
         t.missing_modules = [m for m in PKGCONFIG if runner.capture([t.pkgconfig, "--exists", m])[0] != 0]
     else:
         t.missing_modules = list(PKGCONFIG)
-    if sdk_sdl3 is not None and (Path(sdk_sdl3) / "SDL3Config.cmake").is_file():
-        t.sdl3 = Path(sdk_sdl3)
-    t.system_sdl3 = bool(t.pkgconfig) and runner.capture([t.pkgconfig, "--exists", "sdl3"])[0] == 0
     rc, _ = runner.capture([sys.executable, "-c", "import venv, ensurepip"])
     t.venv = rc == 0
     return t
@@ -557,15 +606,18 @@ def install_script(pm: str, wanted: Sequence[str]) -> str:
 
 
 def ensure_tools(runner: Runner, log: Log, allow_install: bool, found: Optional[Tools] = None,
-                 sdk_sdl3: Optional[Path] = None) -> Tools:
-    t = found or find_tools(runner, sdk_sdl3)
+                 game: str = "Big Red One") -> Tools:
+    """The build's tools, with the distribution's packages installed when some are missing. Finest Hour's build uses
+    this too."""
+    t = found or find_tools(runner)
     if t.problems() and allow_install:
-        log.info("Big Red One's build needs: " + "; ".join(t.problems()))
+        log.info(f"{game}'s build needs: " + "; ".join(t.problems()))
         install_packages(runner, log)
-        t = find_tools(runner, sdk_sdl3)
-    if t.problems():
-        raise SetupError("Big Red One's build needs: " + "; ".join(t.problems()) + ". Turn on installing what's "
-                         "missing (Set up), or install them yourself.")
+        t = find_tools(runner)
+    left = t.problems()
+    if left:
+        raise SetupError(f"{game}'s build needs: " + "; ".join(left) + ". Turn on installing what's missing "
+                         "(Set up), or install them yourself.")
     return t
 
 
@@ -597,6 +649,10 @@ def downloads(lay: Layout, t: Tools, runner: Runner, allow_install: bool, window
         items.append(xboxrecomp_install(lay))
     if not (lay.python.is_file() and runner.capture([lay.python, "-c", "import capstone"])[0] == 0):
         items.append(capstone_install(lay))
+    # [bro1-native1] 2026-12-15 not Finest Hour's (fh.py asks for its list here too)
+    if type(lay) is Layout and lay.steps.multiplayer:
+        from . import bro_mp   # (here: it builds on this module)
+        items += bro_mp.downloads(lay.tools)
     if windows or IS_WINDOWS:
         items += bro_windows.downloads(lay.tools, t.git, t.glslc, runner)
     return items
@@ -621,8 +677,10 @@ def ensure_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> Path:
     src.mkdir(parents=True, exist_ok=True)
     if not (src / ".git").is_dir():
         runner.run([git, "init", "-q", src])
-    runner.run([git, *NO_CRLF, "-C", src, "fetch", "--depth", "1", XBOXRECOMP_URL, XBOXRECOMP_COMMIT])
-    runner.run([git, *NO_CRLF, "-C", src, "checkout", "-q", "--force", "--detach", XBOXRECOMP_COMMIT])
+    with git_folder.InUse(src / ".git"):
+        git_folder.remove_locks_left_behind(src / ".git", log)
+        runner.run([git, *NO_CRLF, "-C", src, "fetch", "--depth", "1", XBOXRECOMP_URL, XBOXRECOMP_COMMIT])
+        runner.run([git, *NO_CRLF, "-C", src, "checkout", "-q", "--force", "--detach", XBOXRECOMP_COMMIT])
     if _git_head(git, src, runner) != XBOXRECOMP_COMMIT:
         raise SetupError(f"xboxrecomp in {src} isn't at commit {XBOXRECOMP_COMMIT[:12]} after the download.")
     return src
@@ -650,6 +708,11 @@ def prepare_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> None
     common.write_json(lay.source_stamp, source_key(lay))   # [waw-decomp] 2026-11-16
 
 
+def capstone_requirements() -> str:
+    """pip's list of what to install: Capstone alone, at its version, as one of the known wheels."""
+    return " \\\n    ".join([CAPSTONE, *(f"--hash=sha256:{sha}" for sha in CAPSTONE_WHEELS.values())]) + "\n"
+
+
 def ensure_python(lay: Layout, runner: Runner, log: Log) -> Path:
     """A Python that can import capstone (tools/bro-python, made once, after approval)."""
     py = lay.python
@@ -658,8 +721,10 @@ def ensure_python(lay: Layout, runner: Runner, log: Log) -> Path:
     APPROVAL.require([capstone_install(lay)], log)
     if not py.is_file():
         runner.run([bro_windows.console_python(), "-m", "venv", lay.python_env])
+    wanted = lay.python_env / "capstone.txt"
+    wanted.write_bytes(capstone_requirements().encode())   # LF on both systems, Python 3.9 too
     runner.run([py, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--only-binary", ":all:",
-                CAPSTONE])
+                "--require-hashes", "-r", wanted])
     if runner.capture([py, "-c", "import capstone"])[0] != 0:
         raise SetupError(f"Capstone was installed into {lay.python_env}, but Python can't load it.")
     return py
@@ -669,8 +734,7 @@ def ensure_python(lay: Layout, runner: Runner, log: Log) -> Path:
 # The game's files
 # ---------------------------------------------------------------------------
 def copy_game(disc: Disc, lay: Layout, log: Log, cancel: threading.Event) -> None:
-    """The disc's files into <output>/bro/game (files already there at the same size are kept, so a build that
-    stopped goes on), and default.xbe into the work folder for the recompiler."""
+    """The disc's files into <output>/bro/game (copy_files), and default.xbe into the work folder for the recompiler."""
     copy_files(disc, lay, log, cancel)
     xbe = _folder_xbe(lay.game)
     if xbe is None:
@@ -682,16 +746,63 @@ def copy_game(disc: Disc, lay: Layout, log: Log, cancel: threading.Event) -> Non
 
 
 def copy_files(disc: Disc, lay: Layout, log: Log, cancel) -> None:
-    """The disc's files into <output>/bro/game (files already there at the same size are kept). `cancel`: anything
-    with is_set()."""
+    """The disc's files into <output>/bro/game. Files already there at the same size are kept, so a build that
+    stopped goes on; but not those of another disc ([portable-1221] 2026-12-22: a game's discs share most names and
+    sizes, default.xbe's among them, so the first disc's program stayed beside the second one's build). Then every
+    file is written, and the files only the earlier disc has go. `cancel`: anything with is_set()."""
+    if disc.kind != "iso" and common.resolved(disc.path) == common.resolved(lay.game):
+        return
+    if disc.kind != "iso" and common.overlaps(disc.path, lay.game):
+        raise SetupError(f"The disc folder {disc.path} and the game folder {lay.game} are inside each other: "
+                         "pick the disc's folder, or another output folder.")
+    earlier = another_disc_in(lay.game, disc.xbe_md5)
+    if earlier is not None:
+        log.info(f"The files in {lay.game} aren't this disc's: every file is taken again.")
+    # Another disc's default.xbe is replaced last: until all the others are there, the folder still says so.
+    parts = [lambda path: not _is_xbe(path), _is_xbe] if earlier is not None else [lambda path: True]
     if disc.kind == "iso":
         with XisoImage(disc.path) as img:
-            img.extract(lay.game, log, cancel)
-    elif common.resolved(disc.path) != common.resolved(lay.game):
-        if common.overlaps(disc.path, lay.game):
-            raise SetupError(f"The disc folder {disc.path} and the game folder {lay.game} are inside each other: "
-                             "pick the disc's folder, or another output folder.")
-        _copy_folder(disc.path, lay.game, log, cancel)
+            for part in parts:
+                img.extract(lay.game, log, cancel, only=part, overwrite=earlier is not None)
+    else:
+        for part in parts:
+            _copy_folder(disc.path, lay.game, log, cancel, only=part, overwrite=earlier is not None)
+    if earlier:
+        drop_files_of(earlier, disc.xbe_md5, lay.game, log)
+
+
+def _is_xbe(path: str) -> bool:
+    return path.lower() == "default.xbe"
+
+
+def another_disc_in(game: Path, xbe_md5: str) -> Optional[str]:
+    """None when the game folder is empty or holds this disc's default.xbe; else the MD5 of the default.xbe there
+    ("" when there are files but no default.xbe, so nothing says whose they are)."""
+    if not game.is_dir():
+        return None
+    xbe = _folder_xbe(game)
+    if xbe is None:
+        return "" if _folder_files(game) else None
+    have = _file_md5(xbe)
+    return None if have == xbe_md5 else have
+
+
+def drop_files_of(earlier_md5: str, xbe_md5: str, game: Path, log: Log) -> None:
+    """The files only the earlier disc has, by the discs' lists, go when they still hold exactly that disc's bytes.
+    Nothing goes when either disc has no list."""
+    earlier, now = disc_list(earlier_md5), disc_list(xbe_md5)
+    if not earlier or not now:
+        return
+    removed = 0
+    for path in _folder_files(game):
+        known = earlier.get(path.relative_to(game).as_posix().lower())
+        if known is None or known.path.lower() in now:
+            continue
+        if path.stat().st_size == known.size and _file_md5(path) == known.md5:
+            path.unlink()
+            removed += 1
+    if removed:
+        log.info(f"Removed {removed} file(s) of the earlier disc that this one doesn't have.")
 
 
 def place_xbe(disc: Disc, lay: Layout) -> None:
@@ -851,8 +962,12 @@ def report_game_files(check: FilesCheck, log: Log, game: Path, shown: int = 10) 
         log.warn(f"  ... and {len(check.problems) - shown} more")
 
 
-def _copy_folder(src: Path, dest: Path, log: Log, cancel: threading.Event) -> None:
-    files = _folder_files(src)
+def _copy_folder(src: Path, dest: Path, log: Log, cancel: threading.Event,
+                 only: Callable[[str], bool] = lambda path: True, overwrite: bool = False) -> None:
+    """The files of `src` that `only` picks (by their path in it) into `dest`, default.xbe first. A file there at the
+    same size is kept, unless `overwrite`."""
+    files = [f for f in _folder_files(src) if only(f.relative_to(src).as_posix())]
+    files.sort(key=lambda f: not _is_xbe(f.relative_to(src).as_posix()))
     total = sum(f.stat().st_size for f in files) or 1
     done, last = 0, 0.0
     log.info(f"{src}: {len(files)} files, {human(total)}")
@@ -864,7 +979,7 @@ def _copy_folder(src: Path, dest: Path, log: Log, cancel: threading.Event) -> No
         if not is_within(out, dest):
             raise SetupError(f"Unsafe path in the disc folder: {rel}")
         size = f.stat().st_size
-        if not (out.is_file() and out.stat().st_size == size):
+        if overwrite or not (out.is_file() and out.stat().st_size == size):
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = out.with_name(out.name + ".part")
             shutil.copyfile(f, tmp)
@@ -877,12 +992,18 @@ def _copy_folder(src: Path, dest: Path, log: Log, cancel: threading.Event) -> No
     log.progress(1.0, f"Copied {human(total)}")
 
 
+def sdk_room(lay: Layout) -> int:
+    """The room making the ReXGlue SDK takes in the work folder: none when it is there, or on Windows (not made)."""
+    return 0 if IS_WINDOWS or SdkParts.in_work_folder(lay).sdl3 else SDK_ROOM
+
+
 def check_room(disc: Disc, lay: Layout, windows: bool = False, cache: bool = False) -> None:
     """Enough free space for the game's files (output) and the build (work); `windows`: and the Windows version's
     ([acct2-ocr] its build, and llvm-mingw unpacked in tools/ the first time); `cache` ([waw-decomp] 2026-11-16):
     and the disc's entry in the lift cache (since [waw-decomp/speed1] 2026-11-23 always)."""
     have_game = sum(f.stat().st_size for f in _folder_files(lay.game)) if lay.game.is_dir() else 0
-    work_need = WORK_ROOM + (WINDOWS_ROOM if windows else 0) + (LIFT_CACHE_ROOM if cache else 0)
+    work_need = (WORK_ROOM + (MP_ROOM if lay.steps.multiplayer else 0) + (WINDOWS_ROOM if windows else 0)
+                 + (LIFT_CACHE_ROOM if cache else 0) + sdk_room(lay))
     needs = [(lay.out, max(0, disc.size - have_game)), (lay.work, work_need)]
     for folder, need in needs:
         probe = folder
@@ -984,6 +1105,42 @@ class LiftInputs:
     capstone: str           # capstone's version, e.g. "5.0.9"
     seeds: str              # SHA-256 of bro/config/seed_functions.json
     stand_ins: Tuple[str, ...]   # the stand-ins' addresses, sorted, 8 hex digits each
+    passes: Tuple[str, ...] = ()    # each pass run over the lifted C (lift_passes): its SHA-256 and options
+
+
+def lift_passes(lay: Layout) -> List[List[Union[str, Path]]]:
+    """[bro1-native1] 2026-12-15: the passes over the lifted C, each a script of tools/bro_decomp/ and its options,
+    run in this order on every chunk file. The port says which of them it was written for (bro_steps.py):
+    - guest_round.py: the game's float maths goes through bro/src/runtime/bro_guest_round.h, which rounds to nearest
+      unless BRO_GUEST_ROUNDING=1 asks for the console's rounding (off by default: it costs about 15% uncapped);
+    - iface_direct.py: the levels' calls into the engine go straight to the engine's functions (campaign only: the
+      multiplayer program has no level scripts of this kind);
+    - script_globals.py: the level scripts' state pointers become C variables (bro_script_globals.c) and their
+      "undefined" values constants (campaign only);
+    - native_data.py: the plain variables of native_data.tsv move to bro_native_data.c (campaign only: the list holds
+      the campaign's addresses);
+    - rdata_constants.py: reads of the program's read-only data become the values in the player's own xbe, except those
+      bro/src changes (Layout.changed_constants)."""
+    decomp = lay.repo / "tools" / "bro_decomp"
+    keep = [word for address in lay.changed_constants for word in ("--keep", f"0x{address:08X}")]
+    options = {"guest_round": ["--strict"], "native_data": ["--list", decomp / "native_data.tsv"],
+               "rdata_constants": ["--xbe", lay.xbe, *keep]}
+    return [[decomp / one.script, *options.get(one.name, [])] for one in lay.steps.lift_passes
+            if lay.has_level_scripts or not one.campaign_only]
+
+
+def pass_key(command: List[Union[str, Path]]) -> str:
+    """What a pass does, for the step key: its script, its options and the tables it reads (the xbe is in the key on
+    its own)."""
+    return " ".join([_sha256(command[0]), *(word if isinstance(word, str) else _sha256(word)
+                                            for word in command[1:] if isinstance(word, str) or word.suffix == ".tsv")])
+
+
+def run_lift_passes(lay: Layout, py: Path, runner: Runner, log: Log) -> None:
+    chunks = sorted(lay.gen.glob("recomp_0*.c"))
+    for command in lift_passes(lay):
+        log.info(f"{command[0].name}: {len(chunks)} files.")
+        runner.run([str(py), "-I", *map(str, command), *(c.name for c in chunks)], cwd=lay.gen)
 
 
 def lift_inputs(lay: Layout, py: Path, xbe_md5: str, runner: Runner) -> LiftInputs:
@@ -996,7 +1153,8 @@ def lift_inputs(lay: Layout, py: Path, xbe_md5: str, runner: Runner) -> LiftInpu
         xbe_md5=xbe_md5, tools=tree_sha256(lay.xboxrecomp / "tools"),
         runtime_header=_sha256(lay.xboxrecomp / "templates" / "runtime" / RUNTIME_HEADER),
         python=words[0], capstone=words[1], seeds=_sha256(lay.seeds),
-        stand_ins=tuple(sorted({_address(a) for a in manual_functions(lay.stand_ins)})))
+        stand_ins=tuple(sorted({_address(a) for a in manual_functions(lay.stand_ins)})),
+        passes=tuple(pass_key(command) for command in lift_passes(lay)))
 
 
 def step_flags(step: str, lay: Layout) -> List[str]:
@@ -1023,6 +1181,7 @@ def step_keys(inputs: LiftInputs, lay: Layout) -> Dict[str, str]:
         if step == "recomp":
             parts["stand_ins"] = list(inputs.stand_ins)
             parts["runtime_header"] = inputs.runtime_header
+            parts["passes"] = list(inputs.passes)
         keys[step] = before = _sha256_text(json.dumps(parts, sort_keys=True))
     return keys
 
@@ -1374,13 +1533,13 @@ def step_command(key: str, lay: Layout, py: Path) -> List[str]:
     """One of xboxrecomp's steps, run from its folder (it imports its tools package from there)."""
     xbe = str(lay.xbe)
     if key == "xbe_parser":
-        return [str(py), "-m", "tools.xbe_parser", xbe, "--json", str(lay.xbe.with_name("default_analysis.json"))]
+        return [str(py), "-m", "tools.xbe_parser", xbe, "--json", str(lay.analysis_json)]
     if key == "disasm":
         return [str(py), "-m", "tools.disasm", xbe, "-v", "--seed-functions", str(lay.work / "seed_functions.json")]
     if key in ("func_id", "abi_analysis"):
         return [str(py), "-m", f"tools.{key}", xbe, "-v"]
     if key == "recomp":
-        return [str(py), "-m", "tools.recomp", xbe, "--game-name", "Big Red One", "--all", "--split", "250",
+        return [str(py), "-m", "tools.recomp", xbe, "--game-name", lay.title, "--all", "--split", "250",
                 "--gen-dir", str(lay.gen), "-o", str(lay.recomp_out),
                 "--manual-functions", str(lay.work / "manual_functions.json"), "-v"]
     raise ValueError(key)
@@ -1429,6 +1588,7 @@ def recompile(lay: Layout, py: Path, xbe_md5: str, runner: Runner, log: Log,
         log.info(f"{what}: {format_minutes(time.monotonic() - t0)}.")
         if step == "recomp":
             remove_stale_c(lay, log)
+            run_lift_passes(lay, py, runner, log)
         done[step] = keys[step]
         write_stamp(lay, done)
         ran.append(step)
@@ -1498,8 +1658,9 @@ def configure_command(lay: Layout, t: Tools) -> List[str]:
            f"-DBRO_GEN_DIR={lay.gen}", "-DCMAKE_BUILD_TYPE=Release",
            f"-DPython3_EXECUTABLE={bro_windows.console_python()}",
            f"-DCMAKE_C_FLAGS={bro_windows.C_FLAGS}"]   # [acct2-ocr] 2026-11-13: GCC 14 (bro_windows.C_FLAGS)
+    cmd += lay.cmake_extra
     if t.sdl3:
-        cmd.append(f"-DSDL3_DIR={t.sdl3}")    # Call of Duty 3's SDK's static SDL3 (bro/CMakeLists.txt's find_package)
+        cmd.append(f"-DSDL3_DIR={t.sdl3}")    # (bro/CMakeLists.txt stops without it: xplat/cmake/XplatSdl3.cmake)
     if t.ninja:
         cmd[1:1] = ["-G", "Ninja"]
     return cmd
@@ -1529,7 +1690,7 @@ def build(lay: Layout, t: Tools, jobs: int, runner: Runner, log: Log, keep: bool
                line_filter=_progress_lines(log, "Compiling" + (f" ({target})" if target else ""), 0.0))
     if target:
         return None
-    exe = lay.build / common.exe_name("bro")
+    exe = lay.build / common.exe_name(lay.program)
     if not exe.is_file():
         raise SetupError(f"The build finished without {exe.name} in {lay.build}: see the log above.")
     cache = lay.build / "CMakeCache.txt"
@@ -1537,9 +1698,6 @@ def build(lay: Layout, t: Tools, jobs: int, runner: Runner, log: Log, keep: bool
     if "BRO_GLSLC:FILEPATH=BRO_GLSLC-NOTFOUND" in text or "Vulkan_INCLUDE_DIR:PATH=Vulkan_INCLUDE_DIR-NOTFOUND" in text:
         raise SetupError("The build found no Vulkan or no glslc, so the game couldn't draw anything: install them "
                          "(Vulkan development files and glslc) and build again.")
-    if "SDL3_DIR:PATH=SDL3_DIR-NOTFOUND" in text:
-        raise SetupError("The build found no SDL3, so the game would have no window, sound or pads: install SDL3's "
-                         "development files, or build Call of Duty 3 first with the same work folder, and build again.")
     return exe
 
 
@@ -1553,8 +1711,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 BRO_VK=${BRO_VK:-1}
 export BRO_VK
 mkdir -p "$here/saves" "$here/logs"
-exec "$here/bin/bro" "$here/game" "$here/saves" "$@"
-"""
+""" + START_CHECK.shell_function() + START_CHECK.guarded_start('"$here/bin/bro"', "Big Red One",
+                                                             '"$here/game" "$here/saves" "$@"')
 
 
 def _place(exe: Path, dest: Path, executable: bool) -> None:
@@ -1721,6 +1879,9 @@ class BuildOptions:
     # [acct2-ocr] 2026-11-12: on Linux, also the Windows version (bin/bro.exe and play.bat, for a Windows PC), made
     # with llvm-mingw. On Windows the build is the Windows version anyway.
     windows: bool = False
+    # [pkg-1215] 2026-12-15 Linux: the game as one AppImage in bro/ (BigRedOne-x86_64.AppImage, with bromp inside)
+    # instead of the plain bin/ folder; the GUI's shared "Linux version" choice, the CLI's --appimage
+    appimage: bool = False
     # [setup-layout] 2026-11-25 the HD texture pack (disc_hd.py) and waifu2x's settings (the App's)
     hd_build: bool = False
     upscale_settings: upscale.Settings = field(default_factory=upscale.Settings)
@@ -1729,7 +1890,7 @@ class BuildOptions:
 def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event,
               on_step: Optional[Callable[[int, int, str], None]] = None) -> str:
     """Every step (see the module's text); returns where the game went. A build that stopped goes on: the game's
-    files and the finished recompiler steps are kept."""
+    files and the finished recompiler steps are kept. BUILD RESULT.txt in its folder says how it went."""
     ok, why = supported()
     if not ok:
         raise SetupError(why)
@@ -1737,6 +1898,13 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         raise SetupError("Choose an output folder first (Set up).")
     work = Path(os.path.expanduser(o.work_dir.strip() or str(common.default_work_dir())))
     lay = layout(Path(os.path.expanduser(o.output_dir.strip())), work)
+    result = BuildResult(GAME_NAME, lay.out, work, log)
+    with result.recording():
+        return _check_and_build(o, lay, work, runner, log, cancel, result.follow(on_step))
+
+
+def _check_and_build(o: BuildOptions, lay: Layout, work: Path, runner: Runner, log: Log, cancel: threading.Event,
+                     on_step: Callable[[int, int, str], None]) -> str:
     titles = ["Checking the disc", "Checking this PC", "Copying the game's files (beside the next steps)",
               "Getting xboxrecomp and Capstone",
               "Recompiling default.xbe", "Building", "Installing"]
@@ -1744,8 +1912,7 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
     def step(i: int) -> None:
         runner.check_cancel()
         log.step(titles[i])
-        if on_step:
-            on_step(i, len(titles), titles[i])
+        on_step(i, len(titles), titles[i])
 
     step(0)
     check_project(lay)
@@ -1766,6 +1933,7 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         log.info(f"The work folder {work} and the project folder are reached through the links {lay.tools.parent} "
                  f"and {lay.repo} (their paths have characters some build tools can't take).")
     check_room(disc, lay, windows=IS_WINDOWS or o.windows, cache=True)   # [waw-decomp/speed1] always kept
+    common.refuse_running(GAME_NAME, lay.out / "bin")
     o.jobs = build_speed.jobs(o.jobs, log)   # [waw-decomp/speed1] 2026-11-23 no more jobs than the free memory holds
     # The build's log is also kept in <output>/bro/logs/build.log (the one before as build.previous.log).
     try:
@@ -1776,7 +1944,8 @@ def run_build(o: BuildOptions, runner: Runner, log: Log, cancel: threading.Event
         raise SetupError(f"Can't write to the output folder {lay.out} ({e.strerror or e}).") from None
     earlier, log.file = log.file, lay.logs / "build.log"
     try:
-        return _build_steps(o, lay, work, disc, runner, log, cancel, step)
+        with BuildCaches(lay.tools).during_build():
+            return _build_steps(o, lay, work, disc, runner, log, cancel, step)
     finally:
         log.file = earlier
 
@@ -1796,10 +1965,13 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         host = bro_windows.ensure_host_tools(host, lay.tools, o.install_deps, runner, log, cancel)
         tools = Tools(git=host.git, cmake=host.cmake, ninja=host.ninja, glslc=host.glslc)
     else:
-        found = find_tools(runner, lay.sdk_sdl3)
-        APPROVAL.require(downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads, log)   # one list
-        tools = ensure_tools(runner, log, o.install_deps, found, lay.sdk_sdl3)
-        log.info("SDL3: " + (f"Call of Duty 3's SDK's ({tools.sdl3})" if tools.sdl3 else "the system's"))
+        sdk = BorrowedSdk(lay.title, o, lay, work, log, cancel)
+        found = find_tools(runner)
+        APPROVAL.require(downloads(lay, found, runner, o.install_deps, o.windows) + hd_downloads +
+                         xbox_package.downloads(lay.tools, o.appimage) + sdk.downloads(), log)   # one list
+        tools = ensure_tools(runner, log, o.install_deps, found)
+        tools.sdl3 = sdk.make().sdl3
+        log.info(f"SDL3: the ReXGlue SDK's ({tools.sdl3})")
     step(2)
     # default.xbe first; the rest of the disc is copied beside the recompile and the build (GameCopy).
     place_xbe(disc, lay)
@@ -1826,6 +1998,7 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
             ran = recompile(lay, py, disc.xbe_md5, runner, log, on_step=lambda what, frac: log.progress(frac, what),
                             keys=keys, keep_gen=not o.cleanup)
             keep_lift(cache, lay, disc.xbe_md5, keys, ran, recompile_key(lay, disc.xbe_md5), cancel, log)
+            disc_programs.record(lay.program, lay.gen, lay.xbe)   # [portable-1221] 2026-12-22 the game checks it
             step(5)
             exe, exe_windows = _build_all(o, lay, tools, runner, log, cancel, early)
         finally:
@@ -1837,6 +2010,15 @@ def _build_steps(o: BuildOptions, lay: Layout, work: Path, disc: Disc, runner: R
         raise
     step(6)
     install(lay, exe, disc, o.tool_version, exe_windows, log)
+    if lay.steps.multiplayer:
+        from . import bro_mp
+        bro_mp.build_and_install(o, lay, disc, tools, py, runner, log, cancel)   # [bro1-native1] 2026-12-15
+    else:
+        log.info("This version of Big Red One's port has no multiplayer program: only the campaign was built.")
+    # [pkg-1215] 2026-12-15 the AppImage (both programs) or bin/, and the disc's title picture on every program
+    xbox_package.XboxPackager(xbox_package.BRO, lay.out, lay.tools, lay.work / "package", runner, log, cancel,
+                              [lay.xbe, lay.game / "default.xbe"]).finish(o.appimage,
+                                                                          xbox_package.comment_lines(LAUNCHER_SH))
     if o.hd_build:
         # [setup-layout] Before the cleanup: the ripper may be built in the work folder. A failure is only a warning.
         log.step("Making HD textures")

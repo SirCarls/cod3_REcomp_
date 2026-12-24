@@ -1,15 +1,18 @@
-// [acct2-bro] 2026-11-22 cod3 - F2 > Game > Camos (Camo lane; what and why: camo_tab.h, game/ngl_camo.h).
+// cod3 - F2 > Game > Camos (what and why: camo_tab.h, game/ngl_camo.h, game/ngl_gloves.h).
 //
-// One player at a time (split-screen players 1-4 in multiplayer, player 1 in the campaign): an "All guns" camo, then
-// a row for every gun that player's screen has drawn in first person this session (named as the game's own gun
-// textures name them: springfield, m1garand; c519), each "Same as all guns" or its own camo. A camo list of 650
-// is long, so each choice opens a list with a filter box. Nothing here touches the game: the rows write the
-// settings, which are saved with F2's others.
+// One player at a time (split-screen players 1-4 in multiplayer, player 1 in the campaign): the camos on the guns,
+// then the first-person arms with their gloves, each for all guns and gun by gun (gun_choice_section.h), then what
+// both have in common: how fast moving pictures move, how large pictures may be, and the memory they take.
+//
+// Nothing here touches the game: the rows only write settings, which are saved with F2's others, and the native
+// renderer takes a change at its next frame.
+//
+// History: the tab came with the camo lane (2026-11-22, gloves 2026-11-23); rewritten as classes on 2026-12-22 with
+// the camo converter (camos and gloves from any Call of Duty at full size, gloves gun by gun).
 
 #include "ui/camo_tab.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -19,167 +22,163 @@
 #include <rex/cvar.h>
 
 #include "game/ngl_camo.h"
-#include "game/ngl_gloves.h"  // [acct2-bro] 2026-11-23 Camo lane: the gloves
+#include "game/ngl_gloves.h"
+#include "ui/gun_choice_section.h"
 
 namespace cod3::ui::camo_tab {
 namespace {
 
-namespace camo = cod3::ngl_camo;
+// One whole-number setting of the game, read and written by its name and kept within its range.
+class NumberSetting {
+ public:
+  NumberSetting(const char* name, int when_unset, int lowest, int highest)
+      : name_(name), when_unset_(when_unset), lowest_(lowest), highest_(highest) {}
 
-int g_player = 1;
-char g_filter[64] = "";
+  int Get() const {
+    const std::string text = rex::cvar::GetFlagByName(name_);
+    return std::clamp(text.empty() ? when_unset_ : std::atoi(text.c_str()), lowest_, highest_);
+  }
+  void Set(int value) const { rex::cvar::SetFlagByName(name_, std::to_string(std::clamp(value, lowest_, highest_))); }
 
-std::string Lower(std::string s) {
-  for (char& c : s) c = char(std::tolower(uint8_t(c)));
-  return s;
+  // A slider for it, in percent. True when it was moved.
+  bool DrawPercentSlider(const char* label) const {
+    int value = Get();
+    const bool changed = ImGui::SliderInt(label, &value, lowest_, highest_, "%d%%");
+    if (changed) Set(value);
+    return changed;
+  }
+
+ private:
+  const char* name_;
+  int when_unset_, lowest_, highest_;
+};
+
+// The tab: what it remembers between frames (the player shown, each section's filter) and its rows.
+class CamoTab {
+ public:
+  // Draws every row. True when a setting changed (to be saved).
+  bool Draw();
+
+ private:
+  // A size the "Largest size" row offers (0: the picture's own full size).
+  struct SizeChoice {
+    int side;
+    const char* label;
+  };
+  static constexpr SizeChoice kSizeChoices[] = {
+      {0, "Full size (as imported)"}, {2048, "2048"}, {1024, "1024"}, {512, "512"}};
+
+  static const GunChoiceSection::Subject kCamos, kArms;
+
+  void DrawPlayerRow();
+  bool DrawPictureRows();
+  bool DrawSizeRow();
+  void DrawMemoryLines() const;
+
+  const NumberSetting strength_{"cod3_camo_strength", 100, 0, 100};
+  const NumberSetting motion_speed_{"cod3_camo_crawl", 100, 0, 400};
+  const NumberSetting largest_side_{"cod3_camo_largest_side", 0, 0, 8192};
+  GunChoiceSection camos_{kCamos}, arms_{kArms};
+  int player_ = 1;
+};
+
+const GunChoiceSection::Subject CamoTab::kCamos = {
+    .title = "Camos on the guns",
+    .switch_setting = "cod3_camo",
+    .switch_label = "Camos on the guns",
+    .explanation = "Camos from your own Call of Duty games and camo packs, on your first-person guns, with the native "
+                   "renderer. Only you see them: nothing is sent to other players and the game itself is unchanged. A "
+                   "change shows as soon as the camo is loaded, also in the middle of a match.",
+    .imported = "camos imported.",
+    .none_imported = "No camos imported yet: the setup tool imports them into data/cod3/camos.",
+    .nothing = "None",
+    .list = ngl_camo::List,
+    .look_again = ngl_camo::Rescan,
+    .choice = ngl_camo::Choice,
+    .set_choice = ngl_camo::SetChoice};
+
+const GunChoiceSection::Subject CamoTab::kArms = {
+    .title = "Arms and gloves",
+    .switch_setting = "cod3_gloves_on",
+    .switch_label = "Other arms and gloves",
+    .explanation = "First-person arms with their gloves and sleeves from your own Call of Duty games, in place of the "
+                   "game's own arms (native renderer). They move with the game's own animations. Only you see them.",
+    .imported = "pairs of arms imported.",
+    .none_imported = "No arms imported yet: the setup tool imports them into data/cod3/arms.",
+    .nothing = "The game's own",
+    .list = ngl_gloves::List,
+    .look_again = ngl_gloves::Rescan,
+    .choice = ngl_gloves::Choice,
+    .set_choice = ngl_gloves::SetChoice};
+
+bool CamoTab::Draw() {
+  DrawPlayerRow();
+  const std::vector<std::string> guns = ngl_camo::GunsSeen();
+  bool changed = camos_.Draw(player_, guns);
+  changed |= strength_.DrawPercentSlider("Camo strength");
+  changed |= arms_.Draw(player_, guns);
+  changed |= DrawPictureRows();
+  return changed;
 }
 
-// The name shown for a camo id ("" = none, "=" = same as all guns).
-std::string Shown(const std::string& id, const char* none) {
-  if (id.empty()) return none;
-  for (const camo::Entry& e : camo::List())
-    if (e.id == id) return e.name;
-  return id + " (not in the imported list)";
+void CamoTab::DrawPlayerRow() {
+#if defined(COD3_MP)
+  ImGui::SliderInt("Player", &player_, 1, 4);
+  ImGui::SameLine();
+  ImGui::TextDisabled("(split screen: each player has their own)");
+#else
+  player_ = 1;
+#endif
 }
 
-// A camo picker: a combo whose list has a filter box. Returns true when the choice changed.
-bool Picker(const char* label, int player, const std::string& weapon, const char* none) {
-  const std::string now = camo::Choice(player, weapon);
+// Camos and gloves alike. Moving pictures (sliding ones and flip books) move by real time, the same at any frame rate;
+// the first row scales it.
+bool CamoTab::DrawPictureRows() {
+  ImGui::SeparatorText("Pictures of both");
+  bool changed = motion_speed_.DrawPercentSlider("Motion speed");
+  changed |= DrawSizeRow();
+  DrawMemoryLines();
+  return changed;
+}
+
+// Pictures are used at their full size; a graphics card with little memory can cap them.
+bool CamoTab::DrawSizeRow() {
+  const int now = largest_side_.Get();
+  std::string shown = std::to_string(now) + " pixels";
+  for (const SizeChoice& choice : kSizeChoices)
+    if (choice.side == now) shown = choice.label;
   bool changed = false;
-  ImGui::PushID(label);
-  if (ImGui::BeginCombo(label, Shown(now, none).c_str(), ImGuiComboFlags_HeightLarge)) {
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##filter", "Filter (part of a pack or camo name)", g_filter, sizeof g_filter);
-    const std::string want = Lower(g_filter);
-    if (ImGui::Selectable(none, now.empty())) {
-      camo::SetChoice(player, weapon, "");
-      changed = true;
-    }
-    int shown = 0;
-    for (const camo::Entry& e : camo::List()) {
-      if (!want.empty() && Lower(e.name).find(want) == std::string::npos) continue;
-      if (++shown > 400) {  // a long list stays quick; the filter narrows it
-        ImGui::TextDisabled("... more: type in the filter");
-        break;
-      }
-      ImGui::PushID(e.id.c_str());
-      if (ImGui::Selectable(e.name.c_str(), e.id == now)) {
-        camo::SetChoice(player, weapon, e.id);
+  if (ImGui::BeginCombo("Largest size", shown.c_str())) {
+    for (const SizeChoice& choice : kSizeChoices) {
+      if (ImGui::Selectable(choice.label, choice.side == now)) {
+        largest_side_.Set(choice.side);
         changed = true;
       }
-      ImGui::PopID();
     }
     ImGui::EndCombo();
   }
-  ImGui::PopID();
+  ImGui::SameLine();
+  ImGui::TextDisabled("(lower it if video memory is short)");
   return changed;
 }
 
-// [acct2-bro] 2026-11-23 Camo lane (the gloves): a setting picked from a list (id, name), "" = `none`.
-bool ListPicker(const char* label, const char* setting, const std::vector<cod3::ngl_gloves::Choice>& list,
-                const char* none) {
-  const std::string now = rex::cvar::GetFlagByName(setting);
-  std::string shown = now.empty() ? none : now + " (not found)";
-  for (const auto& c : list)
-    if (c.id == now) shown = c.name;
-  bool changed = false;
-  ImGui::PushID(label);
-  if (ImGui::BeginCombo(label, shown.c_str(), ImGuiComboFlags_HeightLarge)) {
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##filter", "Filter", g_filter, sizeof g_filter);
-    const std::string want = Lower(g_filter);
-    if (ImGui::Selectable(none, now.empty())) rex::cvar::SetFlagByName(setting, ""), changed = true;
-    for (const auto& c : list) {
-      if (!want.empty() && Lower(c.name).find(want) == std::string::npos) continue;
-      ImGui::PushID(c.id.c_str());
-      if (ImGui::Selectable(c.name.c_str(), c.id == now)) rex::cvar::SetFlagByName(setting, c.id), changed = true;
-      ImGui::PopID();
-    }
-    ImGui::EndCombo();
-  }
-  ImGui::PopID();
-  return changed;
-}
-
-bool DrawGloves() {
-  namespace gloves = cod3::ngl_gloves;
-  ImGui::Separator();
-  ImGui::TextUnformatted("Black Ops arms and gloves");
-  ImGui::TextWrapped("Arms the setup tool made from your own Black Ops files, with a glove skin from your camo pack, "
-                     "in place of the game's first-person arms (native renderer). Only you see them.");
-  const auto arms = gloves::ArmsList();
-  if (arms.empty()) {
-    ImGui::TextDisabled("No arms imported yet: the setup tool makes them into data/cod3/arms.");
-    if (ImGui::SmallButton("Look again##arms")) gloves::Rescan();
-    return false;
-  }
-  bool dirty = ListPicker("Arms", "cod3_arms", arms, "The game's own");
-  if (!rex::cvar::GetFlagByName("cod3_arms").empty()) {
-    dirty |= ListPicker("Gloves", "cod3_gloves", gloves::GloveList(), "One flat colour");
-    const gloves::Counts c = gloves::GetCounts();
-    if (c.model_ready) {
-      ImGui::TextDisabled("Drawn: %d skin textures, %d surfaces flat, on %d skeletons.", c.textures, c.flat, c.rigs);
-    } else if (!c.last_refusal.empty()) {
-      ImGui::TextDisabled("Not used: %s", c.last_refusal.c_str());
-    } else {
-      ImGui::TextDisabled("Shows once a level is running.");
-    }
-  }
-  if (ImGui::SmallButton("Look again##arms")) gloves::Rescan();
-  return dirty;
+// What the loaded pictures cost now, and whether any file was refused.
+void CamoTab::DrawMemoryLines() const {
+  constexpr double kMegabyte = 1024.0 * 1024.0;
+  const ngl_camo::Counts camos = ngl_camo::GetCounts();
+  const ngl_gloves::Counts arms = ngl_gloves::GetCounts();
+  ImGui::TextDisabled("In video memory now: %.0f MB for camos, %.0f MB for arms and gloves.%s",
+                      double(camos.loaded_bytes) / kMegabyte, double(arms.loaded_bytes) / kMegabyte,
+                      camos.waiting + arms.waiting ? " More are loading." : "");
+  if (const uint32_t refused = camos.refused + arms.refused)
+    ImGui::TextDisabled("%u files could not be used (the log says why). \"Look again\" tries them again.", refused);
 }
 
 }  // namespace
 
 bool Draw() {
-  bool dirty = false;
-  const std::string on_text = rex::cvar::GetFlagByName("cod3_camo");
-  bool on = on_text == "true" || on_text == "1";
-  if (ImGui::Checkbox("Camos on the guns", &on)) {
-    rex::cvar::SetFlagByName("cod3_camo", on ? "true" : "false");
-    dirty = true;
-  }
-  ImGui::TextWrapped("Black Ops style camos from your own camo pack, on your first-person guns, with the native "
-                     "renderer. Only you see them: nothing is sent to other players and the game itself is unchanged. "
-                     "A change shows at the next frame, also in the middle of a match.");
-  const auto& list = camo::List();
-  if (list.empty()) {
-    ImGui::TextDisabled("No camos imported yet: the setup tool imports a pack into data/cod3/camos.");
-    if (ImGui::Button("Look again")) camo::Rescan();
-    return dirty | DrawGloves();  // [acct2-bro] 2026-11-23 Camo lane: the gloves
-  }
-  ImGui::Text("%d camos imported.", int(list.size()));
-  ImGui::SameLine();
-  if (ImGui::SmallButton("Look again")) camo::Rescan();
-  const std::string strength_text = rex::cvar::GetFlagByName("cod3_camo_strength");
-  int strength = strength_text.empty() ? 100 : std::atoi(strength_text.c_str());
-  if (ImGui::SliderInt("Strength", &strength, 0, 100, "%d%%")) {
-    rex::cvar::SetFlagByName("cod3_camo_strength", std::to_string(std::clamp(strength, 0, 100)));
-    dirty = true;
-  }
-  // [acct2-bro] 2026-11-22 x509: how fast the moving ("Animated") camos crawl; by real time, the same at any frame rate
-  const std::string crawl_text = rex::cvar::GetFlagByName("cod3_camo_crawl");
-  int crawl = crawl_text.empty() ? 100 : std::atoi(crawl_text.c_str());
-  if (ImGui::SliderInt("Crawl speed", &crawl, 0, 400, "%d%%")) {
-    rex::cvar::SetFlagByName("cod3_camo_crawl", std::to_string(std::clamp(crawl, 0, 400)));
-    dirty = true;
-  }
-#if defined(COD3_MP)
-  ImGui::SliderInt("Player", &g_player, 1, 4);
-  ImGui::SameLine();
-  ImGui::TextDisabled("(split screen: each player has their own)");
-#else
-  g_player = 1;
-#endif
-  ImGui::Separator();
-  dirty |= Picker("All guns", g_player, "*", "None");
-  const std::vector<std::string> guns = camo::GunsSeen();
-  if (guns.empty()) {
-    ImGui::TextDisabled("Each gun gets its own row here once you have held it.");
-  }
-  for (const std::string& gun : guns) dirty |= Picker(gun.c_str(), g_player, gun, "Same as all guns");
-  dirty |= DrawGloves();  // [acct2-bro] 2026-11-23 Camo lane: the gloves
-  return dirty;
+  static CamoTab tab;   // the menu's one Camos tab: its player and filter texts stay from frame to frame
+  return tab.Draw();
 }
 
 }  // namespace cod3::ui::camo_tab

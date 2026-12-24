@@ -39,4 +39,12 @@ void ApplyGameDrawSize(PPCContext& ctx, uint8_t* base, const char* game);
 // What the last call chose, for F2: "1280 x 720 with 2x MSAA" etc. Empty before the game has picked its sizes.
 std::string GameDrawSizeNote();
 
+// [split-detail] 2026-12-22: the sizes that the last call left in the record, for a renderer that needs to know where
+// the game's viewports are. All 0 before the game has picked them.
+struct DrawSizes {
+  int32_t scene_width = 0, scene_height = 0;     // the 3D scene's
+  int32_t screen_width = 0, screen_height = 0;   // the menus' and the HUD's
+};
+DrawSizes DrawSizesNow();
+
 }  // namespace f2

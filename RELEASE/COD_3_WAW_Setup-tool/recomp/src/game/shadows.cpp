@@ -14,6 +14,7 @@
 #include <rex/logging.h>
 
 #include "game/addresses.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 A2: OnSunRecordReset
 #include "game/guest.h"
 
 // "high" (every map remade at 1024x1024) was retired; a saved "high" is
@@ -26,10 +27,13 @@ REXCVAR_DEFINE_STRING(cod3_shadow_quality, "original", "cod3/Display",
 #if defined(COD3_MP)
 // [claude-9b-think] 2026-10-27 UNTESTED (owner 15:50: "how can we optimize the way shadows are drawn/called";
 // FINDINGS-SHADOWS 1b). Split screen only (2-4 local players), like cod3mp_split_lod.
+// [rexglue-native thread2] 2026-12-07 lowspec (coordinator item 6): retired. It changed only the game's own caster maps (two caster groups a
+// view); the native renderer draws one sun map a view from its sun-lit draws (ngl_side.cpp ShadowFor) and has no
+// caster groups, so "nearest" had nothing to act on and "off" left the native shadows as they were. Shadow quality
+// "off" turns every view's shadows off. Kept defined so a saved value still loads; it is not read.
 REXCVAR_DEFINE_STRING(cod3mp_split_shadows, "game", "cod3/Display",
-                      "Split screen: the shadow maps each view aims at nearby soldiers and vehicles. game (the "
-                      "nearest group and the next one, as the game does), nearest (the nearest group only), off "
-                      "(none; the sunlight stays)")
+                      "Retired (the native renderer has no caster groups; Shadow quality Off covers every view). "
+                      "Not read; kept so old settings files still load")
     .allowed({"game", "nearest", "off"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #endif
@@ -109,6 +113,8 @@ void ApplyShadowQuality() {
     REXLOG_INFO("cod3: shadow quality: dynamic shadows {}", off ? "off" : "on");
 }
 
+bool DynamicShadowsOff() { return g_off.load(std::memory_order_relaxed); }  // [rexglue-native thread2] lowspec
+
 }  // namespace cod3
 
 // The game makes its five shadow maps here: at start (Sys_Main), and the
@@ -121,6 +127,9 @@ REX_HOOK_RAW(sub_82419098) {
   const bool making = ReadU32(base, sh::kMaps + 16) == 0;
   __imp__sub_82419098(ctx, base);
   if (!making) return;
+  // [rexglue-native thread2] 2026-12-01 fix A phase A2: making the maps clears the game's kept sun record
+  // (0x82911238; cod3mp 0x82A8E148): the native take's walk starts again from the record (fixa-a2/A2.md 3)
+  cod3::ngl_side::OnSunRecordReset();
   std::call_once(g_start_once, WatchSetting);
   cod3::ApplyShadowQuality();
 }
@@ -195,17 +204,7 @@ REX_HOOK_RAW(sub_820D3050) {
   const int search = t_group_search >= 0 ? t_group_search++ : -1;
   const bool debug = REXCVAR_GET(cod3_debug_shadows);
   const uint32_t view = debug ? ViewSlot(base) : 0;
-  if (search >= 0 && ReadU32(base, kMpLocalPlayers) >= 2) {
-    const std::string mode = rex::cvar::GetFlagByName("cod3mp_split_shadows");
-    if (mode == "off" || (mode == "nearest" && search >= 1)) {
-      ctx.r3.u64 = 0;  // nothing found: the game's own path
-      if (debug) {
-        g_counts.skipped[view].fetch_add(1, std::memory_order_relaxed);
-        MaybeLogCounts();
-      }
-      return;
-    }
-  }
+  (void)search;  // [rexglue-native thread2] 2026-12-07 lowspec: cod3mp_split_shadows retired; the searches are counted for the debug line only
   __imp__sub_820D3050(ctx, base);
   if (debug && ctx.r3.u32) {
     g_counts.aimed[view].fetch_add(1, std::memory_order_relaxed);

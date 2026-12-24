@@ -1,6 +1,7 @@
 // cod3 - host application: wires the console, config and input gating.
 
 #include "cod3_app.h"
+#include <xplat/game_title.h>  // [pkg-1215] 2026-12-15 the window title every game shares
 
 #include <algorithm>
 #include <cctype>
@@ -37,10 +38,13 @@
 #include "util.h"
 #include "user_root.h"  // [rexglue-native-io] 2026-11-16: userdata where it can be written
 #include "game/engine.h"
+#include "game/mouse_filter.h"  // [rexglue-native thread2 mousehz M3] motion outside SDL's queue
 #include "game/mouse_look.h"
+#include "game/mouse_test.h"  // [rexglue-native thread2 mousehz] test switches (cod3_test_mouse_feed ...)
 #include "game/pc_menu.h"
 #include "game/button_prompts.h"
 #include "game/color_output.h"
+#include "game/console_budgets.h"  // [rexglue-native thread2] 2026-12-01 F5
 #include "game/decomp_trace.h"
 #include "game/diagnostics.h"
 #include "game/frame_rate.h"
@@ -70,6 +74,8 @@
 #include "ui/theme.h"
 #include "ui/f2_tour.h"  // [rexglue-native-f2] 2026-11-11 f2t1 the F2 window's test-only tour (cod3_debug_f2_tour, off)
 #include "generated/default/cod3_init.h"
+#define XPLAT_DISC_PROGRAM_FILE "generated/cod3_disc_program.inc"  // [portable-1221] written by the setup tool
+#include <xplat/disc_program_rex.hpp>  // [portable-1221] 2026-12-22 is the game folder from the disc this was made from?
 
 REXCVAR_DEFINE_INT32(cod3_settings_version, 0, "cod3",
                      "Which one-time fixes of saved settings have run (set by the game)");
@@ -106,7 +112,6 @@ REXCVAR_DEFINE_STRING(cod3_test_input, "", "cod3",
 
 REXCVAR_DECLARE(bool, cod3_raw_mouse);
 REXCVAR_DECLARE(double, cod3_refresh_rate);
-REXCVAR_DECLARE(std::string, cod3_graphics_api);
 
 namespace {
 // The game's own default for a setting (app_defaults.h): the value it has
@@ -213,6 +218,8 @@ void Cod3App::OnConfigurePaths(rex::PathConfig& paths) {
   cod3::text::SetGameDataRoot(paths.game_data_root.empty() ? root / "assets" : paths.game_data_root);
   cod3::font_fill::SetGameDataRoot(paths.game_data_root.empty() ? root / "assets" : paths.game_data_root);
   cod3::text_overlay::SetGameDataRoot(paths.game_data_root.empty() ? root / "assets" : paths.game_data_root);
+  // [claude-9b-think] Where the PC's film player finds the films (game/native_movies.h). [native1201] 2026-12-01
+  cod3::movies::SetFilmsRoot(paths.game_data_root.empty() ? root / "assets" : paths.game_data_root);
 #endif
   // [rexglue-native-io] 2026-11-16, [setup-layout] 2026-11-24 (owner: "it should be portable."): userdata/ and the
   // settings stay in the game folder; one that can't be written ends the game with a message saying to move it
@@ -249,11 +256,24 @@ void Cod3App::OnConfigurePaths(rex::PathConfig& paths) {
     rex::cvar::SetFlagByName("log_file", (user_dir / "logs" / "cod3.log").generic_string());
 #endif
   }
+#ifdef REX_LOG_FLUSH_LEVEL_FLAG
+  // [rexglue-native thread2] 2026-12-08 loadchoke (SDK 0341): the log file is flushed by warnings and errors (and
+  // the crash, watchdog and exit paths' own FlushLogging) at once, and by a flush every second; info lines no longer
+  // make a write to the disk each on the thread that logs them. That write ran on the game's main thread and on the
+  // native renderer's worker (whose frame the game's list send waits for): about 1,200 lines in the second after a
+  // level load, each a separate write to userdata/logs (a FUSE drive for a game kept on an NTFS disk under Linux),
+  // and one write stalled the worker 424 ms (helpers/loadchoke/LOADCHOKE.md, C2). Defaults only: a command line or
+  // cod3.toml value wins (--log_flush_level=info gives the old behavior).
+  SetDefault("log_flush_level", "warn");
+  SetDefault("log_flush_interval", "1");
+#endif
 }
 
 void Cod3App::OnPreSetup(rex::RuntimeConfig& config) {
   // F2 > Console > Problems: every warning and error from here on (ui/problem_log.h).
   cod3::ui::ProblemLog::Get().Install();
+  // [portable-1221] 2026-12-22: are the game's files from the disc this build was made from?
+  xplat::StopUnlessDiscProgramFits("cod3", xplat_this_disc_program, game_data_root());
   // [rexglue-native-io] 2026-11-16: where the player's files went when the game folder can't be written (user_root.h).
   if (const std::string note = cod3::user_root::TakeNote(); !note.empty())
     REXLOG_WARN("cod3: {}", note);
@@ -295,27 +315,14 @@ void Cod3App::OnPreSetup(rex::RuntimeConfig& config) {
   }
   // Use the Xenos GPU plugin unless the user picked one (or asked for none).
   if (config.gpu_plugin.empty() && !REXCVAR_GET(cod3_no_gpu)) config.gpu_plugin = "xenos";
-  // [acct2-bro] cod3_native_vulkan: the GPU emulation off, the game drawn by the native Vulkan renderer (ngl_vk;
-  // game/ngl_side.h). Before the choices below, which leave the graphics alone once it has started them.
+  // [acct2-bro] the GPU emulation off, the game drawn by the native Vulkan renderer (ngl_vk; game/ngl_side.h).
+  // [rexglue-native thread2] 2026-12-01 native-only: the only renderer; when it can't start, StartNativeVulkan says
+  // what is missing and ends the program, so the SDK never loads the emulated GPU after this.
   cod3::ngl_side::StartNativeVulkan(config);
   // [rust-renderer] cod3_renderer rust: the plugin's host backend, no GPU emulation (render/rust_renderer.h).
   cod3::render::StartHostBackend(config);
-#ifdef _WIN32
-  // Graphics API (F2 > Video): Windows builds have Direct3D 12 and Vulkan.
-  // "auto" is Vulkan, as on Linux (the same 4096-tile EDRAM, so the game
-  // draws up to 1920x1080 itself there too, and the same F2 rows), and
-  // Direct3D 12 when Vulkan can't start. Linux has only Vulkan.
-  if (std::string api = REXCVAR_GET(cod3_graphics_api);
-      !config.graphics && !config.gpu_plugin.empty() && (api == "auto" || api == "d3d12" || api == "vulkan")) {
-    const bool automatic = api == "auto";
-    if (automatic) api = "vulkan";
-    config.graphics = rex::system::LoadGpuPlugin(config.gpu_plugin, api);
-    if (config.graphics)
-      REXLOG_INFO("cod3: graphics API {} ({})", api, automatic ? "automatic" : "chosen in the settings");
-    else
-      REXLOG_WARN("cod3: the {} renderer couldn't start; using the other one", api);
-  }
-#endif
+  // [rexglue-native thread2] 2026-12-01 native-only: the Windows graphics API choice (Direct3D 12 or the emulated
+  // GPU on Vulkan, cod3_graphics_api) was here; Windows draws natively with Vulkan, as Linux does.
 
   auto set_default = SetDefault;
 
@@ -364,6 +371,8 @@ void Cod3App::OnPreSetup(rex::RuntimeConfig& config) {
   // to those actions once (saved).
   for (const auto& d : cod3::kCampaignKeybindDefaults) set_default(d.cvar, d.value);
   cod3::binds::MigrateSettings(config_path_);
+  cod3::budgets::MigrateGrassSetting();  // [rexglue-native thread2] 2026-12-01 F5: cod3_grass_patches carried over
+  cod3::KeepMouseResampleOn();  // [rexglue-native thread2] 2026-12-07 even mouse turning always on (game/mouse_look.h)
 }
 
 // The GPU plugin's settings (vblank rate, resolve readback ...) only exist
@@ -404,14 +413,32 @@ void Cod3App::ApplyRenderResolution() {
   cod3::SetEdramTilesAvailable(vulkan ? std::max<uint32_t>(rex::graphics::xenos::kEdramTileCount,
                                                            cod3::kConsoleEdramTiles)
                                       : cod3::kConsoleEdramTiles);
+  // [rexglue-native thread2] 2026-12-01 first frame: the native renderer's largest picture, known before the plan
+  // below notes the window's picture (OnCreateDialogs learned it already when it ran; once is enough)
+  cod3::LearnNativeTargetLimit(runtime_config_ ? runtime_config_->graphics.get() : nullptr);
   const std::string choice = rex::cvar::GetFlagByName("cod3_render_resolution");
   // The screen when fullscreen, else the window: the size for "auto" and the
   // shape for an "auto" picture shape (game/ultrawide.h).
   uint32_t view_width = 1280, view_height = 720;
   const char* view_source = "the default window";
-  const bool fullscreen = rex::cvar::GetFlagByName("fullscreen") == "true";
+  const bool fullscreen = cod3::IsFullscreenSetting();  // [win-builds] 2026-11-30 audit C7
   if (fullscreen && cod3::GetScreenSize(&view_width, &view_height)) {
     view_source = "the screen";
+    // [win-builds] 2026-11-30 audit C1: a chosen resolution is the screen's mode in fullscreen (SDK 0324), so the
+    // plan is made for that mode, as the window will be
+    uint32_t mode_width = 0, mode_height = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> modes;
+#if defined(REX_UI_WINDOW_FULLSCREEN_MODE_SIZE)
+    if (window()) modes = window()->GetDisplayModeSizes();
+#endif
+    // [win-builds] 2026-12-01 res-fix rev 3.3: only with cod3_fullscreen_exclusive; else the screen stays the desktop's
+    // and the chosen size is scaled into it (Display scaling)
+    if (cod3::FullscreenExclusive() &&
+        cod3::FullscreenModeForChoice(choice, view_width, view_height, modes, &mode_width, &mode_height)) {
+      view_width = mode_width;
+      view_height = mode_height;
+      view_source = "the screen at the chosen resolution";
+    }
   } else if (window() && window()->GetActualPhysicalWidth()) {
     view_width = window()->GetActualPhysicalWidth();
     view_height = window()->GetActualPhysicalHeight();
@@ -430,11 +457,11 @@ void Cod3App::ApplyRenderResolution() {
   rex::cvar::SetFlagByName("draw_resolution_scale_x", scale);
   rex::cvar::SetFlagByName("draw_resolution_scale_y", scale);
   if (choice == "original") {
-    // The Xbox 360's own 1040x624 with 2x MSAA at scale 1, stretched to the
-    // screen; for comparing and as a fallback.
-    REXLOG_INFO("cod3: render resolution original: the game draws its own 1040x624 with its 2x MSAA, "
-                "stretched to {}x{} on screen",
-                plan.display_width, plan.display_height);
+    // The Xbox 360's own 1040x624 at scale 1, stretched to the screen; for comparing and as a fallback.
+    // [rexglue-native thread2] 2026-12-07 lowspec: its 2x MSAA only with cod3_game_msaa (render_resolution.cpp)
+    REXLOG_INFO("cod3: render resolution original: the game draws its own 1040x624{}, stretched to {}x{} on screen",
+                plan.msaa ? " with its 2x MSAA (cod3_game_msaa)" : ", no MSAA", plan.display_width,
+                plan.display_height);
     return;
   }
   REXLOG_INFO("cod3: render resolution {} ({} method) for {} {}x{} (shape {:.3f}:1; EDRAM {} tiles): "
@@ -453,24 +480,30 @@ void Cod3App::ApplyGpuDefaults() {
     SetDefault("guest_vblank_rate", "1000");
   else
     SetDefault("vsync", "false");  // SDK without patch 0008: same 1000 Hz vblank
-  for (const auto& d : cod3::kVideoDefaults) SetDefault(d.cvar, d.value);
+  // [rexglue-native thread2] 2026-12-07 lowspec: the emulated GPU's defaults (app_defaults.h kVideoDefaults: resolve readback, memory re-sends,
+  // asynchronous pipelines) are gone with it: the host backend reads none of them.
   // [color] The picture's colors: matched to the display or BT.709 (game/color_output.h).
   cod3::ApplyColorSpace();
 
-  // One-time fixes of saved settings. Before version 2, F2 called
-  // native_2x_msaa "the game's own MSAA", so players unticked it to save GPU
-  // time; off actually draws the game's 2x MSAA with 4x, twice the work.
-  if (REXCVAR_GET(cod3_settings_version) < 2 && rex::cvar::GetFlagInfo("native_2x_msaa")) {
-    REXCVAR_SET(cod3_settings_version, 2);
-    if (rex::cvar::GetFlagByName("native_2x_msaa") == "false") {
-      rex::cvar::SetFlagByName("native_2x_msaa", "true");
-      REXLOG_INFO("cod3: native_2x_msaa back on (the old settings label made it look like the "
-                  "game's MSAA switch; off doubled the GPU's MSAA work)");
-      try {
-        rex::cvar::SaveConfig(config_path_);
-      } catch (const std::exception& e) {
-        REXLOG_WARN("cod3: couldn't save {}: {}", cod3::PathToUtf8(config_path_), e.what());
-      }
+  // [rexglue-native thread2] 2026-12-07 lowspec (owner: "Nothing should be using the game's MSaa for 2x's"): the one-time fix of settings
+  // version 2 is gone. It set the emulated GPU's native_2x_msaa back on in a saved file (the game's own 2x MSAA drawn as
+  // real 2x); the native renderer draws none of the game's targets, so nothing reads it.
+  // Version 3: the game's own 2x MSAA off in a file that kept the old default. cod3_game_msaa was -1 (the plan's
+  // choice: on for "Xbox 360 original"); it is 0 now. A saved -1 is the old default and becomes 0; a saved 1 (r_aaSamples
+  // 2, or the file edited) was chosen and stays; a file without the line already reads 0. Saved once, said once.
+  if (REXCVAR_GET(cod3_settings_version) < 3) {
+    REXCVAR_SET(cod3_settings_version, 3);
+    if (rex::cvar::GetFlagByName("cod3_game_msaa") == "-1") {
+      rex::cvar::SetFlagByName("cod3_game_msaa", "0");
+      REXLOG_INFO("cod3: settings version 3: cod3_game_msaa -1 (the old default) is now 0: the game's own 2x MSAA "
+                  "is off; the native renderer's MSAA is cod3_native_msaa");
+    } else {
+      REXLOG_INFO("cod3: settings version 3: cod3_game_msaa {} kept", rex::cvar::GetFlagByName("cod3_game_msaa"));
+    }
+    try {
+      rex::cvar::SaveConfig(config_path_);
+    } catch (const std::exception& e) {
+      REXLOG_WARN("cod3: couldn't save {}: {}", cod3::PathToUtf8(config_path_), e.what());
     }
   }
 
@@ -517,6 +550,9 @@ void Cod3App::OnPostSetup() {
   // A World at War name changed a port setting (sensitivity, r_mode ...):
   // save the settings file like F2's Save does.
   cod3::ui::GameConsole::Get().SetSettingsChangedHandler([this]() {
+    // [rexglue-native thread2] 2026-12-01 A line typed in the console is a person's change: a cod3.toml that
+    // couldn't be read at start is saved over from now on (SDK 0325; kept as cod3.toml.bad).
+    cod3::Engine::NoteSettingChangedByPerson();
     try {
       rex::cvar::SaveConfig(config_path_);
     } catch (const std::exception& e) {
@@ -540,11 +576,19 @@ void Cod3App::OnPostSetup() {
       }
     });
   };
-  cod3::videomenu::SetSaveHandler(save_on_ui_thread);
+  // [rexglue-native thread2] 2026-12-01 The Options menus' saves come from a row a player stepped (any player in
+  // split-screen): a person's change, which lifts SDK 0325's hold on an unreadable cod3.toml. settings::RequestSave
+  // and the sound device's save stay plain: they also come from code on its own (the frame limit taken over from
+  // the console config at start, a device that came or went), which must never write the defaults over that file.
+  auto save_by_person_on_ui_thread = [save_on_ui_thread]() {
+    cod3::Engine::NoteSettingChangedByPerson();
+    save_on_ui_thread();
+  };
+  cod3::videomenu::SetSaveHandler(save_by_person_on_ui_thread);
   cod3::settings::SetSaveHandler(save_on_ui_thread);
   // [movement] A movement setting changed in the game's Options menus (game
   // thread): the same save (game/movement/settings.h, game/protected_dvars.h).
-  cod3::protected_dvars::SetSaveHandler(save_on_ui_thread);
+  cod3::protected_dvars::SetSaveHandler(save_by_person_on_ui_thread);
   // The sound output moved with a switch in the system's sound settings
   // (SDK patch 0050 sets audio_device on the audio thread): saved like F2's
   // choice, so the next start (a mission change restarts the game) keeps it.
@@ -604,6 +648,10 @@ void Cod3App::OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style
 }
 
 void Cod3App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  // [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game. This
+  // includes launching MP"): the SDK titles the window "<program> <build stamp>" when it makes it; from here on it
+  // is only the game's title (xplat/game_title.h), the same for the campaign and multiplayer.
+  if (auto* win = window()) win->SetTitle(xplat_game_title("cod3"));
   (void)drawer;
   // The SDK log console defaults to the backtick key; give that key to the
   // game console and move the log viewer to F10.
@@ -613,9 +661,19 @@ void Cod3App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   key_listener_.on_toggle = [this](bool shift) { ToggleConsole(shift); };
   key_listener_.on_close = [this]() { CloseConsole(); };
   key_listener_.on_settings = [this]() { ToggleSettings(); };
+  key_listener_.on_fullscreen = []() { cod3::ToggleFullscreenSetting(); };  // [win-builds] 2026-12-01 res-fix rev 3.2
+  // [claude-9b-think] UNTESTED The PC's film picture, drawn behind every ImGui window (game/native_movies.h).
+  film_ = std::make_unique<cod3::movies::FilmLayer>(imgui_drawer(), immediate_drawer());
   hud_ = std::make_unique<cod3::ui::HudOverlay>(imgui_drawer());
   hud_->on_frame = [this]() {
+    // [claude-9b-think] While the PC plays a film, a paint at every UI frame: the film moves even when the game
+    // presents seldom (a level loading behind its briefing).
+    if (cod3::movies::FilmActive()) {
+      auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+      if (auto* presenter = graphics ? graphics->presenter() : nullptr) presenter->RequestUIPaintFromUIThread();
+    }
     UpdateMouseCapture();
+    cod3::mousetest::UiTick();  // [rexglue-native thread2 mousehz] nothing unless a mouse test switch is set
     // The OS cursor over the game's menus (game/pc_menu.h).
     if (!mouse_listener_.captured) cod3::pcmenu::UpdateCursor(window());
     // The picture follows the window's shape live (game/ultrawide.h).
@@ -641,6 +699,9 @@ void Cod3App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   window()->AddInputListener(&key_listener_, 200);
   mouse_listener_.window = window();
   window()->AddInputListener(&mouse_listener_, 199);
+  // [rexglue-native thread2 mousehz M3] 2026-12-01 while aiming, the mouse's motion goes from SDL to MouseLook as it
+  // is made, outside SDL's event queue (game/mouse_filter_core.h; after [waw-decomp/bro1]'s filter in bro_pad.c).
+  cod3::mousefilter::Install();
   // Mouse and keyboard in the game's menus (game/pc_menu.h): below the two
   // above, above ImGui and the keyboard/mouse driver; never while the console
   // or the settings window has the input.
@@ -664,6 +725,12 @@ void Cod3App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   cod3::trace::AttachMarkerKey(window(), imgui_drawer());
   // Fullscreen refresh rate (F2 > Video; SDK patch 0013): an exclusive mode
   // at that rate, or borderless at the desktop's own mode when 0.
+  // [win-builds] 2026-11-30 audit C1: and its size, when a resolution is chosen (SDK 0324), before the first frame
+  // [rexglue-native thread2] 2026-12-01 first frame: the native renderer's largest picture first, from the device it
+  // will draw on (the graphics system is set up by now, the runtime not yet), so the window and the fullscreen mode
+  // are asked for the chosen size here, before the first picture, not after ngl_vk has started
+  cod3::LearnNativeTargetLimit(runtime_config_ ? runtime_config_->graphics.get() : nullptr);
+  cod3::NamedResolutionSizesWindow(window());
   window()->SetFullscreenRefreshRate(REXCVAR_GET(cod3_refresh_rate));
 }
 
@@ -709,13 +776,23 @@ void MouseLookListener::OnMouseMove(rex::ui::MouseEvent& e) {
   // (MouseLook::ApplyToGuest), so the event rate never changes the game's
   // speed or frame rate, only how finely the turn is measured.
   e.set_handled(true);
+  // [rexglue-native thread2 mousehz M2] 2026-12-01 with the event's own timestamp (SDK patch 03xx), so acceleration
+  // and the randomizer time the motion by the device (MouseLook::AddDeltaAt); without the patch, as before.
+#if defined(REX_UI_MOUSE_EVENT_TIMESTAMP)
+  const uint64_t stamp = e.timestamp_ns();
+#else
+  const uint64_t stamp = 0;
+#endif
   if (relative) {
-    cod3::MouseLook::Get().AddDelta(e.dx(), e.dy());
+    // [rexglue-native thread2 mousehz M3] the filter handed this motion over already (this event, if it comes at
+    // all, carries it for the listeners that only watch for use).
+    if (cod3::mousefilter::Consuming()) return;
+    cod3::MouseLook::Get().AddDeltaAt(e.dx(), e.dy(), stamp);
     return;
   }
   // No pointer lock available: measure from the window center and put the
   // cursor back there.
-  cod3::MouseLook::Get().AddDelta(float(e.x() - prev_x), float(e.y() - prev_y));
+  cod3::MouseLook::Get().AddDeltaAt(float(e.x() - prev_x), float(e.y() - prev_y), stamp);
   int32_t cx = 0, cy = 0;
   if (window && window->WarpMouseToCenter(cx, cy)) {
     prev_x = cx;
@@ -730,19 +807,40 @@ void Cod3App::UpdateMouseCapture() {
   auto* win = window();
   if (!win) return;
   // A game menu (the pause menu over gameplay too) gets the pointer back.
-  bool want = cod3::MouseLook::Get().WantsCapture() && win->HasFocus() &&
+  // [rexglue-native thread2 mousehitch] cod3_test_mouse_virtual_capture: held without focus, nothing grabbed
+  const bool virtual_capture = cod3::mousetest::VirtualCapture();
+  bool want = cod3::MouseLook::Get().WantsCapture() && (win->HasFocus() || virtual_capture) &&
               !cod3::ui::GameConsole::IsOpen() && !settings_ && !cod3::pcmenu::MenuActive();
   auto& m = mouse_listener_;
   if (want == m.captured) return;
+  // [rexglue-native thread2 mousehz M3] the filter stops handing motion over before the mouse is let go
+  if (!want) cod3::mousefilter::SetCapturing(false);
   // Motion from before the switch belongs to the menu or the previous session
   // of gameplay, not to the view.
   cod3::MouseLook::Get().ClearPending();
+  static bool virtual_held = false;  // [mousehitch] the hold below grabbed nothing, so the release lets nothing go
+  if (want && virtual_capture) {
+    m.relative = true;  // the listener's relative branch: the filter consumes, else the event's own dx/dy
+    cod3::mousefilter::SetCapturing(true);
+    m.captured = true;
+    virtual_held = true;
+    REXLOG_INFO("cod3: mouse held for aiming without focus or grab (cod3_test_mouse_virtual_capture)");
+    return;
+  }
+  if (!want && virtual_held) {
+    m.captured = false;
+    m.relative = false;
+    virtual_held = false;
+    REXLOG_INFO("cod3: mouse let go (cod3_test_mouse_virtual_capture)");
+    return;
+  }
   if (want) {
     m.prev_cursor = win->GetCursorVisibility();
     win->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
     win->CaptureMouse();
     m.relative = win->SetRelativeMouseMode(true);
     if (!m.relative) win->WarpMouseToCenter(m.prev_x, m.prev_y);
+    cod3::mousefilter::SetCapturing(m.relative);  // [mousehz M3] relative mode only: re-centering is measured here
     m.captured = true;
   } else {
     if (m.relative) win->SetRelativeMouseMode(false);
@@ -755,6 +853,21 @@ void Cod3App::UpdateMouseCapture() {
 
 void Cod3App::SaveAll() {
   if (settings_) settings_->SaveIfDirty();
+  // [rexglue-native thread2] 2026-12-01 A console com_maxfps change still inside SyncWatchedCvars' one-second wait:
+  // its cod3_max_fps goes into the settings file now, not by a save asked of the UI thread that may never run. A save
+  // that failed earlier (SDK 0325) is tried once more too. Neither writes over a file SDK 0325 holds (one that
+  // couldn't be read at start, with no setting changed by a person since): SaveConfig itself refuses.
+  bool save_settings_file = cod3::Engine::Get().TakePendingSettingsSave();
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+  save_settings_file |= rex::cvar::HasConfigSaveProblem();
+#endif
+  if (save_settings_file) {
+    try {
+      rex::cvar::SaveConfig(config_path_);
+    } catch (const std::exception& e) {
+      REXLOG_WARN("cod3: couldn't save {}: {}", cod3::PathToUtf8(config_path_), e.what());
+    }
+  }
   cod3::Engine::Get().SaveConfig();
   cod3::trace::Flush();  // the decomp trace build's files (game/decomp_trace.h)
 }
@@ -798,11 +911,16 @@ void Cod3App::OnPostLaunchModule(rex::system::XThread* thread) {
 
 void Cod3App::OnShutdown() {
   StartExitWatchdog("shutting down");
+  cod3::ngl_side::StopPictureQueue();  // [microstutter] 2026-12-21: before the presenter goes
   cod3::shot::Stop();  // before the GPU emulation's presenter goes
   cod3::compare::Detach(window());  // [rexglue-native] 2026-11-09: the same
   console_.reset();
   if (settings_) settings_->SaveIfDirty();
   settings_.reset();
+  // [claude-9b-think] UNTESTED The PC's film ends here, before the SDK's audio goes (its host sound stream and
+  // decode threads), and no new one starts (game/native_movies.h).
+  cod3::movies::EndSession("shutting down", true);
+  film_.reset();
   hud_.reset();
   if (window()) {
     if (mouse_listener_.captured) {

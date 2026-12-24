@@ -1,8 +1,10 @@
 // cod3 - [waw-decomp/menus2] 2026-11-23 Native menus: the drawer of both looks (see cod3_menukit.h), drawn with the
 // overlay's ImGui from what the game thread laid out (cod3_menukit_shown.h). menukit's items are in the menus'
-// 640x480 space; here they land where the game's own menus land on screen (the picture, its 16:9 share on a wider
-// screen with cod3_ultrawide_hud, as ui/hud_overlay.cpp CurrentHudArea and game/pc_menu.cpp ToMenuSpace), inside the
-// player's own view in split screen.
+// 640x480 space; here they land on the picture, inside the player's own view in split screen. [acct2-bro]
+// 2026-11-29: in each view the 640x480 box keeps a shape between 4:3 and 16:9, centered (MenuBoxInView), on any
+// picture and with or without cod3_ultrawide_hud (it was the whole picture's 16:9 share cut into views, so a cod3mp
+// half view drew 32:9 and a quarter view on a wider picture sat off its view's middle); the modern look's shade
+// still covers the whole view.
 //
 // Modern (the owner's 2026-11-16 answer "a modern and left aligned menu", 14:17 "more sleek while still keeping the
 // in-game menu's look"; f2-menus' mock-up colors): no solid blocks, a thin gold tick on the chosen page, a faint gold
@@ -28,7 +30,6 @@
 #include "ui/theme.h"
 
 REXCVAR_DECLARE(bool, cod3_native_menus);
-REXCVAR_DECLARE(bool, cod3_ultrawide_hud);
 
 namespace cod3::nativemenus {
 namespace {
@@ -63,6 +64,7 @@ constexpr ImU32 kRuleLine = IM_COL32(214, 206, 170, 90);
 // Where the menus' 640x480 space of one player's view lands on the screen.
 struct Frame {
   float x = 0, y = 0, sx = 1, sy = 1;  // screen = x + menu_x * sx, y + menu_y * sy
+  ImVec2 view0, view1;                 // [acct2-bro] 2026-11-29 the player's whole view on the screen
   ImVec2 At(float mx, float my) const { return ImVec2(x + mx * sx, y + my * sy); }
 };
 
@@ -71,19 +73,16 @@ Frame FrameFor(const ImGuiIO& io, const float part[4]) {
   const float picture = std::max(cod3::DisplayAspect(), 0.1f);
   const cod3::PictureRect r =
       cod3::PictureInView(uint32_t(io.DisplaySize.x + 0.5f), uint32_t(io.DisplaySize.y + 0.5f), picture);
-  if (r.width > 0 && r.height > 0) {
-    ax = float(r.x), ay = float(r.y), aw = float(r.width), ah = float(r.height);
-    if (picture > cod3::kSixteenByNine + cod3::kSameShape && REXCVAR_GET(cod3_ultrawide_hud)) {
-      const float hud_width = std::floor(aw * cod3::kSixteenByNine / picture);  // the menus' 16:9 share
-      ax += std::floor((aw - hud_width) * 0.5f);
-      aw = hud_width;
-    }
-  }
+  if (r.width > 0 && r.height > 0) ax = float(r.x), ay = float(r.y), aw = float(r.width), ah = float(r.height);
+  // [acct2-bro] 2026-11-29 the player's view, then the menu's box in it (MenuBoxInView; the pointer uses the same)
+  const MenuBox box = MenuBoxInView(part, picture);
   Frame f;
-  f.x = ax + part[0] * aw;
-  f.y = ay + part[1] * ah;
-  f.sx = part[2] * aw / 640.0f;
-  f.sy = part[3] * ah / 480.0f;
+  f.x = ax + box.x * aw;
+  f.y = ay + box.y * ah;
+  f.sx = box.w * aw / 640.0f;
+  f.sy = box.h * ah / 480.0f;
+  f.view0 = ImVec2(ax + part[0] * aw, ay + part[1] * ah);
+  f.view1 = ImVec2(ax + (part[0] + part[2]) * aw, ay + (part[1] + part[3]) * ah);
   return f;
 }
 
@@ -125,9 +124,8 @@ ImU32 RowColor(bool modern, bool focused, bool locked, bool value) {
 void DrawPage(ImDrawList* dl, const Frame& f, const Shown& s) {
   const bool modern = s.look == menukit::Look::kModern;
   const float k = f.sy;  // pixels per menu unit, vertically (text sizes follow the height)
-  const ImVec2 top_left = f.At(0, 0), bottom_right = f.At(640, 480);
   if (modern)
-    dl->AddRectFilled(top_left, bottom_right, kShade);
+    dl->AddRectFilled(f.view0, f.view1, kShade);  // [acct2-bro] 2026-11-29 the whole view, the page in its box
   else
     dl->AddRectFilled(f.At(100, 76), f.At(548, 420), kPanel);
   for (const menukit::DrawItem& it : s.items) {

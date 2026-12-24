@@ -6,6 +6,7 @@
 // shader 257C1107399A3162): none between near_depth and far_depth, outside them scale times how far outside, and
 // front_amount where the depth is under front_depth.
 #version 450
+#extension GL_GOOGLE_include_directive : require  // [frontband-nets] fb1: depth_band.glsl
 
 layout(location = 0) in vec2 picture_uv;
 layout(location = 0) out vec4 color;
@@ -28,21 +29,25 @@ layout(push_constant) uniform Focus {
 // depth and every depth pushed run 1 near to 0 far, so each test is its mirror (nearer is larger) and each distance
 // is taken the other way round; 0 (the default, as before): the expressions as they were, exactly.
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
+#include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
+// [rexglue-native thread2 helper frontband-nets] 2026-12-01 fb1: reversed, the world's depths are ngl_side's
+// WorldShare() of the game's, so two focus depths a unit apart far away can differ by less than 1e-6: the guard against
+// a zero span is a number far below any depth step, not a depth (1e-6 flattened the ramp there). Standard: as before.
 
 void main()
 {
     float depth = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0).r;
     float by_depth = REVERSED_DEPTH != 0
-        ? clamp((focus.near_depth - depth) / max(focus.near_depth - focus.far_depth, 1e-6), 0.0, 1.0)
+        ? clamp((focus.near_depth - depth) / max(focus.near_depth - focus.far_depth, 1e-30), 0.0, 1.0)
         : clamp((depth - focus.near_depth) / max(focus.far_depth - focus.near_depth, 1e-6), 0.0, 1.0);
     if (focus.scale > 0.0) {    // rn64a
         by_depth = REVERSED_DEPTH != 0
             ? clamp(max(depth - focus.near_depth, focus.far_depth - depth) * focus.scale, 0.0, 1.0)
             : clamp(max(focus.near_depth - depth, depth - focus.far_depth) * focus.scale, 0.0, 1.0);
-        if (REVERSED_DEPTH != 0 ? depth > focus.front_depth : depth < focus.front_depth)
+        if (depth_nearer(depth, focus.front_depth))  // fb1: depth_band.glsl
             by_depth = focus.front_amount;
     }
-    bool kept = REVERSED_DEPTH != 0 ? depth > focus.keep_depth : depth < focus.keep_depth;
+    bool kept = depth_nearer(depth, focus.keep_depth);  // fb1: depth_band.glsl
     float amount = kept ? 0.0 : max(focus.blanket, by_depth);
 
     color = vec4(texture(blurred, picture_uv).rgb * (focus.dim > 0.0 ? focus.dim : 1.0), amount);

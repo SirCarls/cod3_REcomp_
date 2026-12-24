@@ -3,7 +3,7 @@ buttons: each game recompiled from your own Xbox 360 disc on Call of Duty 3's SD
 [waw-decomp] 2026-11-09 (owner 11-08 13:02: "Please include cod2 WAW and cod4 within this release").
 
 A mixin for gui.App, like gui_games.Games: it uses the App's variables and helpers (v_out, v_work, _row, _open,
-_info, _start_task ...). Everything is per game, in dicts keyed by the game's id ("cod2", "waw", "cod4").
+_info, _start_task ...). Everything is per game, in dicts keyed by the game's id ("cod2", "waw", "cod4", "bo1").
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from .common import IS_WINDOWS
 from .pipeline import BuildOptions
 from .widgets import hint, px, section, tip
 
-DISC_TYPES = [("Disc images", "*.iso *.ISO")]
+DISC_TYPES = [("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip")]
 NO_FOV = "Game's own"
 
 
@@ -259,7 +259,7 @@ class Ports:
         self.pages[key]["on_show"] = lambda g=pid: self._port_check_disc(g)
         d = section(t, "Your disc", 1, columns=1)
         self._grid_cols(d)
-        short = p.name.split(":")[0] if pid != "waw" else "World at War"
+        short = p.short_name
         self._row(d, 0, f"{short} (Xbox 360)", v["source"], [
             ("ISO...", lambda: self._pick_file(v["source"], f"{p.name} Xbox 360 disc image", DISC_TYPES),
              "Pick the disc image (.iso)."),
@@ -287,13 +287,16 @@ class Ports:
         progs = " and ".join(f"{q.name} ({q.label.lower()})" for q in p.programs)
         hint(b, f"The same steps as Call of Duty 3: your disc is checked and its files copied; the ReXGlue SDK is "
                 f"built (or reused) with the project's patches; the game's programs, {progs}, are translated to C++ "
-                "and compiled. Graphics: the game's native renderer, on Vulkan on "
-                "Windows and Linux. A build that stops goes on where it stopped.").pack(
+                f"and compiled. Graphics: {p.graphics}. A build that stops goes on where it stopped." +
+                (f" {p.known_limits}" if p.known_limits else "")).pack(
             anchor="w")
         opts = ttk.Frame(b)
         opts.pack(anchor="w", pady=(px(8), 0))
         tip(ttk.Checkbutton(opts, text="Linux version", variable=self.v_linux),
             "The same setting as Call of Duty 3's.").pack(anchor="w")
+        # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options")
+        tip(ttk.Checkbutton(opts, text="Linux version as one AppImage (else a plain bin/ folder)",
+                            variable=self.v_appimage), "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).").pack(anchor="w", padx=(px(20), 0))
         tip(ttk.Checkbutton(opts, text="Windows version" + ("" if IS_WINDOWS else " (made with llvm-mingw)"),
                             variable=self.v_windows), "The same setting as Call of Duty 3's.").pack(anchor="w")
         tip(ttk.Checkbutton(opts, text="Install what's missing (listed for approval first)", variable=self.v_install),
@@ -321,7 +324,7 @@ class Ports:
         self._port_show_status(pid, "Checking...", "Hint.TLabel")
 
         def work():
-            disc, line = x360_ports.check_disc(p, text)
+            disc, line = self.my_games.check_packed(pid, text) or x360_ports.check_disc(p, text)
 
             def done():
                 if gen != self.port_gen[pid]:
@@ -357,6 +360,7 @@ class Ports:
                             install_deps=bool(self.v_install.get()), cleanup=bool(self.v_cleanup.get()),
                             keep_sdk=bool(self.v_keep_sdk.get()), build_linux=bool(self.v_linux.get()),
                             build_windows=bool(self.v_windows.get()),
+                            appimage=bool(self.v_appimage.get()),   # [pkg-1215] 2026-12-15 AppImage or bin/
                             # [setup-layout] 2026-11-24 the HD pack from the saved textures (c3w/port_hd.py), with
                             # Call of Duty 3's waifu2x settings (its Textures page): one place to choose them
                             upscale_textures=bool(self.port_vars[pid]["hd_build"].get()),
@@ -367,8 +371,9 @@ class Ports:
         common.APPROVAL.reset()
 
         def work(runner: common.Runner) -> str:
-            return x360_ports.run_build(p, source, opts, self.log, self.cancel,
-                                        on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
+            with self.my_games.readable_disc(source) as disc:
+                return x360_ports.run_build(p, disc, opts, self.log, self.cancel,
+                                            on_step=lambda i, n, title: self.q.put(("step", i, n, title)))
         self.show_page("log")
         self._start_task(f"Build {p.name}", work, [("Play", lambda: self.show_page(f"{pid}_play")),
                                                    ("Open game folder", lambda: self._open(str(self._port_out(pid))))])
@@ -385,7 +390,7 @@ class Ports:
         self._grid_cols(g)
         top = ttk.Frame(g)
         top.grid(row=0, column=0, columnspan=3, sticky="ew")
-        btn = ttk.Button(top, text=f"Play {p.name.split(':')[0] if pid != 'waw' else 'World at War'}",
+        btn = ttk.Button(top, text=f"Play {p.short_name}",
                          style="Accent.TButton", command=lambda: self._play_port(pid))
         btn.pack(side="left")
         reason = ttk.Label(top, textvariable=v["play_reason"], style="Hint.TLabel", wraplength=px(440),

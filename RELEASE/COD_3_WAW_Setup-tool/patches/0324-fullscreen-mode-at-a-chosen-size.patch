@@ -1,0 +1,361 @@
+diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
+--- a/include/rex/ui/window.h
++++ b/include/rex/ui/window.h
+@@ -288,6 +288,18 @@
+   // at the desktop's own mode. Applies at once when already fullscreen.
+   double GetFullscreenRefreshRate() const { return fullscreen_refresh_rate_; }
+   void SetFullscreenRefreshRate(double hz);
++  // [cod3 0324] Fullscreen in an exclusive display mode of this size in physical pixels: the display's mode nearest
++  // it (size first, then GetFullscreenRefreshRate(), or the desktop's own rate when that is 0), so a program that
++  // draws a chosen resolution one to one gets the screen at that resolution. 0 x 0 (the default): the desktop's own
++  // size (borderless unless a refresh rate is set, as before). Applies at once when already fullscreen; the
++  // window's actual size then says what the display gave.
++#define REX_UI_WINDOW_FULLSCREEN_MODE_SIZE 1
++  uint32_t GetFullscreenModeWidth() const { return fullscreen_mode_width_; }
++  uint32_t GetFullscreenModeHeight() const { return fullscreen_mode_height_; }
++  void SetFullscreenModeSize(uint32_t width, uint32_t height);
++  // [cod3 0324] The sizes the display the window is on offers in fullscreen, in physical pixels, each once,
++  // largest first (empty if unknown).
++  virtual std::vector<std::pair<uint32_t, uint32_t>> GetDisplayModeSizes() const { return {}; }
+   // The refresh rate of the display the window is on (0 if unknown), and the
+   // rates it offers at its current resolution, highest first.
+   virtual double GetDisplayRefreshRate() const { return 0.0; }
+@@ -778,6 +790,8 @@
+ 
+   bool fullscreen_ = false;
+   double fullscreen_refresh_rate_ = 0.0;
++  uint32_t fullscreen_mode_width_ = 0;   // [cod3 0324] 0 x 0: the desktop's size
++  uint32_t fullscreen_mode_height_ = 0;
+   DisplayChoice display_choice_;
+ 
+   std::string title_;
+diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+--- a/include/rex/ui/window_sdl.h
++++ b/include/rex/ui/window_sdl.h
+@@ -36,6 +36,7 @@
+   bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+   double GetDisplayRefreshRate() const override;
+   std::vector<double> GetDisplayRefreshRates() const override;
++  std::vector<std::pair<uint32_t, uint32_t>> GetDisplayModeSizes() const override;  // [cod3 0324]
+   int32_t GetCurrentDisplay() const override;
+   bool GetCurrentDisplaySize(uint32_t* width, uint32_t* height) const override;
+ 
+@@ -57,6 +58,8 @@
+   bool ApplyNewClientPhysicalSize(uint32_t width, uint32_t height) override;  // [cod3 0322]
+   // SDL_SetWindowFullscreenMode for GetFullscreenRefreshRate().
+   void ApplyFullscreenDisplayMode();
++  void AskFullscreen(bool fullscreen);                  // [cod3 0324 rev 3.2]
++  void SyncFullscreenFromSystem(bool system_fullscreen);  // [cod3 0324 rev 3.2]
+   // start_in_background: goes fullscreen the first time the window gets the
+   // focus, if it's meant to be fullscreen.
+   void ApplyFullscreenWaitingForFocus();
+@@ -99,6 +102,10 @@
+   // start_in_background: fullscreen waits until the window first gets the
+   // focus (UI thread only).
+   bool fullscreen_waits_for_focus_ = false;
++  // [cod3 0324 rev 3.2] the last fullscreen state asked of SDL, and whether its answer (an ENTER/LEAVE_FULLSCREEN
++  // event) is still to come
++  bool fullscreen_asked_ = false;
++  bool fullscreen_answer_pending_ = false;
+ };
+ 
+ }  // namespace rex::ui
+diff --git a/src/ui/window.cpp b/src/ui/window.cpp
+--- a/src/ui/window.cpp
++++ b/src/ui/window.cpp
+@@ -353,6 +353,24 @@
+   ApplyNewFullscreen();
+ }
+ 
++// [cod3 0324]
++void Window::SetFullscreenModeSize(uint32_t width, uint32_t height) {
++  if (!width || !height) {
++    width = 0;
++    height = 0;
++  }
++  if (fullscreen_mode_width_ == width && fullscreen_mode_height_ == height) {
++    return;
++  }
++  fullscreen_mode_width_ = width;
++  fullscreen_mode_height_ = height;
++  if (!fullscreen_ || !CanApplyState()) {
++    return;
++  }
++  WindowDestructionReceiver destruction_receiver(this);
++  ApplyNewFullscreen();
++}
++
+ void Window::SetTitle(const std::string_view new_title) {
+   if (title_ == new_title) {
+     return;
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -397,7 +397,7 @@
+     // Borderless desktop fullscreen (a NULL display mode is SDL3's default),
+     // or an exclusive mode when a refresh rate was chosen.
+     ApplyFullscreenDisplayMode();
+-    SDL_SetWindowFullscreen(sdl_window_, true);
++    AskFullscreen(true);
+ #if !REX_PLATFORM_WIN32 && !REX_PLATFORM_MAC
+     AskX11FullscreenOnMap(sdl_window_);
+ #endif
+@@ -466,7 +466,7 @@
+   fullscreen_waits_for_focus_ = false;
+   if (IsFullscreen()) {
+     ApplyFullscreenDisplayMode();
+-    SDL_SetWindowFullscreen(sdl_window_, true);
++    AskFullscreen(true);
+     REXLOG_INFO("window: fullscreen now that it has the focus (start_in_background)");
+   }
+ }
+@@ -576,10 +576,14 @@
+   if (IsFullscreen()) {
+     ApplyFullscreenDisplayMode();
+   }
+-  SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
++  AskFullscreen(IsFullscreen());
+ }
+ 
+ // [cod3 0322] SDL window coordinates are physical pixels on Windows and X11 and points on macOS (as in OpenImpl).
++// [cod3 0324 rev 3.2] and points on Wayland too (a 150% desktop made 1920x1080 a 2880x1620 window): SDL3's own rule
++// for every platform, pixels = coordinates x SDL_GetWindowPixelDensity, so the size is divided by the window's
++// density (1 on X11 and on Windows without high-density windows, where nothing changes). A size the density can't
++// make exactly (1366 at 1.25) takes the coordinates that come nearest, said in the log.
+ bool WindowSDL::ApplyNewClientPhysicalSize(uint32_t width, uint32_t height) {
+   if (!sdl_window_) {
+     return false;
+@@ -588,17 +592,70 @@
+       (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) {
+     return false;
+   }
+-#if REX_PLATFORM_MAC
+-  width = SizeToLogical(width);
+-  height = SizeToLogical(height);
+-#endif
+-  if (!SDL_SetWindowSize(sdl_window_, int(width), int(height))) {
++  const float density = GetPixelDensity();
++  // the coordinates whose pixels are nearest the size asked for (exact when one of the two around it is)
++  const auto coordinates = [density](uint32_t pixels) {
++    const int low = std::max(1, int(std::floor(float(pixels) / density)));
++    const int high = low + 1;
++    const float low_off = std::abs(std::round(float(low) * density) - float(pixels));
++    const float high_off = std::abs(std::round(float(high) * density) - float(pixels));
++    return high_off < low_off ? high : low;
++  };
++  const int w = coordinates(width), h = coordinates(height);
++  const uint32_t got_w = uint32_t(std::lround(float(w) * density)), got_h = uint32_t(std::lround(float(h) * density));
++  if (got_w != width || got_h != height) {
++    REXLOG_WARN("window: {}x{} pixels can't be made exactly at a pixel density of {}: asked for {}x{} ({}x{} pixels)",
++                width, height, density, w, h, got_w, got_h);
++  }
++  if (!SDL_SetWindowSize(sdl_window_, w, h)) {
+     REXLOG_WARN("window: the client size {}x{} couldn't be asked for: {}", width, height, SDL_GetError());
+     return false;
+   }
+   return true;
+ }
+ 
++// [cod3 0324 rev 3.2] Every fullscreen request goes through here, so an ENTER/LEAVE_FULLSCREEN event that is only
++// the answer to one of ours can be told from one the window manager made by itself (SyncFullscreenFromSystem).
++void WindowSDL::AskFullscreen(bool fullscreen) {
++  const bool already = (SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_FULLSCREEN) != 0;
++  fullscreen_answer_pending_ = already != fullscreen;  // (no answer comes when nothing changes)
++  fullscreen_asked_ = fullscreen;
++  SDL_SetWindowFullscreen(sdl_window_, fullscreen);
++}
++
++// [cod3 0324 rev 3.2] The window manager made the window fullscreen or windowed by itself (its own key or menu, a
++// double-click on the title bar, a tiling rule): the fullscreen setting follows, through the same cvar the settings
++// change (its change callback then finds the window already so), so the setting, F2 and the next start agree.
++void WindowSDL::SyncFullscreenFromSystem(bool system_fullscreen) {
++  if (!sdl_window_ || fullscreen_waits_for_focus_) {
++    return;
++  }
++  const SDL_WindowFlags flags = SDL_GetWindowFlags(sdl_window_);
++  if (fullscreen_answer_pending_) {
++    // ours: an answer to the last request ends the wait; an older one (a request since changed it) is passed over
++    if (system_fullscreen == fullscreen_asked_) {
++      fullscreen_answer_pending_ = false;
++    }
++    return;
++  }
++  // Alt+Tab out of an exclusive mode minimizes the window (SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS "auto") and gives
++  // the desktop its mode back: still fullscreen to the setting, and SDL enters the mode again on restore
++  if ((flags & SDL_WINDOW_MINIMIZED) || system_fullscreen != ((flags & SDL_WINDOW_FULLSCREEN) != 0) ||
++      system_fullscreen == IsFullscreen()) {
++    return;
++  }
++  REXLOG_INFO("window: {} by the window manager; the fullscreen setting follows",
++              system_fullscreen ? "made fullscreen" : "taken out of fullscreen");
++  OnDesiredFullscreenUpdate(system_fullscreen);
++  fullscreen_asked_ = system_fullscreen;
++  if (system_fullscreen) {
++    // the mode the settings ask for (a chosen size, a refresh rate), as a fullscreen asked for by the game gets;
++    // SDL switches an already fullscreen window to it at once
++    ApplyFullscreenDisplayMode();
++  }
++  rex::cvar::SetFlagByName("fullscreen", system_fullscreen ? "true" : "false");
++}
++
+ void WindowSDL::ApplyNewDisplayChoice() {
+   if (!sdl_window_) {
+     return;
+@@ -623,7 +680,7 @@
+   // (start_in_background) just moves.
+   const bool fullscreen = IsFullscreen() && !fullscreen_waits_for_focus_;
+   if (fullscreen) {
+-    SDL_SetWindowFullscreen(sdl_window_, false);
++    AskFullscreen(false);
+     SDL_SyncWindow(sdl_window_);
+   }
+   SDL_SetWindowPosition(sdl_window_, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+@@ -631,7 +688,7 @@
+   if (fullscreen) {
+     SDL_SyncWindow(sdl_window_);
+     ApplyFullscreenDisplayMode();
+-    SDL_SetWindowFullscreen(sdl_window_, true);
++    AskFullscreen(true);
+   }
+   SDL_SyncWindow(sdl_window_);
+   REXLOG_INFO("window: moved to display {} \"{}\"{}", index, displays[size_t(index) - 1].name,
+@@ -657,19 +714,63 @@
+   return DesktopSizeInPixels(display, width, height);
+ }
+ 
++// [cod3 0324] A display mode's size in physical pixels (SDL gives modes in points with a pixel density).
++static void ModePixels(const SDL_DisplayMode& m, uint32_t* width, uint32_t* height) {
++  const float density = m.pixel_density > 0.0f ? m.pixel_density : 1.0f;
++  *width = uint32_t(float(m.w) * density + 0.5f);
++  *height = uint32_t(float(m.h) * density + 0.5f);
++}
++
+ void WindowSDL::ApplyFullscreenDisplayMode() {
+   const double hz = GetFullscreenRefreshRate();
+-  if (hz <= 0.0) {
++  // [cod3 0324] a mode size of its own (GetFullscreenModeWidth/Height), else the desktop's
++  const uint32_t want_width = GetFullscreenModeWidth(), want_height = GetFullscreenModeHeight();
++  if (hz <= 0.0 && !want_width) {
+     SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+     return;
+   }
+   const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
+   const SDL_DisplayMode* desktop = display ? SDL_GetDesktopDisplayMode(display) : nullptr;
++  if (!desktop) {
++    REXLOG_WARN("No display mode known for the window's display; using the desktop's");
++    SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
++    return;
++  }
++  // A rate of 0 is the desktop's own (SDL_GetClosestFullscreenDisplayMode's rule)
++  const float rate = hz > 0.0 ? float(hz) : 0.0f;
+   SDL_DisplayMode mode;
+-  if (!desktop ||
+-      !SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, float(hz), true,
+-                                           &mode)) {
+-    REXLOG_WARN("No {} Hz fullscreen mode on this display; using the desktop's", hz);
++  if (want_width) {
++    // [cod3 0324 rev 3.2] the mode whose own size in pixels (ModePixels: its points times its own pixel density) is
++    // the one asked for, from the display's list. Was the size over the desktop's density, then the closest mode in
++    // points: wrong wherever a mode's density isn't the desktop's (Wayland's emulated modes on a scaled desktop).
++    const float want_rate = rate > 0.0f ? rate : desktop->refresh_rate;
++    int count = 0;
++    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
++    const SDL_DisplayMode* best = nullptr;
++    for (int i = 0; modes && i < count; ++i) {
++      uint32_t mw = 0, mh = 0;
++      ModePixels(*modes[i], &mw, &mh);
++      if (mw != want_width || mh != want_height) {
++        continue;
++      }
++      // the nearest rate; on a tie the higher one (the list is sorted highest first)
++      if (!best || std::abs(modes[i]->refresh_rate - want_rate) < std::abs(best->refresh_rate - want_rate)) {
++        best = modes[i];
++      }
++    }
++    if (best) {
++      mode = *best;
++    }
++    SDL_free(modes);
++    if (!best) {
++      REXLOG_WARN("No fullscreen mode of {}x{} pixels on this display; using the desktop's", want_width,
++                  want_height);
++      SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
++      return;
++    }
++  } else if (!SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, rate, true, &mode)) {
++    REXLOG_WARN("No fullscreen mode of {}x{} at {} Hz on this display; using the desktop's", desktop->w, desktop->h,
++                hz);
+     SDL_SetWindowFullscreenMode(sdl_window_, nullptr);
+     return;
+   }
+@@ -678,7 +779,40 @@
+                 mode.refresh_rate, SDL_GetError());
+     return;
+   }
+-  REXLOG_INFO("Fullscreen mode {}x{} at {} Hz", mode.w, mode.h, mode.refresh_rate);
++  uint32_t got_width = 0, got_height = 0;
++  ModePixels(mode, &got_width, &got_height);
++  if (want_width && (got_width != want_width || got_height != want_height)) {
++    REXLOG_WARN("Fullscreen mode {}x{} asked for; the display's nearest is {}x{} at {} Hz", want_width, want_height,
++                got_width, got_height, mode.refresh_rate);
++  } else {
++    REXLOG_INFO("Fullscreen mode {}x{} at {} Hz", got_width, got_height, mode.refresh_rate);
++  }
++}
++
++// [cod3 0324]
++std::vector<std::pair<uint32_t, uint32_t>> WindowSDL::GetDisplayModeSizes() const {
++  std::vector<std::pair<uint32_t, uint32_t>> sizes;
++  const SDL_DisplayID display =
++      sdl_window_ ? SDL_GetDisplayForWindow(sdl_window_) : SDL_GetPrimaryDisplay();
++  int count = 0;
++  SDL_DisplayMode** modes = display ? SDL_GetFullscreenDisplayModes(display, &count) : nullptr;
++  if (!modes) {
++    return sizes;
++  }
++  for (int i = 0; i < count; ++i) {
++    std::pair<uint32_t, uint32_t> size;
++    ModePixels(*modes[i], &size.first, &size.second);
++    if (size.first && size.second && std::find(sizes.begin(), sizes.end(), size) == sizes.end()) {
++      sizes.push_back(size);
++    }
++  }
++  SDL_free(modes);
++  std::sort(sizes.begin(), sizes.end(), [](const auto& a, const auto& b) {
++    return uint64_t(a.first) * a.second != uint64_t(b.first) * b.second
++               ? uint64_t(a.first) * a.second > uint64_t(b.first) * b.second
++               : a.first > b.first;
++  });
++  return sizes;
+ }
+ 
+ double WindowSDL::GetDisplayRefreshRate() const {
+@@ -703,7 +837,14 @@
+   }
+   for (int i = 0; i < count; ++i) {
+     const SDL_DisplayMode* m = modes[i];
+-    if (m->w != desktop->w || m->h != desktop->h || m->refresh_rate <= 0.0f) {
++    // [cod3 0324] the rates at the fullscreen mode size asked for, else at the desktop's
++    if (GetFullscreenModeWidth()) {
++      uint32_t mw = 0, mh = 0;
++      ModePixels(*m, &mw, &mh);
++      if (mw != GetFullscreenModeWidth() || mh != GetFullscreenModeHeight() || m->refresh_rate <= 0.0f) {
++        continue;
++      }
++    } else if (m->w != desktop->w || m->h != desktop->h || m->refresh_rate <= 0.0f) {
+       continue;
+     }
+     // Rates such as 59.94 and 60 both appear; keep them apart by 0.01 Hz.
+@@ -892,6 +1033,12 @@
+       OnMonitorUpdate(e);
+       break;
+     }
++    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:  // [cod3 0324 rev 3.2]
++      SyncFullscreenFromSystem(true);
++      break;
++    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
++      SyncFullscreenFromSystem(false);
++      break;
+     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+       ApplyFullscreenWaitingForFocus();
+       OnFocusUpdate(true, destruction_receiver);

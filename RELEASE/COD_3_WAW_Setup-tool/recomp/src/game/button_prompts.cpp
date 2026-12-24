@@ -92,7 +92,12 @@
 #include "game/text_rekey.h"  // [acct2-main] 2026-11-15 a text set from a key follows the text language
 #include "game/text_buffers.h"  // [acct2-main] 2026-11-21 texts longer than the game's fixed buffers, whole
 #include "game/use_hold.h"  // [acct2-decomp] cod3_use_hold_ms: the Use hold's words in the hints
+#if defined(COD3_MP)
+#include "game/mp/test_autojoin_mp.h"  // [rexglue-native thread2] 2026-12-01 tr2: cod3_debug_menu_route
+#endif
 #include "game/pc_menu.h"
+#include "game/hud_area.h"   // TextItemScope: a prompt's strings move as one
+#include "game/ultrawide.h"  // HudMappedBox: the key caps where the game's 2D map puts the text
 
 #if !defined(COD3_MP)
 // [claude-9b-think] kPromptTextKbm: config/prompt_text_kbm.tsv, built in (CMakeLists.txt, prompt_text_kbm.inc.in).
@@ -111,6 +116,26 @@ REXCVAR_DEFINE_STRING(cod3_glyph_style, "auto", "cod3/Interface",
                       "(PS2), nintendo or gamecube (pictures of our own while cod3_key_caps is on, else "
                       "the button names)")
     .allowed({"auto", "xbox", "playstation", "playstation2", "nintendo", "gamecube"});
+#if defined(COD3_MP)
+// [acct2-bro] 2026-11-29 (owner 01:13: "look over the calls for glyphs, consider per-player too"): a split-screen
+// player 2, 3 or 4's own button style, or (empty, the default) cod3_glyph_style's for everyone as before. Read with
+// it (RefreshSettings, the change callbacks; StyleOf).
+#define COD3_GLYPH_STYLE_OF_PLAYER(n)                                                                              \
+  REXCVAR_DEFINE_STRING(cod3_glyph_style_p##n, "", "cod3/Interface",                                               \
+                        "Split-screen player " #n "'s controller button style in the game's prompts: empty for "   \
+                        "player 1's (cod3_glyph_style), else one of its choices for this player alone")  \
+      .lifecycle(rex::cvar::Lifecycle::kHotReload)
+COD3_GLYPH_STYLE_OF_PLAYER(2);
+COD3_GLYPH_STYLE_OF_PLAYER(3);
+COD3_GLYPH_STYLE_OF_PLAYER(4);
+#undef COD3_GLYPH_STYLE_OF_PLAYER
+// [acct2-bro] 2026-11-29 OwnerOf (owner 02:21: the death screen's glyphs in split screen)
+REXCVAR_DEFINE_BOOL(cod3mp_prompts_by_view, true, "cod3/Interface",
+                    "In split screen, a text's buttons are named for the player whose view it is drawn in (the "
+                    "spawn screen, a player's own menus); off: for the local player the game had active when it set "
+                    "the text, as before")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
 // [acct2-decomp] Owner 2026-10-25 23:42: "the keyboard glyphs need to match
 // the 'SPACE to skip' button".
 REXCVAR_DEFINE_BOOL(cod3_key_caps, true, "cod3/Interface",
@@ -165,6 +190,9 @@ using cod3::guest::ReadU32;
 using cod3::guest::ReadU8;
 using cod3::guest::VirtualSlot;
 using cod3::guest::WriteU32;
+using cod3::prompts::PromptBox;
+using cod3::prompts::StringPlacement;
+using cod3::prompts::StringSpot;
 
 int64_t NowMs() {
   using namespace std::chrono;
@@ -210,6 +238,14 @@ std::atomic<uint32_t> g_use_gen{0};
 // apart; the SDK names any PlayStation pad kPlayStation).
 enum class Style : uint8_t { kAuto, kXbox, kPlayStation, kNintendo, kGameCube, kPlayStation2 };
 std::atomic<Style> g_style{Style::kAuto};
+// [acct2-bro] 2026-11-29 split-screen players 2 to 4's own style (cod3_glyph_style_p2 .. _p4), kPlayer1Style for
+// player 1's (index 0 unused)
+constexpr uint8_t kPlayer1Style = 0xFF;
+std::atomic<uint8_t> g_player_style[4] = {kPlayer1Style, kPlayer1Style, kPlayer1Style, kPlayer1Style};
+#if defined(COD3_MP)
+constexpr const char* kPlayerStyleCvars[4] = {nullptr, "cod3_glyph_style_p2", "cod3_glyph_style_p3",
+                                              "cod3_glyph_style_p4"};
+#endif
 // [mp-menus] The app's input system (SetInputSystem): which kind of pad each
 // player holds.
 std::atomic<rex::input::InputSystem*> g_input_system{nullptr};
@@ -381,12 +417,32 @@ Style ParseStyle(std::string_view s) {
   return Style::kAuto;
 }
 
+// [acct2-bro] 2026-11-29 the style for the prompts of `player` (the game's local client, which is also its controller
+// slot, guest user, in split screen): its own (cod3_glyph_style_p2 .. _p4) when it has one, else cod3_glyph_style's.
+uint8_t PlayerStyleOf(std::string_view s) { return s.empty() ? kPlayer1Style : uint8_t(ParseStyle(s)); }
+void ReadPlayerStyles() {
+#if defined(COD3_MP)
+  for (uint32_t p = 1; p < 4; ++p) {
+    const std::string value = rex::cvar::GetFlagByName(kPlayerStyleCvars[p]);
+    g_player_style[p].store(PlayerStyleOf(value), std::memory_order_relaxed);
+  }
+#endif
+}
+Style StyleOf(uint32_t player) {
+  if (player > 0 && player < 4) {
+    const uint8_t own = g_player_style[player].load(std::memory_order_relaxed);
+    if (own != kPlayer1Style) return Style(own);
+  }
+  return g_style.load(std::memory_order_relaxed);
+}
+
 // About once a second (and at start): the settings the prompts depend on
 // (F2 or the console can change them at any time).
 void RefreshSettings() {
   g_mnk_mode.store(CvarTrue("mnk_mode"), std::memory_order_relaxed);
   g_mouse_aim.store(CvarTrue("cod3_raw_mouse") || CvarTrue("mnk_mouse"), std::memory_order_relaxed);
   g_style.store(ParseStyle(rex::cvar::GetFlagByName("cod3_glyph_style")), std::memory_order_relaxed);
+  ReadPlayerStyles();  // [acct2-bro] 2026-11-29
   static std::mutex mutex;
   static std::string last;
   std::string now;
@@ -504,6 +560,32 @@ uint32_t PromptPlayer(uint8_t* base) {
   return p < 4 ? p : 0;
 }
 
+// [acct2-bro] 2026-11-29 (owner 02:21: "make sure the death screen glyphs in splitscreen logic is good"; 02:18: the
+// keyboard and mouse can be any player's). Whose buttons a text shows was the local client the game had active when
+// it set the text (PromptPlayer). The spawn screen's "Press ~\" to spawn" is set by its menu's update (0x8239CC68,
+// called through the menu's table) and that update never reads the active client (who.txt: none of its 267 lines,
+// nor 0x8239D4A0's, reads 0x82BCBE9C), so the text took whichever player's turn the game was in: player 2's death
+// screen could show player 1's keys. The players' own panels are laid out in the top-left view and copied into each
+// player's view (ultrawide.cpp, the panels' copy), so where a text is drawn says whose it is. Now:
+// - a text drawn inside a player's 2D (CG_Draw2D, HudView) is that player's;
+// - else, in a match of 2 to 4 local players, a text whose place (its x / y, where FEText::Draw starts it) is well
+//   inside one player's view is that player's (HudPlayerAt);
+// - else the active client, as before (one player, the front end, a text on the line between views, the campaign).
+uint32_t OwnerOf(uint8_t* base, uint32_t obj, uint32_t fallback) {
+#if defined(COD3_MP)
+  if (!REXCVAR_GET(cod3mp_prompts_by_view)) return fallback;
+  if (const uint32_t view = cod3::HudView(); view >= 1 && view <= 4) return view - 1;
+  namespace pm = cod3::addr::pc_menu;
+  if (!Valid(obj)) return fallback;
+  const int32_t at = cod3::HudPlayerAt(base, cod3::guest::ReadF32(base, obj + pm::kTextX),
+                                       cod3::guest::ReadF32(base, obj + pm::kTextY));
+  return at >= 0 && at < 4 ? uint32_t(at) : fallback;
+#else
+  (void)base, (void)obj;
+  return fallback;
+#endif
+}
+
 // Whether the keyboard and mouse are `player`'s: the campaign's player 1;
 // [mp-menus] in cod3mp the player on controller 0 (binds::KeyboardClient).
 bool KeyboardPlayer(uint8_t* base, uint32_t player) {
@@ -605,7 +687,9 @@ class NamedSlots final : public rex::input::DeviceAssignment {
   }
 
  private:
-  rex::input::SlotAssignment slots_;
+  // [acct2-bro] 2026-11-29 (split-screen agent's split1129 handoff) the SDK's SlotAssignment, with the keyboard and
+  // mouse on cod3_kbm_player's place (game/keybinds/binds.h KbmSlots; player 1, the default: exactly the SDK's)
+  cod3::binds::KbmSlots slots_;
 };
 NamedSlots* g_named_slots = nullptr;  // owned by the input system once set
 
@@ -712,7 +796,7 @@ Mode Wanted(uint8_t* base, uint32_t player) {
     // the keybinds too.
     return cod3::pcmenu::MenuActive() ? Mode::kMenuKeys : Mode::kPlayKeys;
   }
-  switch (g_style.load(std::memory_order_relaxed)) {
+  switch (StyleOf(player)) {  // [acct2-bro] 2026-11-29 the player's own style when it has one (was g_style)
     case Style::kXbox: return Mode::kXbox;
     case Style::kPlayStation: return Mode::kPlayStation;
     case Style::kPlayStation2: return Mode::kPlayStation2;  // [claude-9b-think]
@@ -1161,14 +1245,21 @@ std::string GameText(PPCContext& ctx, uint8_t* base, const std::string& key) {
   return out;
 }
 
+// The device whose Use hold a text in `mode` tells about.
+cod3::use_hold::Device HoldDevice(Mode mode) {
+  return IsKeys(mode) ? cod3::use_hold::Device::kKeyboard : cod3::use_hold::Device::kController;
+}
+
 // [acct2-decomp] 2026-11-05 (owner 08:50: "Please make the hints reflect this change"): with a Use hold of 0
 // (cod3_use_hold_ms, game/use_hold.h) a text's "Press and hold [USE]" says "Press [USE]" and the campaign's
 // "[HOLD_USE]" word "[VERB_USE]", in the game's own words; done before the game's "[ACTION]" pass, so each
 // player's own button or key goes in as before. The text itself when the hold isn't 0.
-std::string UseHoldWording(PPCContext& ctx, uint8_t* base, const std::string& text) {
+// [sens-1222] 2026-12-22 The time is that of the device the text is laid out for: a key's hint says "Press" while the
+// controller's still says "Press and hold".
+std::string UseHoldWording(PPCContext& ctx, uint8_t* base, const std::string& text, uint32_t player, Mode mode) {
   if (!cod3::use_hold::HasUseWord(text)) return text;  // [acct2-main] "[HOLD_ACTIVATE]" too
   // [acct2-main] 2026-11-13 the hold read once, and each text noted with cod3_debug_use_hold (use_hold.h NoteWords)
-  const int ms = cod3::use_hold::CurrentMs(base);
+  const int ms = cod3::use_hold::CurrentMsFor(base, int(player), HoldDevice(mode));
   if (ms != 0) {
     cod3::use_hold::NoteWords(text, text, ms, "held");
     return text;
@@ -1190,6 +1281,21 @@ uint32_t CallText(uint8_t* base, const std::string& text) {
   std::memcpy(base + slot, text.c_str(), text.size() + 1);
   return slot;
 }
+
+#if defined(COD3_MP)
+// [sens-1222] 2026-12-22 Puts `text` in the place of the one a set-text call was made with (r4). A String is the callee's
+// to release, so its characters are set the way the game itself does it at the start of the call.
+constexpr uint32_t kStringSetChars = 0x821DF378;  // String = const char*; called on this same String at 0x824F75FC
+
+void GiveText(PPCContext& ctx, uint8_t* base, bool string_arg, const std::string& text) {
+  const uint32_t chars = CallText(base, text);
+  if (!chars) return;
+  if (string_arg)
+    Call(ctx, base).Invoke(kStringSetChars, {ctx.r4.u32, chars});
+  else
+    ctx.r4.u64 = chars;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Layout state (the game thread lays out and draws its texts).
@@ -1232,10 +1338,13 @@ struct DrawnCaps {
   uint32_t cadence = 1;
 };
 std::mutex g_cap_mutex;
-std::unordered_map<uint32_t, DrawnCaps> g_caps;  // by line
+// [acct2-bro] 2026-11-29 by line and view (CapKey; was by line): in cod3mp split screen each local player's 2D is drawn
+// in turn (CG_Draw2D), so a line drawn in two views in one game frame keeps a set of caps in each, not the last one's.
+std::unordered_map<uint64_t, DrawnCaps> g_caps;
+uint64_t CapKey(uint32_t line) { return uint64_t(cod3::HudView()) << 32 | line; }
 // [rexglue-native] 2026-11-17 P0 each line's copy before its newest, when from an earlier game frame: the copy the latch shows while the
 // line is being drawn again in the game's current frame (LatchedKeyCaps)
-std::unordered_map<uint32_t, DrawnCaps> g_caps_before;
+std::unordered_map<uint64_t, DrawnCaps> g_caps_before;  // [acct2-bro] 2026-11-29 by line and view (CapKey)
 // [claude-9b-think] 2026-10-27 UNTESTED (owner 10:27: "keycap glyphs aren't fading out in time with their objectives
 // at the same time, It's a little delayed"). A cap stayed on screen for 50 ms of the clock after its line's last draw
 // (CurrentKeyCaps(50)): ten frames at 200 fps at the line's last opacity, and as long for a line laid out again at
@@ -1307,6 +1416,7 @@ float RoomWidth(uint8_t* base, uint32_t font, const std::string& room, float x_s
 // draw's x scale; a cap at a line's start or end keeps its room.
 struct GlyphBox {
   int32_t xoff = 0, width = 0, advance = 0;
+  int32_t yoff = 0, height = 0;  // its top below the line's top, and how tall it is
 };
 // A character's glyph in `font` (font units); a space measures as an 'a' (the game's layout) and has no ink.
 bool Glyph(uint8_t* base, uint32_t font, uint8_t c, GlyphBox* g) {
@@ -1318,10 +1428,56 @@ bool Glyph(uint8_t* base, uint32_t font, uint8_t c, GlyphBox* g) {
   if (count <= 0 || !Valid(glyphs) || int32_t(look) < first || int32_t(look) >= first + count) return false;
   const uint32_t at = glyphs + pm::kGlyphSize * uint32_t(int32_t(look) - first);
   g->width = int32_t(ReadU32(base, at + 8));
+  g->height = int32_t(ReadU32(base, at + 12));
   g->xoff = int32_t(ReadU32(base, at + 16));
+  g->yoff = int32_t(ReadU32(base, at + 20));
   g->advance = int32_t(ReadU32(base, at + 24));
   return true;
 }
+// The middle of `font`'s capitals as a share of its line's height (KeyCap::capitals_middle), read from its own 'H';
+// the line's middle when the font can't tell.
+float CapitalsMiddle(uint8_t* base, uint32_t font) {
+  constexpr float kLineMiddle = 0.5f;
+  const float line = float(int32_t(ReadU32(base, font + cod3::addr::pc_menu::kFontLineHeight)));
+  GlyphBox capital;
+  if (!(line > 0.0f) || !Glyph(base, font, uint8_t('H'), &capital) || capital.height <= 0) return kLineMiddle;
+  const float middle = (float(capital.yoff) + 0.5f * float(capital.height)) / line;
+  return middle > 0.0f && middle < 1.0f ? middle : kLineMiddle;
+}
+
+// The box around one laid out line, in menu units.
+cod3::hud_area::Rect LineExtent(uint8_t* base, uint32_t line, float y_scale) {
+  namespace pm = cod3::addr::pc_menu;
+  const uint32_t index = ReadU32(base, line + bp::kLineFont);
+  const uint32_t font = index < bp::kFontCount ? ReadU32(base, bp::kFonts + 4 * index) : 0;
+  const float height = Valid(font) ? float(int32_t(ReadU32(base, font + pm::kFontLineHeight))) * y_scale : 0.0f;
+  const float x = cod3::guest::ReadF32(base, line + pm::kLineX), y = cod3::guest::ReadF32(base, line + pm::kLineY);
+  return {x, y, x + cod3::guest::ReadF32(base, line + pm::kLineWidth), y + height};
+}
+
+// The box around all lines of a wrapped text (FEMultiLineText); an empty one for a text of one line, whose own line
+// says it better (LineExtent).
+cod3::hud_area::Rect WrappedTextExtent(uint8_t* base, uint32_t text) {
+  namespace pm = cod3::addr::pc_menu;
+  constexpr int32_t kMostLines = 64;
+  const int32_t count = int32_t(ReadU32(base, text + pm::kTextLineCount));
+  const uint32_t lines = ReadU32(base, text + pm::kTextLines);
+  if (count < 2 || count > kMostLines || !Valid(lines)) return {};
+  cod3::hud_area::Rect all = LineExtent(base, lines, 0.0f);
+  float previous_y = all.y0, line_step = 0.0f;
+  for (int32_t i = 1; i < count; ++i) {
+    const cod3::hud_area::Rect line = LineExtent(base, lines + pm::kLineSize * uint32_t(i), 0.0f);
+    line_step = std::max(line_step, line.y0 - previous_y);
+    previous_y = line.y0;
+    all.x0 = std::min(all.x0, line.x0);
+    all.x1 = std::max(all.x1, line.x1);
+    all.y0 = std::min(all.y0, line.y0);
+    all.y1 = std::max(all.y1, line.y0);
+  }
+  all.y1 += line_step;  // the last line is as tall as the step between lines
+  return all;
+}
+
 // The ink of `text` drawn from 0 at `x_scale`: its first visible glyph's left edge and its last one's right edge.
 // False when it has none (spaces only) or a character the font can't tell.
 bool InkSpan(uint8_t* base, uint32_t font, const std::string& text, float x_scale, float* left, float* right) {
@@ -1351,9 +1507,56 @@ bool BeyondLatin1(const std::string& text) {
   }
   return false;
 }
+// [acct2-bro] 2026-11-29 (owner 02:05: "Really make the glyphs logic fool-proof"): each cap is placed where the game
+// really drew its name, not where the port expects it. NoteKeyCaps reads the line's layout before the line is drawn
+// (as before) and keeps, for each cap, where the line puts its name's string (the line's x + the segment's offset),
+// the name's text and the cap's span in menu units. While the line is drawn, nglListAddString's hook passes each
+// string the line draws (NoteStringDrawn: x and glyph width before and after the port's 2D map, and whether it lands on
+// the screen). StoreKeyCaps then finds each name's own string (at its x and starting with its text, else starting with
+// its text, else at its x) and moves the cap with it. The 2D map is x' = c + (x - c) s on both the string's x and its
+// glyphs' width (ultrawide.cpp MapX), so a point d units into the string drawn at the map's input lands d s into it:
+//   cap x' = x_after + (cap x - name x) * (width_after / width_before),
+// the same as mapping the cap's x itself when the name is drawn where the layout says (HudMappedBox), and right also
+// when it is not (another hook moved the string, a view's own squeeze, no squeeze at all). A string drawn off the
+// screen's 2D (into a target, or inside the 3D view's own 2D) keeps its menu units and the HUD inset (mapped = false);
+// a name whose string was not seen keeps the map's estimate (HudMappedBox). The caps are stored after the draw, so the
+// overlay never shows the estimate for a frame first.
+struct DrawnString {
+  StringPlacement placement;  // where it was laid out and where the 2D map put it
+  float alpha = 1.0f;
+  uint32_t font = 0;
+  bool on_screen = false, used = false;
+  std::string head;  // its first characters (kHeadChars)
+  std::string text;  // and all of them, up to kStringChars (plain texts' rooms, StorePlainCaps)
+};
+struct CapSource {
+  float name_x = 0.0f;         // where the line lays out the name's string: its x + the segment's offset (menu units)
+  std::string room;            // the name's text as laid out ("[NAME]", "{code}", a fitted room)
+  PromptBox box;               // the cap's room in menu units, before any map
+};
+constexpr size_t kHeadChars = 24;
+constexpr size_t kStringChars = 256;
+constexpr size_t kMaxDrawnStrings = 128;  // a line has at most 64 segments
+thread_local std::vector<DrawnString>* t_drawn_strings = nullptr;  // a prompt line being drawn on this thread
+// NoteKeyCaps' result, stored by StoreKeyCaps after the line's draw.
+struct PendingCaps {
+  bool set = false;
+  uint32_t line = 0;
+  uint64_t key = 0;
+  DrawnCaps drawn;
+  std::vector<CapSource> sources;
+  float alpha = 1.0f, text_alpha = 1.0f, button_alpha = 1.0f, max_shift = 0.0f, x_scale = 1.0f;
+  bool has_text = true;
+  bool placed = false;  // the caps already where they were drawn (a plain text's, StorePlainCaps)
+};
+thread_local PendingCaps t_pending_caps;
+std::atomic<uint64_t> g_caps_measured{0}, g_caps_estimated{0}, g_caps_off_screen{0};
+
 void NoteKeyCaps(uint8_t* base, uint32_t line, uint32_t font, float x_scale, float y_scale, float text_alpha,
                  float button_alpha, Mode mode) {
   namespace pm = cod3::addr::pc_menu;
+  std::vector<CapSource> sources;                             // [acct2-bro] 2026-11-29
+  const bool on_screen = cod3::HudDrawsOnScreen(base);        // [acct2-bro] 2026-11-29
   const int32_t n = int32_t(ReadU32(base, line + pm::kLineSegmentCount));
   const uint32_t segments = ReadU32(base, line + pm::kLineSegments);
   const uint32_t string = ReadU32(base, line + pm::kLineString);
@@ -1421,7 +1624,17 @@ void NoteKeyCaps(uint8_t* base, uint32_t line, uint32_t font, float x_scale, flo
             }
           }
         }
-        drawn.caps.push_back({x0, y, x1, y + height, std::move(name), 0.0f, LookOf(mode), picture, fitted});
+        // [acct2-bro] 2026-11-29 (owner 01:13: the caps "don't seem to be mapped correctly", other shapes and
+        // sizes, per player): the room as the game's 2D map moves this line's text right after (nglListAddString's
+        // hook squeezes x and the glyphs' width around the middle of the part drawn), so the overlay needn't guess
+        // which part that was: a cod3mp quarter view's HUD squeezes around its own half's middle, not the screen's.
+        // [acct2-bro] 2026-11-29 the estimate; StoreKeyCaps puts it where the name was drawn. Off the screen's 2D (a
+        // target, the 3D view's own 2D): menu units and the HUD inset, as before.
+        const PromptBox laid_out{x0, y, x1, y + height};
+        const PromptBox shown = on_screen ? cod3::HudMappedBox(base, laid_out) : laid_out;
+        sources.push_back({x + float(entry(k, 1)), room, laid_out});
+        drawn.caps.push_back({shown.x0, shown.y0, shown.x1, shown.y1, std::move(name), 0.0f, LookOf(mode), picture,
+                              fitted, on_screen, CapitalsMiddle(base, font)});
       }
     }
     has_text = words.find_first_not_of(" \t\r\n") != std::string::npos;
@@ -1429,6 +1642,90 @@ void NoteKeyCaps(uint8_t* base, uint32_t line, uint32_t font, float x_scale, flo
   // [claude-9b-think] a line of names alone: the button color's opacity; with words, the fainter of the two.
   const float alpha = has_text ? std::min(text_alpha, button_alpha) : button_alpha;
   for (auto& cap : drawn.caps) cap.alpha = alpha;
+  // [acct2-bro] 2026-11-29 stored after the line's draw (StoreKeyCaps)
+  t_pending_caps.set = true;
+  t_pending_caps.line = line;
+  t_pending_caps.key = CapKey(line);
+  t_pending_caps.drawn = std::move(drawn);
+  t_pending_caps.sources = std::move(sources);
+  t_pending_caps.alpha = alpha;
+  t_pending_caps.text_alpha = text_alpha;
+  t_pending_caps.button_alpha = button_alpha;
+  t_pending_caps.max_shift = max_shift;
+  t_pending_caps.x_scale = x_scale;
+  t_pending_caps.has_text = has_text;
+}
+
+// [acct2-bro] 2026-11-29 the head of `room` (at most kHeadChars) begins `head`.
+bool HeadIs(const std::string& head, const std::string& room) {
+  const size_t n = std::min(room.size(), kHeadChars);
+  return n > 0 && head.size() >= n && head.compare(0, n, room, 0, n) == 0;
+}
+
+// [acct2-bro] 2026-11-29 NoteKeyCaps' caps, each moved to where its name was drawn (seen: the line's strings, in the
+// order drawn), then stored as NoteKeyCaps stored them.
+void StoreKeyCaps(const std::vector<DrawnString>& seen) {
+  if (!t_pending_caps.set) return;
+  t_pending_caps.set = false;
+  const uint32_t line = t_pending_caps.line;
+  DrawnCaps drawn = std::move(t_pending_caps.drawn);
+  const std::vector<CapSource> sources = std::move(t_pending_caps.sources);
+  const float alpha = t_pending_caps.alpha, text_alpha = t_pending_caps.text_alpha;
+  const float button_alpha = t_pending_caps.button_alpha, max_shift = t_pending_caps.max_shift;
+  const float x_scale = t_pending_caps.x_scale;
+  const bool has_text = t_pending_caps.has_text;
+  const bool placed = t_pending_caps.placed;
+  t_pending_caps.placed = false;
+  std::vector<DrawnString> strings = seen;
+  size_t measured = 0, estimated = 0, off_screen = 0;
+  if (placed) {
+    for (const auto& cap : drawn.caps) ++(cap.mapped ? measured : off_screen);
+  } else if (sources.size() == drawn.caps.size()) {
+    for (size_t i = 0; i < sources.size(); ++i) {
+      const CapSource& src = sources[i];
+      const auto at_x = [&src](const DrawnString& d) { return std::fabs(d.placement.laid_out().x - src.name_x) < 0.01f; };
+      DrawnString* s = nullptr;
+      for (auto& d : strings)  // its own string, where the line put it
+        if (!d.used && at_x(d) && HeadIs(d.head, src.room)) { s = &d; break; }
+      if (!s)
+        for (auto& d : strings)  // its text, drawn elsewhere
+          if (!d.used && HeadIs(d.head, src.room)) { s = &d; break; }
+      if (!s)
+        for (auto& d : strings)  // drawn where the line put it, as other bytes
+          if (!d.used && at_x(d)) { s = &d; break; }
+      cod3::prompts::KeyCap& cap = drawn.caps[i];
+      if (!s) {
+        ++estimated;
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 5)
+          REXLOG_INFO("cod3: key caps: line {:08X}'s name {} (laid out at x {:.2f}) was not among the {} strings it "
+                      "drew; its cap keeps the 2D map's estimate",
+                      line, src.room, src.name_x, strings.size());
+        continue;
+      }
+      s->used = true;
+      // the name may be drawn elsewhere than the line put it (another hook moved the string): measured from the name
+      const float moved_x = s->placement.laid_out().x - src.name_x;
+      const PromptBox box{src.box.x0 + moved_x, src.box.y0, src.box.x1 + moved_x, src.box.y1};
+      const PromptBox shown = s->on_screen ? s->placement.Place(box) : src.box;
+      cap.x0 = shown.x0;
+      cap.y0 = shown.y0;
+      cap.x1 = shown.x1;
+      cap.y1 = shown.y1;
+      cap.mapped = s->on_screen;
+      if (!s->on_screen) {
+        ++off_screen;
+        continue;
+      }
+      ++measured;
+    }
+  } else {
+    estimated = drawn.caps.size();
+  }
+  g_caps_measured.fetch_add(measured, std::memory_order_relaxed);
+  g_caps_estimated.fetch_add(estimated, std::memory_order_relaxed);
+  g_caps_off_screen.fetch_add(off_screen, std::memory_order_relaxed);
+  const uint64_t key = t_pending_caps.key;
   std::lock_guard lock(g_cap_mutex);
   if (g_caps.size() > 512) {  // lines that went away: forget the old ones
     const int64_t now = drawn.ms;
@@ -1436,7 +1733,7 @@ void NoteKeyCaps(uint8_t* base, uint32_t line, uint32_t font, float x_scale, flo
   }
   // [claude-9b-think] the line's cadence: game frames since its last draw (1 to 8; a line not drawn for longer starts
   // again at 1).
-  if (auto it = g_caps.find(line); it != g_caps.end()) {
+  if (auto it = g_caps.find(key); it != g_caps.end()) {
     const uint32_t since = drawn.frame - it->second.frame;
     drawn.cadence = since >= 1 && since <= 8 ? since : 1;
   }
@@ -1448,19 +1745,28 @@ void NoteKeyCaps(uint8_t* base, uint32_t line, uint32_t font, float x_scale, flo
     if (drawn.ms - window >= 1000) window = drawn.ms, lines = 0, fading = 0;
     if (alpha < 0.999f ? fading++ < 400 : lines++ < 30)
       REXLOG_INFO("cod3: key caps: line {:08X} drawn in game frame {} (every {}), {} caps at opacity {:.3f} (text "
-                  "{:.3f}, button {:.3f}{}), moved up to {:.2f} units into the gap's middle (x scale {:.3f})",
+                  "{:.3f}, button {:.3f}{}), moved up to {:.2f} units into the gap's middle (x scale {:.3f}); view {}: "
+                  "{} placed where their names were drawn, {} off the screen's 2D, {} the map's estimate",
                   line, drawn.frame, drawn.cadence, drawn.caps.size(), alpha, text_alpha, button_alpha,
-                  has_text ? "" : ", names only", max_shift, x_scale);
+                  has_text ? "" : ", names only", max_shift, x_scale, key >> 32, measured, off_screen, estimated);
+    static int64_t total_logged = 0;  // [acct2-bro] 2026-11-29 the totals, every 5 s
+    if (drawn.ms - total_logged >= 5000) {
+      total_logged = drawn.ms;
+      REXLOG_INFO("cod3: key caps so far: {} placed where their names were drawn, {} off the screen's 2D (HUD inset), "
+                  "{} at the 2D map's estimate (name not seen)",
+                  g_caps_measured.load(std::memory_order_relaxed), g_caps_off_screen.load(std::memory_order_relaxed),
+                  g_caps_estimated.load(std::memory_order_relaxed));
+    }
   }
   // [rexglue-native] 2026-11-17 P0 the copy it replaces, when from an earlier game frame (the latch); old ones go as old lines do
-  if (auto it = g_caps.find(line); it != g_caps.end() && it->second.frame != drawn.frame)
-    g_caps_before[line] = it->second;
+  if (auto it = g_caps.find(key); it != g_caps.end() && it->second.frame != drawn.frame)
+    g_caps_before[key] = it->second;
   if (g_caps_before.size() > 512) {
     const int64_t now = drawn.ms;
     std::erase_if(g_caps_before, [now](const auto& kv) { return now - kv.second.ms > 1000; });
   }
   cod3::prompts::PresentProbeAsked(cod3::prompts::ProbeElement::kKeyCaps, drawn.frame);  // [rexglue-native flicker 2026-11-17] (debug)
-  g_caps[line] = std::move(drawn);
+  g_caps[key] = std::move(drawn);
 }
 
 // font* of a font index, 0 for none or the button font.
@@ -1494,28 +1800,35 @@ void SetText(PPCContext& ctx, uint8_t* base, uint32_t slot, bool string_arg, F&&
   } else if (Valid(ctx.r4.u32)) {
     call.text = ReadString(base, ctx.r4.u32, cod3::textbuf::kMaxText);  // [acct2-main] was 2048
   }
+  call.player = OwnerOf(base, obj, PromptPlayer(base));  // [acct2-bro] 2026-11-29 was PromptPlayer
+  call.mode = Wanted(base, call.player);
 #if defined(COD3_MP)
   // [acct2-decomp] The Use hold's words (UseHoldWording): cod3mp's "[ACTION]" pass is inside the call (the
   // campaign's is hooked, 0x824DE290). A text call (not a String) takes our copy; call.text stays the game's, so a
   // text laid out again (Refresh comes back through here) follows the setting.
-  if (!string_arg && !call.text.empty() && call.text.size() < cod3::textbuf::kMaxText - 1) {  // a whole text, not one cut short
-    const std::string pressed = UseHoldWording(ctx, base, call.text);
-    if (pressed != call.text)
-      if (const uint32_t at = CallText(base, pressed)) ctx.r4.u64 = at;
+  // [sens-1222] 2026-12-22 Vehicle and tank hints come as a String ("Press and hold [USE] to sit in the driver's seat"),
+  // so a String takes the new words too.
+  if (!call.text.empty() && call.text.size() < cod3::textbuf::kMaxText - 1) {  // a whole text, not one cut short
+    const std::string pressed = UseHoldWording(ctx, base, call.text, call.player, call.mode);
+    if (pressed != call.text) GiveText(ctx, base, string_arg, pressed);
   }
-  // [acct2-main] 2026-11-13 A String's text isn't rewritten above: noted with cod3_debug_use_hold, to see whether a
-  // Use hint ever comes that way.
-  if (string_arg && cod3::use_hold::HasUseWord(call.text))
-    cod3::use_hold::NoteWords(call.text, call.text, cod3::use_hold::CurrentMs(base), "a String, not rewritten");
 #endif
   const Mode outer_mode = t_set_mode;
-  call.player = PromptPlayer(base);
-  call.mode = t_set_mode = Wanted(base, call.player);
+  const uint32_t active = PromptPlayer(base);
+  t_set_mode = call.mode;
   call.gen = g_bind_gen.load(std::memory_order_relaxed);
   call.use_gen = g_use_gen.load(std::memory_order_relaxed);  // [acct2-main]
   const uint32_t tokens = t_tokens;
   ++t_set_depth;
+#if defined(COD3_MP)
+  // [acct2-bro] 2026-11-29 laid out as its owner's, as Refresh lays it out again: the game reads the active local
+  // client for the binds of its "[ACTION]" words
+  if (call.player != active) WriteU32(base, bp::kClientActiveIndex, call.player);
   original();
+  if (call.player != active) WriteU32(base, bp::kClientActiveIndex, active);
+#else
+  original();
+#endif
   --t_set_depth;
   t_set_mode = outer_mode;
   std::lock_guard lock(g_mutex);
@@ -1532,12 +1845,14 @@ void Refresh(PPCContext& ctx, uint8_t* base, uint32_t obj) {
     std::lock_guard lock(g_mutex);
     auto it = g_texts.find(obj);
     if (it == g_texts.end()) return;
-    const Mode want = Wanted(base, it->second.player);
-    if (it->second.mode == want &&
+    const uint32_t owner = OwnerOf(base, obj, it->second.player);  // [acct2-bro] 2026-11-29 drawn in another's view
+    const Mode want = Wanted(base, owner);
+    if (owner == it->second.player && it->second.mode == want &&
         it->second.use_gen == g_use_gen.load(std::memory_order_relaxed) &&  // [acct2-main] in every mode
         (!IsText(want) || it->second.gen == g_bind_gen.load(std::memory_order_relaxed)))
       return;
     call = it->second;
+    call.player = owner;  // [acct2-bro] 2026-11-29 (the set-text below finds the same owner)
   }
   if (call.text.size() > 1000) return;
   Call c(ctx, base);
@@ -2022,9 +2337,35 @@ bool HasRawButtons(std::string_view text) {
   return false;
 }
 
+// [acct2-bro] 2026-11-29 (owner 02:05 "fool-proof"; 02:21 the death screen): a plain text's button drawn as a key
+// cap or a picture of our own, like every other prompt's, where it showed as its name in brackets. The text set has a
+// room of spaces there (no ink; a plain text is one line, so no word wrap breaks it), as wide in its font as the cap
+// (CapUnits); the draw notes its strings (NoteStringDrawn) and StorePlainCaps puts the cap on the room.
+struct PlainRoom {
+  size_t at = 0, length = 0;  // the room's characters in the text set
+  std::string name;           // the cap's name, or a picture's code
+  bool picture = false;
+};
+// The cap's width in `font`'s units for `name`: FittedRoom's (the cap the overlay draws, at cod3_key_cap_scale).
+float CapUnits(uint8_t* base, uint32_t font, const std::string& name, bool picture) {
+  namespace pm = cod3::addr::pc_menu;
+  const float line = float(int32_t(ReadU32(base, font + pm::kFontLineHeight)));
+  if (!(line > 0.0f && line < 512.0f)) return 0.0f;
+  float letters = 0.0f;
+  for (char c : name) letters += float(std::max(Advance(base, font, uint8_t(c)), 0));
+  const bool square = picture && name.size() == 1;
+  return KeyCapScale() *
+         (square ? kCapTall * line : std::max(kCapLetters * letters + 2.0f * kCapMargin * line, kCapTall * line));
+}
+
 // The text with each "~" + button character as "[NAME]" for `mode`; the text itself for the game's pictures.
-std::string RawButtonsNamed(uint8_t* base, const std::string& text, Mode mode) {
+// [acct2-bro] 2026-11-29 with `rooms` and the text's font, while the overlay draws names (OverlayNames): a room of
+// spaces for each instead, noted in `rooms`.
+std::string RawButtonsNamed(uint8_t* base, const std::string& text, Mode mode, uint32_t font = 0,
+                            std::vector<PlainRoom>* rooms = nullptr) {
   if (!IsText(mode)) return text;
+  const bool caps = rooms && font && OverlayNames(mode) && !BeyondLatin1(text);
+  const int32_t blank = caps ? Advance(base, font, uint8_t(' ')) : -1;
   std::string out;
   out.reserve(text.size() + 16);
   for (size_t i = 0; i < text.size(); ++i) {
@@ -2036,8 +2377,21 @@ std::string RawButtonsNamed(uint8_t* base, const std::string& text, Mode mode) {
     std::string name;
     if (mode == Mode::kPlayKeys) name = PortKeyName(cod3::binds::KeyNameForPadKey(base, PadKeyFor(b->glyph)));
     if (name.empty()) name = NameFor(*b, mode);
-    out += "[" + name + "]";
     ++i;
+    if (caps && blank > 0) {  // [acct2-bro] 2026-11-29
+      bool picture = PadPictures(mode);
+      std::string cap = picture ? PictureCode(*b, mode) : name;
+      if (!picture && IsKeys(mode))
+        if (const char* code = MouseCode(name)) picture = true, cap = code;
+      const float want = CapUnits(base, font, cap, picture);
+      if (want > 0.0f) {
+        const size_t n = size_t(std::clamp(std::lround(want / float(blank)), 1L, 24L));
+        rooms->push_back({out.size(), n, std::move(cap), picture});
+        out.append(n, ' ');
+        continue;
+      }
+    }
+    out += "[" + name + "]";
   }
   return out;
 }
@@ -2048,12 +2402,91 @@ struct PlainCall {
   uint32_t player = 0;
   Mode mode = Mode::kXbox;
   uint32_t gen = 0;
+  std::string shown;             // [acct2-bro] 2026-11-29 the text set (with its rooms)
+  std::vector<PlainRoom> rooms;  // [acct2-bro] 2026-11-29 its buttons drawn as caps (StorePlainCaps)
 };
 std::unordered_map<uint32_t, PlainCall> g_plain;
+// [acct2-bro] 2026-11-29 plain texts whose rooms could not be found in what they drew (another hook changed the
+// string): named in brackets from then on, never left as blank space
+std::unordered_set<uint32_t> g_plain_no_rooms;
+
+// [acct2-bro] 2026-11-29 a plain text's caps, from the strings its draw noted: for each room, the last string holding
+// it (a shadow is drawn before its text), found in the text set; the room starts at the pen step of the characters
+// before it (Advance: a space steps like an 'a', the game's own pen) times the string's x scale, the 2D map's move as
+// for a line's caps (StoreKeyCaps), the line height at the string's y scale tall from its y, at its opacity.
+void StorePlainCaps(uint8_t* base, uint32_t obj, const std::string& shown, const std::vector<PlainRoom>& rooms,
+                    Mode mode, const std::vector<DrawnString>& strings) {
+  namespace pm = cod3::addr::pc_menu;
+  DrawnCaps drawn;
+  drawn.ms = NowMs();
+  drawn.frame = ReadU32(base, pm::kFrameCount);
+  NoteGameFrame(base);
+  size_t missed = 0;
+  float alpha = 1.0f;
+  for (const PlainRoom& r : rooms) {
+    const DrawnString* s = nullptr;
+    size_t offset = 0;
+    for (const auto& d : strings) {
+      if (d.text.empty() || !d.font) continue;
+      const size_t o = shown.find(d.text);
+      if (o == std::string::npos || r.at < o || r.at + r.length > o + d.text.size()) continue;
+      s = &d;
+      offset = o;
+    }
+    bool ok = s != nullptr;
+    float pen = 0.0f, room = 0.0f;
+    for (size_t i = offset; ok && i < r.at; ++i) {
+      const int32_t a = Advance(base, s->font, uint8_t(shown[i]));
+      ok = a >= 0;
+      pen += float(a);
+    }
+    const int32_t blank = ok ? Advance(base, s->font, uint8_t(' ')) : -1;
+    ok = ok && blank > 0;
+    room = float(blank) * float(r.length);
+    const float line = ok ? float(int32_t(ReadU32(base, s->font + pm::kFontLineHeight))) : 0.0f;
+    PromptBox box;  // the room in menu units, before any map
+    if (ok) {
+      const StringSpot& laid_out = s->placement.laid_out();
+      box.x0 = laid_out.x + pen * laid_out.x_scale;
+      box.x1 = box.x0 + room * laid_out.x_scale;
+      box.y0 = laid_out.y;
+      box.y1 = laid_out.y + line * laid_out.y_scale;
+    }
+    if (!ok || !(std::isfinite(box.x0) && std::isfinite(box.x1) && box.x1 > box.x0 && box.y1 > box.y0)) {
+      ++missed;
+      continue;
+    }
+    const PromptBox shown = s->on_screen ? s->placement.Place(box) : box;
+    drawn.caps.push_back({shown.x0, shown.y0, shown.x1, shown.y1, r.name, s->alpha, LookOf(mode), r.picture, true,
+                          s->on_screen, CapitalsMiddle(base, s->font)});
+    alpha = s->alpha;
+  }
+  if (missed && !strings.empty()) {
+    // drawn, but a room was not found: named in brackets from its next draw on (RefreshPlain), never a blank
+    {
+      std::lock_guard lock(g_mutex);
+      g_plain_no_rooms.insert(obj);
+    }
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 5)
+      REXLOG_INFO("cod3: key caps: plain text {:08X} \"{}\": {} of its {} buttons' rooms not found in its {} drawn "
+                  "strings; named in brackets from now on",
+                  obj, shown, missed, rooms.size(), strings.size());
+  }
+  t_pending_caps = PendingCaps{};
+  t_pending_caps.set = true;
+  t_pending_caps.line = obj;
+  t_pending_caps.key = CapKey(obj);
+  t_pending_caps.drawn = std::move(drawn);
+  t_pending_caps.alpha = t_pending_caps.text_alpha = t_pending_caps.button_alpha = alpha;
+  t_pending_caps.placed = true;
+  StoreKeyCaps({});
+}
 
 void ForgetPlain(uint32_t obj) {
   std::lock_guard lock(g_mutex);
   g_plain.erase(obj);
+  g_plain_no_rooms.erase(obj);  // [acct2-bro] 2026-11-29 (a new text at the address starts with rooms again)
 }
 
 // Before a plain FEText is drawn: its text is set again when its buttons are out of date.
@@ -2064,11 +2497,15 @@ void RefreshPlain(PPCContext& ctx, uint8_t* base, uint32_t obj) {
     if (g_plain.empty()) return;
     auto it = g_plain.find(obj);
     if (it == g_plain.end()) return;
-    const Mode want = Wanted(base, it->second.player);
-    if (it->second.mode == want &&
+    const uint32_t owner = OwnerOf(base, obj, it->second.player);  // [acct2-bro] 2026-11-29 drawn in another's view
+    const Mode want = Wanted(base, owner);
+    // [acct2-bro] 2026-11-29 also when key caps were turned on or off (rooms of spaces only while caps are drawn)
+    const bool rooms_right = it->second.rooms.empty() || (OverlayNames(want) && !g_plain_no_rooms.count(obj));
+    if (owner == it->second.player && it->second.mode == want && rooms_right &&
         (!IsText(want) || it->second.gen == g_bind_gen.load(std::memory_order_relaxed)))
       return;
     call = it->second;
+    call.player = owner;  // [acct2-bro] 2026-11-29 (the set-text below finds the same owner)
   }
   if (call.text.size() > 1000 || VirtualSlot(base, obj, bp::kSetText) != kPlainSetText) {
     ForgetPlain(obj);
@@ -2096,6 +2533,18 @@ void Attach(rex::ui::Window* window, size_t z_order) {
   rex::cvar::RegisterChangeCallback("cod3_glyph_style", [](std::string_view, std::string_view v) {
     g_style.store(ParseStyle(v), std::memory_order_relaxed);
   });
+#if defined(COD3_MP)
+  // [acct2-bro] 2026-11-29 players 2 to 4's own styles, as the shared one above
+  rex::cvar::RegisterChangeCallback("cod3_glyph_style_p2", [](std::string_view, std::string_view v) {
+    g_player_style[1].store(PlayerStyleOf(v), std::memory_order_relaxed);
+  });
+  rex::cvar::RegisterChangeCallback("cod3_glyph_style_p3", [](std::string_view, std::string_view v) {
+    g_player_style[2].store(PlayerStyleOf(v), std::memory_order_relaxed);
+  });
+  rex::cvar::RegisterChangeCallback("cod3_glyph_style_p4", [](std::string_view, std::string_view v) {
+    g_player_style[3].store(PlayerStyleOf(v), std::memory_order_relaxed);
+  });
+#endif
   g_window = window;
   window->AddInputListener(&g_watch, z_order);
   RefreshLayout();  // [rexglue-native qte] 2026-11-09 the keyboard layout's key names (UI thread)
@@ -2174,7 +2623,7 @@ Look FirstPlayerLook() {
 // style, as the prompts choose it for that controller (keys aside).
 namespace {
 Mode StyleMode(uint32_t user) {
-  switch (g_style.load(std::memory_order_relaxed)) {
+  switch (StyleOf(user)) {  // [acct2-bro] 2026-11-29 a controller slot's player's own style (was g_style)
     case Style::kXbox: return Mode::kXbox;
     case Style::kPlayStation: return Mode::kPlayStation;
     case Style::kPlayStation2: return Mode::kPlayStation2;
@@ -2227,6 +2676,24 @@ std::string PadButtonName(uint32_t user, int game_key) {
 void NotePadState(uint16_t buttons, uint8_t left_trigger, uint8_t right_trigger, const int16_t axes[4]) {
   const uint8_t triggers[2] = {left_trigger, right_trigger};
   WatchPadValues(buttons, triggers, axes);
+}
+
+// [acct2-bro] 2026-11-29 button_prompts.h (StoreKeyCaps)
+bool NotingStrings() { return t_drawn_strings != nullptr; }
+void NoteStringDrawn(uint8_t* base, uint32_t font, uint32_t text, const StringPlacement& placement, uint32_t color,
+                     bool on_screen) {
+  std::vector<DrawnString>* const strings = t_drawn_strings;
+  if (!strings || strings->size() >= kMaxDrawnStrings) return;
+  DrawnString d;
+  d.placement = placement;
+  d.alpha = float(color >> 24) / 255.0f;  // D3DCOLOR: the opacity in the top byte (r8, color_text.cpp)
+  d.font = font;
+  d.on_screen = on_screen;
+  if (Valid(text)) {
+    d.text = ReadString(base, text, kStringChars);
+    d.head = d.text.substr(0, kHeadChars);
+  }
+  strings->push_back(std::move(d));
 }
 
 std::vector<KeyCap> CurrentKeyCaps(int max_age_ms) {
@@ -2477,6 +2944,7 @@ std::vector<KeyCap> LatchedKeyCaps(int fallback_ms) {
       mix(uint64_t(int64_t(std::lround(c.x0 * 4.0f))));
       mix(uint64_t(int64_t(std::lround(c.y0 * 4.0f))));
       mix(uint64_t(int64_t(std::lround(c.x1 * 4.0f))));
+      mix(uint64_t(int64_t(std::lround(c.y1 * 4.0f))));
       mix(uint64_t(int64_t(std::lround(c.alpha * 255.0f))));
       h += one;
     }
@@ -2502,14 +2970,15 @@ std::vector<KeyCap> LatchedKeyCaps(int fallback_ms) {
 // Hooks
 // ---------------------------------------------------------------------------
 
-// The pads the game reads (user 0: player 1's pads and the keyboard binds).
-REX_EXTERN(__imp__sub_82344F98);
-REX_HOOK_RAW(sub_82344F98) {
-  const uint32_t user = ctx.r3.u32;
-  const uint32_t state = ctx.r4.u32;
-  __imp__sub_82344F98(ctx, base);
+// The pads the game reads (user 0: player 1's pads and the keyboard binds). [native1201] 2026-12-01 (E-input, for
+// thread2): this was the hook of the game's XInputGetState wrapper 0x82344F98; the hook is now game/native_input.cpp's
+// (one owner of the three XInput wrappers), which reads the pad (natively or, with cod3_native_input off, through the
+// SDK's XAM call as before), puts the result in ctx.r3 and then calls this with the game's user and buffer.
+void cod3::prompts::AfterPadRead(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state) {
   if (user == 0) NoteGameFrame(base);  // [claude-9b-think] the key caps' newest game frame, also with no line drawn
-  if (user == 0 && ctx.r3.u32 == 0 && Valid(state)) WatchPad(base, state);
+  // [acct2-bro] 2026-11-29 the keyboard and mouse's own place (cod3_kbm_player; 0, the default, as before): where
+  // WatchPad tells the keyboard from that place's pad
+  if (user == cod3::binds::KbmPad() && ctx.r3.u32 == 0 && Valid(state)) WatchPad(base, state);
   // [rumble] The first controller doesn't vibrate while the keyboard and
   // mouse are in use (after WatchPad, which tells them apart; game/rumble.h).
   if (user == 0) cod3::rumble::OnPadRead(ctx, base);
@@ -2629,6 +3098,8 @@ REX_HOOK_RAW(sub_824D7D88) {
   cod3::pcmenu::NoteLineDrawn(base, line, ctx.f3.f64);  // footer prompts can be clicked (pc_menu.h)
   NoteGameFrame(base);  // [claude-9b-think] any line drawn: the key caps' newest game frame
   g_game_drew_ms.store(NowMs(), std::memory_order_relaxed);  // [rexglue-native] 2026-11-17 P0 the game drew (the latch's stall test)
+  // the line's words and buttons are separate strings: kept together by the 2D map
+  const cod3::hud_area::TextItemScope line_scope(LineExtent(base, line, float(ctx.f3.f64)));
   bool names;
   bool fitted_rooms = false;  // [claude-9b-think] laid out with rooms of filler (FittedRoom): never shown as text
   Mode mode = Mode::kXbox;
@@ -2643,7 +3114,7 @@ REX_HOOK_RAW(sub_824D7D88) {
   // [acct2-decomp] A line not drawn with keys now has no key caps.
   if (!font || !OverlayNames(mode)) {  // [claude-9b-think] pictures too
     std::lock_guard lock(g_cap_mutex);
-    g_caps.erase(line);
+    g_caps.erase(CapKey(line));  // [acct2-bro] 2026-11-29 this view's
   }
   if (!font) {
     __imp__sub_824D7D88(ctx, base);
@@ -2656,7 +3127,8 @@ REX_HOOK_RAW(sub_824D7D88) {
   // button color's alpha 0; D3DCOLOR, alpha in the top byte) to keep their
   // room, and the overlay draws a cap there at the color's own opacity.
   // [claude-9b-think] and our pictures (mouse buttons, controller styles): OverlayNames.
-  if (OverlayNames(mode)) {
+  const bool caps = OverlayNames(mode);  // [acct2-bro] 2026-11-29 StoreKeyCaps after the draw
+  if (caps) {
     const uint32_t color = ctx.r6.u32;
     // [claude-9b] The cap fades with the line's text (owner 2026-10-26: the keyboard and mouse glyphs
     // didn't follow their prompt's fade-out; the glyph alone showed for a moment): the game fades a
@@ -2673,6 +3145,13 @@ REX_HOOK_RAW(sub_824D7D88) {
     // settings are read about once a second).
     ctx.r6.u64 = ctx.r6.u32 & 0x00FFFFFFu;
   }
+  // [acct2-bro] 2026-11-29 the strings this line draws (nglListAddString's hook, NoteStringDrawn), for StoreKeyCaps
+  std::vector<DrawnString> strings;
+  std::vector<DrawnString>* const outer = t_drawn_strings;
+  if (caps) {
+    strings.reserve(16);
+    t_drawn_strings = &strings;
+  }
 #if defined(COD3_MP)
   const uint32_t widescreen = ReadU32(base, kWidescreenInt);
   WriteU32(base, kWidescreenInt, 0);
@@ -2681,6 +3160,8 @@ REX_HOOK_RAW(sub_824D7D88) {
 #else
   WithButtonFont(base, font, [&] { __imp__sub_824D7D88(ctx, base); });
 #endif
+  t_drawn_strings = outer;
+  if (caps) StoreKeyCaps(strings);
 }
 
 #if !defined(COD3_MP)
@@ -2734,7 +3215,7 @@ REX_HOOK_RAW(sub_824DE290) {
   // [acct2-decomp] The Use hold's words (UseHoldWording), on whichever text goes in (ours or the game's).
   if (Valid(ctx.r3.u32)) {
     const std::string in = ReadString(base, ctx.r3.u32, cod3::textbuf::kMaxText);  // [acct2-main] was 512
-    const std::string pressed = in.size() < cod3::textbuf::kMaxText - 1 ? UseHoldWording(ctx, base, in) : in;  // a whole text only
+    const std::string pressed = in.size() < cod3::textbuf::kMaxText - 1 ? UseHoldWording(ctx, base, in, PromptPlayer(base), LayoutMode(base)) : in;  // a whole text only
     if (pressed != in)
       if (const uint32_t at = CallText(base, pressed)) ctx.r3.u64 = at;
   }
@@ -2833,6 +3314,7 @@ REX_HOOK_RAW(FEMultiLineText__vfunc_19) {
     const cod3::textkeys::KeepKey keep(base, ctx.r3.u32);  // [acct2-main] laid out again: still its key's words
     Refresh(ctx, base, ctx.r3.u32);
   }
+  const cod3::hud_area::TextItemScope text_scope(WrappedTextExtent(base, ctx.r3.u32));  // its lines stay together
   __imp__FEMultiLineText__vfunc_19(ctx, base);
 }
 
@@ -2891,10 +3373,20 @@ REX_HOOK_RAW(FEText__vfunc_36) {
     return;
   }
   PlainCall call;
-  call.player = PromptPlayer(base);
+  call.player = OwnerOf(base, obj, PromptPlayer(base));  // [acct2-bro] 2026-11-29 was PromptPlayer
   call.mode = Wanted(base, call.player);
   call.gen = g_bind_gen.load(std::memory_order_relaxed);
-  const std::string shown = RawButtonsNamed(base, text, call.mode);
+  // [acct2-bro] 2026-11-29 a plain FEText's own set-text: its buttons as rooms for caps (RawButtonsNamed), in its font
+  const bool plain = VirtualSlot(base, obj, bp::kSetText) == kPlainSetText;
+  bool no_rooms = false;
+  {
+    std::lock_guard lock(g_mutex);
+    no_rooms = g_plain_no_rooms.count(obj) != 0;
+  }
+  namespace pm = cod3::addr::pc_menu;
+  const uint32_t font = plain && !no_rooms ? TextFont(base, ReadU32(base, obj + pm::kTextFont)) : 0;
+  std::vector<PlainRoom> rooms;
+  const std::string shown = RawButtonsNamed(base, text, call.mode, font, font ? &rooms : nullptr);
   if (shown != text) {
     if (const uint32_t at = CallText(base, shown)) ctx.r4.u64 = at;
     if (REXCVAR_GET(cod3_debug_key_caps)) {
@@ -2905,8 +3397,9 @@ REX_HOOK_RAW(FEText__vfunc_36) {
   }
   // Only a plain FEText's own set-text is called again (RefreshPlain); a kind of text that ends here from its own
   // set-text just takes the names.
-  const bool plain = VirtualSlot(base, obj, bp::kSetText) == kPlainSetText;
   call.text = std::move(text);
+  call.shown = shown;            // [acct2-bro] 2026-11-29
+  call.rooms = std::move(rooms);  // [acct2-bro] 2026-11-29
   __imp__FEText__vfunc_36(ctx, base);
   std::lock_guard lock(g_mutex);
   if (plain)
@@ -2918,12 +3411,40 @@ REX_HOOK_RAW(FEText__vfunc_36) {
 // [acct2-decomp] FEText::Draw: a plain text whose buttons are out of date is set again first.
 REX_EXTERN(__imp__FEText__vfunc_19);
 REX_HOOK_RAW(FEText__vfunc_19) {
+  const uint32_t obj = ctx.r3.u32;  // [acct2-bro] 2026-11-29
+#if defined(COD3_MP)
+  // [rexglue-native thread2] 2026-12-01 tr2 (cod3_debug_menu_route, debug, off): the spawn page's prompt as it draws
+  cod3::mp_test::MenuRouteText(base, obj);
+#endif
   cod3::textkeys::Refresh(ctx, base, ctx.r3.u32);  // [acct2-main] 2026-11-15 set from its key again: the language changed
   {
     const cod3::textkeys::KeepKey keep(base, ctx.r3.u32);  // [acct2-main] other button names: still its key's words
     RefreshPlain(ctx, base, ctx.r3.u32);
   }
+  // [acct2-bro] 2026-11-29 a plain text with rooms for caps: its strings noted while it draws, then its caps stored
+  std::string shown;
+  std::vector<PlainRoom> rooms;
+  Mode mode = Mode::kXbox;
+  {
+    std::lock_guard lock(g_mutex);
+    if (!g_plain.empty())
+      if (auto it = g_plain.find(obj); it != g_plain.end() && !it->second.rooms.empty()) {
+        shown = it->second.shown;
+        rooms = it->second.rooms;
+        mode = it->second.mode;
+      }
+  }
+  if (rooms.empty()) {
+    __imp__FEText__vfunc_19(ctx, base);
+    return;
+  }
+  std::vector<DrawnString> strings;
+  strings.reserve(4);
+  std::vector<DrawnString>* const outer = t_drawn_strings;
+  t_drawn_strings = &strings;
   __imp__FEText__vfunc_19(ctx, base);
+  t_drawn_strings = outer;
+  StorePlainCaps(base, obj, shown, rooms, mode, strings);
 }
 
 // [acct2-decomp] A new or deleted text at an address (every kind of text starts and ends as an FEText): its old

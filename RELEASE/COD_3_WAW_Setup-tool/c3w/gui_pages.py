@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import subprocess
 import threading
 import time
@@ -23,11 +22,12 @@ from . import (common, deps, game_settings, pc_check, profiles, repair, rippers,
                waw, widgets)
 from . import voices  # [voice] another disc's voices
 from . import games  # [waw-decomp] the tabs built on Call of Duty 3's SDK (X360_PORTS)
-from . import censored  # [acct2-decomp] the censored campaign
 from . import censor_builtin  # [acct2-decomp] the built-in censor mode
 from . import disc_needs  # [acct2-decomp] which options need which disc
 from . import build_needs  # [acct2-decomp] what the build with these options needs on this PC
 from .common import IS_LINUX, IS_WINDOWS, SetupError
+from .gui_camos_gloves import CamosGlovesPage
+from .gui_symbol_choice import SymbolChoicePanel
 from .pipeline import TOOL_VERSION, upscaled_size
 from .widgets import ScrollFrame, hint, px, section, tip
 
@@ -48,10 +48,16 @@ SHORTCUTS = [("Ctrl+B", "The tab's main button (Build, Rip, Make a copy)"), ("Ct
 # keys; one the list doesn't name goes under "More").
 GS_GROUPS = [
     ("Display", ["fullscreen", "cod3_render_resolution", "cod3_render_method",
-                 "cod3_render_percent", "cod3_live_resolution", "cod3_aspect_ratio", "vsync", "cod3_max_fps"]),
-    ("Graphics", ["swap_post_effect", "anisotropic_override", "cod3_shadow_quality",
+                 "cod3_render_percent", "cod3_live_resolution", "cod3_aspect_ratio",
+                 # [thread2 hudarea] 2026-12-01 the HUD area, player 1's and split-screen players 2-4's
+                 "cod3_hud_area", "cod3_hud_area_p2", "cod3_hud_area_p3", "cod3_hud_area_p4",
+                 "vsync", "cod3_max_fps"]),
+    ("Graphics", ["anisotropic_override",  # [rexglue-native thread2] 2026-12-07 lowspec: FXAA retired
+                  "cod3_native_msaa",  # [rexglue-native thread2] 2026-12-07 lowspec
+                  "cod3_grass_distance",  # [rexglue-native thread2] 2026-12-01 F5
+                  "cod3_shadow_quality",
                   "cod3_depth_of_field", "cod3_motion_blur",  # [post-effects]
-                  "cod3_hd_textures", "cod3_user_textures", "cod3_graphics_api"]),
+                  "cod3_hd_textures", "cod3_user_textures"]),  # native-only: cod3_graphics_api gone
     # [acct2-decomp] 2026-11-21 (owner 10:38: "f2 and setup tool for languages needs organization/grouping/tabbing";
     # asked how, he chose the groups as tabs, with one for every language row): "Sound and controls" had the voices
     # and the console language beside the volume and the prompts, and the text was a group of its own.
@@ -63,7 +69,7 @@ GS_GROUPS = [
     ("Language", ["cod3_voice_language", "cod3_text_language"]),
     ("Controls", ["cod3_glyph_style",
                   "cod3_glyph_color_mode",  # [claude-9b-think]; [claude-setup] was cod3_glyph_colors
-                  "cod3_use_hold_ms"]),  # [acct2-decomp] 2026-11-05 the Use hold (game/use_hold.h)
+                  "cod3_sprint_toggle", "cod3_use_hold_ms", "cod3_use_hold_kbm_ms"]),  # held or pressed
     # [acct2-decomp] the cutscene rows had been under "Sound and controls"
     ("Cutscenes", ["cod3_skip_movies", "cod3_letterbox", "cod3_skip_prompt_position",
                    "cod3_skip_hold_ms"]),  # [claude-9b-think]
@@ -104,12 +110,14 @@ class Pages:
             self.btn_play.configure(state="normal" if exe else "disabled")
             self.v_play_reason.set(why)
             self.lbl_play_reason.configure(style="Good.TLabel" if exe else "Warn.TLabel")
-        if hasattr(self, "cb_censored"):   # [acct2-decomp]
-            self.cb_censored.configure(state="disabled" if self._job_running() else "normal")
+        if hasattr(self, "symbol_choice"):
+            self.symbol_choice.allow(not self._job_running())
         if hasattr(self, "btn_user_pack"):
             rip = self._installed_rip()
             self.btn_user_pack.configure(state="normal" if rip else "disabled")
             self.v_user_pack_reason.set("" if rip else "Build the game first (Set up): the texture pack needs it.")
+        if getattr(self, "page", "") == "camos_gloves":
+            self._camos_gloves.refresh()
         self._update_repair_state()
         self._update_game_settings_state()
         self._update_profile_buttons()
@@ -117,6 +125,7 @@ class Pages:
 
     def _output_changed(self) -> None:
         """The output folder changed (or a build finished there)."""
+        self._window_picture.show(self.v_out.get())   # [portable-1221] the picture that build took from the disc
         self._gs_loaded_for = None
         self._repair_report = None
         self._show_repair(None)
@@ -138,6 +147,8 @@ class Pages:
             self._log_reload()
         elif key == "textures":
             self._update_texture_state()
+        elif key == "camos_gloves":
+            self._camos_gloves.refresh()
         elif key == "maps":
             self._refresh_maps()
         elif key == "waw_content":
@@ -243,20 +254,22 @@ class Pages:
         own = disc_needs.game_disc(out)
         disc = filedialog.askopenfilename(
             title="Another Call of Duty 3 disc (German, or Europe (Fr, Es, It), or USA/Europe)", parent=self.root,
-            filetypes=[("Disc images", "*.iso *.ISO"), ("All files", "*")],
+            filetypes=[("Discs, packed or not", "*.iso *.ISO *.7z *.rar *.zip"), ("All files", "*")],
             **self._disc_dialog_place([k for k in (disc_needs.GERMANY, disc_needs.FR_ES_IT, disc_needs.USA)
                                        if own is None or k != own.key]))  # [acct2-decomp]
         if not disc:
             return
 
         def work(runner: common.Runner) -> str:
-            # [acct2-decomp] what the disc is, before anything is copied
-            picked = disc_needs.identify(Path(disc))
-            if own is not None and picked.key == own.key:
-                raise SetupError(f"{Path(disc).name} is {disc_needs.RELEASES[own.key].short}, the one your game was "
-                                 "built from: its voices are in the game already. German voices come from the "
-                                 "German disc; French, Spanish and Italian from the Europe (Fr, Es, It) disc.")
-            r = voices.add_voices(Path(disc), out, runner.log, runner.cancel)
+            with self.my_games.readable_disc(disc) as readable:
+                # [acct2-decomp] what the disc is, before anything is copied
+                picked = disc_needs.identify(Path(readable))
+                if own is not None and picked.key == own.key:
+                    raise SetupError(f"{Path(disc).name} is {disc_needs.RELEASES[own.key].short}, the one your game "
+                                     "was built from: its voices are in the game already. German voices come from "
+                                     "the German disc; French, Spanish and Italian from the Europe (Fr, Es, It) "
+                                     "disc.")
+                r = voices.add_voices(Path(readable), out, runner.log, runner.cancel)
             have = ", ".join(voices.LANGUAGES[c] for c, n in r["languages"].items() if n)
             first = (f"Copied {r['copied']} voice files from {r['disc']} ({common.human(r['bytes'])})."
                      if r["copied"] else f"The game already has the voices of {r['disc']}.")
@@ -264,23 +277,9 @@ class Pages:
         self._start_task("Adding voices", work, actions=[])
 
     def _refresh_censored(self) -> None:  # [acct2-decomp]
-        """The Censored campaign box as the game's files are (by size and
-        what waits in assets/censored/: instant), and the built-in censor's
-        choice as saved."""
-        out = self._out_path()
-        own = None
-        try:
-            st = censored.status(out) if out is not None else None
-            on, own = (st.censored, st.own) if st is not None else (False, None)
-        except (SetupError, OSError):
-            on = False
-        if hasattr(self, "v_censored"):   # [rexglue-native-settings] 2026-11-11 the box is on the Textures page now
-            self.v_censored.set(on)
-        if hasattr(self, "cb_censored"):   # [acct2-decomp] say which disc it needs, for this game
-            self.cb_censored.configure(text="Use the German release's censored textures (" + (
-                "your game's own; turning them off needs the USA/Europe or Fr/Es/It disc once)"
-                if own == censored.GERMAN else "needs the German disc once)"))
-        self._censor_builtin_load()
+        """The choice about the Nazi symbols as the game's files are, and the notes on the discs."""
+        if hasattr(self, "symbol_choice"):
+            self.symbol_choice.refresh()
         self._refresh_disc_needs()
 
     # [acct2-main] 2026-11-14 (owner 12:12 "The censorship with pre-made flags don't show in-game", 12:25 "those
@@ -318,183 +317,6 @@ class Pages:
             self._load_game_settings(keep_edits=True)   # the Play page's box follows
         return 'Also turned on "Your own textures" (Play page, Graphics): the censor needs it.'
 
-    # [acct2-decomp] The built-in censor (c3w/censor_builtin.py), joined with your own pictures in the
-    # Textures page's section (owner 2026-11-05 07:24): the choice is saved as it is made, and every
-    # build of the texture pack (the button there, or a full build) makes or takes back its pictures.
-    def _censor_builtin_box(self, parent) -> None:
-        """A tick box; the two designs show only while it is ticked."""
-        labels = [label for _, label in censor_builtin.DESIGNS]
-        self.v_cb_on = tk.BooleanVar(value=False)
-        self._cb_shown = {"flags": "rainbow", "insignia": "blend"}
-        self._cb_colors = {"flags": "#808080", "insignia": "#808080"}
-        self.v_cb_flags = tk.StringVar(value=censor_builtin.LABELS["rainbow"])
-        self.v_cb_insignia = tk.StringVar(value=censor_builtin.LABELS["blend"])
-        self._cb_dirty = False
-        box = ttk.Frame(parent)
-        box.pack(anchor="w", fill="x")
-        cb = ttk.Checkbutton(box, text="Cover the Nazi flags and insignia", variable=self.v_cb_on,
-                             command=self._censor_builtin_toggle)
-        cb.pack(anchor="w")
-        # [acct2-decomp] 2026-11-14 what a match's texture setting leaves (acct2-main's review, 18:05)
-        tip(cb, "Campaign and multiplayer; no disc needed. In multiplayer, F2 > Video > Textures decides: All "
-                "covers everything, Insignia only the flags and banners, Off nothing.")
-        self.cb_designs = ttk.Frame(box)
-        for col, (key, title, var) in enumerate((("flags", "Flags", self.v_cb_flags),
-                                                  ("insignia", "Insignia", self.v_cb_insignia))):
-            ttk.Label(self.cb_designs, text=title).grid(row=0, column=2 * col, sticky="w",
-                                                        padx=(px(16) if col else 0, px(6)))
-            c = ttk.Combobox(self.cb_designs, textvariable=var, values=labels, state="readonly", width=26)
-            c.grid(row=0, column=2 * col + 1, sticky="w")
-            c.bind("<<ComboboxSelected>>", lambda _e, k=key, v=var: self._censor_builtin_pick(k, v))
-            tip(c, lambda k=key: self._censor_builtin_tip(k))
-        self.v_cb_state = tk.StringVar()
-        self.lbl_cb_state = hint(box, var=self.v_cb_state, style="Accent.TLabel")
-
-    def _censor_builtin_tip(self, key: str) -> str:
-        text = ("The whole flag or banner." if key == "flags" else
-                "Only where the symbol is. Blend in paints it out.")
-        if self._cb_shown.get(key) == "custom":
-            text += f" Colour {self._cb_colors.get(key, '')}."
-        return text
-
-    def _censor_builtin_show(self) -> None:
-        """The designs while the box is ticked; the note while a change isn't packed yet."""
-        if not hasattr(self, "cb_designs"):
-            return
-        self.cb_designs.pack_forget()
-        self.lbl_cb_state.pack_forget()
-        if self.v_cb_on.get():
-            self.cb_designs.pack(anchor="w", padx=(px(26), 0), pady=(px(4), 0))
-        if self.v_cb_state.get():
-            self.lbl_cb_state.pack(anchor="w", padx=(px(26), 0), pady=(px(4), 0))
-
-    def _censor_builtin_toggle(self) -> None:
-        if self.v_cb_on.get() and self._cb_shown == {"flags": "off", "insignia": "off"}:
-            self._cb_shown = {"flags": "rainbow", "insignia": "blend"}
-            self.v_cb_flags.set(censor_builtin.LABELS["rainbow"])
-            self.v_cb_insignia.set(censor_builtin.LABELS["blend"])
-        self._censor_builtin_save()
-
-    def _censor_builtin_pick(self, key: str, var: tk.StringVar) -> None:
-        """A design chosen; "A colour of your choice" asks for the colour."""
-        design = {label: k for k, label in censor_builtin.DESIGNS}.get(var.get(), "off")
-        if design == "custom":
-            from tkinter import colorchooser
-            picked = colorchooser.askcolor(color=self._cb_colors.get(key, "#808080"), parent=self.root,
-                                           title="The colour for the " + key)
-            if not picked or not picked[1]:
-                var.set(censor_builtin.LABELS[self._cb_shown.get(key, "off")])
-                return
-            self._cb_colors[key] = picked[1]
-        self._cb_shown[key] = design
-        if self._cb_shown == {"flags": "off", "insignia": "off"}:
-            # [acct2-decomp] 2026-11-14 both left as the game has them is the censor off: the box follows at once,
-            # as the next load would show it (acct2-main's review, 18:05); ticking it brings back the first designs
-            self.v_cb_on.set(False)
-        self._censor_builtin_save()
-
-    def _censor_builtin_save(self) -> None:
-        """Saves the choice for the next texture pack build."""
-        on = self.v_cb_on.get()
-        s = censor_builtin.Settings(flags=self._cb_shown["flags"] if on else "off",
-                                    insignia=self._cb_shown["insignia"] if on else "off",
-                                    flags_color=self._cb_colors.get("flags", "#808080"),
-                                    insignia_color=self._cb_colors.get("insignia", "#808080"))
-        out = self._out_path()
-        if out is None or not out.is_dir():
-            self.v_cb_state.set("Build the game first (Set up), then the texture pack.")
-        else:
-            try:
-                censor_builtin.save_settings(out / "data" / "cod3", s)
-                self._cb_dirty = True
-                # [rexglue-native-settings] 2026-11-11 Play builds the pack first now (_play_builds_pack_first)
-                note = self._user_textures_note(out, turn_on=True) if s.on else ""  # [acct2-main] 2026-11-14
-                self.v_cb_state.set("Saved. Used from the next Play (or press Build texture pack)." +
-                                    (" " + note if note else ""))
-            except (OSError, SetupError) as e:
-                self.v_cb_state.set(f"Not saved: {e}")
-        self._censor_builtin_show()
-
-    def _censor_builtin_load(self) -> None:
-        """The choice as saved in the output folder."""
-        if not hasattr(self, "v_cb_on"):
-            return
-        out = self._out_path()
-        s = censor_builtin.load_settings(out / "data" / "cod3") if out is not None else censor_builtin.Settings()
-        self.v_cb_on.set(s.on)
-        # [setup-layout] 2026-12-07 (review round 2) off: the defaults, not the designs of the folder shown before
-        # (ticking the box would have reused another output folder's choice)
-        shown = {"flags": s.flags, "insignia": s.insignia} if s.on else {"flags": "rainbow", "insignia": "blend"}
-        self._cb_shown = shown
-        self._cb_colors = ({"flags": s.flags_color, "insignia": s.insignia_color} if s.on
-                           else {"flags": "#808080", "insignia": "#808080"})
-        self.v_cb_flags.set(censor_builtin.LABELS[shown["flags"]])
-        self.v_cb_insignia.set(censor_builtin.LABELS[shown["insignia"]])
-        if not self._cb_dirty:
-            # [acct2-main] 2026-11-14 the censor on but its pack switched off in the game's settings: said here
-            self.v_cb_state.set(self._user_textures_note(out, turn_on=False) if s.on else "")
-        self._censor_builtin_show()
-
-    def _toggle_censored(self) -> None:  # [acct2-decomp]
-        """Swaps the campaign's censored files in or out (c3w/censored.py),
-        asking for the disc with the other version the first time."""
-        on = self.v_censored.get()
-        out = self._out_path()
-        if self._job_running():
-            self.v_censored.set(not on)
-            self.v_status.set("Busy: wait for the job running now, or cancel it.")
-            return
-        try:
-            if out is not None and game_settings.game_running(out):
-                self.v_censored.set(not on)
-                self._info("Close the game first", "Call of Duty 3 is running: close it, then switch the censored "
-                                                   "campaign (the game has these files open).", kind="warning")
-                return
-        except Exception:  # noqa: BLE001 - best effort, as _play_cod3
-            pass
-        try:
-            if out is None:
-                raise SetupError("Build Call of Duty 3 on Set up first.")
-            st = censored.status(out)
-        except SetupError as e:
-            self.v_censored.set(not on)
-            self._info("Censored campaign", str(e), kind="warning")
-            return
-        disc = ""
-        wanted = (disc_needs.GERMANY,) if on else (disc_needs.USA, disc_needs.FR_ES_IT)   # [acct2-decomp]
-        if not st.ready(censored.GERMAN if on else censored.UNCUT):
-            which = "the German disc" if on else "the USA/Europe or Europe (Fr, Es, It) disc"
-            disc = filedialog.askopenfilename(title=f"Call of Duty 3: {which} (for the censored campaign)",
-                                              parent=self.root,
-                                              filetypes=[("Disc images", "*.iso *.ISO"), ("All files", "*")],
-                                              **self._disc_dialog_place(list(wanted)))  # [acct2-decomp]
-            if not disc:
-                self.v_censored.set(not on)
-                return
-
-        def work(runner: common.Runner) -> str:
-            if disc:   # [acct2-decomp] the right disc, before anything is copied
-                disc_needs.check_choice(Path(disc), wanted, "The censored campaign" if on else
-                                        "Switching the censored campaign off")
-                censored.add(Path(disc), out, runner.log, runner.cancel)
-            # [acct2-main] 2026-11-28 (owner 12:00 "Consider it switching mid-game"): asked again, as the game can be
-            # started (its own shortcut) while the disc's files are copied; on Linux nothing stops a switch under a
-            # running game, which then loads one version's levels after the other's.
-            try:
-                running = game_settings.game_running(out)
-            except Exception:  # noqa: BLE001 - best effort, as above
-                running = False
-            if running:
-                raise SetupError("Call of Duty 3 was started meanwhile: close it, then switch the censored campaign "
-                                 "again (nothing was switched; files already copied wait in assets/censored/).")
-            r = censored.set_censored(out, on, runner.log, runner.cancel)
-            if r["lacking"] or r["changed"]:
-                raise SetupError(censored.status(out).summary())
-            first = ("The campaign now uses the German release's censored textures." if on else
-                     "The campaign now uses the uncut textures.")
-            return f"{first} From the next level you load."
-        self._start_task("Censored campaign", work, actions=[])
-
     # [acct2-decomp] Which options need which disc (c3w/disc_needs.py), on the Play page.
     def _disc_dialog_place(self, keys: List[str]) -> dict:
         """Where a disc picker opens: the input folder, with the first disc of `keys` (release keys) found
@@ -517,12 +339,13 @@ class Pages:
         out, folder = self._out_path(), getattr(self, "input_dir", None)
         self._disc_gen = getattr(self, "_disc_gen", 0) + 1
         gen = self._disc_gen
+        elsewhere = self.my_games.cod3_discs()
 
         def work() -> None:
             try:
-                found = disc_needs.found_discs(folder)
+                found = {**elsewhere, **disc_needs.found_discs(folder)}
             except OSError:
-                found = {}
+                found = elsewhere
             try:
                 text = disc_needs.text(out, folder, found)
             except Exception as e:  # noqa: BLE001 - a note, never a reason for the page to fail
@@ -675,8 +498,6 @@ class Pages:
                 exe.chmod(exe.stat().st_mode | 0o755)
             except OSError:
                 pass
-        if exe.suffix.lower() == ".appimage" and not (shutil.which("fusermount") or shutil.which("fusermount3")):
-            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"  # no FUSE: run the AppImage without mounting it
         if self._gs_dirty() and not self._save_game_settings(quiet=True):
             return   # said why; nothing started with settings that weren't saved
         self._save()
@@ -728,7 +549,13 @@ class Pages:
         tip(self.btn_gs_undo, "Back to what the settings file has now.")
         self.btn_gs_defaults = ttk.Button(bar, text="Game defaults", command=self._game_settings_defaults)
         tip(self.btn_gs_defaults, "Fill in the game's defaults (saved when you press Save).")
-        widgets.flow(bar, gap=6)   # [acct2-ocr] 2026-11-22 the three wrap on a narrow page
+        # [rexglue-native thread2] 2026-12-07 lowspec: the game's F2 "Low-end PC settings" for the rows here
+        self.btn_gs_low_end = ttk.Button(bar, text="Low-end PC", command=self._game_settings_low_end)
+        tip(self.btn_gs_low_end, "For a PC with 2-4 CPU cores and integrated graphics: render resolution 720p (a "
+                                 "smaller size stays), MSAA off, 2x anisotropic filtering, HD textures and dynamic "
+                                 "shadows off, the console's grass, no depth of field or motion blur. Saved when "
+                                 "you press Save. F2's Low-end PC settings in the game do the same, and more.")
+        widgets.flow(bar, gap=6)   # [acct2-ocr] 2026-11-22 the buttons wrap on a narrow page
         self.v_gs_reason = tk.StringVar()
         self.lbl_gs_reason = hint(s, var=self.v_gs_reason, style="Hint.TLabel")
         self.lbl_gs_reason.grid(row=r + 1, column=1, columnspan=2, sticky="w")
@@ -738,7 +565,7 @@ class Pages:
         self._gs_launched: Optional[float] = None
         self.root.after(2000, self._gs_watch)
         if not shown:
-            for b in (self.btn_gs_save, self.btn_gs_undo, self.btn_gs_defaults):
+            for b in (self.btn_gs_save, self.btn_gs_undo, self.btn_gs_defaults, self.btn_gs_low_end):
                 b.configure(state="disabled")
 
     def _gs_tabs(self, s, tabs, r: int) -> int:
@@ -891,6 +718,11 @@ class Pages:
                     bad.append(f"{st.label}: pick a whole number from {st.min} to {st.max}.")
                 elif st.also:  # [claude-9b] typed values of the player's own
                     own = {"cod3_aspect_ratio": "W:H from 4:3 to 48:9, e.g. 24:10",
+                           # [thread2 hudarea] 2026-12-01
+                           "cod3_hud_area": "a safe area from 50% to 95%, e.g. 80%",
+                           "cod3_hud_area_p2": "a safe area from 50% to 95%, e.g. 80%",
+                           "cod3_hud_area_p3": "a safe area from 50% to 95%, e.g. 80%",
+                           "cod3_hud_area_p4": "a safe area from 50% to 95%, e.g. 80%",
                            "user_name": "up to 15 characters, ^0-^9 and ^: colors; no quotes, \\, % or ;",
                            "user_name_2": "up to 14 characters, ^0-^9 and ^: colors; no quotes, \\, % or ;",  # [claude-9b] 0074
                            "user_name_3": "up to 14 characters, ^0-^9 and ^: colors; no quotes, \\, % or ;",
@@ -1013,6 +845,12 @@ class Pages:
     def _game_settings_defaults(self) -> None:
         self._set_gs_form({key: st.default for key, (st, _, _) in self._gs_vars.items()})
 
+    def _game_settings_low_end(self) -> None:
+        """[rexglue-native thread2] 2026-12-07 lowspec: game_settings.LOW_END_PRESET over the form's values (a
+        choice already cheaper stays); saved when Save is pressed, as Game defaults."""
+        current = self._gs_values()
+        self._set_gs_form({**current, **game_settings.low_end_changes(current)})
+
     def _update_game_settings_state(self, error: str = "") -> None:
         if not hasattr(self, "btn_gs_save") or not self._gs_vars:
             return
@@ -1072,7 +910,9 @@ class Pages:
                                                        "insignia.", columns=1)
         self.pages["textures"]["on_show"] = self._update_texture_state
 
-        u = section(t, "HD textures (waifu2x)", 1, columns=1)
+        self.symbol_choice = SymbolChoicePanel(self, section(t, "Nazi flags and insignia", 1, columns=1))
+
+        u = section(t, "HD textures (waifu2x)", 3, columns=1)
         self._grid_cols(u)
 
         def either(words: List[str]) -> str:
@@ -1121,11 +961,9 @@ class Pages:
         self._update_upscale()
 
         # The user texture pack (c3w/user_textures.py): local work only.
-        # [acct2-decomp] Joined with the built-in censor (owner 2026-11-05 07:24); short texts (07:25).
-        m = section(t, "Censor and your own textures", 6, columns=1)
-        self._censor_builtin_box(m)   # [acct2-decomp]
-        hint(m, "Your own textures: PNGs named like the ripped ones, in data/cod3/user_textures_png. They replace "
-                "the censor's designs.").pack(anchor="w", pady=(px(8), 0))
+        m = section(t, "Your own textures", 6, columns=1)
+        hint(m, "PNGs named like the ripped ones, in data/cod3/user_textures_png. Where one covers a flag or insignia "
+                "too, yours is used.").pack(anchor="w")
         bf = ttk.Frame(m)
         bf.pack(anchor="w", pady=(px(8), 0))
         b = ttk.Button(bf, text="Open picture folder", command=self._open_user_textures)
@@ -1144,23 +982,6 @@ class Pages:
         self.v_user_pack_state = tk.StringVar()
         hint(m, var=self.v_user_pack_state, style="Accent.TLabel").pack(anchor="w", pady=(px(2), 0))
 
-        # [acct2-decomp] The censored campaign (c3w/censored.py): the German release's textures, on or off.
-        # [rexglue-native-settings] 2026-11-11 moved here from the Play page as it was (owner 08:28).
-        # [setup-layout] 2026-11-24 row 8: on row 7 its heading lay over the section above (row 6 + its body on 7),
-        # hiding that section's buttons.
-        cs = section(t, "German censored campaign", 8, columns=1)
-        cf = ttk.Frame(cs)
-        cf.pack(anchor="w", pady=(0, px(18)))
-        self.v_censored = tk.BooleanVar(value=False)
-        cz = widgets.autowrap(ttk.Checkbutton(   # [acct2-ocr] 2026-11-22 it wraps on a narrow page
-            cf, text="Use the German release's censored textures (needs the German disc once)",
-            variable=self.v_censored, command=self._toggle_censored))
-        cz.grid(row=0, column=0, columnspan=6, sticky="w")
-        self.cb_censored = cz
-        tip(cz, "The campaign only; text, voices and multiplayer stay the same. The first time it copies about "
-                "1.2 GB from the disc, then it switches at once. Close the game first.")
-        self._refresh_censored()   # [rexglue-native-settings] the box as the game's files are, now that it exists
-
     def _update_upscale(self) -> None:
         state = "readonly" if self.v_upscale.get() else "disabled"
         for cb in (self.cb_upscale_model, self.cb_upscale_noise, self.cb_upscale_scale):
@@ -1172,7 +993,7 @@ class Pages:
     def _update_texture_state(self) -> None:
         if not hasattr(self, "v_hd_state"):
             return
-        self._censor_builtin_load()   # [acct2-decomp]
+        self.symbol_choice.refresh()
         out = self._out_path()
         packed = out is not None and (out / "data" / "cod3" / "hd_textures").is_dir()
         if self.v_upscale.get():
@@ -1280,7 +1101,7 @@ class Pages:
             return False
         self.log.info(f"Texture pack: {why}. Building it before the game starts...")
         self._pack_for_play = True
-        self._cb_dirty = False   # this build applies the saved choice, as _build_user_textures
+        self.symbol_choice.texture_pack_is_built()
         tool_root = Path(__file__).resolve().parent.parent
 
         def work():
@@ -1294,7 +1115,7 @@ class Pages:
             finally:
                 def start():   # on the UI thread
                     self._pack_for_play = False
-                    self._censor_builtin_load()
+                    self.symbol_choice.refresh()
                     self._play_cod3(pack_ready=True)
                 self.q.put(("call", start))
         self._bg(work, "Building the texture pack before the game starts...")
@@ -1326,8 +1147,8 @@ class Pages:
                 return
         except Exception:  # noqa: BLE001 - best effort, as _play_cod3
             pass
-        self._cb_dirty = False   # [acct2-decomp] this build applies the saved choice
-        self._censor_builtin_load()
+        self.symbol_choice.texture_pack_is_built()
+        self.symbol_choice.refresh()
         tool_root = Path(__file__).resolve().parent.parent
 
         def work():
@@ -1340,6 +1161,11 @@ class Pages:
                         "pictures and why: Log page." if keys else
                         f"No usable pictures, so there is no texture pack.\n{censor}\nWhy: Log page."))
         self._bg(work, "Building the texture pack...")
+
+    # ------------------------------------------------------------------ Camos & gloves page
+    def _page_camos_gloves(self, t) -> None:
+        self._camos_gloves = CamosGlovesPage(self, t)
+        self.pages["camos_gloves"]["on_show"] = self._camos_gloves.refresh
 
     # ------------------------------------------------------------------ Mods & maps page
     def _page_maps(self, t) -> None:
@@ -1597,7 +1423,6 @@ class Pages:
         body.pack(side="top", fill="both", expand=True, padx=px(16))
         t = body.inner
         t.columnconfigure(2, weight=1)
-        details = []
         for r, (name, found, detail) in enumerate(rows):
             ttk.Label(t, text=name, style="Bold.TLabel").grid(row=r, column=0, sticky="nw", padx=(0, px(12)),
                                                              pady=px(2))
@@ -1607,8 +1432,6 @@ class Pages:
                 row=r, column=1, sticky="nw", padx=(0, px(12)), pady=px(2))
             lbl = ttk.Label(t, text=detail, style="Hint.TLabel", justify="left")
             lbl.grid(row=r, column=2, sticky="nw", pady=px(2))
-            details.append(lbl)
-        wide = []   # labels across the whole table (the notes)
         r = len(rows)
         if notes:
             ttk.Label(t, text="What to do" if problems else "Worth knowing", style="Bold.TLabel").grid(
@@ -1622,7 +1445,6 @@ class Pages:
                                              f"Fix: {n.fix}" if n.fix else "") if x)
                 body_lbl = ttk.Label(t, text=text, style="Hint.TLabel", justify="left")
                 body_lbl.grid(row=r + 1, column=0, columnspan=3, sticky="w", padx=(px(12), 0))
-                wide += [title, body_lbl]
                 r += 2
         if problems:
             ttk.Label(t, text="Install them now? You may be asked for your password. Build also does this by "
@@ -1630,24 +1452,6 @@ class Pages:
                       "Missing:\n" + "\n".join("  - " + p for p in problems) +
                       "\n\nInstall them now? You may be asked for your password. Build also does this by itself.",
                       justify="left").grid(row=r, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
-
-        def rewrap(_=None) -> None:
-            # Paths wrap at the width the third column has in view, so the
-            # table never needs sideways scrolling; the notes at the whole width.
-            bar = body.vbar.winfo_width() if body.vbar.winfo_ismapped() else 0
-            width = max(120, body.winfo_width() - bar - t.grid_bbox(0, 0, 1, 0)[2] - 8)
-            full = max(160, body.winfo_width() - bar - px(20))
-            changed = False
-            for labels, w in ((details, width), (wide, full)):
-                if any(int(lbl.cget("wraplength") or 0) != w for lbl in labels):
-                    for lbl in labels:
-                        lbl.configure(wraplength=w)
-                    changed = True
-            if changed:
-                body.relayout()
-        for lbl in details + wide:   # until the window has a size: most of the screen
-            lbl.configure(wraplength=int(d.winfo_screenwidth() * 0.5))
-        body.bind("<Configure>", rewrap, add="+")
 
         def close(install: bool = False) -> None:
             try:
@@ -1673,13 +1477,7 @@ class Pages:
         d.update_idletasks()
         sw, sh = d.winfo_screenwidth(), d.winfo_screenheight()
         w = min(max(t.winfo_reqwidth() + 60, heading.winfo_reqwidth() + 40, 420), int(sw * 0.8))
-        first_col = t.grid_bbox(0, 0, 1, 0)[2]
-        for lbl in details:
-            lbl.configure(wraplength=max(120, w - 60 - first_col))
-        for lbl in wide:
-            lbl.configure(wraplength=max(160, w - 60))
-        d.update_idletasks()
-        h = min(t.winfo_reqheight() + heading.winfo_reqheight() + buttons.winfo_reqheight() + 60, int(sh * 0.8))
+        h = min(body.height_at(w - 2 * px(16)) + heading.winfo_reqheight() + buttons.winfo_reqheight() + 60, int(sh * 0.8))
         x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
         y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
         d.geometry(f"{w}x{h}+{min(x, sw - w)}+{min(y, sh - h)}")
@@ -1737,12 +1535,13 @@ class Pages:
                 ("Big Red One's build", str(work / "bro"), "The recompiled C and the build; removed after a build "
                  "unless you keep them. xboxrecomp and its Python stay in the downloaded tools.")]
         local_rust = deps.rust_dir(tools)
-        if local_rust.exists() or not deps.find_cargo():
-            rows.append(("Rust", str(local_rust), "Installed here by the tool when the PC has no Rust (cargo/, "
+        if deps.has_own_rust(tools) or not deps.find_cargo():
+            rows.append(("Rust", str(local_rust), "Installed here by the tool when the PC has no fitting Rust (cargo/, "
                                                   "rustup/); nothing goes into your home folder."))
         else:
             rows.append(("Rust (already on this PC)", str(deps.cargo_bin_dir().parent),
-                         "Yours, installed before; used as it is."))
+                         "Yours, installed before; used as it is and never updated or changed. What it downloads "
+                         f"for the build goes to {local_rust}."))
         if IS_LINUX:
             rows.append(("Build packages (compilers, libraries)", "/usr (the system)",
                          "Installed by your package manager, which can only put them there; listed for approval "
@@ -1753,11 +1552,9 @@ class Pages:
                              "take); the files stay in the work folder."))
         if IS_WINDOWS:
             rows.append(("Python (from setup.bat)", str(common.project_dir() / "work" / "tools" / "python"),
-                         "Where setup.bat installs Python when it isn't on the PC."))
-            rows.append(("Visual Studio Build Tools and Windows SDK",
-                         r"C:\Program Files (x86)\Microsoft Visual Studio and Windows Kits",
-                         "Installed by Microsoft's installer, which decides the place; an existing Visual Studio "
-                         "is used as it is."))
+                         "Where setup.bat unpacks Python when it isn't on the PC."))
+            rows.append(("Temporary files of a build", str(tools / "caches" / "temp"),
+                         "What the compiler and Git would put in Windows' own Temp folder; emptied after each build."))
             rows.append(("Build Ubuntu for the Linux version (WSL)", str(work / "wsl"),
                          "Only when the Linux version is built; removed again afterwards."))
         return rows
@@ -1766,7 +1563,7 @@ class Pages:
         rows = self._locations()
         self._table_window("Where things go", "Every folder the tool uses, and what is in it.",
                            ["What", "Folder", "Notes"], rows, "",
-                           [("Close", None)], open_column=1, shares=(0.22, 0.30, 0.36))
+                           [("Close", None)], open_column=1)
 
     # Repair
     def _run_repair_check(self) -> None:
@@ -1905,8 +1702,7 @@ class Pages:
         note = ("Files that are missing or another size: Repair takes them off the disc again. A file with "
                 "another MD5 but the same size: delete it, then Repair.") if report.problems else ""
         self._table_window("Game files", report.summary(), ["File", "Status", "MD5 on the disc", "Your file"],
-                           rows, note, [("Close", None), ("Save the list...", save)],
-                           shares=(0.34, 0.18, 0.24, 0.24))
+                           rows, note, [("Close", None), ("Save the list...", save)])
 
     # Profiles
     def _refresh_profiles(self, select: Optional[str] = None) -> None:
@@ -2112,10 +1908,12 @@ class Pages:
         lic = section(t, "Licenses and credits", 7, columns=1)
         hint(lic, "This project's code is under the MIT license. The SDK patches in COD_3_WAW_Setup-tool/patches "
                   "are under the ReXGlue SDK's BSD 3-Clause license. Built on the ReXGlue SDK and the Xenia "
-                  "project it derives from. The game's settings window uses the Barlow font (SIL Open Font "
-                  "License). Texture upscaling uses waifu2x and waifu2x-ncnn-vulkan (MIT). Big Red One is "
-                  "recompiled with xboxrecomp (MIT) and its disassembler Capstone (BSD). Every download is "
-                  "listed in docs/SOURCES.md.").pack(anchor="w")   # [acct2-bro] xboxrecomp
+                  "project it derives from. This window's titles use the fonts Bebas Neue, Libre Caslon Text, "
+                  "Baskervville, Gelasio, Jost, Quantico (changed) and Ysabeau, and the game's settings window Barlow (all SIL "
+                  "Open Font License); Call of Duty 4's are DejaVu Sans, changed (Bitstream Vera license). "
+                  "Texture upscaling uses waifu2x and waifu2x-ncnn-vulkan (MIT). Big Red One is recompiled with "
+                  "xboxrecomp (MIT) and its disassembler Capstone (BSD). Every download is listed in "
+                  "docs/SOURCES.md.").pack(anchor="w")   # [acct2-bro] xboxrecomp
         hint(lic, "Call of Duty is a trademark of Activision. This project contains no Activision code or assets: "
                   "everything game-specific is made on your PC from your own copies. The tab headers are drawn by "
                   "this tool; no game artwork or logo is used.").pack(anchor="w", pady=(px(8), px(18)))

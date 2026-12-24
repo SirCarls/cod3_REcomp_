@@ -1,0 +1,100 @@
+[native1201] 2026-12-08 (0361, to claim; renamed from 0350, which thread2 holds) audio: a chosen speaker layout that
+doesn't match the device is mixed for the device (rex/audio/output_device.h FitLayoutToDevice; sdl_audio_driver.cpp
+OpenStream), and a moved system default output reopens the stream so the layout is decided again (merged from
+[f2-function]'s sdk-surround-negotiate, W/results/f2-function/sdk-surround-negotiate/). Base: thread2 fixes1207 r6 SDK
+(sdl_audio_driver.cpp 91b41091). Host proof: N/surround/surround_mismatch.cpp. 5.1 on an 8-channel device stays 5.1 (thread2 review).
+
+--- a/include/rex/audio/output_device.h
++++ b/include/rex/audio/output_device.h
+@@ -37,7 +37,8 @@
+ /// stereo; 8 or more: 7.1; anything else: 5.1), the others ask for one
+ /// whatever the device has. "headphones" places the five speakers around the
+ /// listener's head (rex/audio/headphones.h). A layout with more channels than
+-/// the device has is mixed down by the system. The setting is live: a change
++/// a device known to have fewer is mixed for that device instead
++/// (FitLayoutToDevice below), not left to the system's downmix. The setting is live: a change
+ /// reopens the sound stream (a moment of silence).
+ enum class OutputLayout { kAuto, kStereo, kHeadphones, kSurround51, kSurround71 };
+ 
+@@ -66,6 +67,27 @@
+   return OutputLayout::kAuto;
+ }
+ 
++// [native1201] 2026-12-08 (0361, to claim; merged with [f2-function]'s sdk-surround-negotiate) a chosen layout
++// that doesn't match a device known to have another channel count is mixed for the device:
++// - 5.1 or 7.1 on 2 channels or fewer: the stereo fold (StereoFold: ITU-R BS.775 weights, the LFE dropped, the same
++//   level as "stereo"). Left to the system it gave another mix on each: SDL's own 5.1->stereo (WASAPI, also under
++//   Wine) has the fronts at 0.29 (-10.6 dB, 6 dB under the fold), feeds each surround into the far side at 0.15
++//   and folds the LFE slot (this game's copy of the rears) in; PipeWire applies its own channelmix. A 2-channel
++//   endpoint takes 2 channels whatever is sent, so nothing reaches more speakers that way.
++// - 7.1 on 3-7 channels: the 5.1 render as it is (SDL's 7.1->5.1 takes 5.7 dB off FL FR FC BL BR, keeps the LFE
++//   at 1.0 and leaks the sides into the fronts).
++// - 5.1 on 8 or more stays 5.1 (FL FR FC LFE and the surround pair on the device's back pair, SDL's 5.1 layout; the
++//   sides silent): HDMI and receiver links often report 8 channels whatever speakers are attached, so a player who
++//   picks 5.1 gets plain 5.1 (thread2's review, 2026-12-08). "auto" on 8 channels is the 7.1 spread.
++// Stereo or headphones on a surround device stay as chosen (the fronts). device_channels 0: not known, no change.
++inline OutputLayout FitLayoutToDevice(OutputLayout layout, int device_channels) {
++  if (device_channels <= 0) return layout;
++  const bool surround = layout == OutputLayout::kSurround51 || layout == OutputLayout::kSurround71;
++  if (device_channels <= 2 && surround) return OutputLayout::kStereo;
++  if (device_channels < 8 && layout == OutputLayout::kSurround71) return OutputLayout::kSurround51;
++  return layout;
++}
++
+ /// The layout the sound is mixed for now and how many channels go to the
+ /// device, for showing ("" before audio starts), e.g. "7.1 (8 channels; the
+ /// device's own)". Safe to call from any thread.
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -584,6 +584,9 @@
+       SDL_GetAudioDeviceFormat(target, &preferred, NULL) && preferred.channels > 0;
+   OutputLayout layout = wanted;
+   if (wanted == OutputLayout::kAuto && preferred_known) layout = layout_for(preferred.channels);
++  // [native1201] 2026-12-08 (0361, with [f2-function]'s sdk-surround-negotiate) a chosen layout that doesn't match
++  // the device: mixed for the device (output_device.h FitLayoutToDevice).
++  if (wanted != OutputLayout::kAuto && preferred_known) layout = FitLayoutToDevice(wanted, preferred.channels);
+   SDL_AudioDeviceID sdl_device = open(channels_for(layout));
+   if (!sdl_device) return false;
+ 
+@@ -608,9 +611,11 @@
+   const int device_channels = preferred_known ? preferred.channels : obtained_spec.channels;
+   headphone_mix_.Reset();
+   mixing_for_.store(layout, std::memory_order_relaxed);
+-  layout_text_ = fmt::format("{} ({} channels; {})", LayoutTitle(layout),
+-                             static_cast<int>(sdl_device_channels_),
+-                             wanted == OutputLayout::kAuto ? "the device's own" : "chosen");
++  const std::string why = wanted == OutputLayout::kAuto ? std::string("the device's own")
++                          : layout == wanted
++                              ? std::string("chosen")
++                              : fmt::format("{} chosen, mixed for the device's {}", LayoutTitle(wanted), device_channels);
++  layout_text_ = fmt::format("{} ({} channels; {})", LayoutTitle(layout), static_cast<int>(sdl_device_channels_), why);
+   if (sdl_device_channels_ > device_channels && device_channels > 0) {
+     layout_text_ += fmt::format(", the system mixes it down to the device's {}", device_channels);
+   }
+@@ -776,11 +781,13 @@
+     // it. Not when the switch came with a device plugged in or back (the
+     // chosen device or the new default listed for under 10 s): the system
+     // picking a new device isn't the player's choice.
++    bool default_moved = false;  // [f2-function] 2026-12-08 sdk-surround-negotiate (0361): reopened below for the new device
+     const std::string system_default = DefaultDeviceName(devices);
+     if (!system_default.empty() && !last_default_.empty() && system_default != last_default_) {
+       if (wanted.empty()) {
+         REXAPU_INFO("audio: the system's default output is now '{}' (was '{}'); the sound follows it",
+                     system_default, last_default_);
++        default_moved = true;  // SDL moved the stream but kept its channels: decide the layout again
+       } else if (device && system_default != wanted && settled(wanted) && settled(system_default)) {
+         REXAPU_INFO(
+             "audio: the system's default output was switched to '{}' (was '{}') while playing; the sound "
+@@ -796,9 +803,10 @@
+     }
+     if (!system_default.empty()) last_default_ = system_default;
+ 
+-    if (!changed && follow.empty() && wanted.empty() && opened_on_ == 0) {
++    if (!changed && !default_moved && follow.empty() && wanted.empty() && opened_on_ == 0) {
+       UpdateCurrentDevice();  // the default may have moved
+-    } else if (!layout_changed && device == opened_on_ && (sdl_stream_ || (!changed && follow.empty()))) {
++    } else if (!layout_changed && !default_moved && device == opened_on_ &&
++               (sdl_stream_ || (!changed && follow.empty()))) {
+       // The device decided on last time: nothing to do (also when it failed
+       // to open, so a broken device or a missing sound server isn't retried
+       // and logged every 2 s; a changed setting tries again).

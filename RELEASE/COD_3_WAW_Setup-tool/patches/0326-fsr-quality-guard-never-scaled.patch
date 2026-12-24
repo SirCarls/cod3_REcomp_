@@ -1,0 +1,71 @@
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -304,6 +304,36 @@
+         "guest output; using guest output size");
+   }
+ }
++
++// [cod3 0326] The name of a temporal FSR quality mode, as present_fsr_quality_mode spells it.
++const char* TemporalFsrQualityModeName(GuestOutputPaintConfig::FsrQualityMode mode) {
++  switch (mode) {
++    case GuestOutputPaintConfig::FsrQualityMode::kAuto:
++      return "auto";
++    case GuestOutputPaintConfig::FsrQualityMode::kNativeAa:
++      return "nativeaa";
++    case GuestOutputPaintConfig::FsrQualityMode::kQuality:
++      return "quality";
++    case GuestOutputPaintConfig::FsrQualityMode::kBalanced:
++      return "balanced";
++    case GuestOutputPaintConfig::FsrQualityMode::kPerformance:
++      return "performance";
++    case GuestOutputPaintConfig::FsrQualityMode::kUltraPerformance:
++      return "ultra_performance";
++  }
++  return "unknown";
++}
++
++// [cod3 0326] One line, the first time a quality mode is overridden because the guest output is never scaled.
++void LogTemporalFsrQualityModeNeverScaledOnce(GuestOutputPaintConfig::FsrQualityMode asked) {
++  static std::atomic<bool> temporal_fsr_quality_mode_never_scaled_logged = false;
++  if (!temporal_fsr_quality_mode_never_scaled_logged.exchange(true)) {
++    REXLOG_INFO(
++        "Presenter: present_fsr_quality_mode {} used as nativeaa: the guest output is never scaled "
++        "(drawn at the size it is shown at), so the temporal pass keeps its size (no smaller input, no upscale)",
++        TemporalFsrQualityModeName(asked));
++  }
++}
+ #endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
+@@ -1223,9 +1253,19 @@
+     }
+     bool is_temporal_effect = config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
+                               config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3;
++    // [cod3 0326] A guest output that is never scaled (SetGuestOutputNeverScaled: drawn at exactly the size it is
++    // shown at) is never shrunk for the temporal pass and never upscaled back: a quality mode that would render
++    // smaller (quality, balanced, performance, ultra_performance) is used as nativeaa, whatever the settings say.
++    // auto and nativeaa already keep the size (auto runs no temporal pass at 1:1), so they are left as they are.
++    GuestOutputPaintConfig::FsrQualityMode fsr_quality_mode = config.GetFsrQualityMode();
++    if (is_temporal_effect && never_scaled &&
++        fsr_quality_mode != GuestOutputPaintConfig::FsrQualityMode::kAuto &&
++        fsr_quality_mode != GuestOutputPaintConfig::FsrQualityMode::kNativeAa) {
++      LogTemporalFsrQualityModeNeverScaledOnce(fsr_quality_mode);
++      fsr_quality_mode = GuestOutputPaintConfig::FsrQualityMode::kNativeAa;
++    }
+     bool temporal_quality_mode_forced =
+-        is_temporal_effect &&
+-        config.GetFsrQualityMode() != GuestOutputPaintConfig::FsrQualityMode::kAuto;
++        is_temporal_effect && fsr_quality_mode != GuestOutputPaintConfig::FsrQualityMode::kAuto;
+     if ((config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr || is_temporal_effect) &&
+         ((ffx_last_size.first < output_width_clamped ||
+           ffx_last_size.second < output_height_clamped) ||
+@@ -1240,7 +1280,7 @@
+         uint32_t quality_mode_render_width = 0;
+         uint32_t quality_mode_render_height = 0;
+         if (QueryTemporalFsrRenderResolutionFromQualityMode(
+-                output_width_clamped, output_height_clamped, config.GetFsrQualityMode(),
++                output_width_clamped, output_height_clamped, fsr_quality_mode,
+                 quality_mode_render_width, quality_mode_render_height)) {
+           quality_mode_render_width =
+               std::max(uint32_t(1), std::min(quality_mode_render_width, output_width_clamped));

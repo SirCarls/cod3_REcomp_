@@ -5,7 +5,6 @@ environment are patched; nothing is installed, downloaded or run for real.
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -16,7 +15,7 @@ from unittest import mock
 TOOL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOL))
 
-from c3w import binaries, common, deps, pc_check, pipeline  # noqa: E402
+from c3w import common, cross, deps, pc_check, pipeline  # noqa: E402
 from c3w.common import Log, Runner, SetupError  # noqa: E402
 
 
@@ -40,9 +39,8 @@ class FailureHintTests(Patched):
             "error: unable to create file thirdparty/x/y.h: Filename too long": "C:\\Games\\COD3",
             "fatal: unable to access 'https://github.com/x': SSL certificate problem: unable to get local issuer "
             "certificate": "http.sslBackend schannel",
-            "LINK : fatal error LNK1104: cannot open file 'cod3.exe'": "Close the game",
-            "error STL1000: Unexpected compiler version, expected Clang 20.0.0 or newer.": "LLVM 20",
-            "fatal error: 'windows.h' file not found": "Windows 11 SDK",
+            "lld: error: failed to write output 'cod3.exe': Permission denied": "Close the game",
+            "An Application Control policy has blocked this file.": "Smart App Control",
             "fatal: unable to access 'https://github.com/': Could not resolve host: github.com": "HTTPS_PROXY",
             "There is not enough space on the disk.": "disk is full",
         }
@@ -74,82 +72,62 @@ class FailureHintTests(Patched):
             runner.run(["C:\\work\\tools\\cmake.exe", "--version"])
         self.assertIn("antivirus", str(ctx.exception))
 
-    def test_vs_installer_codes(self):
-        self.assertIn("restart", pc_check.vs_installer_result(3010))
-        self.assertIn("canceled", pc_check.vs_installer_result(1602))
-        self.assertIn("dd_", pc_check.vs_installer_result(12345))
 
+class CompilerOnWindowsTests(Patched):
+    """[portable-1221] 2026-12-22 Windows builds with the llvm-mingw in tools/, whatever else the PC has."""
 
-class VisualStudioEnvironmentTests(Patched):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.vs = Path(self.tmp.name) / "BuildTools"
-        vcvars = self.vs / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
-        vcvars.parent.mkdir(parents=True)
-        vcvars.write_text("@echo off\r\n")
+        self.tools = Path(self.tmp.name) / "tools"
+        self.patch_all(on_windows() + [
+            mock.patch.dict(os.environ, {"PATH": "C:\\LLVM\\bin"}),
+            mock.patch.object(deps, "refresh_windows_path", lambda: None),
+            mock.patch.object(deps, "console_python", lambda: "/project/work/tools/python/python.exe")])
 
-    @staticmethod
-    def utf16(text: str) -> bytes:
-        return text.replace("\n", "\r\n").encode("utf-16-le")
+    def unpack_llvm_mingw(self) -> Path:
+        _, sub, sha256 = deps.PORTABLE["llvm-mingw-win"]
+        folder = self.tools / "llvm-mingw-win" / sub
+        folder.mkdir(parents=True)
+        for name in ("clang", "clang++"):
+            cross.program(folder, name).write_bytes(b"MZ")
+        (self.tools / "llvm-mingw-win" / ".verified").write_text(sha256, encoding="ascii")
+        return folder
 
-    def test_long_path_retry_keeps_the_rest_of_path(self):
-        good = ("C3W-VCVARS-OK\nPath=C:\\VS\\VC\\Tools\\MSVC\\14.44\\bin\\HostX64\\x64;C:\\Windows\\System32\n"
-                "INCLUDE=C:\\VS\\include\nLIB=C:\\VS\\lib\nWindowsSdkDir=C:\\Kits\\10\\\n")
-        calls = []
+    def detect(self) -> deps.Toolchain:
+        return deps.detect(self.tools, mock.Mock(capture=lambda *a, **k: (0, "clang version 23.1.0")))
 
-        def fake_run(cmd, **kw):
-            calls.append(kw["env"])
-            if len(calls) == 1:   # the user's long PATH: vcvars64.bat fails
-                return subprocess.CompletedProcess(cmd, 1, b"", b"")
-            if len(calls) == 2:   # the second look, for its message
-                return subprocess.CompletedProcess(cmd, 1, b"The input line is too long.\r\n", b"")
-            return subprocess.CompletedProcess(cmd, 0, self.utf16(good), b"")
-        self.patch_all(on_windows() + [mock.patch.object(deps.subprocess, "run", fake_run)])
-        base = {"PATH": "C:\\Users\\user\\tools;C:\\Windows\\System32", "SYSTEMROOT": "C:\\Windows"}
-        env, error = deps.vs_environment_checked(self.vs, base)
-        self.assertEqual(error, "")
-        self.assertNotIn("Path", env)   # one PATH, under the name it had
-        parts = env["PATH"].split(";")
-        self.assertEqual(parts[0], "C:\\VS\\VC\\Tools\\MSVC\\14.44\\bin\\HostX64\\x64")
-        self.assertIn("C:\\Users\\user\\tools", parts)   # the user's PATH is kept behind
-        self.assertEqual(parts.count("C:\\Windows\\System32"), 1)
-        self.assertNotIn("user", calls[2]["PATH"])   # the retry ran with Windows' folders only
-        self.assertEqual(deps.env_get(env, "windowssdkdir"), "C:\\Kits\\10\\")
+    def test_the_downloaded_compiler_is_the_one(self):
+        self.assertIsNone(self.detect().cc)
+        folder = self.unpack_llvm_mingw()
+        tc = self.detect()
+        self.assertEqual(tc.cc, cross.program(folder, "clang"))
+        self.assertTrue(tc.cc.name.endswith(".exe"))
+        self.assertEqual(tc.clang_version, 23)
+        self.assertNotIn("llvm-mingw (the C++ compiler)", tc.problems())
 
-    def test_failure_is_reported_not_reinstalled(self):
-        def fake_run(cmd, **kw):
-            if "/u" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"")
-            return subprocess.CompletedProcess(cmd, 1, b"ERROR: Cannot determine the location of the VS Common "
-                                                         b"Tools folder.\r\n", b"")
-        self.patch_all(on_windows() + [mock.patch.object(deps.subprocess, "run", fake_run)])
-        env, error = deps.vs_environment_checked(self.vs, {"PATH": "C:\\Windows"})
-        self.assertIn("VS Common Tools", error)
-        tc = deps.Toolchain(vs_path=self.vs, vs_env_error=error, cc=Path("clang.exe"), cxx=Path("clang++.exe"),
-                            clang_version=20, git=Path("git.exe"), cmake=Path("cmake.exe"), cmake_version=(3, 31),
-                            ninja=Path("ninja.exe"), cargo=Path("cargo.exe"), rust_version=(1, 90))
-        self.assertFalse(tc.vs_missing())
-        self.assertTrue(any("vcvars64.bat" in p for p in tc.problems()))
-        with mock.patch.object(common, "UNDER_WINE", False):
-            items = deps.plan(tc, Path(self.tmp.name), True)
-        self.assertNotIn("vs-buildtools", [i.key for i in items])   # repaired, not installed again
-        notes = pc_check.tool_notes(tc)
-        self.assertTrue(any("Repair" in n.fix for n in notes))
+    def test_what_the_builds_programs_find(self):
+        folder = self.unpack_llvm_mingw()
+        env = self.detect().env
+        parts = env["PATH"].split(os.pathsep)
+        self.assertEqual(parts[0], str(Path("/project/work/tools/python")))   # for the SDK's CMake files
+        self.assertEqual(parts[1], str(cross.runtime_dll_folder(folder)))       # rexglue.exe's libc++.dll
+        self.assertNotIn(str(folder), parts)     # the compiler is only called by its full path
+        self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]),
+                         ("1", "core.longpaths", "true"))
 
 
 class ToolchainOnWindowsTests(Patched):
-    def test_msvc_rust_without_visual_studio(self):
-        self.patch_all(on_windows() + [mock.patch.object(common, "UNDER_WINE", False),
-                                       mock.patch.object(deps, "_which", lambda *a, **k: None)])
-        tc = deps.Toolchain(cargo=Path("cargo.exe"), rust_version=(1, 90), rust_host="x86_64-pc-windows-msvc")
-        self.assertTrue(tc.needs_msvc_linker())
-        self.assertTrue(any("link.exe" in p for p in tc.rust_problems()))
+    def test_a_rust_that_needs_visual_studio_is_left_alone(self):
+        self.patch_all(on_windows())
+        tc = deps.Toolchain(cargo=Path("cargo.exe"), rust_version=(1, 95), rust_host="x86_64-pc-windows-msvc")
+        self.assertTrue(tc.needs_own_rust())
+        self.assertTrue(any("links with Visual Studio" in p for p in tc.rust_problems()))
         with tempfile.TemporaryDirectory() as tmp:
             keys = [i.key for i in deps.plan(tc, Path(tmp), True, recomp=False)]
-        self.assertIn("vs-buildtools", keys)
+        self.assertEqual(sorted(keys), ["7zip-win", "7zr-win", "rust"])
         tc.rust_host = "x86_64-pc-windows-gnu"
-        self.assertFalse(tc.needs_msvc_linker())
+        self.assertFalse(tc.needs_own_rust())
 
     def test_old_git_is_replaced_by_mingit(self):
         self.patch_all(on_windows() + [mock.patch.object(common, "UNDER_WINE", False),
@@ -167,7 +145,7 @@ class ToolchainOnWindowsTests(Patched):
         notes = pc_check.tool_notes(tc)
         self.assertEqual(len(notes), len(tc.problems()))
         self.assertTrue(all(n.fix and n.detail for n in notes))
-        self.assertTrue(any("visual-cpp-build-tools" in n.fix for n in notes))
+        self.assertFalse(any("winget" in n.fix or "visualstudio.microsoft" in n.fix for n in notes))
 
     def test_rows_show_versions(self):
         tc = deps.Toolchain(git=Path("/usr/bin/git"), git_version=(2, 48, 1), ninja=Path("/usr/bin/ninja"),
@@ -277,53 +255,99 @@ class PipelineHelpersTests(unittest.TestCase):
             self.assertFalse(pipeline.forget_codegen(proj))
 
     def test_launcher_bat(self):
-        bat = pipeline.launcher_bat(Path("C:/Py 100%/pythonw.exe"))
+        bat = pipeline.launcher_bat("..\\work\\tools\\python\\pythonw.exe", "C:\\Py 100%\\pythonw.exe")
         self.assertTrue(bat.endswith("\r\n"))
         self.assertNotIn("\n", bat.replace("\r\n", ""))
-        self.assertIn('set PYW="', bat)
-        self.assertIn("100%%", bat)   # a % in the path is escaped for cmd
+        lines = bat.splitlines()
+        near = lines.index('if not defined PYW if exist "..\\work\\tools\\python\\pythonw.exe" '
+                           'set PYW="..\\work\\tools\\python\\pythonw.exe"')
+        self.assertIn('if not defined PYW if exist "C:\\Py 100%%\\pythonw.exe"', lines[near + 1])   # % for cmd
         self.assertIn(":no_python", bat)
         # [setup-layout] 2026-12-01 Under Wine "where" finds everything and "&&" runs after a missing command.
         self.assertNotIn("where ", bat)
         self.assertNotIn("&&", bat)
         self.assertIn("if not defined PYW if not errorlevel 1 set PYW=pyw -3", bat)
-        self.assertNotIn("set PYW=\"", pipeline.launcher_bat(None))
+        self.assertNotIn("if exist", pipeline.launcher_bat())
 
-    def test_visual_cpp_runtime_from_system32(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            system32 = Path(tmp) / "System32"
-            system32.mkdir()
-            (system32 / "vcruntime140.dll").write_bytes(b"MZ")
-            (system32 / "kernel32.dll").write_bytes(b"MZ")
-            with mock.patch.dict(os.environ, {"SystemRoot": tmp}):
-                found, still = binaries.windows_runtime_from_system(
-                    [("cod3.exe", "VCRUNTIME140.dll"), ("cod3_x.dll", "vcruntime140.dll"),
-                     ("cod3.exe", "libfoo.dll")])
-        self.assertEqual([f.name for f in found], ["vcruntime140.dll"])
-        self.assertEqual(still, [("cod3.exe", "libfoo.dll")])
+    def test_the_launchers_python_is_found_after_a_move(self):
+        """[portable-1221] 2026-12-22 First by its place seen from the output folder."""
+        python = os.path.join(os.sep, "project", "work", "tools", "python", "python.exe")
+        output = Path(os.sep) / "project" / "output"
+        with mock.patch.object(pipeline, "IS_WINDOWS", True), mock.patch.object(pipeline.sys, "executable", python):
+            self.assertEqual(pipeline.launcher_pythons(output),
+                             [os.path.join("..", "work", "tools", "python", "pythonw.exe"),
+                              os.path.join(os.sep, "project", "work", "tools", "python", "pythonw.exe")])
+            with mock.patch.object(pipeline.os.path, "relpath", side_effect=ValueError("another drive")):
+                self.assertEqual(len(pipeline.launcher_pythons(output)), 1)
+        with mock.patch.object(pipeline, "IS_WINDOWS", False):
+            self.assertEqual(pipeline.launcher_pythons(output), [])
 
 
 class SetupBatTests(unittest.TestCase):
-    def test_bat_files(self):
-        inner = (TOOL / "setup.bat").read_text()
-        top = (TOOL.parent / "setup.bat").read_text()
-        for marker in ("--source winget", "--architecture x64", "sys.maxsize", ":not_extracted",
-                       'if not exist "%~dp0cod3_waw_setup.py"', ":install_failed"):
-            self.assertIn(marker, inner)
-        self.assertIn(":not_extracted", top)
+    INNER, TOP = TOOL / "setup.bat", TOOL.parent / "setup.bat"
+    TRIED = ('py -3 -c "%CHECK%"', 'python -c "%CHECK%"', '"%PYDIR%\\python.exe" -c "%CHECK%"')
+
+    @staticmethod
+    def commands(bat: Path) -> list:
+        """Its lines that cmd runs: no comments and nothing that is only shown."""
+        lines = [line.strip() for line in bat.read_text().splitlines()]
+        return [line for line in lines if line and not line.lower().startswith(("echo", "rem", ":", "::"))]
+
+    def test_what_both_say_when_the_zip_wasnt_extracted(self):
+        inner = self.INNER.read_text()
+        self.assertIn('if not exist "%~dp0cod3_waw_setup.py"', inner)
+        for text in (inner, self.TOP.read_text()):
+            self.assertIn(":not_extracted", text)
+
+    def test_each_python_is_judged_by_its_own_exit_code(self):
         # [setup-layout] 2026-12-01 A bare Wine prefix "found" py -3: Wine's cmd runs "&&" after a missing command.
-        self.assertNotIn("&& set PY", inner)
-        for tried in ('py -3 -c "%CHECK%"', 'python -c "%CHECK%"', '"%PYDIR%\\python.exe" -c "%CHECK%"'):
-            for line in (x for x in inner.splitlines() if x.startswith(tried)):
-                self.assertEqual(line, tried + " >nul 2>&1")
-        self.assertEqual(inner.count("if not errorlevel 1 set PY="), 5)
-        # No parenthesized blocks: a ")" in a folder name would end them early.
-        for text in (inner, top):
-            for line in text.splitlines():
-                stripped = line.strip()
-                if stripped.lower().startswith(("echo", "rem", "set ")):
-                    continue
-                self.assertFalse(stripped.endswith("("), line)
+        # [portable-1221] 2026-12-22 And a program that can't start leaves a negative number, which "if errorlevel 1"
+        # takes for a success.
+        lines = self.commands(self.INNER)
+        tries = [i for i, line in enumerate(lines) if line.startswith(self.TRIED)]
+        self.assertEqual(len(tries), 4)   # three Pythons, and the one just unpacked
+        for i in tries:
+            self.assertTrue(lines[i].endswith(" >nul 2>&1"), lines[i])
+            self.assertRegex(lines[i + 1], r'^if (not )?"%ERRORLEVEL%"=="0" ')
+        self.assertEqual([line for line in lines if "&&" in line],
+                         [r'reg query "HKCU\Software\Wine" >nul 2>&1 && set C3W_WINE=1'])
+        self.assertIn("sys.maxsize < 2**32", self.INNER.read_text())
+
+    def test_no_blocks_in_parentheses(self):
+        """A ")" in a folder name would end them early."""
+        for bat in (self.INNER, self.TOP):
+            for line in self.commands(bat):
+                if not line.lower().startswith("set "):
+                    self.assertFalse(line.endswith("("), line)
+
+    def test_python_is_downloaded_checked_and_unpacked_never_installed(self):
+        text = self.INNER.read_text()
+        self.assertRegex(text, r'set "PYSHA256=[0-9a-f]{64}"')
+        self.assertIn("https://github.com/astral-sh/python-build-standalone/releases/download/", text)
+        steps = [text.index(step) for step in ("curl.exe\" --fail", "certutil.exe\" -hashfile", "goto wrong_file",
+                                               "tar.exe\" -xf", 'set PY="%PYDIR%\\python.exe"\ngoto run')]
+        self.assertEqual(steps, sorted(steps))   # nothing is unpacked or run before its hash was right
+        for installer in ("winget", "msiexec", "/quiet", "InstallAllUsers"):
+            self.assertNotIn(installer, text)
+
+    def test_yes_asks_nothing_and_waits_for_no_key(self):
+        text = self.INNER.read_text()
+        self.assertIn('if /i "%~1"=="--yes" set "ASK="', text)
+        questions = [i for i, line in enumerate(self.commands(self.INNER)) if line.startswith("set /p ")]
+        lines = self.commands(self.INNER)
+        self.assertEqual(len(questions), 2)
+        for i in questions:   # skipped when nobody is there to answer
+            self.assertTrue(lines[i - 2].startswith("if not defined ASK goto "), lines[i - 2])
+        waits = [line for line in lines if "pause" in line]
+        self.assertEqual(waits, ["pause",   # the zip that wasn't extracted: before the arguments are read
+                                 "if defined ASK pause",
+                                 '%PY% "%~dp0cod3_waw_setup.py" %* || pause & exit /b'])
+        self.assertIn("if not defined ASK goto run_unattended", lines)
+
+    def test_smart_app_control_is_said_before_anything_is_downloaded(self):
+        text = self.INNER.read_text()
+        self.assertLess(text.index("VerifiedAndReputablePolicyState"), text.index("curl.exe\" --fail"))
+        self.assertIn("Nothing was changed or downloaded.", text)
 
     def test_sh_wants_64_bit_on_windows(self):
         self.assertIn("sys.maxsize < 2**32", (TOOL / "setup.sh").read_text())

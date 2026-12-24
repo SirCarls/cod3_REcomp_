@@ -12,6 +12,7 @@
 
 #include "game/addresses.h"
 #include "game/guest.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 stuck0fix: OnLevelExit (AUDIT32 S1)
 #include "game/relaunch.h"
 #include "ui/announcement_feed.h"
 #include "ui/game_console.h"
@@ -131,6 +132,9 @@ REX_HOOK_RAW(SV_LoadMpExe_f) {
     // The console's hand-over to the multiplayer program (multiplayer.h):
     // the game stops here and cod3mp starts (game/relaunch.h).
     REXLOG_INFO("cod3: multiplayer asked for; handing over to cod3mp");
+    // [rexglue-native thread2] 2026-12-01 stuck0fix (AUDIT32 S1): SV_LoadMpExe_f shuts the client down (multiplayer.h):
+    // the native worker is done with the level first (game/ngl_side.h OnLevelExit)
+    cod3::ngl_side::OnLevelExit("hand-over to multiplayer");
     __imp__SV_LoadMpExe_f(ctx, base);
     return;
   }

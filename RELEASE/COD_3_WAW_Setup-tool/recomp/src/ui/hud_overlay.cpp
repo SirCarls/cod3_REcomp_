@@ -64,17 +64,19 @@
 #include "game/aim_sensitivity.h"  // [claude-9b] sensitivity per weapon (F2 > Controls)
 #include "game/pad_settings.h"     // [acct2-ocr] 2026-11-07 the controller's rows, per player
 #include "game/sticky_aim.h"  // [claude-9b] what applies now (F2 > Aim)
+#include "ui/f2_hold_or_press.h"  // the Sprint button and how long Use is held, per player
 #include "ui/server_tab.h"  // [claude-9b] F2 > Game > Server, the match's rules, host only
 #include "ui/camo_tab.h"  // [acct2-bro] 2026-11-22 Camo lane: F2 > Game > Camos
 #include "ui/slider_box.h"  // [claude-9b] sliders with a number box (owner: "sliders + textbox")
 #include "f2/f2_accel.h"  // [f2-menus] 2026-11-11 mouse acceleration, sensitivity randomizer and scales (F2 > Controls > Mouse)
+#include "f2/f2_input.h"  // [acct2-bro] 2026-11-29 Ctrl shortcuts and the clipboard in Dear ImGui (owner 01:13)
 #include "f2/f2_crosshair_cs2.h"  // [acct2-ocr] 2026-11-14 CS2's crosshair, every option, one per split-screen player
 #include "f2/f2_layout.h"  // [acct2-main] 2026-11-28 the page and subtab names every game's F2 shares
 #include "f2/f2_player_order.h"  // [acct2-main] 2026-11-28 CONTROLS > Controller's Controllers (shared with the ports)
 #include "game/ultrawide.h"
+#include "game/ngl_side.h"  // [rexglue-native thread2] 2026-12-01 native-only: NativeStarted
 #include "game/voice_language.h"  // [voice]
 #include "game/text_language.h"  // [acct2-ocr]
-#include "game/use_hold.h"  // [acct2-ocr] 2026-11-07 the Use hold per split-screen player
 #include "ui/text_overlay.h"  // [acct2-ocr]
 #include "ui/film_text.h"  // [acct2-ocr]
 #include "ui/crosshair_texture.h"  // [acct2-ocr] 2026-11-21 task 125: the game's crosshair drawn sharp
@@ -90,7 +92,8 @@
 #include "ui/qte_spinner.h"
 #include "ui/theme.h"
 #include "ui/menus/cod3_menukit.h"  // [waw-decomp/menus2] 2026-11-23 native menus
-#include "game/build_address.h"  // [waw-decomp] 2026-11-23: A(), this build's address of a USA address (discmap)
+#include "game/build_address.h"
+#include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 the HUD area (player 1's corners for the overlay; F2 rows)  // [waw-decomp] 2026-11-23: A(), this build's address of a USA address (discmap)
 
 REXCVAR_DECLARE(bool, cod3_raw_mouse);
 REXCVAR_DECLARE(bool, cod3_ultrawide_hud);
@@ -242,9 +245,12 @@ REXCVAR_DEFINE_STRING(cod3_render_resolution, "auto", "cod3/Display",
                       "(cod3_render_method, game/render_resolution.h). Applies at once (a live "
                       "resolution change).");
 
+// [rexglue-native thread2] 2026-12-01 native-only: retired. Windows draws natively with Vulkan, as Linux does, so
+// there is no graphics API to choose. Kept so a settings file that has it loads without a warning; a saved value
+// is dropped at the start (ngl_side.cpp StartNativeVulkan).
 REXCVAR_DEFINE_STRING(cod3_graphics_api, "auto", "cod3/Display",
-                      "Windows: the renderer, \"d3d12\" or \"vulkan\" (\"auto\" = Vulkan, and "
-                      "Direct3D 12 when Vulkan can't start); Linux always uses Vulkan")
+                      "Retired: the game always draws with Vulkan (its native renderer), on Windows as on Linux. "
+                      "A saved value is dropped at the start")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_DOUBLE(cod3_refresh_rate, 0.0, "cod3/Display",
                       "Fullscreen refresh rate in Hz (0 = the desktop's own, borderless); "
@@ -923,8 +929,22 @@ constexpr uint32_t kCgTrace = 0x824460C0;                      // CG_Trace (game
 constexpr uint32_t kTraceFilterVtable = 0x82067848;
 constexpr uint32_t kEntityList = 0x82A2AB40, kEntityNumber = 500;
 constexpr uint32_t kLevel = 0x82A4E790;                        // level: its time and previous time (the frame, ms)
-constexpr uint32_t kTraceMask = 0x02000001;                    // world solid and characters
+// [acct2-ocr] 2026-11-29 The grenade's own clipmask, as cod3mp's arc has it: fire_grenade (sub_82556688, which the
+// throw sub_82558E58 calls) stores 0x0280E091 at the new grenade's +640, and its flight traces with that. Before,
+// 0x02000001 (the world's solid and characters): the arc flew through what stops only a grenade (r49sp: two throws
+// that matched the game's start and velocity exactly hit something 20 and 79 units off the arc's stops at their first
+// bounce, a third 77 units off at its second; one came to rest on a ledge the arc flew over).
+constexpr uint32_t kTraceMask = 0x0280E091;
+constexpr uint32_t kClipmask = 640;                            // the grenade's clipmask (the debug line at a throw)
 #endif
+#if defined(COD3_MP)
+constexpr uint32_t kClipmask = 628;
+#endif
+// [acct2-ocr] 2026-11-29 cod3_debug_grenade_arc: a trace's word at +40, read for the bounce's rarer scale (sub_82569538
+// takes 0.125 for a hit whose +40 has any of 0x0200C000; checked against the game's bounces before the arc uses it)
+constexpr uint32_t kTraceSurface = 0x28;
+constexpr uint32_t kBounceOtherBits = 0x0200C000;
+constexpr int kHits = 16;  // the hits of a flight kept for that debug line
 constexpr uint32_t kWeaponType = 172, kWeaponClass = 176;      // FireWeapon's switch: the weapon's type, class
 constexpr uint32_t kWeaponFuse = 1588;                         // the weapon's fuse (ms), in both
 constexpr uint32_t kGrenadeClass = 5;                          // the second case's class for a grenade
@@ -936,7 +956,8 @@ constexpr uint32_t kLevelTime = 156, kLevelPreviousTime = 160;
 constexpr float kStep = 0.05f;                                 // seconds of flight traced at a time
 constexpr int kPoints = 256;
 constexpr int64_t kShownNs = 150'000'000;
-constexpr int64_t kEveryNs = 1'000'000'000 / 30;               // flown again at most 30 times a second
+// [acct2-ocr] 2026-11-29 a changed throw is flown again as its flights' cost allows (grenade_arc::NextFlightNs: a tenth
+// of the time at most, all views together; at least 10 times a second), not 30 times a second whatever the frame rate
 
 bool Valid(uint32_t a) { return a >= 0x10000000u && a < 0xF0000000u; }
 grenade_arc::Vec3 ReadVec(uint8_t* base, uint32_t a) {
@@ -980,8 +1001,22 @@ struct Flown {
   int bounces = -1;
   float fuse = 0.0f;
   int64_t ns = 0;
+  int64_t cost_ns = 0;  // [acct2-ocr] 2026-11-29 what the last flight took
+  int64_t used_ns = 0;  // when this view last had an arc (flown or used again)
+  bool coarse = false;  // the last flight was a changing throw's, in stretches twice as long (kStep x 2)
+  int flights = 0, coarse_flights = 0, frames = 0;  // since the last cod3_debug_grenade_arc line
+  // [acct2-ocr] 2026-11-29 cod3_debug_grenade_arc only: where the last flight's traces hit and their +40 words
+  grenade_arc::Vec3 hit_at[kHits];
+  uint32_t hit_surface[kHits] = {};
+  int hits = 0;
 };
 Flown g_flown[kCrosshairViews];
+// [acct2-ocr] 2026-11-29 the views with an arc now (they share the flights' time)
+int ViewsWithArc(int64_t now) {
+  int n = 0;
+  for (const Flown& f : g_flown) n += f.count > 0 && now - f.used_ns <= kShownNs;
+  return std::max(n, 1);
+}
 bool SameThrow(const grenade_arc::Throw& a, const grenade_arc::Throw& b) {
   const grenade_arc::Vec3 d = grenade_arc::Sub(a.start, b.start), e = grenade_arc::Sub(a.velocity, b.velocity);
   return grenade_arc::Dot(d, d) < 1e-4f && grenade_arc::Dot(e, e) < 1e-2f;
@@ -998,6 +1033,13 @@ struct Told {
   uint8_t end_kind = 0;
   bool have = false;
   uint32_t grenade = 0;  // the game's grenade of the player's last throw
+  // [acct2-ocr] 2026-11-29 the arc as it was when that grenade was thrown, its bounces and the bounces' measure against
+  // it (before, a bounce was measured against the arc of whatever grenade was out by then)
+  grenade_arc::Point at_throw[arc::kPoints];
+  int at_throw_count = 0;
+  grenade_arc::Vec3 at_throw_hit[kHits];  // [acct2-ocr] 2026-11-29 and its hits (Flown::hit_at)
+  uint32_t at_throw_surface[kHits] = {};
+  int at_throw_hits = 0;
 };
 Told g_told[kCrosshairViews];
 
@@ -1017,7 +1059,7 @@ int32_t PlayerNumber(uint8_t* base, uint32_t client) {
 
 // CG_Trace from a to b (a point; the player left out), as game/coronas.cpp calls it.
 grenade_arc::Hit Trace(PPCContext& parent, uint8_t* base, int32_t player, grenade_arc::Vec3 a, grenade_arc::Vec3 b,
-                       uint32_t mask = kTraceMask) {
+                       uint32_t mask = kTraceMask, uint32_t* surface = nullptr) {
   cod3::guest::Call call(parent, base);
   auto& c = call.ctx();
   c.r1.u32 = (c.r1.u32 - 0x100) & ~0xFu;  // scratch: [r1, r1 + 0x100), above the callee's frames
@@ -1039,6 +1081,7 @@ grenade_arc::Hit Trace(PPCContext& parent, uint8_t* base, int32_t player, grenad
   h.fraction = std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 1.0f;
   h.normal = ReadVec(base, trace + kTraceNormal);
   if (!grenade_arc::Finite(h.normal)) h.normal = {0, 0, 1};
+  if (surface) *surface = cod3::guest::ReadU32(base, trace + kTraceSurface);
   // a trace that starts inside something hits at once with no surface: the line goes no further (as the grenade
   // couldn't be flown from there either)
   h.start_solid = h.fraction <= 0.0f && grenade_arc::Dot(h.normal, h.normal) < 0.25f;
@@ -1050,16 +1093,18 @@ grenade_arc::Hit Trace(PPCContext& parent, uint8_t* base, int32_t player, grenad
 // counts only where the thrower's eye sees that point through the world; an unseen one is flown through. (Smoke isn't
 // geometry: a player standing in smoke the eye could see through still bends the arc.)
 grenade_arc::Hit TraceSeen(PPCContext& ctx, uint8_t* base, int32_t player, grenade_arc::Vec3 eye, grenade_arc::Vec3 a,
-                           grenade_arc::Vec3 b) {
-  const grenade_arc::Hit h = Trace(ctx, base, player, a, b, kTraceMask);
+                           grenade_arc::Vec3 b, uint32_t* surface = nullptr) {
+  const grenade_arc::Hit h = Trace(ctx, base, player, a, b, kTraceMask, surface);
   if (h.fraction >= 1.0f || h.start_solid) return h;
-  const grenade_arc::Hit w = Trace(ctx, base, player, a, b, kTraceMask & ~kBodies);
+  uint32_t world_surface = 0;
+  const grenade_arc::Hit w = Trace(ctx, base, player, a, b, kTraceMask & ~kBodies, surface ? &world_surface : nullptr);
   if (!(w.fraction > h.fraction + 1e-4f)) return h;  // the world stops it there anyway
   const grenade_arc::Vec3 p = grenade_arc::Lerp(a, b, h.fraction);
   const float len = grenade_arc::Length(grenade_arc::Sub(p, eye));
   if (!(len > 1.0f)) return h;
   const grenade_arc::Hit sight = Trace(ctx, base, player, eye, p, kSightMask);
   const bool seen = !sight.start_solid && sight.fraction * len >= len - 2.0f;
+  if (!seen && surface) *surface = world_surface;
   return seen ? h : w;
 }
 #endif
@@ -1155,10 +1200,12 @@ void UpdateGrenadeArc(PPCContext& ctx, uint8_t* base) {
   f.nudge = cod3::guest::ReadF32(base, arc::kNudge);
   f.nudge_up_most = cod3::guest::ReadF32(base, arc::kNudgeUpMost);
   if (!(std::fabs(f.nudge) < 64.0f) || !std::isfinite(f.nudge_up_most)) f.nudge = 0.0f, f.nudge_up_most = 1e9f;
-  f.fuse = fuse;
   float fuse_left = fuse;
   if (now - arc::g_cook_ns[view].load(std::memory_order_relaxed) <= arc::kShownNs)
     fuse_left = fuse * std::clamp(arc::g_cook_left[view].load(std::memory_order_relaxed), 0.0f, 1.0f);
+  // [acct2-ocr] 2026-11-29 flown to the fuse left (a cooked grenade's flight is shorter, so cheaper; one flown longer
+  // is cut, CutAtFuse)
+  f.fuse = fuse_left;
   if (!(f.gravity > 0.0f && f.gravity < 10000.0f) || !std::isfinite(f.reflect) || !std::isfinite(f.bounce) ||
       !std::isfinite(f.rest_normal_z) || !std::isfinite(f.rest_speed))
     return;
@@ -1166,28 +1213,49 @@ void UpdateGrenadeArc(PPCContext& ctx, uint8_t* base) {
   const int bounces = std::clamp(s.grenade_arc_bounces, 0, 3);
   arc::Flown& fl = arc::g_flown[view];
   int64_t flown_us = -1;  // -1: the last flight used again
-  if ((fl.count == 0 || !arc::SameThrow(fl.thrown, t) || fl.bounces != bounces || fl.fuse != fuse) &&
-      now - fl.ns >= arc::kEveryNs) {
+  // [acct2-ocr] 2026-11-29 a changing throw (the view turning) is flown in stretches twice as long, half the traces,
+  // so it is flown about twice as often (a flight's cost sets the pace); once it holds still, again at the full step
+  const bool changing = fl.count > 0 && !arc::SameThrow(fl.thrown, t);
+  if ((fl.count == 0 || changing || fl.coarse || fl.bounces != bounces || fl.fuse + 1e-3f < fuse_left) &&
+      now - fl.ns >= grenade_arc::NextFlightNs(fl.cost_ns, arc::ViewsWithArc(now))) {
+    f.step = changing ? arc::kStep * 2.0f : arc::kStep;
     const int32_t player = arc::PlayerNumber(base, client);
+    const bool keep_hits = REXCVAR_GET(cod3_debug_grenade_arc);
+    fl.hits = 0;
     const int64_t fly_ns = NowNs();
     fl.count = grenade_arc::Fly(
         t, f, bounces,
         [&](grenade_arc::Vec3 a, grenade_arc::Vec3 b) {
+          uint32_t surface = 0;
 #if defined(COD3_MP)
-          return arc::TraceSeen(ctx, base, player, cam.origin, a, b);  // [acct2-ocr] 2026-11-22
+          // [acct2-ocr] 2026-11-22 (cod3mp: a body counts where the thrower's eye sees it)
+          const grenade_arc::Hit h =
+              arc::TraceSeen(ctx, base, player, cam.origin, a, b, keep_hits ? &surface : nullptr);
 #else
-          return arc::Trace(ctx, base, player, a, b);
+          const grenade_arc::Hit h =
+              arc::Trace(ctx, base, player, a, b, arc::kTraceMask, keep_hits ? &surface : nullptr);
 #endif
+          if (keep_hits && h.fraction < 1.0f && !h.start_solid && fl.hits < arc::kHits) {
+            fl.hit_at[fl.hits] = grenade_arc::Lerp(a, b, h.fraction);
+            fl.hit_surface[fl.hits++] = surface;
+          }
+          return h;
         },
         fl.points, arc::kPoints);
-    flown_us = (NowNs() - fly_ns) / 1000;
+    fl.cost_ns = NowNs() - fly_ns;
+    flown_us = fl.cost_ns / 1000;
+    ++fl.flights;
+    fl.coarse = changing;
+    fl.coarse_flights += changing;
     fl.thrown = t;
     fl.camera = cam;
     fl.bounces = bounces;
-    fl.fuse = fuse;
+    fl.fuse = fuse_left;
     fl.ns = now;
   }
   if (fl.count == 0) return;
+  fl.used_ns = now;
+  ++fl.frames;
   grenade_arc::Point points[arc::kPoints];
   const int n = grenade_arc::CutAtFuse(fl.points, fl.count, fuse_left, points, arc::kPoints);
   arc::View& av = arc::g_views[view];
@@ -1202,6 +1270,13 @@ void UpdateGrenadeArc(PPCContext& ctx, uint8_t* base) {
   arc::Told& told = arc::g_told[view];
   told.thrown = fl.thrown;
   told.have = n > 0;
+  if (REXCVAR_GET(cod3_debug_grenade_arc)) {  // [acct2-ocr] 2026-11-29 kept for the throw's bounces (NoteThrow)
+    told.at_throw_count = n;
+    std::copy(points, points + n, told.at_throw);
+    told.at_throw_hits = fl.hits;
+    std::copy(fl.hit_at, fl.hit_at + fl.hits, told.at_throw_hit);
+    std::copy(fl.hit_surface, fl.hit_surface + fl.hits, told.at_throw_surface);
+  }
   if (n > 0) {
     told.end = points[n - 1].p;
     told.end_kind = points[n - 1].kind;
@@ -1213,18 +1288,35 @@ void UpdateGrenadeArc(PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("cod3: grenade arc: view {}: speed {:.0f} up {:.0f} fuse {:.2f} s (left {:.2f}); start push {:.2f}; "
                   "gravity {:.1f}, reflect {:.3f}, bounce {:.3f} (other {:.3f}), rest above z {:.3f} under {:.2f}, "
                   "off {:.2f} (up at most {:.2f}); tan {:.4f} {:.4f}; player velocity {:.1f} {:.1f} {:.1f}; {} points, "
-                  "the end ({}) at {:.1f} {:.1f} {:.1f} after {:.2f} s; flown in {} us (-1: used again); the game's "
-                  "frame {} ms",
+                  "the end ({}) at {:.1f} {:.1f} {:.1f} after {:.2f} s; flown in {} us (-1: used again), again after "
+                  "{} us at the soonest ({} views with an arc), {} flights ({} of them coarse) in {} frames since the last "
+                  "line; the game's frame {} ms",
                   view + 1, speed, speed_up, fuse, fuse_left, in.start_push, f.gravity, f.reflect, f.bounce,
                   cod3::guest::ReadF32(base, arc::kBounceOther), f.rest_normal_z, f.rest_speed, f.nudge,
                   f.nudge_up_most, cam.tan_x, cam.tan_y,
                   in.player_velocity.x, in.player_velocity.y, in.player_velocity.z, n,
                   n > 0 ? int(points[n - 1].kind) : -1, n > 0 ? points[n - 1].p.x : 0.0f,
                   n > 0 ? points[n - 1].p.y : 0.0f, n > 0 ? points[n - 1].p.z : 0.0f,
-                  n > 0 ? points[n - 1].time : 0.0f, flown_us, frame_ms);
+                  n > 0 ? points[n - 1].time : 0.0f, flown_us,
+                  grenade_arc::NextFlightNs(fl.cost_ns, arc::ViewsWithArc(now)) / 1000, arc::ViewsWithArc(now),
+                  fl.flights, fl.coarse_flights, fl.frames, frame_ms);
+      fl.flights = fl.coarse_flights = fl.frames = 0;
     }
   }
 }
+
+// [acct2-ocr] 2026-11-29 cod3_debug_grenade_arc: each view's arc as it was at its last throw (NoteThrow, NoteBounce:
+// the game's thread).
+struct Thrown {
+  grenade_arc::Point points[arc::kPoints];
+  int count = 0;
+  grenade_arc::Vec3 end;
+  uint8_t end_kind = 0;
+  grenade_arc::Vec3 hit_at[arc::kHits];  // the flight's hits and their trace's +40 words
+  uint32_t hit_surface[arc::kHits] = {};
+  int hits = 0;
+};
+Thrown g_thrown[kCrosshairViews];
 
 // [acct2-ocr] 2026-11-22 The cook widget's update: that view's fuse left (also while its countdown row is the game's).
 void NoteCook(int view, float left) {
@@ -1242,15 +1334,23 @@ void NoteThrow(uint8_t* base, uint32_t thrower, uint32_t grenade) {
   const int view = int(client);
   arc::Told& told = arc::g_told[view];
   told.grenade = grenade;
+  g_thrown[view].count = told.have ? told.at_throw_count : 0;  // [acct2-ocr] 2026-11-29 the arc at this throw
+  std::copy(told.at_throw, told.at_throw + g_thrown[view].count, g_thrown[view].points);
+  g_thrown[view].end = told.end;
+  g_thrown[view].end_kind = told.end_kind;
+  g_thrown[view].hits = told.have ? told.at_throw_hits : 0;
+  std::copy(told.at_throw_hit, told.at_throw_hit + g_thrown[view].hits, g_thrown[view].hit_at);
+  std::copy(told.at_throw_surface, told.at_throw_surface + g_thrown[view].hits, g_thrown[view].hit_surface);
   const grenade_arc::Vec3 start = arc::ReadVec(base, grenade + 32), vel = arc::ReadVec(base, grenade + 44);
   const int32_t own_gravity = cod3::guest::ReadS32(base, grenade + 20 + 36);
   REXLOG_INFO("cod3: grenade arc: view {} threw: the game's start {:.1f} {:.1f} {:.1f} velocity {:.1f} {:.1f} {:.1f} "
               "(trajectory type {}, its gravity {}); the arc's {} start {:.1f} {:.1f} {:.1f} velocity {:.1f} {:.1f} "
-              "{:.1f}, its end ({}) at {:.1f} {:.1f} {:.1f}",
+              "{:.1f}, its end ({}) at {:.1f} {:.1f} {:.1f}; the grenade's clipmask 0x{:08X}, the arc's 0x{:08X}",
               view + 1, start.x, start.y, start.z, vel.x, vel.y, vel.z, cod3::guest::ReadS32(base, grenade + 20),
               own_gravity, told.have ? "flown" : "not flown", told.thrown.start.x, told.thrown.start.y,
               told.thrown.start.z, told.thrown.velocity.x, told.thrown.velocity.y, told.thrown.velocity.z,
-              int(told.end_kind), told.end.x, told.end.y, told.end.z);
+              int(told.end_kind), told.end.x, told.end.y, told.end.z,
+              cod3::guest::ReadU32(base, grenade + arc::kClipmask), arc::kTraceMask);
 }
 
 // [acct2-ocr] 2026-11-22 cod3_debug_grenade_arc: a bounce of the player's last grenade (sub_82569538's hook): where it
@@ -1262,10 +1362,23 @@ void NoteBounce(uint8_t* base, uint32_t grenade) {
     if (told.grenade != grenade) continue;
     const grenade_arc::Vec3 at = arc::ReadVec(base, grenade + 336);
     const int32_t type = cod3::guest::ReadS32(base, grenade + 20);
-    const grenade_arc::Vec3 d = grenade_arc::Sub(at, told.end);
+    // [acct2-ocr] 2026-11-29 against the arc of that throw: its end and its nearest stop (bounce, rest or bang)
+    const Thrown& th = g_thrown[view];
+    const grenade_arc::Vec3 d = grenade_arc::Sub(at, th.end);
+    // [acct2-ocr] 2026-11-29 and the arc's nearest hit with its trace's +40 word (the rarer bounce scale's test)
+    int nearest = -1;  // (not "near": a macro in the Windows headers)
+    float nearest_d = -1.0f;
+    for (int i = 0; i < th.hits; ++i) {
+      const float e = grenade_arc::Length(grenade_arc::Sub(at, th.hit_at[i]));
+      if (nearest < 0 || e < nearest_d) nearest = i, nearest_d = e;
+    }
     REXLOG_INFO("cod3: grenade arc: view {}'s grenade bounced at {:.1f} {:.1f} {:.1f}, trajectory type {}; the arc's "
-                "end ({}) {:.1f} units away",
-                view + 1, at.x, at.y, at.z, type, int(told.end_kind), grenade_arc::Length(d));
+                "end ({}) {:.1f} units away, its nearest stop {:.1f} units away; its nearest hit {:.1f} units away, "
+                "+40 0x{:08X} (0x{:08X} rarer)",
+                view + 1, at.x, at.y, at.z, type, int(th.end_kind), th.count > 0 ? grenade_arc::Length(d) : -1.0f,
+                grenade_arc::NearestStop(th.points, th.count, at), nearest_d,
+                nearest >= 0 ? th.hit_surface[nearest] : 0u,
+                nearest >= 0 ? th.hit_surface[nearest] & arc::kBounceOtherBits : 0u);
   }
 }
 
@@ -1302,8 +1415,13 @@ void DrawGrenadeArcs(const ImGuiIO& io) {
     if (n < 2) continue;
     // the 3D view's place: on the picture as the presenter shows it (its bars and shape), the view's part of it
     if (!picture_known) {
-      picture = cod3::PictureInView(uint32_t(io.DisplaySize.x + 0.5f), uint32_t(io.DisplaySize.y + 0.5f),
-                                    cod3::DisplayAspect());
+      // [win-builds] 2026-12-01 res-fix rev 3.3: where the picture really is (a chosen size scaled by Display scaling
+      // included), as the HUD's own placement takes it (CurrentPictureArea)
+      const HudArea area = CurrentPictureArea(io);
+      picture.x = int32_t(area.x + 0.5f);
+      picture.y = int32_t(area.y + 0.5f);
+      picture.width = uint32_t(area.width + 0.5f);
+      picture.height = uint32_t(area.height + 0.5f);
       picture_known = true;
     }
     if (picture.width == 0 || picture.height == 0) return;
@@ -1344,7 +1462,9 @@ void DrawGrenadeArcs(const ImGuiIO& io) {
         }
       }
     }
-    // The bounces, and a ring flat on the ground where it ends (24 units round, as the game's units go).
+    // The bounces; then the end (grenade_arc::EndMarkOf). [acct2-ocr] 2026-11-29 a ring where it comes to rest, 24 units
+    // round (as the game's units go) on the surface it lies on; a burst where it goes off in the air, facing the view;
+    // nothing past the last bounce followed (it flies on from there: a ring there showed a landing that wasn't one).
     for (int i = 1; i < n; ++i) {
       ImVec2 p;
       if (points[i].kind == grenade_arc::kBounce && to_screen(points[i].p, &p)) {
@@ -1354,29 +1474,64 @@ void DrawGrenadeArcs(const ImGuiIO& io) {
       }
     }
     const grenade_arc::Point& end = points[n - 1];
-    ImVec2 ring[32];
+    const grenade_arc::EndMark mark = grenade_arc::EndMarkOf(end);
     int k = 0;
-    for (int j = 0; j < 32; ++j) {
-      const float a = float(j) * 6.2831853f / 32.0f;
-      const grenade_arc::Vec3 q{end.p.x + 24.0f * std::cos(a), end.p.y + 24.0f * std::sin(a), end.p.z + 1.0f};
-      if (!to_screen(q, &ring[k])) {
-        k = 0;
-        break;
+    if (mark == grenade_arc::kMarkRing) {
+      grenade_arc::Vec3 u, v;
+      grenade_arc::Plane(end.normal, &u, &v);
+      const float len = grenade_arc::Length(end.normal);
+      const grenade_arc::Vec3 up = len > 1e-6f ? grenade_arc::Scale(end.normal, 1.0f / len) : grenade_arc::Vec3{0, 0, 1};
+      const grenade_arc::Vec3 mid = grenade_arc::Add(end.p, up);  // a unit off the surface
+      ImVec2 ring[32];
+      for (int j = 0; j < 32; ++j) {
+        const float a = float(j) * 6.2831853f / 32.0f;
+        const grenade_arc::Vec3 q = grenade_arc::Add(
+            mid, grenade_arc::Add(grenade_arc::Scale(u, 24.0f * std::cos(a)), grenade_arc::Scale(v, 24.0f * std::sin(a))));
+        if (!to_screen(q, &ring[k])) {
+          k = 0;
+          break;
+        }
+        ++k;
       }
-      ++k;
-    }
-    if (k == 32) {
-      dl->AddPolyline(ring, k, edge, ImDrawFlags_Closed, w + 2.0f);
-      dl->AddPolyline(ring, k, line, ImDrawFlags_Closed, w);
+      if (k == 32) {
+        dl->AddPolyline(ring, k, edge, ImDrawFlags_Closed, w + 2.0f);
+        dl->AddPolyline(ring, k, line, ImDrawFlags_Closed, w);
+      }
+    } else if (mark == grenade_arc::kMarkBurst) {
+      // eight spokes from 8 to 24 units out, in the view's plane through that point, and a dot in the middle
+      ImVec2 c;
+      if (to_screen(end.p, &c)) {
+        ImVec2 in[8], out[8];
+        for (int j = 0; j < 8; ++j) {
+          const float a = float(j) * 6.2831853f / 8.0f;
+          const grenade_arc::Vec3 dir = grenade_arc::Add(grenade_arc::Scale(cam.left, std::cos(a)),
+                                                         grenade_arc::Scale(cam.up, std::sin(a)));
+          if (!to_screen(grenade_arc::Add(end.p, grenade_arc::Scale(dir, 8.0f)), &in[k]) ||
+              !to_screen(grenade_arc::Add(end.p, grenade_arc::Scale(dir, 24.0f)), &out[k])) {
+            k = 0;
+            break;
+          }
+          ++k;
+        }
+        for (int pass = 0; pass < 2 && k == 8; ++pass)
+          for (int j = 0; j < 8; ++j) dl->AddLine(in[j], out[j], pass == 0 ? edge : line, pass == 0 ? w + 2.0f : w);
+        dl->AddCircleFilled(c, w * 2.5f, edge, 12);
+        dl->AddCircleFilled(c, w * 1.6f, line, 12);
+      }
     }
     dl->PopClipRect();
     if (REXCVAR_GET(cod3_debug_grenade_arc)) {  // what was drawn, once a second (the debug pictures lack the overlay)
       static int64_t logged_ns[kCrosshairViews] = {};
       if (now - logged_ns[view] > 1'000'000'000) {
         logged_ns[view] = now;
-        REXLOG_INFO("cod3: grenade arc: view {} drawn: {} of {} stretches, {} bounce marks, the ring {}; on screen x "
+        REXLOG_INFO("cod3: grenade arc: view {} drawn: {} of {} stretches, {} bounce marks, the end's {} {}; on screen x "
                     "{:.0f}..{:.0f}, y {:.0f}..{:.0f} of the view at {:.0f} {:.0f} size {:.0f} x {:.0f}",
-                    view + 1, drawn, n - 1, dots, k == 32 ? "drawn" : "not drawn", drawn ? lo.x : 0.0f,
+                    view + 1, drawn, n - 1, dots,
+                    mark == grenade_arc::kMarkRing ? "ring" : mark == grenade_arc::kMarkBurst ? "burst" : "mark (none)",
+                    (mark == grenade_arc::kMarkRing && k == 32) || (mark == grenade_arc::kMarkBurst && k == 8)
+                        ? "drawn"
+                        : "not drawn",
+                    drawn ? lo.x : 0.0f,
                     drawn ? hi.x : 0.0f, drawn ? lo.y : 0.0f, drawn ? hi.y : 0.0f, at.x, at.y, size.x, size.y);
       }
     }
@@ -2110,19 +2265,57 @@ static void DrawSkipPrompt(ImGuiIO& io, float alpha) {
 // presenter shows it with the shape the game draws (game/ultrawide.h: bars,
 // or stretched with Letterbox off), and on a wider picture its centered 16:9
 // part when the HUD is kept 16:9.
-HudArea CurrentHudArea(const ImGuiIO& io) {
+// [acct2-bro] 2026-11-29 (owner 01:13: the key caps "don't seem to be mapped correctly. Please consider alternate
+// aspect ratios and custom resolutions"): the whole picture on the window in Dear ImGui's units. Where the presenter
+// puts it (game/render_resolution.h GetWindowPicture: PictureInView on the window's own pixels, the rect the native
+// renderer draws one to one), scaled to io.DisplaySize when Dear ImGui's units aren't the window's pixels; before the
+// first window size, PictureInView on io.DisplaySize as before.
+HudArea CurrentPictureArea(const ImGuiIO& io) {
   HudArea a{0.0f, 0.0f, io.DisplaySize.x, io.DisplaySize.y};
   if (a.width < 1.0f || a.height < 1.0f) return a;
-  const float picture = std::max(cod3::DisplayAspect(), 0.1f);
-  const cod3::PictureRect r = cod3::PictureInView(uint32_t(io.DisplaySize.x + 0.5f),
-                                                  uint32_t(io.DisplaySize.y + 0.5f), picture);
-  a = HudArea{float(r.x), float(r.y), float(r.width), float(r.height)};
-  if (picture > cod3::kSixteenByNine + cod3::kSameShape && REXCVAR_GET(cod3_ultrawide_hud)) {
-    // The 16:9 share of the picture's width (the same on a stretched picture).
-    const float hud_width = std::floor(a.width * cod3::kSixteenByNine / picture);
-    a.x += std::floor((a.width - hud_width) * 0.5f);
-    a.width = hud_width;
+  cod3::WindowPicture shown;
+  if (cod3::GetWindowPicture(&shown) && shown.window_width && shown.window_height) {
+    const float kx = io.DisplaySize.x / float(shown.window_width), ky = io.DisplaySize.y / float(shown.window_height);
+    // [win-builds] 2026-12-01 res-fix rev 3.3.1: where ngl_vk really draws it now (ngl_vk_window_rect), so the key
+    // caps, the crosshair and the grenade arc sit on the picture whatever Display scaling does to it
+    int32_t sx = 0, sy = 0;
+    uint32_t sw = 0, sh = 0;
+    cod3::ShownPictureRect(shown, &sx, &sy, &sw, &sh);
+    return HudArea{float(sx) * kx, float(sy) * ky, float(sw) * kx, float(sh) * ky};
   }
+  const cod3::PictureRect r = cod3::PictureInView(uint32_t(io.DisplaySize.x + 0.5f),
+                                                  uint32_t(io.DisplaySize.y + 0.5f),
+                                                  std::max(cod3::DisplayAspect(), 0.1f));
+  return HudArea{float(r.x), float(r.y), float(r.width), float(r.height)};
+}
+
+// [thread2 hudarea] 2026-12-01 The game's menus' 640x480 space on the picture (was CurrentHudArea's only meaning):
+// menus stay 16:9 in the middle of a wider picture (pc_menu.cpp and cod3_menukit.cpp map the pointer the same way).
+// For overlay pieces laid out in the menus' units: the crosshair preview, a key cap the game's 2D map didn't place,
+// the text layer's lines.
+static HudArea CurrentMenuArea(const ImGuiIO& io) {
+  HudArea a = CurrentPictureArea(io);  // [acct2-bro] 2026-11-29 (was PictureInView here)
+  if (a.width < 1.0f || a.height < 1.0f) return a;
+  // [thread2 hudarea] 2026-12-01 round 3: the menus' fit (hud_area.h MenuFit), x and y: the largest rectangle of the
+  // game's layout shape (was the 16:9 share of a wider picture only)
+  float fit_x = 1.0f, fit_y = 1.0f;
+  cod3::hud_area::MenuFit(std::max(cod3::DisplayAspect(), 0.1f), &fit_x, &fit_y);
+  const float w = std::floor(a.width * fit_x), h = std::floor(a.height * fit_y);
+  a.x += std::floor((a.width - w) * 0.5f);
+  a.y += std::floor((a.height - h) * 0.5f);
+  a.width = w;
+  a.height = h;
+  return a;
+}
+
+// [thread2 hudarea] 2026-12-01 Player 1's HUD area on the picture (game/hud_area.h PictureHudRect): the frame the
+// game's HUD has with the chosen area (16:9 in the middle, the whole picture for full width, the frame whose margins
+// land on a safe area of NN percent), for the overlay's own HUD-corner pieces (the cheats mark, the skip prompt).
+HudArea CurrentHudArea(const ImGuiIO& io) {
+  const HudArea picture = CurrentPictureArea(io);
+  HudArea a = picture;
+  cod3::hud_area::PictureHudRect(picture.x, picture.y, picture.width, picture.height,
+                                 std::max(cod3::DisplayAspect(), 0.1f), &a.x, &a.y, &a.width, &a.height);
   return a;
 }
 
@@ -2139,13 +2332,18 @@ static void DrawPromptKeyCaps(ImGuiIO& io) {
   const std::vector<cod3::prompts::KeyCap> caps = cod3::prompts::CurrentKeyCaps(50);
   cod3::prompts::PresentProbeShown(cod3::prompts::ProbeElement::kKeyCaps, !caps.empty());  // [rexglue-native flicker 2026-11-17] (debug)
   if (caps.empty()) return;
-  const HudArea area = CurrentHudArea(io);
-  if (area.width < 1.0f || area.height < 1.0f) return;
-  const float sx = area.width / 640.0f, sy = area.height / 480.0f;
+  // [acct2-bro] 2026-11-29 (owner 01:13, "consider per-player too"): a cap noted where the game's own 2D map put its
+  // text (KeyCap::mapped, button_prompts.cpp) goes across the whole picture, as the game's 640 units are; the centered
+  // 16:9 HUD area (CurrentHudArea) guessed one squeeze about the screen's middle, wrong for a cod3mp quarter view on a
+  // wider picture (squeezed about its own half's middle: up to 160 x (1 - 16/9 / shape) units off, 40 at 21:9).
+  const HudArea hud_area = CurrentMenuArea(io), picture_area = CurrentPictureArea(io);  // [thread2 hudarea] menu units
+  if (hud_area.width < 1.0f || hud_area.height < 1.0f) return;
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   for (const auto& cap : caps) {
     const int a = static_cast<int>(std::clamp(cap.alpha, 0.0f, 1.0f) * 255.0f);
     if (a <= 0 || cap.name.empty()) continue;
+    const HudArea& area = cap.mapped ? picture_area : hud_area;
+    const float sx = area.width / 640.0f, sy = area.height / 480.0f;
     ImVec2 p0(area.x + cap.x0 * sx, area.y + cap.y0 * sy);
     ImVec2 p1(area.x + cap.x1 * sx, area.y + cap.y1 * sy);
     const float h = p1.y - p0.y;
@@ -2156,14 +2354,14 @@ static void DrawPromptKeyCaps(ImGuiIO& io) {
     // name plus its margins (at least square), centered in the room. Measured in c9b-test-pr-look-s40.png (1280x720):
     // the line is 36 px, the old cap rows 224-255 and 514-595, the game's capitals ("P" of Press) rows 232-249: the
     // capitals are 0.47 of the line, their middle 0.53 of it down. Now about 22 px tall, TAB about 41 px wide.
-    constexpr float kCapitals = 0.47f, kCapitalsMiddle = 0.53f, kCapTall = 1.3f;
+    constexpr float kCapitals = 0.47f, kCapTall = 1.3f;
     const float scale = std::max(0.5f, h * 0.88f / 37.0f);  // as before: the edge and corners keep their width
     // [claude-9b-think] 2026-10-27 UNTESTED cod3_key_cap_scale (owner 15:01): the cap's height times the scale, but
     // at most 0.95 of the line and kept inside it, so it never reaches the line above or below (the line ~36 px, the
     // capitals ~17 px at 1080p; 1.55 is the tallest scale that fits).
     const float cap_scale = std::clamp(float(GetDouble("cod3_key_cap_scale", 1.0)), 0.8f, 1.8f);
     const float cap_h = std::max(4.0f, std::round(std::min(h * kCapitals * kCapTall * cap_scale, h * 0.95f)));
-    const float cap_top = std::clamp(h * kCapitalsMiddle - cap_h * 0.5f, 0.0f, std::max(0.0f, h - cap_h));
+    const float cap_top = std::clamp(h * cap.capitals_middle - cap_h * 0.5f, 0.0f, std::max(0.0f, h - cap_h));
     p0.y = std::floor(p0.y + cap_top);
     p1.y = p0.y + cap_h;
     // Our name's capitals about 0.55 of the cap (the overlay font's capitals are half its size: TAB's were 10 px at
@@ -2205,7 +2403,7 @@ static void DrawMenuCrosshairPreview(ImGuiIO& io) {
   cod3::prompts::NoteOverlayShown("menu crosshair preview",  // [rexglue-native flicker 2026-11-17]
                                   NowNs() - g_preview_ns.load(std::memory_order_relaxed) <= 150'000'000, 1);
   if (NowNs() - g_preview_ns.load(std::memory_order_relaxed) > 150'000'000) return;
-  const HudArea a = CurrentHudArea(io);
+  const HudArea a = CurrentMenuArea(io);  // [thread2 hudarea] the menu's box: menu units
   if (a.width < 1.0f || a.height < 1.0f) return;
   const float unit = a.height / 480.0f;  // the menu's units up and down
   float box[4];
@@ -2315,7 +2513,8 @@ namespace {
 constexpr std::string_view kSharedLanguage[] = {
     "cod3_text_language", "cod3_voice_language",  "user_language",       "cod3_text_menus",
     "cod3_text_prompts",  "cod3_text_objectives", "cod3_text_subtitles", "cod3_text_loading",
-    "cod3_text_credits",  "cod3_text_film_cards"};
+    "cod3_text_credits",  "cod3_text_film_cards",
+    "cod3_font_fill"};  // [acct2-main] 2026-11-28 its F2 row is new (LANGUAGE > Text), so it is shared too
 constexpr uintmax_t kMaxSharedConfigBytes = 1024 * 1024;
 std::filesystem::path g_lang_campaign;  // cod3.toml; empty until ShareLanguageSettings found it
 std::filesystem::path g_lang_own;       // cod3mp.toml
@@ -2485,6 +2684,18 @@ void FlushSharedLanguage() {
   }
   if (!in_table) add_missing();
   if (out == text) return;
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+  // [rexglue-native thread2] 2026-12-01 Flushed to the disk before it replaces the campaign's cod3.toml (SDK 0325,
+  // ReplaceFileContents: .tmp, fsync / FlushFileBuffers, rename / MoveFileExW WRITE_THROUGH). Before, the new file
+  // wasn't flushed: a power cut could leave an empty cod3.toml. The bytes as built (binary, the file's own line ends).
+  // A replace that fails keeps them in cod3.toml.tmp (the campaign's next start moves it to .unsaved and names it in
+  // F2); the retry below tries again.
+  std::string error;
+  const bool replaced =
+      rex::cvar::ReplaceFileContents(g_lang_campaign, out, &error) == rex::cvar::ReplaceResult::kReplaced;
+  if (!replaced) {
+    REXLOG_DEBUG("cod3mp: language settings into {}: {}", cod3::PathToUtf8(g_lang_campaign), error);
+#else
   std::filesystem::path temp = g_lang_campaign;
   temp += ".cod3mp-lang";
   bool written = false;
@@ -2500,6 +2711,7 @@ void FlushSharedLanguage() {
   if (written) std::filesystem::rename(temp, g_lang_campaign, ec);
   if (!written || ec) {
     std::filesystem::remove(temp, ec);
+#endif
     retry_at = Clock::now() + std::chrono::seconds(2);
     g_lang_dirty.store(true, std::memory_order_release);
     static bool warned = false;
@@ -2561,6 +2773,7 @@ void ShareLanguageSettings(const std::filesystem::path& campaign_config, const s
 #endif  // COD3_MP
 
 void HudOverlay::OnDraw(ImGuiIO& io) {
+  f2::KeepImGuiInput(io);  // [acct2-bro] 2026-11-29 Ctrl+V / Ctrl+C in F2's boxes, the system clipboard (f2_input.h)
   if (on_frame) on_frame();
   cod3::nativemenus::DrawOverlay();  // [waw-decomp/menus2] 2026-11-23 the native menus' page (cod3_native_menus)
 #if defined(COD3_MP)
@@ -2572,8 +2785,11 @@ void HudOverlay::OnDraw(ImGuiIO& io) {
   DrawQteSpinner(io);  // stick battle actions (ui/qte_spinner.h)
   DrawPromptKeyCaps(io);  // [acct2-decomp] the game's prompts' keys as key caps
   {  // [acct2-ocr] Russian/CJK lines the game drew invisibly (ui/text_overlay.h), mapped as the key caps
-    const HudArea ta = CurrentHudArea(io);
-    cod3::text_overlay::Draw(ta.x, ta.y, ta.width, ta.height);
+    // [thread2 hudarea] 2026-12-01 a line the HUD area placed goes over the whole picture (its units are already
+    // mapped there); the rest, and the films' cards, over the menus' area: films stay 16:9 in the middle in every
+    // HUD area (the movie quad is never the HUD), so their cards do too
+    const HudArea ta = CurrentMenuArea(io), tp = CurrentPictureArea(io);
+    cod3::text_overlay::Draw(ta.x, ta.y, ta.width, ta.height, tp.x, tp.y, tp.width, tp.height);
 #if !defined(COD3_MP)
     cod3::film_text::Draw(ta.x, ta.y, ta.width, ta.height);  // [acct2-ocr] the films' cards in the chosen language
 #endif
@@ -2668,8 +2884,13 @@ void HudOverlay::OnDraw(ImGuiIO& io) {
     float view_w = io.DisplaySize.x;  // [acct2-ocr] 2026-11-22 for the scope's lines
     if (rw < 0.99f || rh < 0.99f) {
       if (!picture_known) {
-        picture = cod3::PictureInView(uint32_t(io.DisplaySize.x + 0.5f), uint32_t(io.DisplaySize.y + 0.5f),
-                                      cod3::DisplayAspect());
+        // [win-builds] 2026-12-01 res-fix rev 3.3: where the picture really is (a chosen size scaled by Display scaling
+        // included), as the HUD's own placement takes it (CurrentPictureArea)
+        const HudArea area = CurrentPictureArea(io);
+        picture.x = int32_t(area.x + 0.5f);
+        picture.y = int32_t(area.y + 0.5f);
+        picture.width = uint32_t(area.width + 0.5f);
+        picture.height = uint32_t(area.height + 0.5f);
         picture_known = true;
       }
       view_h = float(picture.height) * rh;
@@ -2767,8 +2988,27 @@ SettingsWindow::SettingsWindow(rex::ui::ImGuiDrawer* drawer, std::filesystem::pa
 
 void SettingsWindow::Save() {
   cod3::binds::CommitF2Edits();  // [keybinds] text typed into a key row and not applied yet
+  // [rexglue-native thread2] 2026-12-01 Save runs for the Save button, or at close and exit when a setting was
+  // changed here (dirty_): a person's change either way, so SDK 0325's hold on a file that couldn't be read at start
+  // ends and the settings are written (the unreadable file stays as its .bad copy).
+  cod3::Engine::NoteSettingChangedByPerson();
   try {
     rex::cvar::SaveConfig(config_path_);
+#ifdef REX_CVAR_REPLACE_FILE_CONTENTS
+    // [rexglue-native thread2] 2026-12-01 "Saved to" only when it was: a held or failed save says so, and dirty_
+    // stays set, so closing F2 tries again (and Engine::SyncWatchedCvars tries about once a second meanwhile). The
+    // SDK keeps one save problem for every settings file; its line starts with the file's name, so one about another
+    // file (cod3mp's language file) isn't taken for this one.
+    const std::string file_name = cod3::PathToUtf8(config_path_.filename());
+    if (rex::cvar::IsConfigSaveHeld()) {
+      status_ = "Not saved: " + file_name + " couldn't be read at start and is kept as it was (see above)";
+      return;
+    }
+    if (const auto problem = rex::cvar::ConfigSaveProblem(); problem && problem->rfind(file_name, 0) == 0) {
+      status_ = "Not saved: " + *problem;
+      return;
+    }
+#endif
     status_ = "Saved to " + cod3::PathToUtf8(config_path_);
     dirty_ = false;
   } catch (const std::exception& e) {
@@ -3034,17 +3274,10 @@ static void DrawGlyphPreview() {
 // [acct2-bro] 2026-11-21 the EMULATION tab's settings (claude-9b's kEmulationSettings) split by the tab they are
 // on now (owner 09:01: Video and Emulation/Native joined, each row under its right tab): each tab's reset covers its
 // own. A name this build doesn't have is skipped by ResetSettings.
-static constexpr const char* kRendererSettings[] = {  // VIDEO > Renderer and VIDEO > GPU speed-ups
-    "cod3_native_vulkan", "cod3_renderer", "render_target_path_vulkan", "render_target_path_d3d12",
-    "readback_resolve", "readback_resolve_cpu_reads_only", "readback_resolve_cpu_pages_only",
-    "readback_resolve_full_deferred", "native_2x_msaa", "clear_memory_page_state",
-    // GPU speed-ups (SDK patches)
-    "vulkan_reuse_draw_state", "vulkan_skip_unchanged_fetch_constants", "vulkan_sampler_cache",
-    "vulkan_reuse_texture_descriptors", "vulkan_dynamic_constant_offsets", "vulkan_resolve_into_textures",
-    "vulkan_vertex_refetch", "vulkan_texture_memo", "texture_replacement_async",
-    "vulkan_pipeline_creation_threads", "d3d12_pipeline_creation_threads", "async_shader_compilation",
-    "store_shaders",
-};
+// [rexglue-native thread2] 2026-12-07 lowspec (the land retires the emulated GPU): VIDEO > Renderer's emulated-GPU rows and the GPU speed-ups
+// subtab are gone, and their settings with them (render targets, resolve readback, native_2x_msaa, memory re-sends,
+// the SDK's speed-ups, shader threads): the native renderer's host backend reads none of them.
+static constexpr const char* kRendererSettings[] = {"cod3_renderer"};  // VIDEO > Renderer
 static constexpr const char* kNativeCodeSettings[] = {  // VIDEO > Native code ([acct2-main] 2026-11-28 was SYSTEM's)
     "cod3_native_crt", "cod3_native_math", "cod3_native_printf", "cod3_native_strtol", "cod3_native_lzo",
 };
@@ -3054,9 +3287,8 @@ static constexpr const char* kPromptSettings[] = {
     "cod3_key_prompts", "cod3_key_caps", "cod3_glyph_style", "cod3_glyph_color_mode", "cod3_key_cap_scale",
     "cod3_qte_style", "cod3_qte_spinner_with_pad", "cod3_qte_spinner_scale",
     "cod3_skip_movies", "cod3_skip_prompt", "cod3_skip_prompt_position", "cod3_skip_hold_ms",
+    "cod3_glyph_style_p2", "cod3_glyph_style_p3", "cod3_glyph_style_p4",  // [acct2-bro] 2026-11-29 (cod3mp only)
 };
-static constexpr const char* kUseHoldSettings[] = {"cod3_use_hold_ms", "cod3_use_hold_ms_p2", "cod3_use_hold_ms_p3",
-                                                   "cod3_use_hold_ms_p4"};
 // [acct2-main] 2026-11-28 VIDEO > Native code's CPU rows (were SYSTEM's, defined with DrawPerformance).
 static constexpr const char* kSystemSettings[] = {"cod3_job_wait_sleeps", "cod3_gpu_wait_sleeps"};
 static constexpr const char* kAudioEngineSettings[] = {  // SOUND > Audio engine
@@ -3073,22 +3305,27 @@ void SettingsWindow::DrawVideo() {
     auto& engine = cod3::Engine::Get();
     restart_needed_ |= ResetSettings({"fullscreen", "cod3_render_resolution", "cod3_render_method",
                                       "cod3_render_percent", "cod3_aspect_ratio",
+                                      // [thread2 hudarea] 2026-12-01 the HUD area (players 2-4: cod3mp only)
+                                      "cod3_hud_area", "cod3_hud_area_p2", "cod3_hud_area_p3", "cod3_hud_area_p4",
                                       "vulkan_allow_present_mode_immediate",
                                       "d3d12_allow_variable_refresh_rate_and_tearing", "present_letterbox",
-                                      "swap_post_effect", "present_effect",
+                                      "present_effect",  // [rexglue-native thread2] 2026-12-07 lowspec: FXAA retired
                                       "cod3_native_msaa",  // [acct2-bro] 2026-11-22 rn113c
+                                      "cod3_native_draw_distance",  // [rexglue-native thread2] 2026-12-08 drawdist
+                                      // [rexglue-native thread2] 2026-12-08 drawdist part 2 (players 2-4: cod3mp only)
+                                      "cod3_native_draw_distance_p2", "cod3_native_draw_distance_p3",
+                                      "cod3_native_draw_distance_p4",
+                                      "cod3_native_present_pacing",  // [acct2-main] 2026-11-28 its row below
+                                      "cod3_blend_pose_bones",  // [acct2-main] 2026-11-28 round H, its row below
                                       // [acct2-main] 2026-11-14 the two sharpness rows under Output scaling too
                                       "present_cas_additional_sharpness", "present_fsr_sharpness_reduction",
                                       "anisotropic_override", "cod3_hd_textures",
                                       "cod3_user_textures", "cod3_mp_texture_policy",  // [f2-menus] 2026-11-11
                                       "cod3_max_fps", "cod3_shadow_quality", "cod3_color_space",
                                       "display_hdr", "display_hdr_paper_white", "display_hdr_peak",
-                                      "cod3_refresh_rate", "cod3_live_resolution", "cod3_graphics_api",
+                                      "cod3_refresh_rate", "cod3_live_resolution",  // native-only: cod3_graphics_api gone
                                       cod3::post_effects::kDepthOfField,     // [post-effects]
                                       cod3::post_effects::kMotionBlur});     // [post-effects]
-#if defined(COD3_MP)
-    restart_needed_ |= ResetSettings({"cod3mp_split_shadows"});  // [claude-9b-think] F2 > Video > Shadows
-#endif
     // [acct2-bro] 2026-11-21 the renderer and the GPU emulation's rows (they were the EMULATION tab's) reset with
     // the rest of Video now
     for (const char* name : kRendererSettings) restart_needed_ |= ResetSettings({name});  // [acct2-bro]
@@ -3124,7 +3361,7 @@ void SettingsWindow::DrawVideo() {
       // Video's last two subtabs. The EMULATION tab's other two pages went where they belong: Native code to
       // SYSTEM (was PERFORMANCE), Audio engine to SOUND.
       {video::kRenderer, &SettingsWindow::DrawEmulationGpu},           // [acct2-bro]
-      {video::kSpeedups, &SettingsWindow::DrawEmulationSpeedups},  // [acct2-bro]
+      // [rexglue-native thread2] 2026-12-07 lowspec: GPU speed-ups (video::kSpeedups) gone: every row was the emulated GPU's
       // [acct2-main] 2026-11-28 (owner 09:01: "The "system" really only have Native code stuff, so just please put
       // those options within emulation under native tab"): SYSTEM's CPU waits and native code switches, after the
       // emulation's own two subtabs. The SYSTEM tab is gone.
@@ -3142,31 +3379,42 @@ void SettingsWindow::DrawVideo() {
 void SettingsWindow::DrawVideoDisplay() {
   // [claude-9b] 2026-10-27 the "Native renderer" toggle moved to EMULATION > GPU (owner 17:09: "make a
   // emulation tab in the f2 menu for the emulation toggles").
-#ifdef _WIN32
-  {
-    // Both renderers are built into Windows builds; Linux only has Vulkan
-    // (Direct3D 12 there would need Wine).
-    const char* v[] = {"auto", "d3d12", "vulkan"};
-    const char* n[] = {"Automatic (Vulkan)", "Direct3D 12", "Vulkan"};
-    if (CvarCombo("Graphics API", "cod3_graphics_api", v, n, 3, &restart_needed_)) {
-      restart_needed_ = true;  // [acct2-main] 2026-11-13 read only at start (OnPreSetup), so the restart line
-      dirty_ = true;
-    }
-    Help("Which graphics API draws the game. Vulkan (the automatic choice, as on Linux) gives the "
-         "emulated GPU twice the Xbox 360's render target memory, so the game draws up to "
-         "1920x1080 itself (native) and the settings match the Linux version. Direct3D 12 is there if Vulkan "
-         "doesn't work on your PC. If the chosen one can't start, the other is used. Applies after "
-         "a restart.");
-  }
-#endif
+  // [rexglue-native thread2] 2026-12-01 native-only: the Windows "Graphics API" row (Direct3D 12 or Vulkan) was here;
+  // the game draws with its native Vulkan renderer on both systems.
   {
     const char* v[] = {"false", "true"};
     const char* n[] = {"Windowed", "Fullscreen (borderless)"};
     dirty_ |= CvarCombo("Display mode", "fullscreen", v, n, 2, &restart_needed_);
     // [acct2-main] 2026-11-14 the refresh rate row below makes fullscreen exclusive when a rate is picked.
-    Help("Play in a window, or fill the whole monitor without changing its resolution "
-         "(borderless; a rate picked under \"Refresh rate (fullscreen)\" makes it exclusive at that "
-         "rate). Applies at once and is kept for the next start.");
+    // [win-builds] 2026-12-01 res-fix rev 3.3: fullscreen stays at the monitor's own resolution; a chosen render
+    // resolution is scaled into it by Display scaling below (or switches the monitor, Exclusive fullscreen)
+    Help("Play in a window, or fill the whole monitor. Fullscreen keeps the monitor's own resolution (borderless; a "
+         "rate picked under \"Refresh rate (fullscreen)\" makes it exclusive at that rate). With a render resolution "
+         "chosen (720p, 1080p, 1280x960, a size of your own) the game draws that size and fills the screen with it "
+         "as Display scaling says. Alt+Enter switches between the two. Applies at once and is kept for the next "
+         "start.");
+  }
+  {
+    // [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29: a 4:3 resolution on a wider screen stays stretched, and
+    // not stretched is offered too; owner 00:35: plain words, no other game named)
+    const char* v[] = {"stretch", "fit", "center"};
+    const char* n[] = {"Stretch: fills the screen, no bars", "Fit: keeps the shape, bars",
+                       "Center: true size, bars"};
+    dirty_ |= CvarCombo("Display scaling", "cod3_display_scaling", v, n, 3, &restart_needed_);
+    Help("How a chosen render resolution fills a screen or window of another size, for example 1280x960 (4:3) on a "
+         "16:9 monitor. Stretch: the picture fills the whole screen with no black bars, wider than its own shape. "
+         "Fit: its own shape, as large as fits, with black bars at the sides or above and below. Center: its true "
+         "size, pixel for pixel, black around it (a size bigger than the screen is fitted). The game draws the "
+         "chosen size in its own shape (its view, HUD and menus too) and scales it itself, so it looks the same on "
+         "every monitor and graphics card. Center needs the native renderer (Video > Renderer); with the other one "
+         "it is shown as Fit. With Render resolution \"Match the screen\" nothing is scaled. Applies at once.");
+    const char* ev[] = {"false", "true"};
+    const char* en[] = {"Off: the game scales it", "On: switch the monitor to it"};
+    dirty_ |= CvarCombo("Exclusive fullscreen", "cod3_fullscreen_exclusive", ev, en, 2, &restart_needed_);
+    Help("Off (the default): fullscreen stays at the monitor's own resolution and the game fills it with the chosen "
+         "resolution as Display scaling says. On: the monitor itself is switched to the chosen resolution, if it has "
+         "that mode; your monitor or graphics card settings then decide whether it is stretched or gets black "
+         "bars, Display scaling doesn't apply, and on Wayland the desktop scales it with bars. Applies at once.");
   }
   {
     // [claude-9b] The screen the game plays on (SDK patch 0068; owner 2026-10-21: "we also need
@@ -3238,9 +3486,13 @@ void SettingsWindow::DrawVideoDisplay() {
         std::snprintf(text, sizeof(text), "%.2f Hz", hz);
       return std::string(text);
     };
-    std::string preview = cur <= 0.0 ? std::string("Desktop's own (borderless)") : label(cur);
+    // [win-builds] 2026-11-30 audit C1: with a chosen resolution fullscreen is exclusive at its size anyway
+    uint32_t chosen_w = 0, chosen_h = 0;
+    const bool chosen_mode = cod3::ParseResolutionChoice(REXCVAR_GET(cod3_render_resolution), &chosen_w, &chosen_h);
+    const char* own_rate = chosen_mode ? "The display's own rate" : "Desktop's own (borderless)";
+    std::string preview = cur <= 0.0 ? std::string(own_rate) : label(cur);
     if (ImGui::BeginCombo("Refresh rate (fullscreen)", preview.c_str())) {
-      if (ImGui::Selectable("Desktop's own (borderless)", cur <= 0.0)) {
+      if (ImGui::Selectable(own_rate, cur <= 0.0)) {
         REXCVAR_SET(cod3_refresh_rate, 0.0);
         if (window_) window_->SetFullscreenRefreshRate(0.0);
         dirty_ = true;
@@ -3261,33 +3513,29 @@ void SettingsWindow::DrawVideoDisplay() {
     Help("How many times a second the monitor refreshes in fullscreen. Pick your monitor's highest "
          "rate to see every frame the game draws (with V-Sync on, the game shows at most this many "
          "frames per second). \"Desktop's own\" keeps whatever the desktop uses, in borderless "
-         "fullscreen. Applies at once when fullscreen; windowed play always uses the desktop's "
-         "rate.");
+         "fullscreen (with a render resolution chosen, the rates listed are the ones the monitor has at that "
+         "resolution). Applies at once when fullscreen; windowed play always uses the desktop's rate.");
   }
   {
     // Host V-Sync: wait for the monitor instead of showing a frame the
     // moment it is ready (tearing). The game's frame rate isn't tied to it.
+    // [rexglue-native thread2] 2026-12-01 native-only: the Vulkan flag only. The window is always Vulkan's (the host
+    // backend's presenter), so the Direct3D 12 flag did nothing, and the setup tool drops it from cod3.toml
+    // (c3w/game_settings.py RETIRED_RENDERER_SETTINGS): writing it here made the two take turns.
     const bool vk = Has("vulkan_allow_present_mode_immediate");
-    const bool dx = Has("d3d12_allow_variable_refresh_rate_and_tearing");
-    if (vk || dx) {
-      // [acct2-main] 2026-11-14 shows the flag of the graphics API the game starts with (both are written below),
-      // as the game's Options row does (menu_video_rows.cpp VsyncOn).
-      const bool show_dx = dx && (!vk || (Has("cod3_graphics_api") && Get("cod3_graphics_api") == "d3d12"));
-      bool on = show_dx ? !GetBool("d3d12_allow_variable_refresh_rate_and_tearing")
-                        : !GetBool("vulkan_allow_present_mode_immediate");
+    if (vk) {
+      bool on = !GetBool("vulkan_allow_present_mode_immediate");
       if (ImGui::Checkbox("V-Sync (no tearing)", &on)) {
-        if (vk) rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", on ? "false" : "true");
-        if (dx)
-          rex::cvar::SetFlagByName("d3d12_allow_variable_refresh_rate_and_tearing", on ? "false" : "true");
+        rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", on ? "false" : "true");
         restart_needed_ = true;
         dirty_ = true;
       }
       // [acct2-main] 2026-11-28 checked against the SDK's presenters (f2/f2_common.cpp DrawPresentRows, the same text)
       Help("Shows each new picture only when the monitor starts a new refresh, so there is no "
-           "tearing (a horizontal split while turning). The game still draws as fast as it can with "
-           "Direct3D 12, and with Vulkan where the graphics card offers mailbox mode (a newer picture "
-           "replaces one still waiting); without it, Vulkan holds the frame rate to the monitor's refresh "
-           "rate. Use the frame rate limit to cap it. Applies after a restart.");
+           "tearing (a horizontal split while turning). The game still draws as fast as it can where the "
+           "graphics card offers mailbox mode (a newer picture replaces one still waiting); without it, the "
+           "frame rate is held to the monitor's refresh rate. Use the frame rate limit to cap it. Applies "
+           "after a restart.");
     }
   }
   dirty_ |= CvarCheckbox("Black bars instead of stretching", "present_letterbox", &restart_needed_);  // [acct2-decomp]
@@ -3297,6 +3545,37 @@ void SettingsWindow::DrawVideoDisplay() {
 }
 
 // Video > Resolution: what the game draws and the picture's shape.
+// [thread2 hudarea] 2026-12-01 (owner 07:57: "the player should be able to choose") One player's HUD area: 16:9
+// centered, full width or a safe area in percent; players 2 to 4 also "Player 1's" (game/hud_area.h). Applies at once.
+static bool HudAreaRow(const char* label, int player) {
+  namespace ha = cod3::hud_area;
+  bool changed = false;
+  const bool own = player == 0 || ha::PlayerHasOwn(player);
+  const ha::Choice now = ha::PlayerChoice(player);
+  const std::string preview = own ? ha::ChoiceName(now) : "Player 1's (" + ha::ChoiceName(now) + ")";
+  ImGui::PushID(label);
+  if (ImGui::BeginCombo(label, preview.c_str())) {
+    if (player > 0 && ImGui::Selectable("Player 1's", !own)) changed |= ha::SetPlayerChoice(player, now, false);
+    const ha::Choice listed[] = {{ha::Mode::kSixteenByNine, 0}, {ha::Mode::kFullWidth, 0}};
+    for (const ha::Choice& c : listed)
+      if (ImGui::Selectable(ha::ChoiceName(c).c_str(), own && now == c)) changed |= ha::SetPlayerChoice(player, c);
+    if (ImGui::Selectable("Safe area (percent)", own && now.mode == ha::Mode::kCustom)) {
+      constexpr int kFirstPercent = 90;  // where the slider starts: 5 percent in from each edge
+      changed |= ha::SetPlayerChoice(
+          player, {ha::Mode::kCustom, now.mode == ha::Mode::kCustom ? now.percent : kFirstPercent});
+    }
+    ImGui::EndCombo();
+  }
+  if (own && now.mode == ha::Mode::kCustom) {
+    int percent = now.percent;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
+    if (ImGui::SliderInt("Safe area", &percent, ha::kMinPercent, ha::kMaxPercent, "%d%%"))
+      changed |= ha::SetPlayerChoice(player, {ha::Mode::kCustom, percent});
+  }
+  ImGui::PopID();
+  return changed;
+}
+
 void SettingsWindow::DrawVideoResolution() {
   {
     // What the game draws and how (game/render_resolution.h): natively the
@@ -3305,10 +3584,10 @@ void SettingsWindow::DrawVideoResolution() {
     // same choices as the game's Options > Video and the setup tool.
     const std::string cur = REXCVAR_GET(cod3_render_resolution);
     uint32_t custom_w = 0, custom_h = 0;
-    bool custom = cur.find('x') != std::string::npos &&
+    bool custom = cod3::IsTypedResolution(cur) &&  // [win-builds] 2026-11-30 res-fix: "2560X1080" too
                   cod3::ParseResolutionChoice(cur, &custom_w, &custom_h);
     // The other names the game takes for two listed sizes.
-    const std::string listed_as = cur == "4k" ? "2160p" : cur == "8k" ? "4320p" : cur;
+    const std::string listed_as = cod3::ListedResolutionChoice(cur);  // [win-builds] 2026-11-30 audit C6
     static bool show_custom = false;
     static char custom_text[24] = "";
     static std::string last_seen;
@@ -3327,8 +3606,17 @@ void SettingsWindow::DrawVideoResolution() {
       if (listed_as == c.value) preview = c.name;
     if (ImGui::BeginCombo("Render resolution", preview.c_str())) {
       for (const auto& c : cod3::kResolutionChoices) {
+        // [win-builds] 2026-11-30 res-fix: a size this graphics card can't draw natively is shown, greyed, with why
+        uint32_t list_w = 0, list_h = 0;
+        std::string too_big;
+        const bool refused = cod3::ParseResolutionChoice(c.value, &list_w, &list_h) &&
+                             !cod3::NativeSizeAllowed(list_w, list_h, &too_big);
+        const std::string row_name = refused ? std::string(c.name) + " (more than this graphics card draws)" : c.name;
+        ImGui::BeginDisabled(refused);
         // One row is marked: the custom row while its box is open.
-        if (ImGui::Selectable(c.name, !show_custom && listed_as == c.value)) {
+        const bool picked = ImGui::Selectable(row_name.c_str(), !show_custom && listed_as == c.value);
+        ImGui::EndDisabled();
+        if (picked) {
           REXCVAR_SET(cod3_render_resolution, std::string(c.value));
           cod3::RequestRenderResolution();  // a live change (game/render_resolution.h)
           dirty_ = true;
@@ -3354,11 +3642,13 @@ void SettingsWindow::DrawVideoResolution() {
       const bool typing = ImGui::IsItemActive();
       ImGui::SameLine();
       uint32_t w = 0, h = 0;
-      std::string typed = custom_text;
-      for (char& ch : typed) ch = ch == 'X' ? 'x' : ch;
-      const bool valid = typed.find('x') != std::string::npos && cod3::ParseResolutionChoice(typed, &w, &h);
-      const std::string value = valid ? std::to_string(w) + "x" + std::to_string(h) : std::string();
-      const bool waiting = valid && value != cur;  // [acct2-main] typed, not in use yet
+      // [win-builds] 2026-11-30 res-fix: any case and a listed name too ("1080p" in the box picks 1080p), written as
+      // the setting writes it; a size this card can't draw natively is refused here with the reason
+      const std::string value = cod3::NormalizedResolutionChoice(custom_text);
+      const bool valid = !value.empty() && cod3::ParseResolutionChoice(value, &w, &h);
+      std::string refused;
+      const bool allowed = !valid || cod3::NativeSizeAllowed(w, h, &refused);
+      const bool waiting = valid && allowed && value != cur;  // [acct2-main] typed, not in use yet
       g_typed_resolution = typing && waiting ? value : std::string();  // [acct2-main]
       ImGui::BeginDisabled(!waiting);  // [acct2-main] greyed while the box holds what is in use
       if ((ImGui::Button("Use this size") || entered || left) && waiting) {  // [acct2-main] left, waiting
@@ -3369,9 +3659,14 @@ void SettingsWindow::DrawVideoResolution() {
       }
       ImGui::EndDisabled();
       if (!valid && custom_text[0])
-        ImGui::TextDisabled("Width x height, from %ux%u to %ux%u (for example 2560x1080).",
+        ImGui::TextDisabled("Width x height, from %ux%u to %ux%u (for example 2560x1080), or a listed name "
+                            "such as 1440p.",
                             cod3::kMinCustomWidth, cod3::kMinCustomHeight, cod3::kMaxCustomWidth,
                             cod3::kMaxCustomHeight);
+      else if (!allowed)  // [win-builds] 2026-11-30 res-fix
+        ImGui::TextDisabled("Not used: %s. The native renderer draws every pixel it shows, so it can't be drawn "
+                            "smaller and stretched instead.",
+                            refused.c_str());
       else if (waiting)  // [acct2-main]
         ImGui::TextDisabled("Not in use yet: Enter, \"Use this size\" or a click elsewhere applies it.");
       // A size of another shape than the picture is drawn in the picture's
@@ -3390,6 +3685,11 @@ void SettingsWindow::DrawVideoResolution() {
     const bool original = Get("cod3_render_resolution") == "original";
     ImGui::BeginDisabled(original);
     {
+      // [win-builds] 2026-11-30 res-fix: with the native renderer the picture on screen is its own, drawn at the
+      // window's size; this choice only shapes the emulated GPU's picture, which isn't shown, so it is greyed and
+      // says so (it looked like it changed what is seen)
+      const bool native_shown = Get("cod3_native_vulkan") == "true";
+      ImGui::BeginDisabled(native_shown);
       const char* v[] = {"native", "scaled"};
       const char* n[] = {"Native: the game draws every pixel itself",
                          "Scaled: smaller with the game's 2x MSAA, multiplied by the GPU"};
@@ -3397,6 +3697,10 @@ void SettingsWindow::DrawVideoResolution() {
         cod3::RequestRenderResolution();
         dirty_ = true;
       }
+      ImGui::EndDisabled();
+      if (native_shown)
+        ImGui::TextDisabled("For the emulated renderer only: the native renderer (Video > Renderer) draws every "
+                            "pixel it shows.");
     }
     if (Has("cod3_render_percent")) {
       // Applied when the slider is let go: each change remakes the game's
@@ -3406,7 +3710,8 @@ void SettingsWindow::DrawVideoResolution() {
       // [rexglue-native thread2] 2026-11-24 (owner 07:48: the native renderer draws the required resolution, never
       // scaled up or down): the native picture is always the window's own size (game/ngl_side.cpp ChooseTargetSize),
       // so the scale, which only draws fewer or more pixels to be stretched or shrunk, is greyed while it is on
-      const bool native_picture = Get("cod3_native_vulkan") == "true";
+      // [rexglue-native thread2] 2026-12-01 native-only: whether native drawing started (the setting is retired)
+      const bool native_picture = cod3::ngl_side::NativeStarted();
       if (native_picture) ImGui::BeginDisabled();
       // [claude-9b] up to 200%: more pixels than the window shows, shrunk to fit (supersampling)
       ImGui::SliderInt("Resolution scale", &percent, int(cod3::kMinRenderPercent), int(cod3::kMaxRenderPercent),
@@ -3425,7 +3730,82 @@ void SettingsWindow::DrawVideoResolution() {
     ImGui::EndDisabled();
     if (original) ImGui::TextDisabled("With Xbox 360 original, the way it is drawn and the scale don't apply.");
     const cod3::RenderPlan now = cod3::GetRenderPlan();
-    if (now.game_width) ImGui::TextWrapped("Now: the game draws %s.", cod3::DescribePlan(now).c_str());
+    // [win-builds] 2026-11-30 audit C1: with the native renderer what is on screen is the native picture (the
+    // window's, or the screen's mode in fullscreen), not the emulated GPU's plan
+    // [win-builds] 2026-11-30 res-fix: what is really drawn (ngl_side's target), so a size the card couldn't make, or
+    // a window that isn't the chosen size, is said, not hidden
+    cod3::WindowPicture shown;
+    uint32_t drawn_w = 0, drawn_h = 0;
+    if (Get("cod3_native_vulkan") == "true" && cod3::GetWindowPicture(&shown) &&
+        cod3::NativeDrawnSize(&drawn_w, &drawn_h)) {
+      const bool bars = shown.picture_width != shown.window_width || shown.picture_height != shown.window_height;
+      const bool exclusive = Get("cod3_fullscreen_exclusive") == "true";
+      const char* where = cod3::IsFullscreenSetting() ? "screen" : "window";
+      if (shown.drawn_width && (drawn_w != shown.drawn_width || drawn_h != shown.drawn_height)) {
+        // [win-builds] 2026-12-01 res-fix rev 3.3: not (yet) the size asked for
+        ImGui::TextWrapped("Now: the native renderer draws %ux%u, not the %ux%u asked for: the graphics card couldn't "
+                           "make it (the log says why).",
+                           drawn_w, drawn_h, shown.drawn_width, shown.drawn_height);
+      } else if (shown.drawn_width && (shown.picture_width != drawn_w || shown.picture_height != drawn_h)) {
+        // [win-builds] 2026-12-01 res-fix rev 3.3: a chosen size scaled into the window or screen (Display scaling)
+        const bool smaller = shown.picture_width < drawn_w;
+        ImGui::TextWrapped("Now: the native renderer draws %ux%u, %s the %ux%u %s (Display scaling).", drawn_w,
+                           drawn_h,
+                           shown.fit == cod3::kScalingStretch ? (smaller ? "shrunk to fill" : "stretched to fill")
+                           : smaller                          ? "shrunk to fit, with black bars, in"
+                                                              : cod3::DisplayScalingWords(shown.fit),
+                           shown.window_width, shown.window_height, where);
+      } else if (drawn_w == shown.picture_width && drawn_h == shown.picture_height) {
+        ImGui::TextWrapped("Now: the native renderer draws %ux%u, pixel for pixel%s.", drawn_w, drawn_h,
+                           bars ? (shown.drawn_width ? " (black around it: Display scaling)"
+                                                     : " (black bars fill the rest: Aspect ratio)")
+                                : "");
+      } else {
+        ImGui::TextWrapped("Now: the native renderer draws %ux%u, and it is %s to %ux%u: the graphics card couldn't "
+                           "make the picture at the window's size (the log says why).",
+                           drawn_w, drawn_h,
+                           drawn_w > shown.picture_width ? "shrunk" : "stretched", shown.picture_width,
+                           shown.picture_height);
+      }
+      uint32_t chosen_w = 0, chosen_h = 0;
+      const bool chosen = cod3::ParseResolutionChoice(cur, &chosen_w, &chosen_h);
+      std::string why;
+      if (chosen && !cod3::NativeSizeAllowed(chosen_w, chosen_h, &why)) {
+        ImGui::TextWrapped("Render resolution %s isn't used: %s.", cur.c_str(), why.c_str());
+      } else if (chosen && shown.drawn_width &&
+                 (shown.drawn_width != chosen_w || shown.drawn_height != chosen_h)) {
+        // [win-builds] 2026-12-01 res-fix rev 3.3: cut to the picture's shape (Aspect ratio), or bigger than the window
+        ImGui::TextWrapped("%s is drawn at %ux%u: %s.", cur.c_str(), shown.drawn_width, shown.drawn_height,
+                           shown.drawn_width * chosen_h != shown.drawn_height * chosen_w
+                               ? "its shape is cut to the picture's (Aspect ratio; 4:3 is the narrowest)"
+                               : "it is bigger than the window or screen, and would only be shrunk");
+      }
+#if defined(REX_UI_WINDOW_FULLSCREEN_MODE_SIZE)
+      // with cod3_fullscreen_exclusive the screen is switched to the chosen size (FullscreenModeForChoice)
+      uint32_t screen_w = 0, screen_h = 0;
+      if (chosen && exclusive && cod3::IsFullscreenSetting() && window_ &&
+          cod3::GetScreenSize(&screen_w, &screen_h)) {
+        uint32_t mode_w = chosen_w, mode_h = chosen_h;
+        cod3::FullscreenModeForChoice(cur, screen_w, screen_h, window_->GetDisplayModeSizes(), &mode_w, &mode_h);
+        if (shown.window_width != mode_w || shown.window_height != mode_h)
+          ImGui::TextWrapped("Exclusive fullscreen: the screen is %ux%u, not %ux%u: the monitor has no mode of that "
+                             "size. The chosen size is scaled into it (Display scaling).",
+                             shown.window_width, shown.window_height, mode_w, mode_h);
+        else if (mode_w != screen_w || mode_h != screen_h)
+          ImGui::TextWrapped(cod3::DisplayModesScaledByDesktop()
+                                 ? "Exclusive fullscreen on Wayland: the monitor isn't switched; the desktop scales "
+                                   "the %ux%u picture to the %ux%u screen, with black bars keeping its shape."
+                                 : "Exclusive fullscreen: the monitor is switched to %ux%u; your monitor or graphics "
+                                   "card decides how it fills the %ux%u screen (Display scaling doesn't apply).",
+                             mode_w, mode_h, screen_w, screen_h);
+      }
+#endif
+      if (chosen && !cod3::IsFullscreenSetting() && shown.drawn_width &&
+          (shown.window_width != chosen_w || shown.window_height != chosen_h))
+        ImGui::TextWrapped("The window is %ux%u, not %ux%u (resized by hand, maximized, or larger than the screen): "
+                           "the chosen size is still drawn and scaled into it (Display scaling).",
+                           shown.window_width, shown.window_height, chosen_w, chosen_h);
+    } else if (now.game_width) ImGui::TextWrapped("Now: the game draws %s.", cod3::DescribePlan(now).c_str());
     else if (cur == "original") ImGui::TextWrapped("Now: the game draws the Xbox 360's own 1040x624.");
     std::string detail;
     if (!now.note.empty()) detail = now.note + " ";
@@ -3447,8 +3827,9 @@ void SettingsWindow::DrawVideoResolution() {
                    "fewer pixels and stretches them to the screen, for speed; above 100% (up to 200%) draws "
                    "more and shrinks them to fit, for smoother edges. \"Xbox 360 original\" is the console's "
                    "1040x624, stretched, for comparison. With the native renderer (Video > Renderer) the "
-                   "picture is always the window's own size: a named size sets the window to it when "
-                   "windowed, and the way it is drawn and the scale don't apply. With \"Change the "
+                   "picture is always drawn at the size it is shown: a chosen size sets the window to it when "
+                   "windowed and switches the monitor to it in fullscreen (up to the largest picture your "
+                   "graphics card draws), and the way it is drawn and the scale don't apply. With \"Change the "
                    "resolution without restarting\" on (the default) a change applies at once, the picture "
                    "stopping for a moment; off, at the next start.")
              .c_str());
@@ -3580,6 +3961,28 @@ void SettingsWindow::DrawVideoResolution() {
          "\"Black bars instead of stretching\" off. Applies at once; the game's resolution follows "
          "the new shape a moment later.");  // [f2-menus] 2026-11-11 the row's name (review item 7b)
   }
+  {
+    // [thread2 hudarea] 2026-12-01 the HUD area, next to the aspect ratio (WIDESCREEN.md 12.1)
+    dirty_ |= HudAreaRow("HUD area", 0);
+    Help("Where the HUD sits in your view. 16:9 centered: the game's own look, in a 16:9 area in the middle (on a "
+         "wider picture the sides are free; at 4:3 the game's own 4:3 HUD, as on a 4:3 TV). "
+         "Full width: each HUD item stays at its own edge or corner of the view, as far in as the game puts it at "
+         "16:9. Safe area: each item at the edges of an area of that many percent of the view (90%: 5 percent in "
+         "from each edge). Items always keep their size and shape; menus stay 16:9 in the middle. In split screen "
+         "this is player 1's, and the other players' unless they have their own (below). Applies at once.");
+#if defined(COD3_MP)
+    if (ImGui::TreeNode("Split screen: players 2 to 4##hudarea")) {
+      for (int p = 1; p < cod3::hud_area::kPlayers; ++p) {
+        char label[24];
+        std::snprintf(label, sizeof(label), "Player %d", p + 1);
+        dirty_ |= HudAreaRow(label, p);
+      }
+      Help("Each split-screen player's own HUD area in their own view: player 1's (the start) or one of its choices "
+           "for that player alone (cod3_hud_area_p2 .. _p4).");
+      ImGui::TreePop();
+    }
+#endif
+  }
 }
 
 // Video > Frame rate: the limit and the counter.
@@ -3693,22 +4096,64 @@ void SettingsWindow::DrawVideoColors() {
 // Video > Quality: edges, scaling, shadows, effects and textures.
 void SettingsWindow::DrawVideoQuality() {
   Section("Anti-aliasing & scaling");
-  {
-    const char* v[] = {"none", "fxaa", "fxaa_extreme"};
-    const char* n[] = {"Off", "FXAA", "FXAA (extreme)"};
-    dirty_ |= CvarCombo("Post-process AA", "swap_post_effect", v, n, 3, &restart_needed_);
-    Help("Smooths jagged edges after the picture is drawn. Costs very little; Extreme smooths more "
-         "and softens the picture a bit more. Applies after a restart.");
-  }
+  // [rexglue-native thread2] 2026-12-07 lowspec (coordinator item 1): "Post-process AA" (swap_post_effect, FXAA) retired: FXAA runs in the
+  // emulated GPU's swap (rexglue-sdk graphics/vulkan/command_processor.cpp), which the native picture never passes
+  // through. The native renderer's anti-aliasing is its MSAA, below.
   // [acct2-bro] 2026-11-22 rn113c (owner 08:38: "The gun models need some anti-aliasing", 08:39: "The in-game msaa
   // needs to be improved", 08:43: tree leaves): the native renderer's MSAA (game/ngl_side.cpp cod3_native_msaa)
   if (Has("cod3_native_msaa")) {
     const char* v[] = {"1", "2", "4", "8"};
     const char* n[] = {"Off", "2x", "4x", "8x"};
-    dirty_ |= CvarCombo("MSAA (native renderer)", "cod3_native_msaa", v, n, 4, &restart_needed_);
+    if (CvarCombo("MSAA (native renderer)", "cod3_native_msaa", v, n, 4, &restart_needed_)) {
+      dirty_ = true;
+      // [rexglue-native thread2] 2026-12-07 lowspec round 3: the older cod3_native_antialiasing asks for MSAA too and the larger wins (ngl_side.cpp
+      // MsaaAsked), so it goes back to 1 (none), as the game menu's ANTI-ALIASING row and the setup tool write it;
+      // else Off could still draw 4x
+      if (Has("cod3_native_antialiasing")) rex::cvar::SetFlagByName("cod3_native_antialiasing", "1");
+    }
     Help("Real multisampling for the native renderer's 3D scene: smooth edges on guns, soldiers and the world, "
          "and soft edges on leaves and fences. 4x is a good balance; 8x costs more on slower GPUs. Off draws "
          "one sample a pixel. Needs the Native renderer. Applies after a restart.");
+  }
+  // [acct2-main] 2026-11-28 (owner 14:26 "you should be able to run any of these at any framerate without problems"):
+  // the native renderer's present pacing (game/ngl_side.cpp cod3_native_present_pacing, on by default since the
+  // frame-rate audit's N4 runs). A number of 100 or more set elsewhere shows as its own choice.
+  if (Has("cod3_native_present_pacing")) {
+    const std::string cur = Get("cod3_native_present_pacing");
+    if (cur == "0" || cur == "1") {
+      const char* v[] = {"1", "0"};
+      const char* n[] = {"Even (follows the recent frames)", "Off (as soon as drawn)"};
+      dirty_ |= CvarCombo("Picture pacing (native renderer)", "cod3_native_present_pacing", v, n, 2,
+                          &restart_needed_);
+    } else {
+      ImGui::TextDisabled("Picture pacing (native renderer): %s microseconds after each frame's moment", cur.c_str());
+    }
+    Help("Shows each picture a steady time after the moment it was drawn for, so motion looks even at any frame "
+         "rate (at 144 fps pictures were 11 % off even motion with it off, 2 % with it on). It adds about a "
+         "millisecond before a picture is shown. Campaign only. Needs the Native renderer. Applies at once.");
+  }
+  // [acct2-main] 2026-11-28 round H (FRAMERATE-AUDIT-2026-11-28 G5): soldiers' and other animated models' poses drawn
+  // between the game's updates (game/pose_blend.cpp cod3_blend_pose_bones, on). Round K: cod3mp too (its host's poses
+  // step as well: fps/fixJ), so the row shows in both programs; one setting for every split-screen view (each view
+  // draws the frame's one pose). 2 (verify only) set elsewhere shows as its own line.
+  if (Has("cod3_blend_pose_bones")) {
+    const std::string cur = Get("cod3_blend_pose_bones");
+    if (cur == "0" || cur == "1") {
+      const char* v[] = {"1", "0"};
+      const char* n[] = {"Smooth (between updates)", "Off (60 steps a second)"};
+      dirty_ |= CvarCombo("Animation above 60 fps", "cod3_blend_pose_bones", v, n, 2, &restart_needed_);
+    } else {
+      ImGui::TextDisabled("Animation above 60 fps: %s (verify only: worked out, not drawn)", cur.c_str());
+    }
+    Help("The game moves soldiers' limbs, vehicles' parts and other animated models 60 times a second. Smooth: "
+         "each picture shows them between the last two of those moves, as their positions already are, so limbs "
+         "move evenly above 60 fps. Off: the last move until the next, so above 60 fps limbs move in small steps. "
+#if defined(COD3_MP)
+         "Only what is drawn changes; the game itself always uses its own poses. Multiplayer: on the machine that "
+         "hosts the match, in every split-screen view; vehicles keep the game's own steps. Applies at once.");
+#else
+         "Only what is drawn changes; the game itself always uses its own poses. Applies at once.");
+#endif
   }
   // [claude-9b] 2026-10-27 "Draw the game's 2x MSAA as real 2x" moved to EMULATION > GPU.
   {
@@ -3720,11 +4165,19 @@ void SettingsWindow::DrawVideoQuality() {
     const char* n[] = {"Bilinear", "AMD CAS (sharpen)", "AMD FSR 1 (spatial)"};
     dirty_ |= CvarCombo("Output scaling", "present_effect", v, n, 3, &restart_needed_);
     // SDK patch 0064: CAS and FSR 1 are in every build.
-    Help("How the finished picture is fitted to the window. Bilinear is plain and soft. AMD CAS "
-         "sharpens it. AMD FSR 1 upscales with sharper edges, but only when the game draws fewer "
-         "pixels than the window shows (a lower Render resolution, a Resolution scale under "
-         "100%, or Xbox 360 original); at the window's own size it sharpens like CAS. Applies "
-         "after a restart.");
+    // [win-builds] 2026-11-30 audit C4: the native renderer draws the size it is shown, so nothing is upscaled
+    if (Get("cod3_native_vulkan") == "true")
+      Help("How the finished picture is fitted to the window. The native renderer draws exactly the size it is "
+           "shown at, so nothing is scaled: Bilinear leaves the picture as drawn, AMD CAS sharpens it, and AMD FSR 1 "
+           "has nothing to upscale and sharpens like CAS. Only if the graphics card can't make the picture at the "
+           "window's size is it fitted, and Video > Resolution's \"Now\" line then says so. Applies after a "
+           "restart.");
+    else
+      Help("How the finished picture is fitted to the window. Bilinear is plain and soft. AMD CAS "
+           "sharpens it. AMD FSR 1 upscales with sharper edges, but only when the game draws fewer "
+           "pixels than the window shows (a lower Render resolution, a Resolution scale under "
+           "100%, or Xbox 360 original); at the window's own size it sharpens like CAS. Applies "
+           "after a restart.");
     if (auto* info = rex::cvar::GetFlagInfo("present_effect"); info) {
       const auto& allowed = info->constraints.allowed_values;
       if (info->constraints.HasAllowedValues() &&
@@ -3767,6 +4220,53 @@ void SettingsWindow::DrawVideoQuality() {
          "almost nothing on a modern GPU. Applies at once.");  // [acct2-main] 2026-11-14 (read at every draw)
   }
 
+  // [rexglue-native thread2] 2026-12-01 F5 (owner 08:20 "Add a longer grass option"; tr8 09:07 "Steady in Long
+  // only"): the console's grass, or Long's steady set (game/console_budgets.cpp). One row for the whole screen: the game keeps one set a level for every view.
+  Section("Distance");
+  {
+    const char* v[] = {"console", "long"};
+    const char* n[] = {"Console", "Long"};
+    if (CvarCombo("Grass distance", "cod3_grass_distance", v, n, 2, &restart_needed_)) dirty_ = true;
+    Help("Console: the grass the Xbox 360 draws, the 88 patches nearest you, out to 2000 units; its far edge moves "
+         "as you turn where grass is dense. Long: every patch in view is drawn, out to the level's own grass "
+         "distance and never less far than Console, so the grass reaches farther and its edge holds still as you "
+         "turn; it costs frame time on maps with a lot of grass. The same in every player's view. Applies from the "
+         "next level or map.");
+  }
+  // [rexglue-native thread2] 2026-12-08 drawdist (owner 12-08 00:13): the native renderer's draw distance
+  // (game/ngl_side.cpp cod3_native_draw_distance). Template for the other games' F2: the same five values, the same
+  // row name, "Original" first; the reset list above carries the name.
+  // [rexglue-native thread2] 2026-12-08 drawdist part 2 (DECISIONS-2026-12-08.md line 25, "Per player: everyone picks
+  // their own"): this row is player 1's; cod3mp's split-screen players 2 to 4 pick theirs in the tree under it, as the
+  // field of view's (GAME > View) and the button style's: "Player 1's" (empty, the start) or their own.
+  if (Has("cod3_native_draw_distance")) {
+    const char* v[] = {"100", "150", "200", "300", "400"};
+    const char* n[] = {"Original", "1.5x", "2x", "3x", "4x"};
+    dirty_ |= CvarCombo("Draw distance", "cod3_native_draw_distance", v, n, 5, &restart_needed_);
+    Help("How far soldiers, vehicles, aircraft and other models are drawn, as a share of each level's own "
+         "distance. The landscape and buildings still end where the level ends them (the game sends nothing "
+         "past it) and the fog is the level's own, so far models show through the fog as the level colors it. "
+         "Original is the Xbox 360 game. Only what is drawn changes, never the game. In split screen this is "
+         "player 1's, and players 2 to 4's unless they pick their own below. Needs the Native renderer. Applies "
+         "at once.");
+#if defined(COD3_MP)
+    if (ImGui::TreeNode("Split screen: players 2 to 4##drawdist")) {
+      const char* pv[] = {"", "100", "150", "200", "300", "400"};
+      const char* pn[] = {"Player 1's", "Original", "1.5x", "2x", "3x", "4x"};
+      for (int p = 2; p <= 4; ++p) {
+        char cvar[40], label[24];
+        std::snprintf(cvar, sizeof(cvar), "cod3_native_draw_distance_p%d", p);
+        std::snprintf(label, sizeof(label), "Player %d", p);
+        dirty_ |= CvarCombo(label, cvar, pv, pn, 6, &restart_needed_);
+      }
+      Help("Each split-screen player's own draw distance, on that player's view only: player 1's (the row above, "
+           "the start), or one of its choices for that player alone (cod3_native_draw_distance_p2 .. _p4). Applies "
+           "at once.");
+      ImGui::TreePop();
+    }
+#endif
+  }
+
   Section("Shadows");
   {
     // game/shadows.h: "off" adds no model to the shadow maps (at once; the
@@ -3780,18 +4280,8 @@ void SettingsWindow::DrawVideoQuality() {
          "or 3 times as sharp. Off removes them and keeps the sunlight (applies at once). The "
          "game's speed doesn't change.");  // [f2-menus] 2026-11-11 the scale row is 25-200% now (review item 7a)
   }
-#if defined(COD3_MP)
-  {
-    // [claude-9b-think] 2026-10-27 UNTESTED game/shadows.cpp cod3mp_split_shadows (FINDINGS-SHADOWS 1b): with 2-4
-    // local players, how many shadow maps each view aims at nearby soldiers and vehicles.
-    const char* v[] = {"game", "nearest", "off"};
-    const char* n[] = {"As the game", "Nearest group only", "Off"};
-    if (CvarCombo("Split-screen shadows", "cod3mp_split_shadows", v, n, 3, &restart_needed_)) dirty_ = true;
-    Help("Split screen only. Each view draws a shadow map for the nearest group of soldiers or vehicles and one "
-         "for the next group. Nearest group only skips the second; Off skips both (the sunlight stays, nothing "
-         "moving casts a shadow). Fewer maps make split screen faster. Applies at once.");
-  }
-#endif
+  // [rexglue-native thread2] 2026-12-07 lowspec (coordinator item 6): "Split-screen shadows" (cod3mp_split_shadows) retired: it aimed the game's
+  // own caster maps, which the native renderer doesn't draw (game/shadows.cpp). Shadow quality covers every view.
 
   // [post-effects] The game's own depth of field and motion blur on or off
   // (game/post_effects.h); both apply at once, in the campaign and in
@@ -3825,15 +4315,49 @@ void SettingsWindow::DrawVideoQuality() {
     switch (cod3::hd::GetUserTextures()) {  // [f2-menus]
       case cod3::HdTextures::kOn: now = "on"; break;  // [f2-menus]
       case cod3::HdTextures::kOff: now = "off"; break;  // [f2-menus]
-      case cod3::HdTextures::kNoPack: now = "no pack built yet: the setup tool's Textures page (or Play) builds it"; break;  // [f2-menus]
+      // [acct2-main] 2026-11-28 a full build makes it too now (c3w/pipeline.py user_texture_pack)
+      case cod3::HdTextures::kNoPack: now = "no pack built yet: the setup tool builds it (Play, Build texture pack, or a full build)"; break;  // [f2-menus]
       case cod3::HdTextures::kUnsupported: now = "not available with this renderer"; break;  // [f2-menus]
       case cod3::HdTextures::kCommandLine: now = "a texture folder from the command line is used instead"; break;  // [f2-menus]
       default: break;  // [f2-menus]
     }  // [f2-menus]
     ImGui::TextDisabled("Now: %s.", now);  // [f2-menus]
+    // [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the setup tool's
+    // insignia censor as the game found it at its start (hd_textures.h CensorChosenAtStart): before, F2 showed only
+    // whether the pack is used, not whether the censor is chosen or its pack is older than the choice.
+    if (cod3::hd::CensorChosenAtStart()) {
+      const auto user = cod3::hd::GetUserTextures();
+      const bool used = user == cod3::HdTextures::kOn || user == cod3::HdTextures::kCommandLine;
+      ImGui::TextDisabled("%s", !used ? "Insignia censor: chosen in the setup tool, but not shown (it needs this on and "
+                                        "its pack built)."
+                                : cod3::hd::CensorNewerThanPackAtStart()
+                                    ? "Insignia censor: changed in the setup tool after its pack was built; the "
+                                      "setup tool's Play builds it again."
+                                    : "Insignia censor: on (chosen in the setup tool).");
+    }
     Help("Use the texture pack the setup tool builds from the insignia censor and your own pictures "  // [f2-menus]
-         "(data/cod3/user_textures). Applies after a restart.");  // [f2-menus]
+         "(data/cod3/user_textures). The setup tool's Play builds it again first when the censor or your "
+         "pictures changed. Applies after a restart.");  // [f2-menus] [acct2-main] 2026-11-28 the Play sentence
   }  // [f2-menus]
+#if !defined(COD3_MP)
+  // [acct2-main] 2026-11-28 the setup tool's German censored campaign (c3w/censored.py), read once at the start: the
+  // setup tool switches it only while the game is closed. Campaign only (it doesn't touch the multiplayer files);
+  // nothing shown when it was never set up.
+  switch (cod3::hd::CensoredCampaignAtStart()) {
+    case cod3::CensoredCampaign::kOn:
+      ImGui::TextDisabled("German censored campaign: on (the setup tool's Textures page switches it).");
+      break;
+    case cod3::CensoredCampaign::kOff:
+      ImGui::TextDisabled("German censored campaign: off (the setup tool's Textures page switches it).");
+      break;
+    case cod3::CensoredCampaign::kBoth:
+      ImGui::TextDisabled("German censored campaign: both versions wait in assets/censored/ (a switch stopped half "
+                          "way?); the setup tool's Textures page shows which is in use.");
+      break;
+    default:
+      break;
+  }
+#endif
   if (cod3::kMultiplayer && Has("cod3_mp_texture_policy")) {  // [f2-menus] multiplayer's program only
     const char* v[] = {"all", "insignia", "off"};  // [f2-menus]
     const char* n[] = {"All", "Insignia only", "Off"};  // [f2-menus]
@@ -3841,7 +4365,8 @@ void SettingsWindow::DrawVideoQuality() {
     // [acct2-main] 2026-11-14 says what Insignia leaves (hd_textures.cpp: never a texture a soldier or a vehicle wears).
     Help("All: the HD and your own pack, as in the campaign. Insignia: only the world insignia from your own "  // [f2-menus]
          "pack (flags and banners); the insignia on soldiers and vehicles stay as the game has them. Off: none. "
-         "Applies at once.");  // [f2-menus]
+         "Applies at once; with the native renderer a texture already drawn keeps its picture until it is "
+         "loaded again.");  // [f2-menus] [acct2-main] 2026-11-28 ngl_side.cpp rn48h: native textures keep theirs
   }  // [f2-menus]
 }
 
@@ -3851,7 +4376,7 @@ void SettingsWindow::DrawGame() {
     engine.SetFovSettings(cod3::fov::kDefaultFov, cod3::fov::kDefaultScale);
     // Aim assist follows the game's Sticky Aim again.
     // [acct2-main] 2026-11-28 the Prompts subtab's rows (button prompts, battle actions, cutscene skipping) reset with
-    // INTERFACE now, the Use hold with CONTROLS > Controller (kPromptSettings, kUseHoldSettings).
+    // INTERFACE now, the Use hold with CONTROLS > Controller (kPromptSettings, ui/f2_hold_or_press.h).
     restart_needed_ |= ResetSettings({"cod3_aim_assist", cod3::viewmodel::kOffsetX, cod3::viewmodel::kOffsetY,
                                       cod3::viewmodel::kOffsetZ, cod3::viewmodel::kPreset,
                                       "cod3_vehicle_fov_scale",  // [claude-9b]
@@ -4007,10 +4532,10 @@ void SettingsWindow::DrawGame() {
       }
       dirty_ = true;
     }
-    Help("Where the weapon sits on screen, as in Counter-Strike 2. Aiming down the sights never moves: "
+    Help("Where the weapon sits on screen. Aiming down the sights never moves: "
          "only FOV scale changes the aimed view.");
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Desktop, Couch and Classic are CS2's own positions (viewmodel_presetpos 1, 2, 3);\n"
+      ImGui::SetTooltip("Desktop, Couch and Classic are preset positions (viewmodel_presetpos 1, 2, 3);\n"
                         "Custom is the sliders below. The offset fades out as the weapon comes up.");
     auto slider = [&](const char* label, const char* name, double value, float lo, float hi) {
       float f = static_cast<float>(value);
@@ -4023,11 +4548,11 @@ void SettingsWindow::DrawGame() {
     slider("Right", vm::kOffsetX, shown.x, -2.5f, 2.5f);
     slider("Forward", vm::kOffsetY, shown.y, -2.0f, 2.0f);
     slider("Up", vm::kOffsetZ, shown.z, -2.0f, 2.0f);
-    Help("Game units, Counter-Strike 2's ranges; 0 is the game's own place.");
+    Help("In game units; 0 is the game's own place.");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("In the ~ console: viewmodel_offset_x (right), viewmodel_offset_y (forward),\n"
-                        "viewmodel_offset_z (up) and viewmodel_presetpos: a CS2 config line pastes as it is.\n"
-                        "CS2's viewmodel_fov has no counterpart: the weapon uses the view's field of view.");
+                        "viewmodel_offset_z (up) and viewmodel_presetpos.\n"
+                        "The weapon uses the view's field of view.");
     // [claude-9b] 2026-10-27 The weapon in the left hand (owner 05:11), per local player.
     if (Has(vm::kFlip)) {
       ImGui::Spacing();
@@ -4199,6 +4724,25 @@ void SettingsWindow::DrawInterfacePrompts() {  // [acct2-main] 2026-11-28 was Dr
          "choices show one style to everyone. PlayStation, Nintendo and GameCube buttons are simple "
          "pictures of our own (with \"Keys as key caps\" on; else their names). Controls > "
          "Controller shows each player's controller and its button names.");
+#if defined(COD3_MP)
+    // [acct2-bro] 2026-11-29 (owner 01:13: "look over the calls for glyphs, consider per-player too"): split-screen
+    // players 2 to 4 each with player 1's style above or their own (cod3_glyph_style_p2 .. _p4, button_prompts.cpp).
+    if (ImGui::TreeNode("Split screen: players 2 to 4##glyphs")) {
+      const char* pv[] = {"", "auto", "xbox", "playstation", "playstation2", "nintendo", "gamecube"};
+      const char* pn[] = {"Player 1's", "Each controller's own", "Xbox 360 (the game's own)", "PlayStation 4 / 5",
+                          "PlayStation 2", "Nintendo Switch", "GameCube"};
+      for (int p = 2; p <= 4; ++p) {
+        char cvar[32], label[24];
+        std::snprintf(cvar, sizeof(cvar), "cod3_glyph_style_p%d", p);
+        std::snprintf(label, sizeof(label), "Player %d", p);
+        dirty_ |= CvarCombo(label, cvar, pv, pn, 7, &restart_needed_);
+      }
+      Help("Each split-screen player's own button style in the prompts: player 1's (the choice above, the start), "
+           "or one of its choices for that player alone, such as PlayStation buttons for one player and Xbox for "
+           "the others.");
+      ImGui::TreePop();
+    }
+#endif
   }
   {
     // [claude-setup] 2026-11-03 (owner ~09:55: by default the buttons as the original, a toggle for customized
@@ -4282,7 +4826,7 @@ void SettingsWindow::DrawInterfacePrompts() {  // [acct2-main] 2026-11-28 was Dr
     ImGui::EndDisabled();
   }
 #endif
-  // [acct2-main] 2026-11-28 the Use hold is CONTROLS > Controller now (DrawUseHold): an input timing, not a prompt.
+  // [acct2-main] 2026-11-28 the Use hold is CONTROLS > Controller now (ui/f2_hold_or_press.h): an input timing, not a prompt.
 }
 
 // [claude-9b] SOUND, right next to VIDEO (owner 2026-10-21: "sound needs to be right next to
@@ -4324,6 +4868,15 @@ void SettingsWindow::DrawLanguage() {
     Help("The words on screen: menus, prompts, hints, objectives, subtitles, loading screens and credits. What the "
          "soldiers speak is under Voices.");
     if (cod3::text::DrawSettingsRow()) Save();  // [acct2-ocr]
+    // [acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): the setup tool
+    // leaves "Letters the game's fonts lack" to F2 (gui_pages.GS_F2_ONLY), but F2 had no row for it, so it could
+    // only be changed in cod3.toml by hand. Its words are the setup tool's (c3w/game_settings.py).
+    if (Has("cod3_font_fill")) {
+      if (CvarCheckbox("Letters the game's fonts lack", "cod3_font_fill", &restart_needed_)) Save();
+      Help("Adds the letters and signs French, German, Spanish and Portuguese need that the game's own fonts lack "
+           "(curly quotes, dashes, and \xC2\xAB \xC2\xBB \xC2\xAA \xC2\xBA \xC3\x83 \xC3\x95), drawn from the "
+           "fonts' own letters. Off: plain stand-ins. Applies after a restart.");
+    }
     ImGui::EndTabItem();
   }
   if (ImGui::BeginTabItem(language::kVoices)) {
@@ -4540,6 +5093,9 @@ void SettingsWindow::DrawControlsMouse() {
     // combo's own rule, so raw input and the stick emulation are never on together (the view would turn twice).
     if (REXCVAR_GET(cod3_raw_mouse)) rex::cvar::SetFlagByName("mnk_mouse", "false");
     restart_needed_ |= ResetSettings({"cod3_pc_menus", "cod3_mouse_resample"});  // [f2-menus] 2026-11-11 item 8
+#if defined(COD3_MP)
+    restart_needed_ |= ResetSettings({"cod3_kbm_player"});  // [acct2-bro] 2026-11-29
+#endif
     {  // [f2-menus] 2026-11-11 04:12 the mouse acceleration, the sensitivity randomizer and the scales too
       const char* const* names = nullptr;
       const int count = f2::accel::Settings(&names);
@@ -4550,6 +5106,15 @@ void SettingsWindow::DrawControlsMouse() {
   dirty_ |= CvarCheckbox("Keyboard & mouse", "mnk_mode", &restart_needed_);
   Help("Play with keyboard and mouse. A controller keeps working either way. The mouse is held by the game "
        "only during gameplay; menus, the console and this window get a normal cursor.");
+#if defined(COD3_MP)
+  // [acct2-bro] 2026-11-29 (owner 02:18: "mouse and keyboard should be able to be switched to alternate players";
+  // split screen with 1 controller and the keyboard and mouse): cod3_kbm_player (game/keybinds/binds.h KbmSlots)
+  dirty_ |= CvarSliderInt("Keyboard & mouse plays as", "cod3_kbm_player", 1, 4, "Player %d", &restart_needed_);
+  Help("In split screen, the player the keyboard and mouse control. Player 1 (the default) shares controller 1's "
+       "place, as before. Players 2 to 4 take that controller's place, so split screen can start with one "
+       "controller and the keyboard and mouse; a controller there too plays the same player. The prompts show "
+       "that player's keys.");
+#endif
   // [acct2-decomp] Off, the mouse aim, the key bindings' actions and the key prompts all stop
   // (mouse_look.cpp, keybinds/binds.cpp, button_prompts.cpp): the rows below say so instead of doing nothing.
   const bool mnk = GetBool("mnk_mode");
@@ -4660,15 +5225,14 @@ void SettingsWindow::DrawControlsMouse() {
     }
   }
   // [f2-menus] 2026-11-11 item 8 (rexglue-native-f2's review): two mouse settings that had no row.
-  Section("Menus and frame timing");  // [f2-menus]
+  // [rexglue-native thread2] 2026-12-07 owner 18:43 PST: "the f2 menu shouldn't even mention it" (the mouse's motion
+  // handling at high polling rates). cod3_mouse_resample stays a hidden setting, on by default (settings file, command
+  // line, the game's own Options row); F2 shows only the menus row here. Reset still restores it.
+  Section("Menus");  // [f2-menus]
   dirty_ |= CvarCheckbox("Mouse in the game's menus", "cod3_pc_menus", &restart_needed_);  // [f2-menus]
   Help("On (the default): the pointer picks a menu row, a click chooses it, right click or Escape goes back, the "  // [f2-menus]
        "wheel and arrow keys move and Enter chooses (game/pc_menu.h). Off: the port's mouse and keyboard handling "  // [f2-menus]
        "stays out of the game's menus.");  // [f2-menus]
-  dirty_ |= CvarCheckbox("Even turning at high frame rates", "cod3_mouse_resample", &restart_needed_);  // [f2-menus]
-  Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by its "  // [f2-menus]
-       "share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. Applies at "  // [f2-menus]
-       "once.");  // [f2-menus]
   ImGui::EndDisabled();  // [acct2-decomp] Keyboard & mouse
 }
 
@@ -4931,8 +5495,9 @@ void SettingsWindow::DrawControlsController() {
     ResetDeadZonePlayers();  // [acct2-ocr] 2026-11-07
     cod3::pad::ResetAll();   // [acct2-ocr] 2026-11-07
     restart_needed_ |= ResetSettings({"cod3_rumble_with_keys"});  // [f2-menus] 2026-11-11 item 8
-    // [acct2-main] 2026-11-28 the Use hold is on this tab now (was Game's reset, which missed players 2 to 4's).
-    for (const char* name : kUseHoldSettings) restart_needed_ |= ResetSettings({name});
+    if (Has("cod3_server_client_subms_dt"))  // [acct2-main] 2026-11-28 round G: the row below
+      restart_needed_ |= ResetSettings({"cod3_server_client_subms_dt"});
+    for (const char* name : cod3::ui::HoldOrPress::Settings()) restart_needed_ |= ResetSettings({name});
     dirty_ = true;
   }
   // [acct2-ocr] 2026-11-07 The game's Options > Controls rows for each player, and how far they go (owner 22:08
@@ -4994,6 +5559,16 @@ void SettingsWindow::DrawControlsController() {
   Help("Lets the first controller vibrate while you play with the keyboard and mouse. Off (the default): it stays "  // [f2-menus]
        "still until one of its buttons, triggers or sticks is used. Players 2-4 on their own controllers always "  // [f2-menus]
        "feel the game's vibration.");  // [f2-menus]
+  // [acct2-main] 2026-11-28 round G (FRAMERATE-AUDIT-2026-11-28 item 5): the stick's turn by each frame's real time
+  // (game/turn_time.h; cod3_server_client_subms_dt, the campaign's game/server_step.cpp and cod3mp's
+  // game/mp/server_step_mp.cpp), as World at War's, CoD4's and CoD2's Controller rows.
+  if (Has("cod3_server_client_subms_dt")) {
+    dirty_ |= CvarCheckbox("Even stick turning at high frame rates", "cod3_server_client_subms_dt", &restart_needed_);
+    Help("On (the default): the right stick and the turn keys turn the view by each frame's real time, so it turns "
+         "evenly at any frame rate; the weapon's sway and the effects get their frame time the same way. Off: by the "
+         "game's whole milliseconds, which make the turn jolt from frame to frame (a seventh at 144 fps, a third at "
+         "300). Every player's stick in split screen. Applies at once.");
+  }
   // [f2-menus] 2026-11-11 item 8: each player's controller buttons (cod3_binds_pad_p1..p4).
   Section("Buttons");  // [f2-menus]
   for (int p = 0; p < kDeadZoneRows; ++p) {  // [f2-menus]
@@ -5009,79 +5584,13 @@ void SettingsWindow::DrawControlsController() {
        "change does what the game's button layout (Options > Controls) gives it. Giving an action to a button "  // [f2-menus]
        "takes it from the button that had it, which then does nothing until it gets another. START stays the "  // [f2-menus]
        "pause menu. Applies at once and is saved (cod3_binds_pad_p1 to _p4 in cod3.toml).");  // [f2-menus]
-  DrawUseHold();          // [acct2-main] 2026-11-28 (was Game > Prompts)
+  dirty_ |= cod3::ui::HoldOrPress::Draw();
   DrawControllerOrder();  // [acct2-main] 2026-11-28 (was Game > Player)
   ImGui::Spacing();
   Help("A controller's stick and button layouts are the game's Options > Controls (multiplayer: Pause > OPTIONS > "
        "CONTROLLER); the pause menu's CONTROLLER page has the sensitivity limit and the dead zone too. Sticky Aim "
        "is Game > Aim (Options > Gameplay in the game); each weapon's speed, the Per weapon tab; how the prompts "
        "show its buttons, Interface > Prompts.");  // [acct2-ocr] 2026-11-07 [acct2-main] 2026-11-28 was Game > Prompts
-}
-
-// [acct2-main] 2026-11-28 CONTROLS > Controller's "Use: hold or press" (was on Game > Prompts; CONTROLLER-SETTINGS-
-// REVIEW.md item 8): how long Use is held is an input timing, and on a controller it also decides use against reload.
-// rexglue-native's rows of 11-24, unchanged.
-void SettingsWindow::DrawUseHold() {
-  // [acct2-decomp] 2026-11-05 (owner 08:50: "reduce or completely eliminate the need to "press and hold""): how
-  // long Use is held (game/use_hold.h), both programs.
-  if (Has("cod3_use_hold_ms")) {
-    Section("Use: hold or press");
-    // [rexglue-native] 2026-11-24 (owner 06:15: "our options for hold to press needs to be revisited and corrected.
-    // Please just logically fix it"): one slider on one scale, as the game's OPTIONS row (menu_port_rows.cpp): 0 a
-    // press ... 250 the game's own ... 1000. Before: a "game's hold" box and a slider, two ways to say 250 ms.
-    const int ms = std::clamp(GetInt("cod3_use_hold_ms", -1), -1, 1000);
-    int v = ms < 0 ? 250 : ms;
-    if (SliderIntBox("Hold Use for", &v, 0, 1000, "%d ms")) {
-      v = std::clamp(v, 0, 1000);
-      rex::cvar::SetFlagByName("cod3_use_hold_ms", v == 250 ? "-1" : std::to_string(v));
-      dirty_ = true;
-    }
-    ImGui::TextDisabled("%s", v == 0     ? "Now: a press. The hints say \"Press [USE]\"."
-                              : v == 250 ? "Now: the game's own hold (250 ms)."
-                                         : "Now: held this long. The hints say \"Press and hold [USE]\".");
-    Help("How long Use is held to pick up a weapon or ammo, man a gun or get into a vehicle. 0: a press, and the "
-         "hints say \"Press\" instead of \"Press and hold\". 250 ms is the game's own. The controller's Use button "
-         "also reloads: a press shorter than this reloads, so at 0 it uses what is in reach (a weapon on the ground, "
-         "a mounted gun) instead of reloading. The keyboard's Use and Reload keys are separate. Planting a charge and "
-         "the other scripted holds keep their own time. Multiplayer: player 1's; players 2 to 4 of a split screen "
-         "have their own below.");  // [acct2-ocr]
-#if defined(COD3_MP)
-    // [acct2-ocr] 2026-11-07 (owner 23:40 "it's per person"): split-screen players 2 to 4's own (game/use_hold.h).
-    if (ImGui::TreeNode("Split screen: players 2 to 4")) {
-      for (int p = 1; p < cod3::use_hold::kPlayers; ++p) {
-        const char* name = cod3::use_hold::SettingName(p);
-        if (!name) continue;
-        ImGui::PushID(p);
-        const int own = cod3::use_hold::OwnSettingMs(p);
-        // [rexglue-native] 2026-11-24: player 1's, or its own on the same scale (250 = the game's own, stored -2)
-        int mode = own == -1 ? 0 : 1;
-        const char* modes[] = {"Player 1's", "Its own"};
-        char label[24];
-        std::snprintf(label, sizeof(label), "Player %d", p + 1);
-        if (ImGui::Combo(label, &mode, modes, 2)) {
-          const int start = cod3::use_hold::SettingMsFor(p);  // what it has now: player 1's (-1: the game's)
-          rex::cvar::SetFlagByName(name, mode == 0 ? std::string("-1")
-                                       : start < 0 || start == 250 ? std::string("-2")
-                                                                   : std::to_string(start));
-          dirty_ = true;
-        }
-        if (mode == 1) {
-          int pv = own < 0 || own == 250 ? 250 : own;
-          if (SliderIntBox("Hold Use for", &pv, 0, 1000, "%d ms")) {
-            pv = std::clamp(pv, 0, 1000);
-            rex::cvar::SetFlagByName(name, pv == 250 ? std::string("-2") : std::to_string(pv));
-            dirty_ = true;
-          }
-        }
-        ImGui::PopID();
-      }
-      Help("Each split-screen player's own Use hold (cod3_use_hold_ms_p2 .. _p4): player 1's (the start), or its "
-           "own on the same scale (0: a press; 250 ms: the game's own). The hints follow each player's own. Each "
-           "player can also set it in their own Pause > OPTIONS > GAMEPLAY.");
-      ImGui::TreePop();
-    }
-#endif
-  }
 }
 
 // [acct2-main] 2026-11-28 CONTROLS > Controller's "Controllers" (was on Game > Player): which player each controller
@@ -5219,76 +5728,62 @@ void SettingsWindow::DrawControlsKeys() {
   }
 }
 
-// Shader build threads for a low-end PC: half the logical CPUs minus one, at
-// least one, so shader bursts leave the game's own threads (main, render job,
-// GPU commands) their cores.
-static int LowEndShaderThreads() {
-  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-  return std::max(1, hw / 2 - 1);
-}
-
-// One click for a slow PC (2-4 CPU cores, integrated graphics): the settings
-// that cost the most CPU or GPU time for the least difference on screen. The
-// game's speed, the frame rate limit, V-Sync and the lens-flare fix stay as
-// they are, and a setting already cheaper than the preset is kept. Returns
-// true when a change needs a restart.
+// [rexglue-native thread2] 2026-12-07 lowspec (owner: "Also our low PC spec is EXTREMELY out of date. Nothing should be
+// using the game's MSaa for 2x's. Please review them."): the preset for the native renderer, the only one since
+// 2026-12-01. The emulated GPU's switches it used to set are gone (the game's 2x MSAA drawn as real 2x, shader build
+// threads, asynchronous shaders, the GPU speed-ups and their checks, resolve readback, memory re-sends, FXAA, the SDK's
+// background texture loading): nothing reads them while the native renderer draws. What each value saves:
+// helpers/lowspec/LOWSPEC.md. The setup tool's "Low-end PC" button sets the same values for the rows it has
+// (c3w/game_settings.py LOW_END_PRESET; tests/test_game_settings.py checks the two agree).
+//
+// One click for a slow PC (2-4 CPU cores, integrated graphics): the settings that cost the most GPU or CPU time for
+// the least difference on screen. The game's speed, the frame rate limit, V-Sync, picture pacing and smooth animation
+// stay as they are, and a setting already cheaper than the preset is kept. Every value is one for the whole screen
+// (no setting here has a split-screen player's own copy); split screen gets its grass row too. Returns true when a
+// change needs a restart.
 static bool ApplyLowEndPreset() {
-  const std::string threads = std::to_string(LowEndShaderThreads());
   struct Change {
     const char* cvar;
-    std::string value;
+    const char* value;
   };
-  const Change changes[] = {
-      // The GPU emulation's work grows with the pixel count (1080p is 2.25x).
+  static constexpr Change kChanges[] = {
+      // The native picture is drawn at this size, and every full-picture pass with it (the 3D, the effect layer,
+      // the glow, the post effects): 1080p is 2.25x the pixels of 720p. Display scaling fits it to the screen.
       {"cod3_render_resolution", "720p"},
-      // Extra full-screen passes after the game's own picture.
-      {"swap_post_effect", "none"},
+      // The native renderer's MSAA: 4x (the default) keeps four color and depth samples a pixel for the 3D scene
+      // and resolves them, four times the scene's memory traffic, which integrated graphics share with the CPU.
+      {"cod3_native_msaa", "1"},
+      // The older supersampling setting asks for MSAA too (ngl_side.cpp MsaaAsked takes the larger): 1 asks none.
+      {"cod3_native_antialiasing", "1"},
+      // Never the game's own 2x MSAA (owner 2026-12-07). Natively nothing draws the game's own targets, so it
+      // only cost guest memory; 0 keeps "Xbox 360 original", whose plan turned it on, from asking for it.
+      {"cod3_game_msaa", "0"},
+      // 2x anisotropic filtering: the ground ahead stays readable (natively "Game default" is none) for half the
+      // texture reads of the default 4x.
+      {"anisotropic_override", "2"},
+      // The finished picture handed to the window as drawn: AMD CAS and FSR 1 add a pass over every pixel (the
+      // native picture is drawn at the size it is shown, so there is nothing for FSR to upscale).
       {"present_effect", "bilinear"},
-      // The game's own texture filtering instead of forced 4x anisotropic.
-      {"anisotropic_override", "-1"},
-      // The HD pack needs about 4x the texture memory (system memory on
-      // integrated graphics).
+      // The HD pack takes about 4x the texture memory (system memory on integrated graphics).
       {"cod3_hd_textures", "false"},
-      // Off draws the game's 2x MSAA with 4x samples: twice the GPU work.
-      {"native_2x_msaa", "true"},
-      // Don't upload geometry the game hasn't changed again every frame
-      // (10-17 MB a frame in big scenes). Applies at once.
-      {"clear_memory_page_state", "false"},
-      {"vulkan_pipeline_creation_threads", threads},
-      {"d3d12_pipeline_creation_threads", threads},
-      {"async_shader_compilation", "true"},
-      {"store_shaders", "true"},
-      // [claude-9b] 2026-10-27 (owner 18:13: "refine the potato pc preset with the new optimizations"). On a
-      // small PC the GPU emulation thread is the limit (REA suite potato: 3-7 ms a frame against the main
-      // thread's 1.5-2.6; two cores cost 20-28%), so fewer draws and less spinning count most.
-      // Model shadows off: fewer draws (Saint-Lo +8-10% fps, the card 8-17% less busy, c9b-potato8); the
-      // sunlight on the ground stays. Covers split screen too.
+      // Dynamic shadows off: the game adds no model to its shadow maps and the native renderer draws no sun shadow
+      // map (game/shadows.h DynamicShadowsOff, read by ngl_side.cpp ShadowFor); the sunlight and the level's own
+      // shade stay. Every split-screen view's maps too.
       {"cod3_shadow_quality", "off"},
-      // Split screen (cod3mp only, UNTESTED until s151): grass ends at 60% of its distance in each view.
+      // The console's grass, the 88 patches nearest you; Long draws every patch in view.
+      {"cod3_grass_distance", "console"},
+      // Split screen (cod3mp only): grass ends at 60% of its distance in each view.
       {"cod3mp_split_grass", "60"},
       // The game's full-screen blur passes (depth of field while aiming, motion trails).
       {"cod3_depth_of_field", "false"},
       {"cod3_motion_blur", "false"},
-      // Waits sleep instead of spinning: on 2-4 cores a spinning thread takes the GPU emulation's core.
+      // Waits sleep instead of spinning: on 2-4 cores a spinning thread takes the native renderer's worker's core.
       {"cod3_job_wait_sleeps", "true"},
       {"cod3_gpu_wait_sleeps", "true"},
       {"global_lock_spin_us", "-1"},  // automatic: no spinning below 6 logical CPUs
       {"gpu_idle_spin_count", "-1"},  // same
-      // The GPU emulation's speed-ups and the native code back on (they're on by default; F2 > Video > GPU
-      // speed-ups and Video > Native code can turn them off for a comparison). [acct2-bro] 2026-11-21 tabs,
-      // [acct2-main] 2026-11-28 Native code under VIDEO
-
-      {"vulkan_reuse_draw_state", "true"},
-      {"vulkan_skip_unchanged_fetch_constants", "true"},
-      {"vulkan_sampler_cache", "true"},
-      {"vulkan_reuse_texture_descriptors", "true"},
-      {"vulkan_dynamic_constant_offsets", "true"},
-      {"vulkan_resolve_into_textures", "true"},  // the card 7-32% less busy (SDK 0062)
-      {"vulkan_texture_memo", "true"},           // when this build has SDK 0135
-      {"readback_resolve_cpu_reads_only", "true"},
-      {"readback_resolve_cpu_pages_only", "true"},
-      {"readback_resolve_full_deferred", "true"},
-      {"texture_replacement_async", "true"},
+      // The game's code that runs as native PC code back on (on by default; VIDEO > Native code can turn them off
+      // for a comparison).
       {"cod3_native_crt", "true"},
       {"cod3_native_math", "true"},
       {"cod3_native_printf", "true"},
@@ -5299,9 +5794,6 @@ static bool ApplyLowEndPreset() {
       {"cod3_native_resampler", "true"},
       {"xma_restart_without_reopen", "true"},
       // Checks and counters that only tests need.
-      {"vulkan_reuse_draw_state_verify", "false"},
-      {"vulkan_texture_memo_verify", "false"},
-      {"vulkan_log_state_reuse", "false"},
       {"cod3_native_crt_counts", "false"},
       {"cod3_heap_check", "false"},
       {"cod3_perf_overlay", "false"},
@@ -5309,7 +5801,7 @@ static bool ApplyLowEndPreset() {
       {"cod3_log_detail", "normal"},
   };
   bool restart = false;
-  for (const Change& c : changes) {
+  for (const Change& c : kChanges) {
     if (!Has(c.cvar)) continue;
     const std::string before = Get(c.cvar);
     const std::string_view name = c.cvar;
@@ -5320,13 +5812,11 @@ static bool ApplyLowEndPreset() {
       if (before == "original" || (cod3::ParseResolutionChoice(before, &w, &h) && h <= 720))
         continue;
     }
-    if (name == "anisotropic_override" && before == "0") continue;
+    // Natively "Game default" (-1), Off (0) and 1x all filter with one sample.
+    if (name == "anisotropic_override" && (before == "-1" || before == "0" || before == "1")) continue;
     if (name == "cod3mp_split_grass" && std::atoi(before.c_str()) > 0 &&
-        std::atoi(before.c_str()) < std::atoi(c.value.c_str()))
+        std::atoi(before.c_str()) < std::atoi(c.value))
       continue;  // [claude-9b] already shorter
-    if (name.ends_with("_pipeline_creation_threads") && !before.empty() && before != "-1" &&
-        std::atoi(before.c_str()) < std::atoi(c.value.c_str()))
-      continue;
     rex::cvar::SetFlagByName(c.cvar, c.value);
     const auto* info = rex::cvar::GetFlagInfo(c.cvar);
     if (info && info->lifecycle != rex::cvar::Lifecycle::kHotReload) restart = true;
@@ -5363,29 +5853,25 @@ static bool CvarCheckboxHelp(const char* label, const char* cvar, const char* he
 static constexpr const char* kLogSettings[] = {"cod3_log_detail", "cod3_debug_screenshots"};
 
 // [acct2-main] 2026-11-28 SYSTEM's Quick setup, now on VIDEO next to its Reset (DrawVideo): the button and the list
-// it changes. Rows as they were.
+// it changes. [rexglue-native thread2] 2026-12-07 lowspec: the list is the native renderer's (ApplyLowEndPreset).
 void SettingsWindow::DrawLowEndSetup() {
   if (ImGui::SmallButton("Low-end PC settings...")) ImGui::OpenPopup("Low-end PC settings##lowend");
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Turns down what costs most on a slow PC, with the list shown first. If something in the world\n"
-                      "then stops updating, turn on Video > Renderer > \"Re-send all memory\".");
+    ImGui::SetTooltip("Turns down what costs most on a slow PC, with the list shown first.");
   if (ImGui::BeginPopupModal("Low-end PC settings##lowend", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::TextUnformatted("For a PC with 2-4 CPU cores and integrated graphics:");
-    ImGui::BulletText("Render resolution 720p (Xbox 360 original stays if chosen); with Aspect ratio \"Match "
-                      "the render resolution\" the picture becomes 16:9");  // [acct2-decomp] ultrawide.cpp
-    ImGui::BulletText("No FXAA, plain bilinear scaling, the game's own texture filtering");
-    ImGui::BulletText("HD textures off; the game's 2x MSAA drawn as real 2x");
-    ImGui::BulletText("Geometry the game hasn't changed isn't sent to the GPU again every frame");
-    ImGui::BulletText("%d shader build thread(s), shaders kept on disk", LowEndShaderThreads());
-    // [claude-9b] 2026-10-27 the new parts (owner 18:13).
-    ImGui::BulletText("Model shadows off (the sunlight stays); depth of field and motion blur off");
-    if (cod3::kMultiplayer) ImGui::BulletText("Split screen: grass drawn to 60%% of its distance");
-    ImGui::BulletText("Waiting threads sleep instead of spinning, so the GPU emulation keeps its core");
-    ImGui::BulletText("Every GPU speed-up and native code switch on; test checks off");  // [acct2-bro]
+    ImGui::BulletText("Render resolution 720p (Xbox 360 original or a smaller size of your own stays); with Aspect "
+                      "ratio \"Match the render resolution\" the picture becomes 16:9");  // [acct2-decomp] ultrawide.cpp
+    ImGui::BulletText("MSAA off, and never the game's own 2x MSAA");
+    ImGui::BulletText("2x anisotropic filtering, the picture shown as drawn (no CAS or FSR), HD textures off");
+    ImGui::BulletText("Dynamic shadows off (the sunlight stays), the console's grass, depth of field and motion "
+                      "blur off");
+    if (cod3::kMultiplayer) ImGui::BulletText("Split screen: grass drawn to 60%% of its distance in each view");
+    ImGui::BulletText("Waiting threads sleep instead of spinning; every native code switch on; test checks off");
     ImGui::BulletText("Frame cost overlay off, normal log detail");
-    ImGui::TextDisabled("The game's speed, the frame rate limit, V-Sync and the lens-flare fix "
-                        "don't change.");
+    ImGui::TextDisabled("The game's speed, the frame rate limit, V-Sync, picture pacing and smooth animation "
+                        "don't change. MSAA and HD textures apply after a restart.");
     if (ImGui::Button("Apply")) {
       restart_needed_ |= ApplyLowEndPreset();
       dirty_ = true;
@@ -5406,9 +5892,11 @@ void SettingsWindow::DrawVideoNativeCode() {
   dirty_ |= CvarCheckboxHelp("Sleep while waiting for the game's own jobs", "cod3_job_wait_sleeps",
                              "The game's thread sleeps until its jobs are done instead of checking over and over, "
                              "which leaves CPU time for the rest.", &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Sleep while waiting for the GPU emulation", "cod3_gpu_wait_sleeps",
-                             "The game's thread sleeps while the graphics emulation works, instead of keeping a CPU "
-                             "core busy.", &restart_needed_);
+  // [rexglue-native thread2] 2026-12-07 lowspec: the wait is for the GPU command thread (game/gpu_wait.h), which hands the game's commands to the
+  // native renderer; there is no GPU emulation
+  dirty_ |= CvarCheckboxHelp("Sleep while waiting for the GPU command thread", "cod3_gpu_wait_sleeps",
+                             "The game's thread sleeps while the GPU command thread catches up with its commands, "
+                             "instead of keeping a CPU core busy.", &restart_needed_);
   // [acct2-bro] 2026-11-21 EMULATION > Native code, next to the CPU rows (owner 09:01: Emulation/Native under the
   // right tabs): it decides which of the game's code runs as native PC code.
   Section("Native code");  // [acct2-bro]
@@ -5556,161 +6044,18 @@ void SettingsWindow::DrawEmulationGpu() {
   // [f2-menus] 2026-11-11 08:35 (rexglue-native 08:27): it is in a build only when CMake found ngl_vk
   // (COD3_NGL_VK=1 on both programs; Windows from 2.41.0 on), and it draws through the window's Vulkan device, so on
   // Windows turning it on also moves Graphics API off Direct3D 12.
-#if defined(COD3_NGL_VK)
-  constexpr bool kNativeBuilt = true;
-#else
-  constexpr bool kNativeBuilt = false;
-#endif
-  if (Has("cod3_native_vulkan")) {
-    Section("Renderer");
-    ImGui::BeginDisabled(!kNativeBuilt && !GetBool("cod3_native_vulkan"));  // a saved "on" can still be turned off
-    if (CvarCheckbox("Native renderer (Vulkan)", "cod3_native_vulkan", &restart_needed_)) {
-      if (Has("cod3_renderer") && Get("cod3_renderer") != "xenos") rex::cvar::SetFlagByName("cod3_renderer", "xenos");
-#ifdef _WIN32
-      if (GetBool("cod3_native_vulkan") && Has("cod3_graphics_api") && Get("cod3_graphics_api") == "d3d12")
-        rex::cvar::SetFlagByName("cod3_graphics_api", "vulkan");
-#endif
-      dirty_ = true;
-    }
-    ImGui::EndDisabled();
-    if (!kNativeBuilt)
-      ImGui::TextDisabled("Not in this build: it was built without the native renderer.");
-#ifdef _WIN32
-    else if (GetBool("cod3_native_vulkan") && Has("cod3_graphics_api") && Get("cod3_graphics_api") == "d3d12")
-      ImGui::TextDisabled("Needs Video > Display > Graphics API on Vulkan or Automatic, not Direct3D 12.");
-    Help("Off (the default): the emulated Xbox 360 GPU draws the game, as it always has. On: the port's own Vulkan "
-         "renderer draws it (still being finished, so a few things can look different); it also sets Graphics API to "
-         "Vulkan if it was Direct3D 12. Applies after a restart.");
-#else
-    Help("Off (the default): the emulated Xbox 360 GPU draws the game, as it always has. On: the port's own Vulkan "
-         "renderer draws it (still being finished, so a few things can look different). Applies after a restart.");
-#endif
-    // [acct2-bro] 2026-11-15 the rows below only matter while the emulated GPU draws
-    if (GetBool("cod3_native_vulkan"))
-      Help("With the native renderer on, the GPU emulation rows below and on GPU speed-ups do nothing.");
-  }
-
-  Section("Emulated GPU: render memory");  // [acct2-bro] 2026-11-21 was "Graphics memory" (now under Video)
-  {
-    // How the Xbox 360's EDRAM (the GPU's own render memory) is emulated.
-    const char* v[] = {"", "fbo", "fsi"};
-    const char* n[] = {"Automatic (host render targets)", "Host render targets",
-                       "Pixel shader interlock (experimental)"};
-    if (Has("render_target_path_vulkan"))
-      dirty_ |= CvarCombo("Render target emulation (Vulkan)", "render_target_path_vulkan", v, n, 3,
-                          &restart_needed_);
-    const char* dv[] = {"", "rtv", "rov"};
-    const char* dn[] = {"Automatic", "Host render targets", "Rasterizer-ordered views"};
-    if (Has("render_target_path_d3d12"))
-      dirty_ |= CvarCombo("Render target emulation (Direct3D 12)", "render_target_path_d3d12", dv,
-                          dn, 3, &restart_needed_);
-    if (Has("render_target_path_vulkan") || Has("render_target_path_d3d12"))
-      Help("Host render targets use the card's own blending but copy pictures when the game reuses its video memory "
-           "(\"transfers\" in the frame cost). Interlock never copies but costs every pixel more. Applies after a "
-           "restart.");
-  }
-  dirty_ |= CvarCheckboxHelp("Draw the game's 2x MSAA as real 2x (faster)", "native_2x_msaa",
-                             "On: your GPU's own 2x MSAA. Off: 4x keeping two of the samples, placed exactly as on "
-                             "the Xbox 360 but about twice the GPU work. Applies after a restart.",
-                             &restart_needed_);
-
-  Section("Emulated GPU: resolve readback");  // [acct2-bro] 2026-11-21 was "Resolve readback"
-  if (Has("readback_resolve")) {
-    const char* v[] = {"none", "fast", "some", "full"};
-    const char* n[] = {"Off", "Fast (recommended)", "On cache miss", "Full (accurate, slow)"};
-    dirty_ |= CvarCombo("Resolve readback (lens-flare fix)", "readback_resolve", v, n, 4,
-                        &restart_needed_);
-    Help("Copies some of the GPU's results back for the game to read; without it lens flares and the sun shine "
-         "through walls. If smoke and explosions stutter, compare On cache miss or Off.");
-  }
-  dirty_ |= CvarCheckboxHelp("Only the results the game reads", "readback_resolve_cpu_reads_only",
-                             "Off copies back every result, as the emulator first did (slower, the same picture).",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Only the parts the game reads", "readback_resolve_cpu_pages_only",
-                             "Of those, only the pieces of memory the game reads. Off copies each result whole.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Full readback without waiting", "readback_resolve_full_deferred",
-                             "With Full, the GPU emulation doesn't stop at each copy to wait for the card.",
-                             &restart_needed_);
-
-  Section("Emulated GPU: memory updates");  // [acct2-bro] 2026-11-21 was "Memory"
-  dirty_ |= CvarCheckboxHelp("Re-send all memory the game wrote, every frame", "clear_memory_page_state",
-                             "Off (the default) sends only what changed since the last frame. Turn it on only if "
-                             "something in the world goes missing or stops updating (slower).",
-                             &restart_needed_);
-}
-
-// VIDEO > GPU speed-ups (was EMULATION > GPU speed-ups): shortcuts our SDK patches added to the GPU emulation.
-// Each one is on by default
-// and was checked to draw the same picture; turning one off is for comparing, or for a picture problem.
-void SettingsWindow::DrawEmulationSpeedups() {
-  if (!Has("vulkan_reuse_draw_state") && !Has("vulkan_sampler_cache"))
-    ImGui::TextDisabled("Most of these are Vulkan only, and this build doesn't have them.");
-  else if (Has("cod3_graphics_api") && Get("cod3_graphics_api") == "d3d12")
-    ImGui::TextDisabled("The Vulkan rows below do nothing with Direct3D 12 (Video > Display > Graphics API).");
-  Help("Each was checked to draw the same picture. Untick one only to compare, or for a picture problem.");
-  Section("Draws");  // [acct2-bro] 2026-11-15 a heading like Shaders below, so the page reads as two groups
-  dirty_ |= CvarCheckboxHelp("Reuse the last draw's state when nothing changed", "vulkan_reuse_draw_state",
-                             "The biggest of these: about 9-16% more frames in 4-player split screen.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Skip slots the game rewrote unchanged", "vulkan_skip_unchanged_fetch_constants",
-                             "A texture or geometry slot written with the value it had isn't looked up again.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Cache texture samplers", "vulkan_sampler_cache",
-                             "Each texture filter setting is worked out once, not for every draw.", &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Reuse texture sets", "vulkan_reuse_texture_descriptors",
-                             "A draw with the same textures as an earlier one in the frame reuses its set.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Draw constants without copying", "vulkan_dynamic_constant_offsets",
-                             "Each draw's constants are pointed at with an offset instead of a new binding.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Copy resolved pictures straight into textures", "vulkan_resolve_into_textures",
-                             "A finished picture the game turns into a texture is copied there directly, not "
-                             "through the emulated memory.", &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Re-check rewritten geometry", "vulkan_vertex_refetch",
-                             "Geometry the game rewrote in place is sent again. Fixes a rare one-frame wrong model.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Remember each draw's textures", "vulkan_texture_memo",
-                             "Textures that haven't changed since the last draw aren't looked up again.",
-                             &restart_needed_);
-  dirty_ |= CvarCheckboxHelp("Load HD textures in the background", "texture_replacement_async",
-                             "HD texture files are read on their own thread, so the GPU emulation doesn't stop for "
-                             "them (off: stutters when new textures appear).", &restart_needed_);
-
-  Section("Shaders");
-  const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-  for (const char* cvar : {"vulkan_pipeline_creation_threads", "d3d12_pipeline_creation_threads"}) {
-    if (!Has(cvar)) continue;
-    int v = GetInt(cvar, -1);
-    // [acct2-decomp] Both rows had the label "Shader build threads", so ImGui gave them one ID: dragging one
-    // moved both (Windows, where both exist). Each its own label and ID now.
-    const bool vk = cvar[0] == 'v';
-    ImGui::PushID(cvar);
-    const bool changed = ImGui::SliderInt(vk ? "Shader build threads (Vulkan)" : "Shader build threads (Direct3D 12)",
-                                          &v, -1, static_cast<int>(hw), v < 0 ? "auto (CPUs - 1)" : "%d");
-    ImGui::PopID();
-    if (changed) {
-      rex::cvar::SetFlagByName(cvar, std::to_string(v));
-      restart_needed_ = true;
-      dirty_ = true;
-    }
-    // [acct2-bro] 2026-11-15 the CPU count in the help instead of a line of its own above the slider
-    char help[192];
-    std::snprintf(help, sizeof(help), "Threads that build a new effect's shaders the first time it appears. This PC "
-                  "has %u logical CPUs; auto uses all but one. Applies after a restart.", hw);
-    Help(help);
-  }
-  dirty_ |= CvarCheckboxHelp("Asynchronous shader compilation", "async_shader_compilation",
-                             "A new effect is drawn a moment later while its shader builds, instead of the game "
-                             "pausing for it: fewer stutters the first time.", &restart_needed_);
-  if (Has("store_shaders")) {
-    if (CvarCheckbox("Store shader cache on disk", "store_shaders", &restart_needed_)) {
-      restart_needed_ = true;  // [acct2-main] 2026-11-13 read only at start (InitializeShaderStorage)
-      dirty_ = true;
-    }
-    Help("Built shaders are kept for the next session, so effects you've seen don't stutter again. Applies after a "
-         "restart.");  // [acct2-main] the restart
-  }
+  // [rexglue-native thread2] 2026-12-01 native-only (owner 2026-12-01: "emulation is no-longer a goal, we need native
+  // only"): the "Native renderer (Vulkan)" checkbox (cod3_native_vulkan) is gone; there is no other renderer to switch
+  // to. A start without native Vulkan ends with a message instead (ngl_side.cpp StartNativeVulkan).
+  Section("Renderer");
+  // [rexglue-native thread2] 2026-12-07 lowspec (the land retires the emulated GPU): the emulated GPU's render memory, resolve readback and
+  // memory rows are gone (their settings are read by nothing while the native renderer draws), and so is GPU
+  // speed-ups (DrawEmulationSpeedups).
+  if (cod3::ngl_side::NativeStarted())
+    Help("The port's own Vulkan renderer draws the game from its own scene lists, on Windows and Linux. Its quality "
+         "settings are on VIDEO > Quality.");
+  else
+    ImGui::TextDisabled("No renderer: the game was started without a GPU (cod3_no_gpu, for debugging).");
 }
 
 // VIDEO > Native code (was SYSTEM's, before that EMULATION's; acct2-main 2026-11-28): parts of the game's own code
@@ -5755,7 +6100,8 @@ void SettingsWindow::DrawEmulationSound() {
 // cg_fov, cg_fovScale): userdata/cod3_config.cfg.
 void SettingsWindow::DrawInterface() {
   if (ResetButton("reset_interface", "interface settings")) {
-    ResetSettings({"cod3_ui_theme", "cod3_ui_text_size", "cod3_ui_opacity", "cod3_show_version"});
+    ResetSettings({"cod3_ui_theme", "cod3_ui_colors", "cod3_ui_text_size", "cod3_ui_opacity",
+                   "cod3_show_version"});  // [menus-native] f2colors: cod3_ui_colors
     // [acct2-main] 2026-11-28 the Prompts subtab's rows (they were reset with GAME) and the prompt pictures' colors
     for (const char* name : kPromptSettings) restart_needed_ |= ResetSettings({name});
     ResetGlyphColors();  // [claude-9b-think]
@@ -5809,6 +6155,9 @@ void SettingsWindow::DrawInterfaceWindow() {
     ImGui::EndCombo();
   }
   Help(chosen->description);
+  dirty_ |= DrawColorRows();  // [menus-native] 2026-12-07 f2colors (owner 22:04)
+  Help("The window's own colors. Each starts at the theme's; change any of them and the rest of the window "
+       "follows. Reset colors puts back the theme's.");
   {
     static const char* const values[] = {"14", "16", "18", "20", "24"};
     static const char* const names[] = {"Small", "Normal", "Large", "Larger", "Largest"};
@@ -5895,6 +6244,15 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
                                   ImGuiWindowFlags_NoCollapse);
   ImGui::PopFont();
   if (shown) {
+    // [rexglue-native thread2] 2026-12-01 What a person should know about the settings files, above the tabs: from
+    // the start, a file that couldn't be read (kept as .bad, nothing saved over it until a setting is changed) or a
+    // .tmp an earlier run left (kept as .unsaved), shown until F2 is closed once; and a save that is failing, shown
+    // until one works (Engine::SettingsFileLines).
+    for (const std::string& line : cod3::Engine::Get().SettingsFileLines(/*include_start_notes=*/true)) {
+      ImGui::PushStyleColor(ImGuiCol_Text, CurrentPalette().warn);
+      ImGui::TextWrapped("%s", line.c_str());
+      ImGui::PopStyleColor();
+    }
     // Tab labels in the bold font, upper case; their pages in the regular one.
     struct Tab {
       const char* label;
@@ -5957,6 +6315,7 @@ void SettingsWindow::OnDraw(ImGuiIO& io) {
   ImGui::End();
   if (!open_) {
     SaveIfDirty();
+    cod3::Engine::Get().ClearSettingsStartNotes();  // [rexglue-native thread2] 2026-12-01 seen once: enough
     if (on_close_) on_close_();
   }
 }
@@ -6145,6 +6504,7 @@ REX_HOOK_RAW(sub_82440128) {
 #endif
   const bool hide = !f2::xhair::PlanFor(cod3::ui::ActiveView(base), f2::xhair::kSpecialScope).game;
   {
+    const cod3::hud_area::WorldScope world;  // [thread2 hudarea] 2026-12-01 placed on the world (game/ultrawide.cpp)
     const cod3::crosshair_texture::Hiding hiding(hide);
 #if defined(COD3_MP)
     __imp__sub_824599A0(ctx, base);
@@ -6194,6 +6554,7 @@ REX_HOOK_RAW(sub_8245D9F8) {  // CG_DrawCrosshair (codmp_xenonf.xex)
     cod3::ui::SetNextSpread(cod3::ui::GameSpread(ctx, base));
   {  // [acct2-ocr] 2026-11-21 task 125: the quads drawn meanwhile are the crosshair's (ui/crosshair_texture.h)
     cod3::crosshair_texture::Drawing drawing;
+    const cod3::hud_area::WorldScope world;  // [thread2 hudarea] 2026-12-01 its offsets are world directions
     __imp__sub_8245D9F8(ctx, base);
   }
   cod3::ui::SetNextSpread(0.0f);
@@ -6214,6 +6575,7 @@ REX_HOOK_RAW(CG_DrawCrosshair) {
     cod3::ui::SetNextSpread(cod3::ui::GameSpread(ctx, base));
   {  // [acct2-ocr] 2026-11-21 task 125: the quads drawn meanwhile are the crosshair's (ui/crosshair_texture.h)
     cod3::crosshair_texture::Drawing drawing;
+    const cod3::hud_area::WorldScope world;  // [thread2 hudarea] 2026-12-01 its offsets are world directions
     __imp__CG_DrawCrosshair(ctx, base);
   }
   cod3::ui::SetNextSpread(0.0f);

@@ -27,6 +27,7 @@
 #include "game/button_prompts.h"  // [rexglue-native] 2026-11-17 P0 the latch per game frame
 #include "game/color_codes.h"  // [acct2-ocr] codes inside a line
 #include "game/guest.h"
+#include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 VirtualScreen; lines the HUD area placed
 #include "game/text_language.h"
 #include "ui/text_native.h"  // [acct2-ocr]
 
@@ -77,6 +78,10 @@ struct Line {
   // the latch adds keeps both; `when` is its last-seen time)
   uint32_t frame = 0;
   std::chrono::steady_clock::time_point drawn{};
+  // [thread2 hudarea] 2026-12-01 placed by the HUD area: x, y, scale are already on the whole picture's 640x480
+  // units (OnStringPlaced); id: to find the line from the game thread after OnString.
+  bool on_picture = false;
+  uint64_t id = 0;
 };
 
 std::mutex g_mutex;
@@ -328,7 +333,12 @@ void DumpFont(uint8_t* base, uint32_t font) {
   }
 }
 
+// [thread2 hudarea] the id of the line this thread noted last (0: none since its last string)
+uint64_t g_next_id = 0;               // under g_mutex
+thread_local uint64_t t_last_id = 0;
+
 void OnString(uint8_t* base, PPCContext& ctx) {
+  t_last_id = 0;  // [thread2 hudarea]
   const uint32_t font = ctx.r3.u32, text = ctx.r4.u32;
   if (font < 0x40000000u || font >= 0xF0000000u) return;
   if (REXCVAR_GET(cod3_debug_text_overlay)) DumpFont(base, font);   // [acct2-ocr]
@@ -366,11 +376,27 @@ void OnString(uint8_t* base, PPCContext& ctx) {
                 line.text, line.x, line.y, ctx.f4.f64, line.scale, line.color, font, line.line_height, line.ascent);
   }
   if (g_lines.size() > 4096) g_lines.erase(g_lines.begin(), g_lines.begin() + 2048);
+  line.id = ++g_next_id;  // [thread2 hudarea]
+  t_last_id = line.id;
   g_lines.push_back(std::move(line));
   ctx.r8.u64 = ctx.r8.u32 & 0x00FFFFFFu;   // the game draws it invisibly (keeps its place)
 }
 
-void Draw(float ax, float ay, float aw, float ah) {
+void OnStringPlaced(float x, float y, float y_scale) {
+  if (!t_last_id) return;
+  std::lock_guard lock(g_mutex);
+  for (auto it = g_lines.rbegin(); it != g_lines.rend(); ++it) {
+    if (it->id != t_last_id) continue;
+    it->x = x;
+    it->y = y;
+    it->scale = y_scale;
+    it->on_picture = true;
+    break;
+  }
+  t_last_id = 0;
+}
+
+void Draw(float ax, float ay, float aw, float ah, float px_area, float py_area, float pw_area, float ph_area) {
   if (aw < 1.0f || ah < 1.0f) return;
   std::vector<Line> lines;
   ImFont* font = nullptr;
@@ -462,22 +488,27 @@ void Draw(float ax, float ay, float aw, float ah) {
   }
   cod3::prompts::PresentProbeShown(cod3::prompts::ProbeElement::kText, font && !lines.empty());  // [rexglue-native flicker 2026-11-17] (debug)
   if (!font || lines.empty()) return;
-  const float sx = aw / 640.0f, sy = ah / 480.0f;
+  // [thread2 hudarea] each line over its own area: the menus' (as before) or the whole picture's (the HUD area
+  // placed it); the game's virtual-screen units either way (game/hud_area.h VirtualScreen; was 640 / 480 typed)
+  const cod3::hud_area::Size screen = cod3::hud_area::VirtualScreen();
   const float dy = float(REXCVAR_GET(cod3_text_overlay_dy)), user = float(REXCVAR_GET(cod3_text_overlay_scale));
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   for (auto it = lines.rbegin(); it != lines.rend(); ++it) {   // in the game's order
     const Line& l = *it;
+    const bool pic = l.on_picture && pw_area >= 1.0f && ph_area >= 1.0f;
+    const float ax_l = pic ? px_area : ax, ay_l = pic ? py_area : ay;
+    const float sx = (pic ? pw_area : aw) / screen.w, sy = (pic ? ph_area : ah) / screen.h;
     const uint32_t a = l.color >> 24, r = (l.color >> 16) & 0xFF, g = (l.color >> 8) & 0xFF, b = l.color & 0xFF;
     if (a == 0) continue;
     const float px = em * (l.line_height / kGameLineHeight) * l.scale * sy * user;
     if (px < 2.0f) continue;
     // On the game's baseline: its y is the top of the line box, its ascent below
     // that; ImGui puts the font's own ascent (hhea, as in .overlay.txt) above it.
-    const float baseline = ay + (l.y + l.ascent * l.scale + dy) * sy;
+    const float baseline = ay_l + (l.y + l.ascent * l.scale + dy) * sy;
     const float top = baseline - ascent * (px / em);
     // ^0-^9 / ^: inside the line (a player's name): its runs in their colors (game/color_text.h), codes not drawn.
     namespace cc = cod3::color_codes;
-    float x = ax + l.x * sx;
+    float x = ax_l + l.x * sx;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t rainbow_n = 0;
     auto put = [&](std::string_view piece, uint32_t rgba) {   // rgba 0xRRGGBBAA, or 0 for the line's own color

@@ -20,6 +20,7 @@
 #endif
 
 #include "game/list_memory.h"  // [claude-9b-think]
+#include "game/render_job.h"
 #include "game/thread_profiler.h"
 #include "game/viewmodel_flip.h"
 
@@ -85,7 +86,7 @@ REX_EXTERN(__imp__sub_82130980);
 REX_HOOK_RAW(sub_82130980) {
   const uint64_t wall0 = NowMicros(), cpu0 = ThreadCpuMicros();
   ++t_in_job;
-  __imp__sub_82130980(ctx, base);
+  cod3::RenderJob::Shared().Run(ctx, base, __imp__sub_82130980);
   --t_in_job;
   g_job_cpu_us.fetch_add(ThreadCpuMicros() - cpu0, std::memory_order_relaxed);
   g_job_wall_us.fetch_add(NowMicros() - wall0, std::memory_order_relaxed);

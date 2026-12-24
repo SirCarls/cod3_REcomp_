@@ -32,8 +32,9 @@
 #include "game/thread_profiler.h"
 
 REXCVAR_DEFINE_BOOL(cod3_gpu_wait_sleeps, true, "cod3/Performance",
-                    "While the game waits for the graphics emulation, its thread sleeps instead "
-                    "of keeping a CPU core busy (off: the game's own spin)")
+                    "While the game waits for the GPU command thread (it reads the game's Direct3D "
+                    "commands and hands them to the native renderer), its thread sleeps instead of "
+                    "keeping a CPU core busy (off: the game's own spin)")  // [rexglue-native thread2] 2026-12-07 lowspec
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {

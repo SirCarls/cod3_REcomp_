@@ -176,13 +176,6 @@ class LayoutAndCommands(Folder):
         for flag in ("-DSDL3_DIR=s", "-DFH_FFMPEG_SOURCE_DIR=f", "-DFH_IMGUI_DIR=i"):
             self.assertIn(flag, cmd)
 
-    def test_sdk_parts_found_only_whole(self):
-        lay = self.lay()
-        self.assertEqual(fh.sdk_parts(lay), fh.SdkParts(None, None, None))
-        (lay.sdk / "thirdparty" / "imgui").mkdir(parents=True)
-        (lay.sdk / "thirdparty" / "imgui" / "imgui.h").write_text("", encoding="utf-8")
-        self.assertEqual(fh.sdk_parts(lay).imgui, lay.sdk / "thirdparty" / "imgui")
-
 
 class BackEdge(Folder):
     def test_found_and_counted(self):
@@ -324,19 +317,53 @@ class WindowsVersion(Folder):
                                      Path("w/libvulkan-1.a"), Path("imgui"))
         cmd = fh_windows.configure_command(Path("cmake"), Path("ninja"), lay.fh_src, lay.work / "build-windows",
                                            Path("tc.cmake"), lay.xboxrecomp, lay.gen, libs, Path("glslc"), "py",
-                                           None)
+                                           Path("ff"))
         for flag in (f"-DFH_GEN_DIR={lay.gen}", f"-DXBOXRECOMP_DIR={lay.xboxrecomp}", "-DCMAKE_TOOLCHAIN_FILE=tc.cmake",
                      "-DFH_SDL3_INCLUDE_DIR=sdl/include", "-DFH_SDL3_LIBRARY=sdl/libSDL3.a",
                      "-DVulkan_INCLUDE_DIR=vk/include", "-DNGL_VK_VULKAN_INCLUDE_DIR=vk/include",
                      "-DVulkan_LIBRARY=w/libvulkan-1.a", "-DFH_GLSLC=glslc", "-DNGL_VK_GLSLC=glslc",
-                     "-DFH_IMGUI_DIR=imgui", "-DCMAKE_EXE_LINKER_FLAGS=-static",
+                     "-DFH_IMGUI_DIR=imgui", "-DFH_FFMPEG_SOURCE_DIR=ff", "-DCMAKE_EXE_LINKER_FLAGS=-static",
                      f"-DCMAKE_C_FLAGS={bro_windows.C_FLAGS}"):
             self.assertIn(flag, cmd)
         self.assertEqual(cmd[1:3], ["-S", str(lay.fh_src)])
-        self.assertFalse([c for c in cmd if c.startswith(("-DBRO_", "-DFH_FFMPEG"))])   # nothing of Big Red One's
-        with_films = fh_windows.configure_command(Path("cmake"), None, lay.fh_src, lay.work / "b", Path("tc"),
-                                                  lay.xboxrecomp, lay.gen, libs, Path("glslc"), "py", Path("ff"))
-        self.assertIn("-DFH_FFMPEG_SOURCE_DIR=ff", with_films)
+        self.assertFalse([c for c in cmd if c.startswith("-DBRO_")])   # nothing of Big Red One's
+
+    def test_the_films_have_their_ffmpeg_with_and_without_the_sdk(self):   # [portable-1221] 2026-12-22
+        from c3w import bro_windows, fh_windows
+        lay, git, runner = self.lay(), Path("git"), mock.Mock(**{"capture.return_value": (1, "")})
+        from_the_sdk = lay.sdk / "thirdparty" / "FFmpeg"
+        self.assertEqual(fh_windows.film_downloads(from_the_sdk, lay.tools, git, runner), [])
+        self.assertEqual(fh_windows.film_source(from_the_sdk, lay.tools, git, runner, mock.Mock()), from_the_sdk)
+        item, = fh_windows.film_downloads(None, lay.tools, git, runner)
+        self.assertEqual(item.key, "bro-src-FFmpeg")
+        self.assertIn(lay.tools, Path(item.where).parents)
+        with mock.patch.object(bro_windows, "ensure_source", return_value=Path(item.where)) as fetch:
+            self.assertEqual(fh_windows.film_source(None, lay.tools, git, runner, mock.Mock()), Path(item.where))
+        self.assertEqual(fetch.call_args[0][0], "FFmpeg")
+
+    def test_a_windows_pc_is_asked_for_the_films_ffmpeg_first(self):
+        """On the one list before anything starts, and only when Call of Duty 3's SDK isn't in the work folder."""
+        from c3w import bro_windows
+        lay = self.lay()
+        host = bro_windows.HostTools(Path("git"), Path("cmake"), Path("ninja"), Path("glslc"))
+        options = fh.BuildOptions(source="d", output_dir="o", work_dir="w")
+        runner = mock.Mock(**{"capture.return_value": (1, "")})
+
+        def asked():
+            with mock.patch.object(fh, "IS_WINDOWS", True), \
+                    mock.patch.object(bro_windows, "find_host_tools", return_value=host), \
+                    mock.patch.object(bro, "downloads", return_value=[]), \
+                    mock.patch.object(fh.APPROVAL, "require", side_effect=common.Cancelled()) as require:
+                with self.assertRaises(common.Cancelled):
+                    fh._build_steps(options, lay, self.root / "work", mock.Mock(), runner, mock.Mock(), mock.Mock(),
+                                    lambda number: None)
+            return [item.key for item in require.call_args[0][0]]
+
+        self.assertEqual(asked(), ["bro-src-FFmpeg"])
+        ffmpeg = lay.sdk / "thirdparty" / "FFmpeg"
+        ffmpeg.mkdir(parents=True)
+        (ffmpeg / "configure").write_text("", encoding="utf-8")
+        self.assertEqual(asked(), [])
 
     def test_a_cache_without_glslc_or_vulkan_is_turned_down(self):
         from c3w import fh_windows
@@ -393,7 +420,7 @@ class WindowsVersion(Folder):
         lay.work.mkdir(parents=True)
         disc = fh.Disc("folder", self.disc(), "f" * 32, bro.xbe_info(fake_xbe("Call of Duty: Finest Hour")), 2, 3,
                        fh.DiscRow("f" * 32, "Europe v3", EDGE, ""))
-        need = fh.WORK_ROOM + bro.LIFT_CACHE_ROOM
+        need = fh.WORK_ROOM + bro.LIFT_CACHE_ROOM + bro.sdk_room(lay)
         usage = mock.Mock(free=need + 1)
         with mock.patch.object(fh.shutil, "disk_usage", return_value=usage):
             fh.check_room(disc, lay)

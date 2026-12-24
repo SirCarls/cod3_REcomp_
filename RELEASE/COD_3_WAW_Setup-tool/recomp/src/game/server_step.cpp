@@ -43,6 +43,9 @@
 // PlaceRiderBody below).
 
 #include "game/server_step.h"
+#include "game/client_look.h"  // the client game's looks between updates
+#include "timing/game_clock.h"  // the longest frame the game is given
+#include "game/turn_time.h"  // [acct2-main] 2026-11-28 the view's turn by the frame's real time (ClientTurnTime below)
 
 #include <algorithm>
 #include <chrono>
@@ -67,6 +70,10 @@
 #include "game/keybinds/binds.h"  // [input-port] 2026-11-24 NoteGameUpdate
 #include "game/movement/step_view.h"  // [claude-9b] the aim and lean drawn between steps
 #include "game/ride_bones.h"  // [claude-9b-think] cod3_blend_ride_bones: the ridden vehicle's turret and gun
+#include "game/turret_aim.h"  // [rexglue-native thread2 turretaim] cod3_server_smooth_turret: the mounted gun
+#include "game/mouse_look.h"  // [rexglue-native thread2 turretaim] cod3_server_cmd_split: the mouse taken by time
+#include "game/ngl_side.h"  // [rexglue-native thread2 clocksweep] dm4: EffectListCounts
+#include "game/pose_blend.h"  // [acct2-main] 2026-11-28 round H cod3_blend_pose_bones: every animated model's bones
 
 // [claude-9b] 2026-10-26 23:20: off by default again (owner 23:16: "People and various other entities
 // are flickering"). Above 60 fps, frames without an update drew fewer things (bench serverhz1: 3228
@@ -74,7 +81,8 @@
 // things drawn between updates") and 6 of its runs ended in a crash. Back on once those are fixed.
 // [claude-9b] 2026-10-27 02:20: on again at 60 (owner 00:14: "start on the 60hz. This is priority
 // one"). The crash was the local client's packet queue overflowing (SV_SendClientMessages and the
-// NET_SendLoopPacket hook), the missing things the animated models' draw flag (cod3_server_step_draw);
+// NET_SendLoopPacket hook), the missing things the animated models' draw flag (the marking pass on frames without an
+// update);
 // the smoothing runs. Runs c9b-draw-on/-long (blkbrn 50 s and 131 s) and c9b-draw-stlo (saint_lo):
 // no errors or crashes, as many models drawn in frames with and without an update.
 REXCVAR_DEFINE_INT32(cod3_server_hz, 60, "cod3/Game",
@@ -124,9 +132,17 @@ REXCVAR_DEFINE_BOOL(cod3_server_smooth_view, true, "cod3/Game",
 // & 0x6000, as fov.cpp's vehicle_view reads it; movement/NOTES.md: turret 0x2000 / 0x4000). Like the tank's turret it
 // is drawn between the last two updates (one update behind at most); a view that turns between updates is left as it
 // is (ViewAnglesToDraw's own test), so this changes nothing where the game already turns it every frame.
+// [rexglue-native thread2 turretaim] 2026-12-07 That never ran on a gun (helpers/turretaim/TURRETAIM.md section 2): the
+// player's Pmove writes +172 from every usercmd, so ViewAnglesToDraw's "turned since the update" test left the view
+// in every frame the mouse moved, and the gun's camera (0x82447D48 mode 13, 0x824457F0) doesn't take +172 anyway: it
+// takes the gun's tag_gunner_barrel, which the game's aim (0x82559C50) poses only in its updates. The branch is gone;
+// the switch is now game/turret_aim.cpp's: the gun's aim at this frame by the game's own rule, its bones turned to it
+// before the camera reads them, put back before any game code. Off: the old behavior (the camera and the gun as the
+// last update left them).
 REXCVAR_DEFINE_BOOL(cod3_server_smooth_turret, true, "cod3/Game",
-                    "With cod3_server_smooth_view, on a mounted gun (an MG42, a flak gun, a crane) the view turns "
-                    "smoothly between the game's updates too; off: it turns in steps of the update rate")
+                    "On a mounted gun (an MG42, a .30 cal, a flak gun) the gun and the view follow the mouse in every "
+                    "frame, by the game's own aim rule (its arcs and its turn speed); off: they move in steps of the "
+                    "game's update rate (60 a second)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // [claude-9b-think] 2026-10-27 UNTESTED The first-person view on a vehicle the player drives or rides (owner 09:56:
@@ -158,11 +174,18 @@ REXCVAR_DEFINE_INT32(cod3_server_smooth_ride, 1, "cod3/Game",
 // 6 the seat after the driver's), 12 the seat the update put the player in (ps origin). The ride moves and turns each
 // of these with the vehicle as it is drawn. Bit n: camera mode n. The default leaves out the turrets (4, 5: the view
 // angles there are drawn between updates already, cod3_server_smooth_view) and third person off a vehicle (1).
-REXCVAR_DEFINE_INT32(cod3_server_smooth_ride_cams, 12749,  // modes 0, 2, 3, 6, 7, 8, 12, 13
+// [rexglue-native thread2 turretaim] 2026-12-07 modes 4 and 5 (the tank's turret views, 0x82446598 / 0x82446A28)
+// added: their eye is tag_turret's world point from 0x8254EC98, i.e. the hull's server pose (+336/+352, the last
+// update) with the turret bones ride_bones already put at the drawn instant, so it led the drawn hull by Back() x one
+// update of the hull's move and turn (up to speed / 60 units). RideViewOffset re-expresses that point from the hull at
+// the update onto the hull as drawn (exact for a point fixed to the hull); the angles stay as before (the view's own,
+// cod3_server_smooth_view first; RideViewAngles removes only a turn the update itself gave the view). Old default:
+// 12749 (modes 0, 2, 3, 6, 7, 8, 12, 13).
+REXCVAR_DEFINE_INT32(cod3_server_smooth_ride_cams, 12797,  // modes 0, 2, 3, 4, 5, 6, 7, 8, 12, 13
                      "cod3/Game",
                      "With cod3_server_smooth_ride, the camera modes of the game's view setup it applies to, one bit "
-                     "each (bit n: mode n; 0 the eye, 2/3 a driver's views, 6/7/8/13 a seat's camera, 12 linked to a "
-                     "vehicle; 4/5 the turrets are left out)")
+                     "each (bit n: mode n; 0 the eye, 2/3 a driver's views, 4/5 the tank's turret views, 6/7/8/13 a "
+                     "seat's camera, 12 linked to a vehicle); 12749: as before 2026-12-07 (4/5 left out)")
     .range(0, (1 << 23) - 1)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -171,6 +194,21 @@ REXCVAR_DEFINE_INT32(cod3_server_smooth_ride_cams, 12749,  // modes 0, 2, 3, 6, 
 // vehicle was drawn from that pose only where the game draws it at its update position (a plain copy of +336 / +32),
 // and otherwise by whatever drew it (the game's own placing, or the other smoothing). On: the ridden vehicle is drawn
 // from the camera's pose whatever its trajectory type and whatever the game drew, so the two agree by construction.
+// [vmalign] 2026-12-07 part A (VMALIGN.md section 10). The driver's views (modes 2 and 3: 0x8244FC00 -> 0x8244F8E0, and
+// 0x82450088 which calls it) build the camera's turn from the ridden vehicle's server yaw (+0x160 = +352, read as a
+// short angle) times the player's view (ps +0xAC), so the camera turned with the hull of the update (U) while the hull
+// is drawn at R: the inside of the vehicle turned against the eye by the hull's yaw rate x Back() x one update (up to
+// 1 degree at 60 degrees/s), the world behind it shifting by that against the dashboard. RideTurnCamera leaves 2 and 3
+// (its seat-tag rule turns by the whole hull pose; this camera follows the yaw alone). On: after the view setup the
+// camera's angles and axis are turned about the world's up by the hull's drawn yaw minus the update's, and put back
+// after the frame is drawn (0x8244F8E0 may ease the camera's angles toward their target, cg +4544, at 15/s: that state
+// stays the game's own). Off: the old behavior.
+REXCVAR_DEFINE_BOOL(cod3_server_smooth_ride_driver_turn, true, "cod3/Game",
+                    "With cod3_server_smooth_ride, the driver's views turn with the vehicle as it is drawn between the "
+                    "game's updates (off: they turn with the vehicle's pose of the last update, ahead of the drawn "
+                    "vehicle by up to one update's turn)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(cod3_server_smooth_ride_vehicle, true, "cod3/Game",
                     "With cod3_server_smooth_ride, the vehicle the player rides is drawn from the same pose the "
                     "camera is placed on, whatever way the game itself draws it, so its inside stays still on the "
@@ -240,6 +278,31 @@ REXCVAR_DEFINE_BOOL(cod3_server_smooth_linked_keep, true, "cod3/Game",
 // On: in those modes the camera's angles are drawn between their values at the last two updates too, by Back(), when
 // they changed in the updates alone (a view the player turns between updates is left as it is), and its axis turned
 // with them; not a cut (90 degrees or more in an update).
+// [vmalign] 2026-12-07 part A (VMALIGN.md 10.7). Linked to a vehicle without riding it (mode 12: St-Bert's truck,
+// crssrds), the camera's angles are the playerState's view (ps +0xAC = client +172), which the client makes every frame
+// from the newest usercmd plus delta_angles; the game turns the carried player with the vehicle by turning delta_angles
+// in its updates. ViewAnglesToDraw and RideViewAngles leave mode 12 (no ridden vehicle, no gun), and LinkedTurn below
+// draws the update's turn only while the player does not look around, so with free look the vehicle's turn was drawn
+// at the update (up to 0.38 degrees ahead of the truck on St-Bert's bend). On: delta_angles' turn in each update is
+// kept per update (in GameUpdates, as AdvanceRide), and the view is drawn turned back by Back() x that turn: the
+// vehicle's part at R, the player's look at the newest input. LinkedTurn then does not turn that frame (nothing turns
+// twice). Off: the old behavior.
+REXCVAR_DEFINE_BOOL(cod3_server_smooth_linked_parent_turn, true, "cod3/Game",
+                    "With cod3_server_smooth_linked, the view of a player carried by a vehicle turns with the vehicle "
+                    "as it is drawn between the game's updates, also while the player looks around (off: the "
+                    "vehicle's turn is drawn at the update when the player looks around)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// [vmalign] 2026-12-07 part A (VMALIGN.md 10.8). One cut decision for the ridden vehicle and everything on it: when
+// the ride's pose can't be drawn between updates (RideDrawnPose false: a cut, a teleport, the game moved it since the
+// update), the hull, its riders, its turret bones and the camera are all drawn where the update left them. Before,
+// the hull and riders fell back to their own history (BodyPose's blend), the camera to the player's history
+// (PlayerViewOffset), and the turret bones to ride_bones' own: each could blend while another did not.
+REXCVAR_DEFINE_BOOL(cod3_server_smooth_ride_one_cut, true, "cod3/Game",
+                    "With cod3_server_smooth_ride, the ridden vehicle, its riders, its turret and the camera take one "
+                    "decision whether to draw between updates (off: each decides on its own)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(cod3_server_smooth_linked_turn, true, "cod3/Game",
                     "With cod3_server_smooth_linked, its camera also turns smoothly between the game's updates when "
                     "the game turns it (a ride taking a bend); off: it turns in steps of the update rate")
@@ -277,6 +340,32 @@ REXCVAR_DEFINE_BOOL(cod3_server_draw_subms, true, "cod3/Game",
                     "rates that aren't a whole number of milliseconds a frame); off: by whole milliseconds")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// [rexglue-native thread2 motion] 2026-12-01 DRAFT, UNTESTED (owner 04:30 "movement feels really jittery when fps
+// [rexglue-native thread2 motion] 2026-12-01 DRAFT, UNTESTED, default off for the A/B (coordinator; helpers/xref-bro
+// XREF-BRO.md N1, re-checked here: helpers/motion/CAUSES.md cause N1). The things drawn between updates keep their
+// last two places in histories advanced at DRAW time (Advance, SmoothDrawnAngles, BodyPose), and took "the place
+// before" only when exactly one update ran since their last draw (`update + 1 == g_clock.updates`). Below 60 fps about
+// half the frames run 2 updates (GameUpdates), so those frames drew soldiers, vehicles and turrets at the latest update
+// (nothing to draw between) and the 1-update frames one update back: up to a whole update of motion forward and back,
+// frame after frame, while the player and the camera (advanced per update in GameUpdates) stayed smooth.
+// On (the root fix, coordinator 2026-12-01: "root cause only"): the entities' histories are advanced at EACH update
+// inside GameUpdates (KeepHistoriesAtUpdate), as the player, the view and the ride already are, so the draw always
+// interpolates between the true u-1 and u with Back()'s share, however many updates ran. Recorded per update: the
+// place the draw reads, the body's server origin and angles, and the INPUTS of the drawn angles (+128 is computed by the
+// client game's draw, CG_CalcEntityLerpPositions 0x8243CD70 -> 0x82438B68, from the angle trajectory and
+// cg.frameInterpolation; the angles of u-1 and u are made again at the draw from those inputs, SmoothDrawnAngles).
+// The cameras the view setup 0x824505E8 makes at draw time (modes 15, 21, 12) are made from per-update inputs too
+// (KeepCameraInputs / CameraFromInputs: the scene camera's pose, the playerState origin and view angles, the entity
+// mode 21 aims at); only the view setup's output is moved, the inputs themselves are never written.
+// Composable with cod3_draw_steady_delay: Back() is one update's share either way. Above 60 fps every frame runs 0 or 1
+// update: the histories hold the same two updates as before.
+// One setting for the whole screen.
+REXCVAR_DEFINE_BOOL(cod3_draw_update_snapshot, true, "cod3/Game",
+                    "Below 60 fps: frames that run two or more game updates still draw soldiers, vehicles and turrets "
+                    "between their places (off: those frames draw them at the latest update, the others one update "
+                    "back, so they jitter forward and back when the frame rate is under 60)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 // [acct2-bro] 2026-11-14 rn92b (owner 16:37: the vehicle and the player jitter together; 14:53: "something seems off
 // at high fps"). The client's part of a frame (after the updates) gets the frame's time block back as Com_Frame set
 // it: whole milliseconds. Turning the view with a stick goes by it: in Falaise's seat (t114, ~330 fps) frames of 2.5 to
@@ -284,13 +373,41 @@ REXCVAR_DEFINE_BOOL(cod3_server_draw_subms, true, "cod3/Game",
 // On: the block's seconds (+12) are the frame's real time for the client's part (the milliseconds the game counted,
 // plus the change in the part it hasn't counted yet, cod3_server_draw_subms's), so over time they add up to the
 // same; the game's updates and its whole-millisecond clock are unchanged. Off (the default until tested): as before.
-REXCVAR_DEFINE_BOOL(cod3_server_client_subms_dt, false, "cod3/Game",
+// [acct2-main] 2026-11-28 on by default (owner 14:25 "Start going through all the cods we are working on and fix all
+// these", 14:26 "any framerate without problems"; FRAMERATE-AUDIT-2026-11-28 item 5, C4 and C5: the effects clock
+// 0x82430108 reads the same block): checked by its maths (the seconds over a stretch are the game's milliseconds
+// within one; at 20 fps a frame is 50 whole milliseconds, so nothing changes there) and by round C's runs
+// (acct2-main/fps/fixC: St-Bert walking and turning with no limit and at 144, cod3mp's 2-player split screen with no
+// limit, cod3.exe under Wine: 0 errors with it on, and its rn92b line in each).
+// [acct2-main] 2026-11-28 round G: the block's +12 is not what turns the view: the stick turns in CL_MouseMove by the
+// client frame's whole msec (0x829C41E4) and the turn keys in CL_AdjustAngles by the server frame's (kSvFrameMsec),
+// which is why rn92b's t116 saw only 15 % -> 13 % in Falaise's seat. This setting now also scales both turns by the
+// frame's real time over those milliseconds (ClientTurnTime below, game/turn_time.h; the hooks in
+// game/aim_sensitivity.cpp and game/mouse_look.cpp); cod3mp has the same setting (game/mp/server_step_mp.cpp).
+REXCVAR_DEFINE_BOOL(cod3_server_client_subms_dt, true, "cod3/Game",
                     "The client's frame time (turning the view with a stick, the weapon's sway, effects) by the real "
                     "time to a fraction of a millisecond instead of whole milliseconds; the game's updates and its "
                     "clock are unchanged")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // [claude-9b] 2026-10-27
+// [rexglue-native thread2 turretaim] 2026-12-07 (helpers/turretaim/TURRETAIM.md sections 6b and 8; owner rule 16, every
+// frame rate the same). A frame runs its updates first and then one usercmd (CL_Frame 0x82511B28: CL_CreateNewCommands,
+// CL_WritePacket, SV_ClientThink), so below 60 fps, or through a hitch, all of a frame's updates read one usercmd: the
+// first gets the whole mouse turn and the others none. Where the game limits a turn per update (a mounted gun:
+// 0x82559C50 moves at most 300 degrees a second x the update's time, then puts the view back on the gun), the rest is
+// lost: the gun's top speed was min(300, 5 x fps) degrees a second (150 at 30 fps, 100 at 20). Now, before each of a
+// frame's updates after the first, the same three calls build and run one more usercmd, as a frame at a higher rate
+// would have (a usercmd between each two updates), at the server's time (no lead) and with the mouse's motion up to
+// the matching part of the frame's real time (the motion queue's own time-sliced take: each count is taken once); the
+// turn keys and the stick get the same share of the frame's turn. The frame's own usercmd takes the rest. Nothing else
+// is written. Off: one usercmd a frame (the old behavior).
+REXCVAR_DEFINE_BOOL(cod3_server_cmd_split, true, "cod3/Game",
+                    "Below 60 fps (or through a hitch) a usercmd between each two of a frame's game updates, each "
+                    "with its share of the frame's mouse motion and turn, so the updates turn as at 60 fps (a mounted "
+                    "gun's turn speed); off: one usercmd a frame, its turn all in the frame's first update")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(cod3_server_client_time, true, "cod3/Game",
                     "Above cod3_server_hz frames a second, the client game's clock runs on between the "
                     "game's updates (effects, the view and the weapon move every frame); off: it stands "
@@ -311,11 +428,8 @@ REXCVAR_DEFINE_BOOL(cod3_server_client_time, true, "cod3/Game",
 // of frame: runs c9b-flick-*, c9b-cull, c9b-bones). Now such a frame runs that call alone, as the
 // corpse fix runs the ragdolls' pose part alone between physics steps: the models are drawn in the
 // last update's pose (their bones do not change between updates: the animation runs in G_RunFrame).
-REXCVAR_DEFINE_BOOL(cod3_server_step_draw, true, "cod3/Game",
-                    "With cod3_server_hz, frames without a game update still draw the soldiers, "
-                    "vehicles and other animated models, in the last update's pose; off: those frames "
-                    "leave them out (they flicker above the update rate)")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [rexglue-native thread2] 2026-12-01: always on, no setting (a correctness fix needs no switch; owner 11-30 "stop
+// these band-aid fixes"): the console's frame ran this marking pass before every draw.
 
 // [rexglue-native npc] 2026-11-09 (owner 15:37: "NPC animations and skeletons can get malformed at low fps. This can't
 // be FPS based"; 15:38: Mace, the soldier against the tank at the start, around 38 fps, emulated and native rendering).
@@ -340,6 +454,42 @@ REXCVAR_DEFINE_BOOL(cod3_anim_lod_between_updates, true, "cod3",
                     "When a frame runs two or more game updates (below cod3_server_hz frames a second), each update "
                     "after the first sees the soldiers and other animated models the last frame drew as drawn, as on "
                     "the console (their animation detail and the game's on-screen checks); off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [rexglue-native thread2 vmalign] 2026-12-07 the moment each drawn part is placed at, one line a drawn frame
+// (helpers/vmalign/tools/dmcheck.py reads it): the frame's updates, the game clock, the client game's time (the view
+// weapon's animation and offsets), the draw moment R (Back()), the camera and the view weapon as placed, and how many
+// models pose_blend blended at the frame's start (their tags read at R).
+REXCVAR_DEFINE_INT32(cod3_debug_draw_moment, 0, "cod3",
+                     "Log one line for each of the next N drawn frames: the moment each drawn part is placed at "
+                     "(game clock, client game time, draw moment), the camera and the first-person weapon "
+                     "(0: off; setting it again starts again)")
+    .range(0, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [rexglue-native thread2 clocksweep] 2026-12-08 batch 1 (helpers/clocksweep/CLOCKSWEEP.md, root R2). The client game
+// places the start of a fired bullet's tracer and its whiz-by sound for every other entity (soldiers, vehicle guns, a
+// tank's coax, tag_gunner_flash) by CG_CalcMuzzlePoint 0x82444E88 -> 0x8254EC98 -> 0x8254D2A8: the tag's bone times AnglesToAxis(+352)
+// at +336, the SERVER pose of the last update (u). The body it hangs on is drawn at R (PlaceVehicleBody, PlaceRiderBody:
+// cod3_server_smooth_body), so the flash led the drawn barrel by Back() x one update of the hull's motion (5 units at
+// 300 u/s), a 60 Hz sawtooth above 60 fps (part of the owner's "flickering of effects attached to vehicles"; the
+// larger part is batch 2's effects drawn one list late, ngl_side.cpp). With this on, a
+// tag read by CG_CalcMuzzlePoint inside the client game's frame (CG_DrawActiveFrame) is carried by the same rigid move
+// the draw gives its body (BodyMove from the server pose to the drawn one): only 0x8254D2A8's own output is changed,
+// after it returns. Calls from the game's updates (Bullet_Fire_Extended 0x82565400 -> 0x8244D320, the server's shot)
+// never run inside CG_DrawActiveFrame and are left exactly as they are. Off: as before.
+REXCVAR_DEFINE_BOOL(cod3_draw_tags_on_drawn_body, true, "cod3/Game",
+                    "With cod3_server_smooth_body, the tracer starts and whiz-by sounds the client game places at an "
+                    "entity's gun tag follow the body as it is drawn this frame, not its pose at the last game update "
+                    "(off: as before)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// [rexglue-native thread2 clocksweep] 2026-12-08 V3 (TURRETAIM V3, helpers/clocksweep/CLOCKSWEEP.md 4.3). A tank's
+// treads and gears scroll by a texture offset 0x8241CAD0 computes as the tank is drawn, from two distances in the
+// vehicle's info (+0x53C right, +0x540 left) that only the vehicle's update adds to (0x8253B5F0, from the vehicle think
+// 0x8256B460, msec x speed x 0.00568 plus the turn). The hull is drawn between its last two updates (BodyPose); with
+// this on, the scroll is drawn at the same moment: the distances between the two the last update left, by Back().
+// Off: as before (the scroll at the update while the hull is drawn between updates: up to one update of scroll ahead).
+REXCVAR_DEFINE_BOOL(cod3_draw_treads_on_drawn_body, true, "cod3/Game",
+                    "With cod3_server_smooth_body, a tank's treads and gears scroll with the hull as it is drawn this "
+                    "frame, not as the last game update left them (off: as before)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // [rexglue-native npc] 2026-11-09 so a run's screenshots can be matched to the frames that ran two or more updates.
 REXCVAR_DEFINE_INT32(cod3_debug_frame_updates, 0, "cod3",
@@ -391,6 +541,23 @@ REXCVAR_DEFINE_BOOL(cod3_server_step_sync, true, "cod3/Game",
                      "next starts, as a drawn frame between them would; off: they start at once")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// [thread2 clockalign] 2026-12-07 (helpers/clockalign/CLOCKALIGN.md, class "script movers"). Only TR_INTERPOLATE (and
+// TR_STATIONARY with cod3_server_smooth_stationary) things are drawn between the last two updates, one update behind.
+// The client game evaluates every other trajectory itself, at cg.time: a script's moveto / rotateto (TR_LINEAR_STOP),
+// a steady mover (TR_LINEAR): doors, lifts, carts, planes on paths, the script models riding them. So those were drawn
+// up to one update AHEAD of the soldiers, vehicles and bones next to them (and of anything standing on them). On (the
+// default): those two linear kinds are drawn at the same moment as the rest (server_step::DrawInstantMs), from their
+// own trajectory: base + delta x (t - trTime) / 1000, t = cg.time less how far that moment is behind the game's clock
+// (TR_LINEAR_STOP held at trTime + trDuration and never before trTime, as Q3's BG_EvaluateTrajectory has it; Q3 for the
+// rule and names only). Each is checked first: the game's drawn value must be that formula at cg.time, else it is left
+// alone (another type numbered so, or an origin another rule wrote). Put back by PutBackDrawn, as the others. Off: the
+// game's cg.time, as before (the proof switch). One rule for every split-screen view (each view's cg.time is the
+// game's one clock in the campaign).
+REXCVAR_DEFINE_BOOL(cod3_draw_movers_at_instant, true, "cod3/Game",
+                    "With cod3_server_smooth, things moved along a straight path by the level's script (doors, lifts, "
+                    "carts, planes) are drawn at the same moment as the soldiers and vehicles; off: at the client "
+                    "game's time, up to one update ahead of them, as before")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_debug_server_step, false, "cod3",
                     "Log once a second the game updates, the frames and the things drawn between "
                     "updates (cod3_server_hz)");
@@ -431,7 +598,9 @@ constexpr int32_t kTrStationary = 0;        // [claude-9b] drawn at its trajecto
 constexpr uint32_t kEntTrBase = 32;         // [claude-9b] the position trajectory's base (vec3)
 constexpr uint32_t kEntNumber = 500;        // [claude-9b] the entity's number
 
-constexpr int kMaxTicksPerFrame = 6;
+// The most updates one frame can be due: every one of them runs, each its own fixed length, so a frame of any length the
+// clock gives keeps the game at real time (10 fps: 6 at 60 a second, 5 fps: 12).
+constexpr int MaxTicksPerFrame(int hz) { return timing::GameClock::kLongestFrameMs * hz / 1000 + 1; }
 constexpr float kMaxSmoothedMove = 128.0f;  // more in one update: a teleport, not smoothed
 // [claude-9b] 2026-10-27 the angles (cod3_server_smooth_view and the drawn angles)
 constexpr uint32_t kEntDrawnAngles = 128;    // the angles the client game draws it with (0x82438B68)
@@ -439,8 +608,8 @@ constexpr uint32_t kEntClient = 528;         // the player's client
 constexpr uint32_t kEntVehicleInfo = 540;    // a vehicle's own data (0x82447D48 tests it)
 constexpr uint32_t kClientViewAngles = 172;  // the view's angles: 0x824505E8 places the camera by them
 constexpr uint32_t kClientVehicle = 1148;    // the handle of the vehicle the player rides
-constexpr uint32_t kClientPsFlags = 208;     // [claude-9b-think] the playerState's flags (fov.cpp kPsFlags 0xD0)
-constexpr uint32_t kPsOnAGun = 0x6000;       // [claude-9b-think] working a mounted gun (fov.cpp kOnAGun)
+// [rexglue-native thread2 turretaim] 2026-12-07 kClientPsFlags / kPsOnAGun (ps +208 & 0x6000, a mounted gun) moved to
+// game/turret_aim.cpp with their only use.
 constexpr float kMaxSmoothedTurn = 90.0f;    // more in one update (degrees): a cut, not smoothed
 // [claude-9b-think] 2026-10-27 UNTESTED cod3_server_smooth_ride
 constexpr uint32_t kEntAnglesPrev = 72;      // the angles' trajectory base: 0x82438B68 blends from it
@@ -491,6 +660,49 @@ struct Clock {
   uint64_t updates = 0;  // updates done (counts every SV_Frame run here)
 };
 Clock g_clock;
+// [rexglue-native thread2 clocksweep] 2026-12-08 CLOCKALIGN 4: the end (ms, game clock) of the update SV_Frame is
+// running now, for UpdateEndMs (anim_clock.cpp's wave height). Set only around GameUpdates' SV_Frame call.
+bool g_in_update = false;
+int64_t g_update_end_ms = 0;
+
+// [rexglue-native thread2 turretaim] 2026-12-07 cod3_server_cmd_split: the usercmds run between a frame's updates
+// (GameUpdates, RunMidUsercmd), read by CL_CreateNewCommands' hook and ClientTurnTime.
+struct CmdSplit {
+  bool mid = false;          // a usercmd between two of the frame's updates is being built
+  double turn_share = 1.0;   // the share of the frame's turn (keys, stick) of the usercmd being built
+  double final_share = 1.0;  // the frame's own usercmd's share (its updates' last span over all of them)
+  uint64_t frames = 0, mid_cmds = 0, mid_hooked = 0, no_window = 0;  // cod3_debug_server_step, a line a second
+  uint64_t merged = 0;  // [mouse8k nan] usercmds left to the next one: their client time would be under 1 ms
+  int32_t mid_cl_msec = 0;      // [mouse8k qte] this frame's usercmds between updates: their client msec together
+  int32_t frame_cl_msec = 0;    // [mouse8k qte] the last frame's usercmds: their client msec together
+  bool frame_cl_known = false;  // [mouse8k qte] frame_cl_msec set (the frame's own usercmd was built through the hook)
+};
+CmdSplit g_split;
+constexpr uint32_t kSplitClsState = 0x829C3F08;    // cls.state: 2 builds and sends usercmds (CL_Frame's test)
+constexpr uint32_t kSplitClConnState = 0x82A98D88; // + local * 188: 2 runs them (CL_Frame's test for SV_ClientThink)
+constexpr uint32_t kSplitClConnStride = 188;
+constexpr uint32_t kSplitSvTime = 0x829C3A30;      // svs.time
+constexpr uint32_t kSplitClServerTime = 0x82A57E70;  // + local * 0x1C70: the client's server time, and +4
+constexpr uint32_t kSplitClSize = 0x1C70;
+constexpr uint32_t kClCreateNewCommands = 0x82510980;
+// [mouse8k nan] 2026-12-07 the client's usercmd time, read in the decomp (82510000.c CL_CreateNewCommands 0x82510980,
+// 82530000.c Com_Frame 0x82536DD0). Com_Frame sets the com frame time (0x829C2518, real ms) once a frame, before
+// SV_Frame, waiting until it moved at least 1 ms. CL_CreateNewCommands sets the client frame msec (0x829C41E4) to it
+// less the client's old real time (0x829C41C4), at most 100, and then the old real time to it. So the game's
+// invariant: each usercmd's msec is the real time since the last usercmd, the msec of a frame's usercmds add up to
+// its real time, and none is 0 (CL_Frame is the only caller in the decomp; CL_SendCmd has none). The msec feeds
+// CL_MouseMove (0x8250FF48: the stick's turn, its per-call limit and its ramp by msec x 0.001, its rate by the
+// stick's length over msec: 0/0 = NaN at msec 0, which reached the yaw), CL_KeyState (0x8250A070: a key's share of the
+// usercmd = held ms of com frame time over msec), IN_KeyUp (msec / 2) and the swirl turret (0x8250F648, a sum of
+// msec). A usercmd between updates is built at its own moment of the frame: the com frame time reads that moment
+// during its CL_CreateNewCommands, so the game itself gives it the real time since the last usercmd, moves the old
+// real time and the keys' down times to it, and leaves the rest of the frame to the frame's own usercmd.
+constexpr uint32_t kSplitComFrameTime = 0x829C2518;   // com frame time, ms (addresses.h kComFrameTime)
+constexpr uint32_t kSplitClFrameMsec = 0x829C41E4;    // the client msec of the last usercmd (int)
+constexpr uint32_t kSplitClOldRealtime = 0x829C41C4;  // the client's real time at its last usercmd
+constexpr int kSplitClMaxMsec = 100;                  // CL_CreateNewCommands' cap on one usercmd's msec
+constexpr uint32_t kClWritePacket = 0x8250AE88;
+constexpr uint32_t kSvClientThink = 0x82512338;
 
 void ReadVec(uint8_t* base, uint32_t a, float v[3]) {
   for (int i = 0; i < 3; ++i) v[i] = g::ReadF32(base, a + 4 * i);
@@ -516,6 +728,13 @@ struct History {
   bool angles_valid = false;
   float angles_prev[3] = {};
   float angles_cur[3] = {};
+  // [rexglue-native thread2 motion] 2026-12-01 N1 (cod3_draw_update_snapshot): what the client game's draw makes the
+  // drawn angles (+128) from, kept at EACH update (KeepHistoriesAtUpdate): the angle trajectory's type (+0x3C), its
+  // base (+0x48) and its other end (+0x54), at the last two updates
+  int32_t ain_type = -1;
+  uint64_t ain_update = 0;
+  bool ain_have_prev = false;
+  float ain_prev[6] = {}, ain_cur[6] = {};
 };
 std::unordered_map<uint32_t, History> g_history;  // by entity address (entities numbered past the table below)
 History g_player;                                 // the player's entity (for a ridden vehicle's view)
@@ -622,6 +841,9 @@ struct Saved {
 };
 std::vector<Saved> g_saved;
 std::vector<Saved> g_saved_angles;  // [claude-9b] the same for the drawn angles
+// [thread2 clockalign] cod3_draw_movers_at_instant: trajectories drawn at the draw moment, and those left alone because
+// the game's drawn value wasn't the linear formula at cg.time (cod3_debug_server_step's line, since the last one)
+uint64_t g_movers_drawn = 0, g_movers_unmatched = 0;
 
 // The debug log.
 struct Counts {
@@ -646,6 +868,7 @@ struct DrawCounts {
 DrawCounts g_draw[2];
 int g_kind = 1;               // the current frame's kind (set in SV_Frame)
 int g_draw_updates = 1;       // [claude-9b] the current frame's updates (cod3_debug_view_trace)
+uint64_t g_updates_total = 0;  // [acct2-bro] 2026-11-29 fk2: the game updates run so far (UpdatesTotal)
 int g_es_msec = 0;            // [acct2-cod3-motion] the current frame's milliseconds (cod3_debug_entity_steps)
 uint64_t g_es_refents = 0;    // [acct2-cod3-motion] RE_AddRefEntityToScene calls (cod3_debug_entity_steps)
 int32_t g_last_cg_time = 0;   // CG_DrawActiveFrame's r3 last time
@@ -654,13 +877,13 @@ bool DebugOn() { return REXCVAR_GET(cod3_debug_server_step); }
 
 // [claude-9b] 2026-10-27 Set for the updates of a frame before its last: their SV_Frame skips
 // SV_SendClientMessages, so a frame sends one snapshot, as the game's SV_Frame does however many
-// server frames it runs. With up to kMaxTicksPerFrame updates in one frame each sent one, and more
+// server frames it runs. With several updates in one frame each sent one, and more
 // than 4 overflowed the local client's packet queue (see the NET_SendLoopPacket hook).
 bool g_skip_send = false;
 uint64_t g_sends_skipped = 0, g_loop_full = 0;
 // [claude-9b] 2026-10-27 The animated models the renderer drew (cod3_debug_server_step), by the kind
 // of frame ([0] without an update, [1] with): of the animated list's entities with a model, how many
-// were ready to draw after the frame's updates (bit 0 of model +196, see cod3_server_step_draw) and
+// were ready to draw after the frame's updates (bit 0 of model +196, see the marking pass in GameUpdates) and
 // how many of those the frame drew (the bit cleared by the next frame's start; out of view keeps it).
 struct ModelCounts {
   uint64_t frames = 0, models = 0, armed = 0, drawn = 0;
@@ -785,6 +1008,10 @@ CameraCounts g_camera[2];
 float g_cam_last[6] = {};
 bool g_cam_have = false;
 uint32_t g_cam_mode = 0;  // the last mode 0x82447D48 returned
+// [rexglue-native thread2 motion] 2026-12-01 N1b (cod3_draw_update_snapshot): the camera's per-update inputs were
+// drawn between u-1 and u this frame (CameraFromInputs), so the camera-sample smoothings (SmoothUpdateCamera,
+// SmoothLinkedCamera, PlayerViewOffset) leave it.
+bool g_cam_inputs_applied = false;
 uint64_t g_upcam_blended = 0;  // [acct2-ocr] frames whose camera cod3_server_smooth_cams drew between updates
 bool g_upcam_drawn = false;  // [acct2-ocr] cod3_server_smooth_cams drew this frame's camera (smooth_linked leaves it)
 uint64_t g_linked_blended = 0, g_linked_moved = 0;  // [acct2-ocr] cod3_server_smooth_linked: drawn; SmoothView moved
@@ -792,6 +1019,19 @@ uint64_t g_linked_turned = 0;  // [acct2-cod3-motion] cod3_server_smooth_linked_
 // [acct2-cod3-motion] cod3_debug_view_trace: what cod3_server_smooth_linked did this frame (-1 not its mode or off,
 // 0 left the camera, 1 drew it between updates, 2 SmoothView had moved it, 3 a new camera or a cut)
 int g_linked_trace = -1;
+// [vmalign] cod3_server_smooth_linked_parent_turn: delta_angles before the update running now, and its turn in the last
+// update (degrees), per update.
+struct LinkedParentTurn {
+  bool before_have = false;
+  uint32_t client = 0;
+  int32_t delta_before[3] = {};
+  bool valid = false;
+  uint64_t update = 0;
+  float turn[3] = {};
+};
+LinkedParentTurn g_lpt;
+bool g_linked_parent_turned = false;  // this frame's view was drawn by it (LinkedTurn leaves the frame)
+uint64_t g_linked_parent_turned_count = 0;
 float g_linked_trace_off[3] = {};
 bool g_upcam_trace = false;  // cod3_server_smooth_cams drew this frame's camera
 // [acct2-cod3-motion] cod3_server_smooth_linked_keep: the camera's place as 0x824505E8 left it this frame
@@ -1351,9 +1591,24 @@ void PutBackOne(uint8_t* base, const Saved& s, uint32_t at) {
   ReadVec(base, at, now);
   if (Same(now, s.drawn)) WriteVec(base, at, s.origin);
 }
+// [vmalign] 2026-12-07 cod3_server_smooth_ride_driver_turn (see the setting). Per local player: what was written, to put
+// the game's own values back after the draw.
+struct DriverTurn {
+  bool have = false;
+  float game_angles[3] = {}, game_axis[3][3] = {};
+  float wrote_angles[3] = {};
+};
+DriverTurn g_driver_turn[4];
+uint64_t g_driver_turned = 0;
+
+void RideDriverPutBack(uint8_t* base);  // [vmalign] defined below, next to RideTurnDriverCamera
 void PutBackDrawn(uint8_t* base) {
+  RideDriverPutBack(base);  // [vmalign] the driver's camera angles as the game left them (its easing state)
   cod3::movement::EndDrawnStepValues(base);  // [claude-9b] 2026-10-27 the aim and lean (movement/hooks_sp.cpp)
+  cod3::turret_aim::GunnerRestore(base);  // [rexglue-native thread2 clocksweep v4] the gunner gun's pose, before ride_bones'
   cod3::ride_bones::Restore(base);  // [claude-9b-think] cod3_blend_ride_bones: the update's turret and gun bones back
+  cod3::turret_aim::Restore(base);  // [rexglue-native thread2 turretaim] the mounted gun's update bones back
+  cod3::pose_blend::Restore(base);  // [acct2-main] 2026-11-28 round H cod3_blend_pose_bones: the update's bones back
   for (const Saved& s : g_saved) PutBackOne(base, s, s.ent + kEntDrawnOrigin);
   g_saved.clear();
   for (const Saved& s : g_saved_angles) PutBackOne(base, s, s.ent + kEntDrawnAngles);
@@ -1367,10 +1622,14 @@ void Forget() {
   g_view = ViewHistory{};
   g_ride = RideHistory{};         // [claude-9b-think]
   cod3::ride_bones::Forget();     // [claude-9b-think] cod3_blend_ride_bones
+  cod3::turret_aim::Forget();     // [rexglue-native thread2 turretaim] cod3_server_smooth_turret
+  cod3::turret_aim::GunnerForget();  // [rexglue-native thread2 clocksweep v4] cod3_draw_gunner_gun_at_frame
+  cod3::pose_blend::Forget();     // [acct2-main] 2026-11-28 round H cod3_blend_pose_bones
   g_ride_before = RideBefore{};
   g_body.clear();                 // [claude-9b-think] cod3_server_smooth_body
   g_saved.clear();
   g_saved_angles.clear();
+  for (DriverTurn& d : g_driver_turn) d = DriverTurn{};  // [vmalign]
 }
 
 // [claude-9b] 2026-10-27 The shortest turn from one angle to another, in degrees (-180, 180].
@@ -1446,12 +1705,46 @@ bool ViewAnglesToDraw(uint8_t* base, uint32_t& at, float now[3], float out[3]) {
     return false;
   }
   if (g_view.turned_between && g_clock.updates - g_view.turned_between_at <= 1) return false;
-  // [claude-9b-think] 2026-10-28 UNTESTED a mounted gun too (cod3_server_smooth_turret).
-  const bool on_gun = REXCVAR_GET(cod3_server_smooth_turret) && (g::ReadU32(base, client + kClientPsFlags) & kPsOnAGun);
-  if (!(on_gun || RidesVehicle(base, client)) || Same(g_view.prev, g_view.cur)) return false;
+  // [rexglue-native thread2 turretaim] 2026-12-07 a mounted gun is game/turret_aim.cpp's (cod3_server_smooth_turret).
+  if (!RidesVehicle(base, client) || Same(g_view.prev, g_view.cur)) return false;
   const float back = Back();
   if (back <= 0.0f) return false;
   return BlendAngles(g_view.prev, g_view.cur, back, out);
+}
+
+// [rexglue-native thread2 motion] 2026-12-01 N1 (cod3_draw_update_snapshot): the drawn angles from their inputs.
+// CG_CalcEntityLerpPositions (0x8243CD70, D decomp/82430000.c) makes an entity's drawn angles (+0x80 = kEntDrawnAngles)
+// from its angle trajectory (+0x3C type): type 0, its base (+0x48); type 1 (interpolate), 0x82438B68: per axis
+// base + wrap180(other end (+0x54) - base) x cg.frameInterpolation (cg +2800, the local client's); other types,
+// BG_EvaluateTrajectory at cg.time (moved every frame by the game itself: left to it). Re-derived from that decomp;
+// the order of the float operations as there (the drawn value is compared with a small tolerance below).
+constexpr uint32_t kEntAposType = 0x3C, kEntAposBase = 0x48, kEntAposOther = 0x54;
+constexpr uint32_t kCgFrameInterpolation = 2800;
+bool ReadAngleInputs(uint8_t* base, uint32_t ent, int32_t* type, float in[6]) {
+  *type = g::ReadS32(base, ent + kEntAposType);
+  if (*type != 0 && *type != 1) return false;
+  ReadVec(base, ent + kEntAposBase, in);
+  ReadVec(base, ent + kEntAposOther, in + 3);
+  for (int i = 0; i < 6; ++i)
+    if (!std::isfinite(in[i])) return false;
+  return true;
+}
+void AnglesFromInputs(int32_t type, const float in[6], float f, float out[3]) {
+  for (int i = 0; i < 3; ++i) {
+    if (type == 0) {
+      out[i] = in[i];
+      continue;
+    }
+    float to = in[3 + i];
+    if (180.0f < to - in[i]) to -= 360.0f;
+    if (to - in[i] < -180.0f) to += 360.0f;
+    out[i] = (to - in[i]) * f + in[i];
+  }
+}
+bool NearAngles(const float a[3], const float b[3]) {
+  for (int i = 0; i < 3; ++i)
+    if (std::fabs(Turn(a[i], b[i])) > 1e-3f) return false;
+  return true;
 }
 
 // The drawn angles of an entity after the game's own code (cod3_server_smooth): between the angles it
@@ -1460,6 +1753,28 @@ bool ViewAnglesToDraw(uint8_t* base, uint32_t& at, float now[3], float out[3]) {
 void SmoothDrawnAngles(uint8_t* base, uint32_t ent, History& h, float back) {
   float drawn[3];
   ReadVec(base, ent + kEntDrawnAngles, drawn);
+  // [rexglue-native thread2 motion] 2026-12-01 N1 (cod3_draw_update_snapshot): with the angle inputs kept at each
+  // update (KeepHistoriesAtUpdate), the angles of the true last two updates are made again here with THIS draw's
+  // cg.frameInterpolation, so a frame that ran 2+ updates blends between u-1 and u as a 1-update frame does. Only while
+  // the drawn angles are still what the last update's inputs give (else the game moved them itself: left to it, as
+  // below).
+  if (REXCVAR_GET(cod3_draw_update_snapshot) && h.ain_have_prev && h.ain_update == g_clock.updates) {
+    const uint32_t local = g::ReadU32(base, kActiveLocalClient);
+    if (local > 3) return;
+    const float f = g::ReadF32(base, kCgBase + local * kCgSize + kCgFrameInterpolation);
+    float a_prev[3], a_cur[3];
+    AnglesFromInputs(h.ain_type, h.ain_prev, f, a_prev);
+    AnglesFromInputs(h.ain_type, h.ain_cur, f, a_cur);
+    if (!NearAngles(drawn, a_cur) || NearAngles(a_prev, a_cur) || back <= 0.0f) return;
+    float out[3];
+    if (!BlendAngles(a_prev, a_cur, back, out)) return;
+    for (int i = 0; i < 3; ++i) out[i] += Turn(a_cur[i], drawn[i]);  // the game's own exact value at back 0
+    g_saved_angles.push_back(Saved{ent, {drawn[0], drawn[1], drawn[2]}, {out[0], out[1], out[2]}});
+    WriteVec(base, ent + kEntDrawnAngles, out);
+    g::WriteU32(base, ent + kEntFlags, g::ReadU32(base, ent + kEntFlags) | kMovedFlag);
+    ++g_counts.turned;
+    return;
+  }
   if (h.angles_update != g_clock.updates) {  // the first frame since an update: that update's angles
     const bool next = h.angles_valid && h.angles_update + 1 == g_clock.updates;
     for (int i = 0; i < 3; ++i) {
@@ -1555,16 +1870,82 @@ void AdvanceRide(uint8_t* base) {
 
 // The ridden vehicle's pose to draw this frame: between its last two updates by Back(), as the other moving things.
 // False when it isn't the vehicle of the last update's ride or the game moved it since the update.
+bool OneCut();  // [vmalign] defined below
 bool RideDrawnPose(uint8_t* base, uint32_t veh, float origin[3], float angles[3]) {
   if (!RideOn() || !g_ride.valid || g_ride.ent != veh || g_ride.update != g_clock.updates) return false;
   float now[3];
   ReadVec(base, veh + kEntServerOrigin, now);
   if (!Same(now, g_ride.origin_cur)) return false;
+  if (OneCut()) {  // [vmalign] the one decision: turned by the game since the update too (BodyPose's own test)
+    float now_a[3];
+    ReadVec(base, veh + kEntServerAngles, now_a);
+    if (!Same(now_a, g_ride.angles_cur)) return false;
+  }
   const float back = Back();
   for (int i = 0; i < 3; ++i) {
     origin[i] = g_ride.origin_cur[i] + (g_ride.origin_prev[i] - g_ride.origin_cur[i]) * back;
     angles[i] = g_ride.angles_cur[i] - Turn(g_ride.angles_prev[i], g_ride.angles_cur[i]) * back;
   }
+  return true;
+}
+
+// [vmalign] 2026-12-07 cod3_server_smooth_ride_one_cut: the ridden vehicle's one decision this frame. False while the
+// player rides `veh` and its pose can't be drawn between updates: then nothing on it is (the hull, its riders, its
+// turret bones, the camera), all where the update left them.
+bool RideParentBlends(uint8_t* base, uint32_t veh) {
+  float o[3], a[3];
+  return RideDrawnPose(base, veh, o, a);
+}
+bool OneCut() { return RideOn() && REXCVAR_GET(cod3_server_smooth_ride_one_cut); }
+
+// [vmalign] cod3_server_smooth_linked_parent_turn: before each update, delta_angles (the player's client, any mode).
+void LinkedBeforeUpdate(uint8_t* base) {
+  g_lpt.before_have = false;
+  const uint32_t client = PlayerClient(base);
+  if (!client || g_clock.hz <= 0) return;
+  for (int i = 0; i < 3; ++i) g_lpt.delta_before[i] = g::ReadS32(base, client + kClientDeltaAngles + 4 * i);
+  g_lpt.client = client;
+  g_lpt.before_have = true;
+}
+// After each update: delta_angles' turn in it (whole short angles, as the game keeps them). A turn of 90 degrees or
+// more in one update is a cut (a spawn, a script setting the view): not drawn between.
+void AdvanceLinkedTurn(uint8_t* base) {
+  g_lpt.valid = false;
+  const uint32_t client = PlayerClient(base);
+  if (!g_lpt.before_have || !client || client != g_lpt.client) return;
+  bool ok = true;
+  for (int i = 0; i < 3; ++i) {
+    const int32_t delta = g::ReadS32(base, client + kClientDeltaAngles + 4 * i);
+    const int16_t dd = int16_t(uint16_t(uint32_t(delta - g_lpt.delta_before[i])));
+    g_lpt.turn[i] = float(dd) * (360.0f / 65536.0f);
+    if (std::fabs(g_lpt.turn[i]) >= kMaxSmoothedTurn) ok = false;
+  }
+  g_lpt.before_have = false;
+  g_lpt.update = g_clock.updates;
+  g_lpt.valid = ok;
+}
+// The view angles to draw in a linked mode (cod3_server_smooth_linked's modes) without a ridden vehicle: the game's
+// (the newest look plus delta_angles as the last update left them) turned back by Back() x delta_angles' turn in that
+// update. False to leave them.
+bool LinkedViewAngles(uint8_t* base, uint32_t& at, float now[3], float out[3]) {
+  if (g_clock.hz <= 0 || !REXCVAR_GET(cod3_server_smooth) || !REXCVAR_GET(cod3_server_smooth_linked_parent_turn))
+    return false;
+  const uint32_t mode = g_cam_mode;  // the last frame's mode (this frame's is picked inside 0x824505E8)
+  if (mode >= 23 || ((uint32_t(REXCVAR_GET(cod3_server_smooth_linked)) >> mode) & 1u) == 0) return false;
+  const uint32_t client = PlayerClient(base);
+  if (!client || RidesVehicle(base, client)) return false;
+  if (!g_lpt.valid || g_lpt.update != g_clock.updates) return false;
+  if (g_lpt.turn[0] == 0.0f && g_lpt.turn[1] == 0.0f && g_lpt.turn[2] == 0.0f) return false;
+  const float back = Back();
+  if (back <= 0.0f) return false;
+  at = client + kClientViewAngles;
+  ReadVec(base, at, now);
+  for (int i = 0; i < 3; ++i) {
+    out[i] = now[i] - g_lpt.turn[i] * back;
+    if (!std::isfinite(out[i])) return false;
+  }
+  g_linked_parent_turned = true;
+  ++g_linked_parent_turned_count;
   return true;
 }
 
@@ -1740,6 +2121,59 @@ void RideTurnCamera(uint8_t* base) {
   g_ride_trace_turned = true;
 }
 
+void RideTurnDriverCamera(uint8_t* base) {
+  if (!RideOn() || !REXCVAR_GET(cod3_server_smooth_ride_driver_turn)) return;
+  if (g_cam_mode != 2 && g_cam_mode != 3) return;
+  if (!RideCameraMode(g_cam_mode)) return;
+  const uint32_t local = g::ReadU32(base, kActiveLocalClient);
+  const uint32_t client = PlayerClient(base);
+  const uint32_t veh = client ? RiddenVehicle(base, client) : 0;
+  if (!veh || local > 3) return;
+  float origin[3], angles[3];
+  if (!RideDrawnPose(base, veh, origin, angles)) return;
+  // The yaw the game used (the server's +352 of the update, g_ride.angles_cur) and the yaw the hull is drawn at.
+  const float turn = Turn(g_ride.angles_cur[1], angles[1]);
+  if (turn == 0.0f || !std::isfinite(turn) || std::fabs(turn) >= kMaxSmoothedTurn) return;
+  const uint32_t cg = kCgBase + local * kCgSize;
+  DriverTurn& d = g_driver_turn[local];
+  float cam_angles[3], axis[3][3], out_axis[3][3];
+  ReadVec(base, cg + kCgViewAngles, cam_angles);
+  for (int a = 0; a < 3; ++a) ReadVec(base, cg + kCgViewAxis + 12 * a, axis[a]);
+  constexpr float kRad = 3.14159265358979f / 180.0f;
+  const float c = std::cos(turn * kRad), s = std::sin(turn * kRad);
+  for (int a = 0; a < 3; ++a) {  // about the world's up (z): the camera is Rz(hull yaw) x the view's own turn
+    out_axis[a][0] = c * axis[a][0] - s * axis[a][1];
+    out_axis[a][1] = s * axis[a][0] + c * axis[a][1];
+    out_axis[a][2] = axis[a][2];
+    for (float f : out_axis[a])
+      if (!std::isfinite(f)) return;
+  }
+  float out[3] = {cam_angles[0], cam_angles[1] + turn, cam_angles[2]};
+  if (!std::isfinite(out[1])) return;
+  for (int i = 0; i < 3; ++i) d.game_angles[i] = cam_angles[i];
+  for (int a = 0; a < 3; ++a)
+    for (int k = 0; k < 3; ++k) d.game_axis[a][k] = axis[a][k];
+  for (int i = 0; i < 3; ++i) d.wrote_angles[i] = out[i];
+  d.have = true;
+  WriteVec(base, cg + kCgViewAngles, out);
+  for (int a = 0; a < 3; ++a) WriteVec(base, cg + kCgViewAxis + 12 * a, out_axis[a]);
+  ++g_driver_turned;
+}
+
+void RideDriverPutBack(uint8_t* base) {
+  for (uint32_t local = 0; local < 4; ++local) {
+    DriverTurn& d = g_driver_turn[local];
+    if (!d.have) continue;
+    d.have = false;
+    const uint32_t cg = kCgBase + local * kCgSize;
+    float now[3];
+    ReadVec(base, cg + kCgViewAngles, now);
+    if (!Same(now, d.wrote_angles)) continue;  // the game set them since: its own
+    WriteVec(base, cg + kCgViewAngles, d.game_angles);
+    for (int a = 0; a < 3; ++a) WriteVec(base, cg + kCgViewAxis + 12 * a, d.game_axis[a]);
+  }
+}
+
 // [claude-9b-think] 2026-10-27 UNTESTED cod3_server_smooth_body (see the setting and the note at the top of the file).
 int BodySetting() {
   if (g_clock.hz <= 0 || !REXCVAR_GET(cod3_server_smooth)) return 0;
@@ -1793,6 +2227,12 @@ int BodyPose(uint8_t* base, uint32_t ent, float cur_o[3], float cur_a[3], float 
   }
   if (RideOn() && ent == g_ride.ent && Same(now_a, g_ride.angles_cur) && RideDrawnPose(base, ent, out_o, out_a))
     return 2;
+  // [vmalign] cod3_server_smooth_ride_one_cut: the ridden vehicle (and so its riders, which come here with it) is not
+  // drawn between updates by its own history when the ride's decision says no.
+  if (OneCut() && g_ride.have && ent == g_ride.ent) {
+    const uint32_t pc = PlayerClient(base);
+    if (pc && RiddenVehicle(base, pc) == ent) return 0;
+  }
   const float back = Back();
   if (back <= 0.0f || (Same(h.origin_prev, h.origin_cur) && Same(h.angles_prev, h.angles_cur))) return 0;
   if (Dist2(h.origin_prev, h.origin_cur) >= kMaxSmoothedMove * kMaxSmoothedMove) return 0;
@@ -1899,6 +2339,54 @@ int PlaceRiderBody(uint8_t* base, uint32_t ent) {
   return how;
 }
 
+// [rexglue-native thread2 clocksweep] 2026-12-08 batch 1 (cod3_draw_tags_on_drawn_body). The rigid move the draws give
+// an entity's body this frame, by the draws' own rule: a vehicle (types 14 and 15, 0x82442338) by its own BodyPose
+// (PlaceVehicleBody); a person (type 1, 0x8244B610) riding a vehicle by the vehicle's (PlaceRiderBody); any other person
+// by their own only with cod3_server_smooth_body 2 and not the player. False: the body is drawn at its server pose.
+// BodyPose keys its history by the update, so calling it before the draw gives the draw the same answer.
+bool DrawnMoveOf(uint8_t* base, uint32_t ent, BodyMove& m) {
+  const int setting = BodySetting();
+  if (setting < 1 || !ValidGuest(ent)) return false;
+  const uint8_t type = g::ReadU8(base, ent);
+  uint32_t body = 0;
+  if (type == 14 || type == 15) {
+    body = ent;
+  } else if (type == 1) {
+    if (g::ReadU32(base, ent + kEntFlags) & kEntOnVehicleFlag) {
+      body = EntityOfHandle(base, g::ReadU32(base, ent + kEntVehicleRidden));
+      if (body == ent) body = 0;
+    } else if (setting >= 2 && ent != PlayerEntity(base)) {
+      body = ent;
+    }
+  }
+  if (!body) return false;
+  float cur_o[3], cur_a[3], out_o[3], out_a[3];
+  if (!BodyPose(base, body, cur_o, cur_a, out_o, out_a)) return false;
+  MakeBodyMove(cur_o, cur_a, out_o, out_a, m);
+  return true;
+}
+
+// Inside CG_DrawActiveFrame (the campaign's client game frame; the updates and the usercmd run outside it), and inside
+// a CG_CalcMuzzlePoint called from it. Main thread only (thread_local: a job worker never sees the scope).
+bool g_in_client_frame = false;
+thread_local int t_tag_on_drawn_body = 0;
+// A guest address in the calling functions' stack frames: at or above the stack pointer the hooked function was entered
+// with, within 16 KB (CG_CalcMuzzlePoint's frame is two calls up). The hook writes only there.
+bool OnGuestStack(uint32_t sp, uint32_t at) { return at >= sp && at - sp < 0x4000; }
+// dm4 (cod3_debug_draw_moment): this frame's tag reads in that scope: carried onto the drawn body, left at the server
+// pose while the body is drawn elsewhere (the switch off, or a move that wasn't a number), and the largest carry.
+struct TagReads {
+  uint32_t carried = 0, at_update = 0, on_server_pose = 0;
+  float most = 0.0f;
+};
+TagReads g_tag_reads;
+// [clocksweep] V3 dm4: this frame's tread draws: moved with the hull / left at the update while the hull is drawn between updates (a
+// mismatch) / hull at its update pose too (no mismatch).
+struct TreadReads {
+  uint32_t blended = 0, at_update = 0, hull_at_update = 0;
+};
+TreadReads g_tread_reads;
+
 void DebugLog(uint8_t* base) {
   if (!REXCVAR_GET(cod3_debug_server_step)) return;
   ++g_counts.frames;
@@ -1977,6 +2465,11 @@ void DebugLog(uint8_t* base) {
                 "SmoothView moved it in {}; turned between updates in {} (cod3_server_smooth_linked_turn)",
                 g_linked_blended, g_linked_moved, g_linked_turned);
   g_linked_blended = g_linked_moved = g_linked_turned = 0;
+  // [thread2 clockalign] cod3_draw_movers_at_instant
+  REXLOG_INFO("cod3: server step: movers drawn at the draw moment {} (trajectories), left at cg.time as not linear {} "
+              "(cod3_draw_movers_at_instant {})",
+              g_movers_drawn, g_movers_unmatched, REXCVAR_GET(cod3_draw_movers_at_instant) ? "on" : "off");
+  g_movers_drawn = g_movers_unmatched = 0;
   g_counts.since = g_clock.time;
   g_counts.frames = g_counts.updates = g_counts.cg_time_moved = g_counts.smoothed = g_counts.redrawn = 0;
   g_counts.turned = g_counts.views = g_counts.bodies = 0;
@@ -1998,6 +2491,7 @@ int64_t FrameClockMicroseconds() {
 float DrawTimeFraction() { return float(SubMsFraction()); }
 
 bool PlayerViewOffset(uint8_t* base, float out[3]) {
+  if (g_cam_inputs_applied) return false;  // [rexglue-native thread2 motion] N1b: the camera is already between
   if (Hz() <= 0 || !REXCVAR_GET(cod3_server_smooth) || !g_player.valid) return false;
   const uint32_t ent = PlayerEntity(base);
   if (!ValidGuest(ent)) return false;
@@ -2025,7 +2519,16 @@ int RideViewOffset(uint8_t* base, const float cam[3], float out[3]) {
   if (!RideCameraMode(g_cam_mode)) return 0;
   g_ride_trace_state = -1;
   float origin[3], angles[3];
-  if (!RideDrawnPose(base, veh, origin, angles)) return -1;
+  if (!RideDrawnPose(base, veh, origin, angles)) {
+    // [vmalign] cod3_server_smooth_ride_one_cut: the hull is where the update left it, so the camera is too (no
+    // offset), not moved by the player's own history (PlayerViewOffset, which SmoothView tries after -1).
+    if (OneCut()) {
+      for (int i = 0; i < 3; ++i) out[i] = 0.0f;
+      g_ride_trace_state = 2;
+      return 1;
+    }
+    return -1;
+  }
   // The camera as the game placed it, relative to the vehicle at the last update, put on the vehicle as drawn.
   float cur_axis[3][3], drawn_axis[3][3];
   AnglesToAxis(g_ride.angles_cur, cur_axis);
@@ -2053,6 +2556,45 @@ bool PlayerRides(uint8_t* base) {
 }
 
 }  // namespace cod3::server_step
+
+// [acct2-main] 2026-11-28 game/turn_time.h. rn92b's frame time block (+12, above) does not reach the view's turn:
+// the stick (CL_MouseMove 0x8250FF48) turns by the client frame's whole msec (0x829C41E4) and the turn keys
+// (CL_AdjustAngles 0x8250B460) by the server frame's (kSvFrameMsec), read 2026-11-28 in the translated code: a rate
+// x msec x 0.001 added to the yaw (+5736) and pitch (+5732). So this frame's real time over that msec, for their
+// hooks (game/aim_sensitivity.cpp, game/mouse_look.cpp) to scale the game's own turn by. Known only while the game steps here (cod3_server_hz above 0: GameUpdates and SubMsFrame run
+// every frame of a level); else, or from an older frame, 1.
+namespace cod3 {
+namespace {
+TurnTime FrameTurnTime() {
+  TurnTime t;
+  if (g_clock.hz <= 0 || !g_subms.have || g_subms.msec <= 0) return t;
+  if (std::chrono::steady_clock::now() - g_subms.last > std::chrono::milliseconds(250)) return t;
+  t.msec = g_subms.msec;
+  t.real_ms = g_subms.frame_ms;
+  if (REXCVAR_GET(cod3_server_client_subms_dt) && g_subms.frame_ms > 0.0)
+    t.scale = g_subms.frame_ms / double(g_subms.msec);
+  return t;
+}
+}  // namespace
+// [rexglue-native thread2 turretaim] 2026-12-07 cod3_server_cmd_split: a usercmd's share of the frame's turn (1 with
+// one usercmd a frame).
+TurnTime ClientTurnTime() {
+  TurnTime t = FrameTurnTime();
+  if (g_split.turn_share != 1.0) {
+    t.scale *= g_split.turn_share;
+    // [mouse8k nan] 2026-12-07 the share is the turn keys' (CL_AdjustAngles turns by the whole server frame msec,
+    // kSvFrameMsec). The stick's usercmd msec is already its own piece of the frame (CL_CreateNewCommands, see
+    // kSplitComFrameTime), so no whole-frame msec is given for aim_sensitivity's EndStickTurn to match.
+    t.msec = -1;
+  }
+  return t;
+}
+}  // namespace cod3
+
+// [mouse8k qte] 2026-12-07 server_step.h
+int cod3::server_step::ClientFrameMsec(uint8_t* base) {
+  return g_split.frame_cl_known ? g_split.frame_cl_msec : g::ReadS32(base, kSplitClFrameMsec);
+}
 
 // [claude-9b] 2026-10-27 Waits for all of the game's queued jobs (0x8212A110 with -1, the wait the
 // main thread does every frame; job_wait.cpp). Two runs of the blkbrn checkpoint with updates of
@@ -2167,6 +2709,324 @@ void ClockChange(int hz) {
 // runs the game's systems first (as Com_Frame does) and then SV_Frame.
 void PoseFrameEnd(uint8_t* base);  // [claude-9b] cod3_debug_pose (below)
 
+// [rexglue-native thread2 turretaim] 2026-12-07 cod3_server_cmd_split: one usercmd between two of the frame's updates,
+// by CL_Frame's own three calls and tests (0x82511B28), with the mouse taken up to take_ns, `share` of the frame's turn
+// for the keys and the stick (their msec the frame's, as the frame's own usercmd gets it), and afterwards the
+// client's server time as CL_Frame leaves it. The game's state is the usercmd's to change; only the server frame's
+// msec (+160, which the turn keys read and the next SV_Frame writes again) is lent and put back.
+// [mouse8k nan] 2026-12-07 and the com frame time, during CL_CreateNewCommands only: cl_time, the usercmd's moment
+// (see kSplitComFrameTime). False, and nothing run, when that moment isn't at least 1 ms after the last usercmd and
+// 1 ms before the frame's: the next usercmd takes its time and motion.
+bool RunMidUsercmd(PPCContext& ctx, uint8_t* base, int64_t take_ns, double share, int frame_msec, uint32_t cl_time) {
+  if (g::ReadU32(base, kSplitClsState) != 2) return false;
+  const uint32_t local = g::ReadU32(base, kActiveLocalClient);
+  if (local > 3) return false;
+  const uint32_t frame_time = g::ReadU32(base, kSplitComFrameTime);
+  if (int32_t(cl_time - g::ReadU32(base, kSplitClOldRealtime)) < 1 || int32_t(frame_time - cl_time) < 1) return false;
+  const uint32_t update_msec = g::ReadU32(base, kSvFrameMsec);
+  g::WriteU32(base, kSvFrameMsec, static_cast<uint32_t>(frame_msec));
+  cod3::MouseLook::SetTakeTime(take_ns);
+  g_split.mid = true;
+  g_split.turn_share = share;
+  // The usercmd's time: the server's (the hook writes the same; this keeps it right if the call didn't reach the hook,
+  // where CL_Frame's last value, an older svs.time, would make the game drop the usercmd as having no time).
+  const uint32_t sv_before = g::ReadU32(base, kSplitSvTime);
+  if (int32_t(sv_before - g::ReadU32(base, kSplitClServerTime + local * kSplitClSize)) > 0)
+    g::WriteU32(base, kSplitClServerTime + local * kSplitClSize, sv_before);
+  {
+    g::Call call(ctx, base);
+    g::WriteU32(base, kSplitComFrameTime, cl_time);  // [mouse8k nan] the usercmd's moment
+    call.Invoke(kClCreateNewCommands);
+    g::WriteU32(base, kSplitComFrameTime, frame_time);
+    call.Invoke(kClWritePacket);
+    if (g::ReadU32(base, kSplitClConnState + local * kSplitClConnStride) == 2) call.Invoke(kSvClientThink);
+  }
+  if (g::ReadU32(base, kSplitClsState) == 2) {
+    const uint32_t sv = g::ReadU32(base, kSplitSvTime);
+    g::WriteU32(base, kSplitClServerTime + local * kSplitClSize, sv);
+    g::WriteU32(base, kSplitClServerTime + local * kSplitClSize + 4, sv);
+  }
+  g_split.mid = false;
+  g_split.turn_share = 1.0;
+  cod3::MouseLook::SetTakeTime(0);
+  g::WriteU32(base, kSvFrameMsec, update_msec);
+  ++g_split.mid_cmds;
+  return true;
+}
+
+// [rexglue-native thread2 motion] 2026-12-01 N1 (cod3_draw_update_snapshot; helpers/motion/CAUSES.md N1). Inside
+// GameUpdates after EACH update, as Advance(g_player), AdvanceView and AdvanceRide already are: every history a draw
+// has started (the flat table, the map past it, the bodies) takes that update's true state, so its prev and cur are
+// always two consecutive updates however many ran in the frame (BRO keeps each update's both sides the same way:
+// W/results/waw-decomp-bro1/proof/CROSSREF-COD3.md N1, re-derived here, nothing copied). Recorded: the place the draw
+// reads (server origin +336 for TR_INTERPOLATE, the base +32 for TR_STATIONARY with cod3_server_smooth_stationary),
+// the angle inputs (ReadAngleInputs: the drawn angles themselves exist only at draw time), and the body's server
+// origin and angles (+336 / +352). A history that skipped an update (an entity not drawn for a while) starts over, as
+// before. The draws then find `update == g_clock.updates` and only check that nothing moved the entity since.
+// Cost: one pass over the 4096-slot table and the two maps per update (only slots holding a live history read the
+// entity: ~3 vector reads each); no allocation (existing containers, no insertion). Game thread only.
+void KeepOneHistory(uint8_t* base, uint32_t ent, History& h) {
+  if (!ValidGuest(ent) || !h.valid || g::ReadS32(base, ent + kEntNumber) != h.number) return;
+  const int32_t pos_type = g::ReadS32(base, ent + kEntPosType);
+  const bool stationary = pos_type == kTrStationary && REXCVAR_GET(cod3_server_smooth_stationary);
+  if ((pos_type == kTrInterpolate || stationary) && h.update + 1 == g_clock.updates) {
+    float now[3];
+    ReadVec(base, ent + (stationary ? kEntTrBase : kEntServerOrigin), now);
+    for (int i = 0; i < 3; ++i) {
+      h.prev[i] = h.cur[i];
+      h.cur[i] = now[i];
+    }
+    h.update = g_clock.updates;
+  }
+  int32_t type = -1;
+  float in[6];
+  if (!ReadAngleInputs(base, ent, &type, in)) {
+    h.ain_have_prev = false;
+    h.ain_type = -1;
+    return;
+  }
+  const bool next = h.ain_type == type && h.ain_update + 1 == g_clock.updates && h.ain_update != 0;
+  for (int i = 0; i < 6; ++i) {
+    h.ain_prev[i] = next ? h.ain_cur[i] : in[i];
+    h.ain_cur[i] = in[i];
+  }
+  h.ain_have_prev = next;
+  h.ain_type = type;
+  h.ain_update = g_clock.updates;
+}
+// [rexglue-native thread2 motion] 2026-12-01 N1b (cod3_draw_update_snapshot; coordinator: "find their inputs").
+// The cameras of modes 15, 21 and 12 are made at draw time by the view setup 0x824505E8 (D decomp/82450000.c) from
+// fields the game's UPDATES write, so those inputs are kept per update (KeepCameraInputs, from KeepHistoriesAtUpdate):
+//   mode 15 (0xF): 0x82441490 makes the camera from the scene camera's pose at 0x82A59D80 (a quaternion, then a
+//     position: 0x820A70E0 turns it into the matrix), which SceneAnimClient__vfunc_1 0x820AA830 writes
+//     (0x8216DF30 copies two vec4s there). Its only users: 0x820AA830 and 0x82441490 (globals.tsv 82A59D80).
+//   mode 21 (0x15): 0x8244D570 places the camera at the playerState origin (gclient +0, the player entity's +0x210) and
+//     aims it at the entity at player entity +0x32C, through that entity's origin +0x150 (= kEntServerOrigin).
+//   mode 12 (0xC, riding / linked): the playerState origin and view angles (gclient +0, +0xAC: ps[0x2B]) plus
+//     CG_OffsetFirstPersonView 0x8243EDB8's offsets and, linked to a vehicle (pm_flags 0x100000), offsets scaled by the
+//     vehicle's speed (+0x450 of the vehicle info): that speed stays at the update's value (the one small residual).
+// Nothing is written into those inputs (coordinator's check, 2026-12-01: a temporary write around the view setup
+// would be seen by anything reading them meanwhile, e.g. guest code of render job N running beside list N+1's build).
+// After the view setup made the camera from the last update's inputs, CameraFromInputs moves only its OUTPUT (the cg
+// view origin, angles and axis, which the camera smoothings below already write) by the move from the inputs at u to
+// the inputs between u-1 and u (Back()'s share): exactly the camera the view setup would make from those inputs while
+// the camera is a rigid function of them (a pose: modes 15 and 12; a place and an aim: mode 21).
+constexpr uint32_t kSceneCameraPose = 0x82A59D80;  // 8 floats: quaternion x y z w, position x y z w
+constexpr uint32_t kPsViewAngles = 0xAC;           // gclient (playerState) +0xAC: the view angles (ps[0x2B])
+constexpr uint32_t kEntLookTarget = 0x32C;         // the player entity: the entity mode 21 aims at
+struct InputPair {
+  bool have_prev = false;
+  uint64_t update = 0;
+  uint32_t who = 0;  // what it was read from (an address), so another source starts over
+  float prev[8] = {}, cur[8] = {};
+};
+InputPair g_in_scene;  // one for the whole screen (one scene camera)
+// Per local player (split screen: each view's own player, its own aim target), by the local client index 0-3.
+InputPair g_in_ps_origin[4], g_in_ps_angles[4], g_in_target[4];
+void KeepInput(InputPair& p, uint32_t who, const float* now, int n) {
+  const bool next = p.update != 0 && p.update + 1 == g_clock.updates && p.who == who;
+  for (int i = 0; i < n; ++i) {
+    p.prev[i] = next ? p.cur[i] : now[i];
+    p.cur[i] = now[i];
+  }
+  p.have_prev = next;
+  p.update = g_clock.updates;
+  p.who = who;
+}
+void KeepCameraInputs(uint8_t* base) {
+  float v[8];
+  for (int i = 0; i < 8; ++i) v[i] = g::ReadF32(base, kSceneCameraPose + 4 * i);
+  KeepInput(g_in_scene, kSceneCameraPose, v, 8);
+  const uint32_t table = g::ReadU32(base, kGentityTable);
+  if (!ValidGuest(table)) return;
+  for (uint32_t local = 0; local < 4; ++local) {  // each local player's entity: the table's slot local + 1
+    const uint32_t ent = g::ReadU32(base, table + 4 * (local + 1));
+    if (!ValidGuest(ent)) continue;
+    const uint32_t client = g::ReadU32(base, ent + kEntClient);
+    if (ValidGuest(client)) {
+      ReadVec(base, client, v);
+      KeepInput(g_in_ps_origin[local], client, v, 3);
+      ReadVec(base, client + kPsViewAngles, v);
+      KeepInput(g_in_ps_angles[local], client, v, 3);
+    }
+    const uint32_t target = g::ReadU32(base, ent + kEntLookTarget);
+    if (ValidGuest(target)) {
+      ReadVec(base, target + kEntServerOrigin, v);
+      KeepInput(g_in_target[local], target, v, 3);
+    }
+  }
+}
+
+// p between its two updates (kind 0 a place, 1 angles), into out; false when there is no u-1, the game's value at `at`
+// is no longer the update's (something moved it since: left to the game) or the move is a cut.
+bool InputBetween(uint8_t* base, uint32_t at, const InputPair& p, uint32_t who, int kind, float back, float out[3]) {
+  if (!p.have_prev || p.update != g_clock.updates || p.who != who) return false;
+  float now[3];
+  ReadVec(base, at, now);
+  if (!Same(now, p.cur)) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (kind == 1) {
+      const float d = Turn(p.prev[i], p.cur[i]);
+      if (std::fabs(d) >= kMaxSmoothedTurn) return false;
+      out[i] = p.cur[i] - d * back;
+    } else {
+      out[i] = p.cur[i] + (p.prev[i] - p.cur[i]) * back;
+    }
+  }
+  return kind == 1 || Dist2(p.prev, p.cur) < kMaxSmoothedMove * kMaxSmoothedMove;
+}
+// Angles (pitch, yaw, 0) looking along v, as AxisToAngles reads an axis (forward's yaw, pitch = atan2(-z, flat)).
+void LookAngles(const float v[3], float out[3]) {
+  constexpr float kDeg = 180.0f / 3.14159265358979f;
+  out[0] = std::atan2(-v[2], std::sqrt(v[0] * v[0] + v[1] * v[1])) * kDeg;
+  out[1] = std::atan2(v[1], v[0]) * kDeg;
+  out[2] = 0.0f;
+}
+// The rotation of a unit quaternion (x, y, z, w) as a matrix taking local to world column vectors.
+void QuatMatrix(const float q[4], float m[3][3]) {
+  const float x = q[0], y = q[1], z = q[2], w = q[3];
+  m[0][0] = 1 - 2 * (y * y + z * z); m[0][1] = 2 * (x * y - z * w);     m[0][2] = 2 * (x * z + y * w);
+  m[1][0] = 2 * (x * y + z * w);     m[1][1] = 1 - 2 * (x * x + z * z); m[1][2] = 2 * (y * z - x * w);
+  m[2][0] = 2 * (x * z - y * w);     m[2][1] = 2 * (y * z + x * w);     m[2][2] = 1 - 2 * (x * x + y * y);
+}
+// After the view setup (its plain path in the 0x824505E8 hook): the camera of modes 15, 21 and 12 moved from the one
+// the last update's inputs made to the one their values between u-1 and u make. Writes only the cg view's origin,
+// angles and axis (the view setup's output). True when it did (the camera-sample smoothings then leave the frame).
+bool CameraFromInputs(uint8_t* base) {
+  const uint32_t mode = g_cam_mode;
+  if (!REXCVAR_GET(cod3_draw_update_snapshot) || g_clock.hz <= 0 || !REXCVAR_GET(cod3_server_smooth) || mode >= 23)
+    return false;
+  const uint32_t modes =
+      uint32_t(REXCVAR_GET(cod3_server_smooth_cams)) | uint32_t(REXCVAR_GET(cod3_server_smooth_linked));
+  if (((modes >> mode) & 1u) == 0 || (mode != 15 && mode != 21 && mode != 12)) return false;
+  const uint32_t local = g::ReadU32(base, kActiveLocalClient);
+  if (local > 3) return false;
+  const float back = Back();
+  if (back <= 0.0f) return false;
+  const uint32_t cg = kCgBase + local * kCgSize;
+  float cam[3], cam_angles[3], axis[3][3];
+  ReadVec(base, cg + kCgViewOrigin, cam);
+  ReadVec(base, cg + kCgViewAngles, cam_angles);
+  for (int k = 0; k < 3; ++k) ReadVec(base, cg + kCgViewAxis + 12 * k, axis[k]);
+  BodyMove m;
+  if (mode == 15) {
+    const InputPair& p = g_in_scene;
+    if (!p.have_prev || p.update != g_clock.updates) return false;
+    for (int i = 0; i < 8; ++i)
+      if (g::ReadF32(base, kSceneCameraPose + 4 * i) != p.cur[i]) return false;  // changed since the update
+    float q0[4] = {p.prev[0], p.prev[1], p.prev[2], p.prev[3]};
+    const float dot = q0[0] * p.cur[0] + q0[1] * p.cur[1] + q0[2] * p.cur[2] + q0[3] * p.cur[3];
+    if (dot < 0.0f)
+      for (float& c : q0) c = -c;  // the same rotation the short way
+    if (std::fabs(dot) < 0.9f) return false;  // turned too far in one update: a cut
+    float qi[4], len = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      qi[i] = p.cur[i] + (q0[i] - p.cur[i]) * back;
+      len += qi[i] * qi[i];
+    }
+    if (!(len > 0.0f)) return false;
+    for (float& c : qi) c /= std::sqrt(len);  // nlerp: a short arc, within one update
+    float mc[3][3], mi[3][3];
+    QuatMatrix(p.cur, mc);
+    QuatMatrix(qi, mi);
+    // Which way the game uses the matrix: its camera's forward is the matrix's first column (local to world) or its
+    // first row. Neither (a camera turned off the pose): left to the camera smoothing below.
+    const bool columns = axis[0][0] * mc[0][0] + axis[0][1] * mc[1][0] + axis[0][2] * mc[2][0] > 0.999f;
+    const bool rows = axis[0][0] * mc[0][0] + axis[0][1] * mc[0][1] + axis[0][2] * mc[0][2] > 0.999f;
+    if (!columns && !rows) return false;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) {
+        float v = 0.0f;
+        for (int k = 0; k < 3; ++k) v += columns ? mi[r][k] * mc[c][k] : mi[k][r] * mc[k][c];
+        m.d[r][c] = v;  // columns: d = Mi Mc^T; rows: d = Mi^T Mc
+      }
+    const float d2 = (p.prev[4] - p.cur[4]) * (p.prev[4] - p.cur[4]) + (p.prev[5] - p.cur[5]) * (p.prev[5] - p.cur[5]) +
+                     (p.prev[6] - p.cur[6]) * (p.prev[6] - p.cur[6]);
+    if (d2 >= kMaxSmoothedMove * kMaxSmoothedMove) return false;
+    for (int i = 0; i < 3; ++i) {
+      m.from[i] = p.cur[4 + i];
+      m.to[i] = p.cur[4 + i] + (p.prev[4 + i] - p.cur[4 + i]) * back;
+    }
+  } else {
+    const uint32_t ent = PlayerEntity(base);  // the view's own player (kActiveLocalClient = local)
+    if (!ValidGuest(ent)) return false;
+    const uint32_t client = g::ReadU32(base, ent + kEntClient);
+    if (!ValidGuest(client)) return false;
+    float ps_mid[3];
+    const bool moved = InputBetween(base, client, g_in_ps_origin[local], client, 0, back, ps_mid);
+    const float* ps_cur = g_in_ps_origin[local].cur;
+    float from_a[3] = {0.0f, 0.0f, 0.0f}, to_a[3] = {0.0f, 0.0f, 0.0f};
+    bool turned = false;
+    if (mode == 12) {
+      float va_mid[3];
+      // [fixes1207 r4 merge, VMALIGN.md 10.7] not after LinkedViewAngles drew the frame: ps +0xAC is the game's value
+      // again here, and the update's turn is already in the view (it would turn twice)
+      if (!g_linked_parent_turned &&
+          InputBetween(base, client + kPsViewAngles, g_in_ps_angles[local], client, 1, back, va_mid)) {
+        for (int i = 0; i < 3; ++i) {
+          from_a[i] = g_in_ps_angles[local].cur[i];
+          to_a[i] = va_mid[i];
+        }
+        turned = true;
+      }
+    } else {  // mode 21: the aim from the place to the target, at u and between u-1 and u
+      const uint32_t target = g::ReadU32(base, ent + kEntLookTarget);
+      float t_mid[3];
+      if (ValidGuest(target) && InputBetween(base, target + kEntServerOrigin, g_in_target[local], target, 0, back, t_mid)) {
+        const float* p_mid = moved ? ps_mid : ps_cur;
+        const float* t_cur = g_in_target[local].cur;
+        const float v_cur[3] = {t_cur[0] - ps_cur[0], t_cur[1] - ps_cur[1], t_cur[2] - ps_cur[2]};
+        const float v_mid[3] = {t_mid[0] - p_mid[0], t_mid[1] - p_mid[1], t_mid[2] - p_mid[2]};
+        LookAngles(v_cur, from_a);
+        LookAngles(v_mid, to_a);
+        turned = true;
+      }
+    }
+    if (!moved && !turned) return false;
+    // The camera turned about its own place by the inputs' turn, and moved by the place's move.
+    const float shift[3] = {moved ? ps_mid[0] - ps_cur[0] : 0.0f, moved ? ps_mid[1] - ps_cur[1] : 0.0f,
+                            moved ? ps_mid[2] - ps_cur[2] : 0.0f};
+    const float to_o[3] = {cam[0] + shift[0], cam[1] + shift[1], cam[2] + shift[2]};
+    MakeBodyMove(cam, from_a, to_o, to_a, m);
+  }
+  float out_o[3], out_axis[3][3], out_a[3];
+  MoveBy(m, cam, out_o);
+  for (int k = 0; k < 3; ++k) TurnBy(m, axis[k], out_axis[k]);
+  AxisToAngles(out_axis, cam_angles, out_a);
+  for (int i = 0; i < 3; ++i)
+    if (!std::isfinite(out_o[i]) || !std::isfinite(out_a[i])) return false;
+  for (int k = 0; k < 3; ++k)
+    for (float f : out_axis[k])
+      if (!std::isfinite(f)) return false;
+  WriteVec(base, cg + kCgViewOrigin, out_o);
+  WriteVec(base, cg + kCgViewAngles, out_a);
+  for (int k = 0; k < 3; ++k) WriteVec(base, cg + kCgViewAxis + 12 * k, out_axis[k]);
+  return true;
+}
+
+void KeepHistoriesAtUpdate(uint8_t* base) {
+  if (!REXCVAR_GET(cod3_draw_update_snapshot) || !REXCVAR_GET(cod3_server_smooth)) return;
+  KeepCameraInputs(base);  // N1b: the cameras' inputs (modes 15, 21, 12)
+  for (HistorySlot& slot : g_history_flat)
+    if (slot.ent) KeepOneHistory(base, slot.ent, slot.h);
+  for (auto& [ent, h] : g_history) KeepOneHistory(base, ent, h);
+  for (auto& [ent, b] : g_body) {
+    if (!b.valid || b.update + 1 != g_clock.updates || !ValidGuest(ent) ||
+        g::ReadS32(base, ent + kEntNumber) != b.number)
+      continue;
+    float o[3], a[3];
+    ReadVec(base, ent + kEntServerOrigin, o);
+    ReadVec(base, ent + kEntServerAngles, a);
+    for (int i = 0; i < 3; ++i) {
+      b.origin_prev[i] = b.origin_cur[i];
+      b.angles_prev[i] = b.angles_cur[i];
+      b.origin_cur[i] = o[i];
+      b.angles_cur[i] = a[i];
+    }
+    b.update = g_clock.updates;
+  }
+}
+
 void GameUpdates(PPCContext& ctx, uint8_t* base, int hz, int msec, bool systems) {
   PutBackDrawn(base);
   SubMsFrame(msec);  // [acct2-cod3-motion] cod3_server_draw_subms
@@ -2181,29 +3041,94 @@ void GameUpdates(PPCContext& ctx, uint8_t* base, int hz, int msec, bool systems)
   g_clock.time += msec;
   const int64_t due = TickAtOrBefore(g_clock.time, hz);
   int64_t n = due - g_clock.tick;
-  const bool long_frame = n > kMaxTicksPerFrame;
-  if (long_frame) n = 1;  // a level load, a long hitch: one update with all of its time, as the game
+  const bool long_frame = n > MaxTicksPerFrame(hz);
+  if (long_frame) n = 1;  // more than the clock ever gives a frame: one update with all of its time, as the game
   // [rexglue-native npc] 2026-11-09 cod3_anim_lod_between_updates: the models the last frame drew, for the updates
   // [rexglue-native npc] after this frame's first.
   const bool keep_drawn = n > 1 && REXCVAR_GET(cod3_anim_lod_between_updates);
   if (keep_drawn) NoteDrawnModels(base);
+  // [rexglue-native thread2 turretaim] 2026-12-07 cod3_server_cmd_split: the updates' spans, and the real time the
+  // frame's mouse motion covers (since the last usercmd took it), laid over them in proportion.
+  const bool split = !long_frame && n >= 2 && g_time_advancing &&
+                     REXCVAR_GET(cod3_server_cmd_split);
+  const int64_t first_tick = g_clock.tick;
+  const auto span = [first_tick, hz](int64_t k) { return TickEnd(first_tick + k + 1, hz) - TickEnd(first_tick + k, hz); };
+  int64_t span_total = 0, take_from = 0, take_to = 0;
+  g_split.final_share = 1.0;
+  if (split) {
+    span_total = TickEnd(first_tick + n, hz) - TickEnd(first_tick, hz);
+    take_to = std::chrono::steady_clock::now().time_since_epoch().count();
+    take_from = cod3::MouseLook::Get().LastTakeNs();
+    if (take_from <= 0 || take_from >= take_to ||
+        take_to - take_from > timing::GameClock::kLongestFrameMs * timing::kNanosecondsPerMs) {
+      take_from = take_to;  // no window to lay over the updates: the first usercmd takes the motion, as before
+      ++g_split.no_window;
+    }
+    ++g_split.frames;
+  }
+  // [mouse8k nan] the client's real time this frame's usercmds share (see kSplitComFrameTime): from its last usercmd
+  // to the com frame time. Laid over the updates' spans in whole ms by floor(cl_msec x spans done / span total), which
+  // is below cl_msec before the last span, so the frame's own usercmd keeps at least 1 ms and the pieces add up to
+  // cl_msec. None when it can't be cut (under 2 ms) or is a load: the frame's own usercmd then has all of it, at most
+  // 100 ms, as the game. Cut, each piece is one update long and well under that cap, so below 10 fps the player's
+  // movement and turning lose nothing.
+  int64_t cl_msec = 0;
+  uint32_t cl_from = 0;
+  if (split && g::ReadU32(base, kSplitClsState) == 2) {
+    cl_from = g::ReadU32(base, kSplitClOldRealtime);
+    cl_msec = int32_t(g::ReadU32(base, kSplitComFrameTime) - cl_from);
+  }
+  const bool split_cmds = split && span_total > 0 && cl_msec >= 2 &&
+                          cl_msec <= timing::GameClock::kLongestFrameMs && 1000 / hz <= kSplitClMaxMsec;
+  int64_t spans_done = 0, spans_issued = 0, cl_issued = 0;
+  g_in_update = false;  // [clocksweep] CLOCKALIGN 4: never left set by an update that didn't return (a game error)
+  cod3::ClientLook& look = cod3::ClientLook::Get();
   for (int64_t i = 0; i < n; ++i) {
     if (i > 0 && REXCVAR_GET(cod3_server_step_sync)) WaitForJobs(ctx, base);
     if (i > 0 && keep_drawn) MarkDrawnAgain(base);  // [rexglue-native npc] as a draw between them would have
+    const bool look_due = look.Planned();  // the client game looks here, as it would have at a picture
+    bool usercmd_made = false;
+    if (look_due) look.ReceiveSnapshot(ctx, base);
+    if (split_cmds && i > 0) {
+      // [rexglue-native thread2 turretaim] the usercmd before update i (i >= 1): the motion up to the end of update
+      // i - 1's part of the window, the share of update i - 1's span (as at a higher rate: update i reads the usercmd
+      // made after update i - 1)
+      spans_done += span(i - 1);
+      const int64_t take_ns =
+          take_from + int64_t(double(take_to - take_from) * double(spans_done) / double(span_total));
+      // [mouse8k nan] its client time and share: from the last usercmd made (a piece under 1 ms goes to the next)
+      const int64_t cl_done = cl_msec * spans_done / span_total;
+      if (cl_done > cl_issued &&
+          RunMidUsercmd(ctx, base, take_ns, double(spans_done - spans_issued) / double(span_total), msec,
+                        cl_from + static_cast<uint32_t>(cl_done))) {
+        spans_issued = spans_done;
+        cl_issued = cl_done;
+        usercmd_made = true;
+      } else {
+        ++g_split.merged;
+      }
+    }
+    if (look_due) look.Take(ctx, base, usercmd_made);
     g_update_later = i > 0;                         // [rexglue-native npc] cod3_debug_server_step's LOD counts
     const int tick_msec = static_cast<int>(long_frame ? TickEnd(due, hz) - TickEnd(g_clock.tick, hz)
                                                       : TickEnd(g_clock.tick + 1, hz) - TickEnd(g_clock.tick, hz));
     const uint32_t level_time = g::ReadU32(base, kLevelTime);
-    g_skip_send = !long_frame && i + 1 < n;  // only the frame's last update sends the snapshots
+    // Only the frame's last update sends the snapshots, and one the client game looks at (client_look.h).
+    g_skip_send = !long_frame && i + 1 < n && !look.PlanAfter(int(span(i)), int(span(i + 1)));
     RideBeforeUpdate(base);  // [claude-9b-think] cod3_server_smooth_ride
+    LinkedBeforeUpdate(base);  // [vmalign] cod3_server_smooth_linked_parent_turn
     if (systems) RunSystems(ctx, base, tick_msec);
     ctx.r3.s64 = tick_msec;
     g_game_armed = false;
+    g_update_end_ms = long_frame ? TickEnd(due, hz) : TickEnd(g_clock.tick + 1, hz);  // [clocksweep] CLOCKALIGN 4
+    g_in_update = true;
     __imp__SV_Frame(ctx, base);
+    g_in_update = false;
     cod3::binds::NoteGameUpdate();  // [input-port] 2026-11-24 a key tap waits for an update (FPS-RULE14 I4)
     g_skip_send = false;
     g_time_advancing = g::ReadU32(base, kLevelTime) != level_time;
     ++g_counts.updates;
+    ++g_updates_total;  // [acct2-bro] 2026-11-29 fk2
     if (long_frame) {
       g_clock.tick = due;
       g_clock.updates += 2;  // nothing to draw between: the histories start again
@@ -2219,12 +3144,29 @@ void GameUpdates(PPCContext& ctx, uint8_t* base, int hz, int msec, bool systems)
     }
     AdvanceView(base);  // [claude-9b] cod3_server_smooth_view
     AdvanceRide(base);  // [claude-9b-think] cod3_server_smooth_ride
+    KeepHistoriesAtUpdate(base);  // [rexglue-native thread2 motion] N1: the entities' histories per update too
+    AdvanceLinkedTurn(base);  // [vmalign] cod3_server_smooth_linked_parent_turn
   }
   g_update_later = false;  // [rexglue-native npc]
+  // [rexglue-native thread2 turretaim] cod3_server_cmd_split: the frame's own usercmd takes the last update's share
+  // [mouse8k nan] what the usercmds between them didn't take (1 when none was made: the frame's usercmd as without split)
+  if (split_cmds && spans_issued > 0) g_split.final_share = double(span_total - spans_issued) / double(span_total);
+  if (DebugOn()) {
+    static std::chrono::steady_clock::time_point next{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next) {
+      next = now + std::chrono::seconds(1);
+      REXLOG_INFO("cod3: server step: cmd split: frames {} usercmds between updates {} (built through the hook {}), "
+                  "frames with no mouse window {}, left to the next usercmd {} (cod3_server_cmd_split {})",
+                  g_split.frames, g_split.mid_cmds, g_split.mid_hooked, g_split.no_window, g_split.merged,
+                  REXCVAR_GET(cod3_server_cmd_split));
+      g_split.frames = g_split.mid_cmds = g_split.mid_hooked = g_split.no_window = g_split.merged = 0;
+    }
+  }
   FrameUpdatesLine(n, msec);  // [rexglue-native npc] cod3_debug_frame_updates
   PoseBonesLines(base, n);    // [rexglue-native npc] cod3_debug_pose_bones
-  if (n == 0 && g_game_armed && REXCVAR_GET(cod3_server_step_draw)) {
-    // [claude-9b] no update this frame: its animated models ready to draw (cod3_server_step_draw).
+  if (n == 0 && g_game_armed) {
+    // [claude-9b] no update this frame: its animated models ready to draw (the console marked them every frame).
     __imp__sub_8253F438(ctx, base);
     ++g_counts.redrawn;
   }
@@ -2250,7 +3192,13 @@ void GameUpdates(PPCContext& ctx, uint8_t* base, int hz, int msec, bool systems)
 
 bool SystemsStep() { return Hz() > 0 && REXCVAR_GET(cod3_server_step_systems); }
 
+bool g_empty_frame = false;  // this frame is worth 0 ms in slow motion (frame_step.cpp)
+
 }  // namespace
+
+bool cod3::server_step::RunsFixedSteps() { return SystemsStep(); }
+void cod3::server_step::NoteEmptyFrame(bool empty) { g_empty_frame = empty; }
+int cod3::server_step::UpdateRate() { return Hz(); }
 
 // 0x823FFC10(msec): the first of the frame's game systems; with cod3_server_hz and
 // cod3_server_step_systems, the frame's game updates run from here.
@@ -2258,10 +3206,14 @@ REX_HOOK_RAW(sub_823FFC10) {
   const int msec = ctx.r3.s32;
   g_block_ran = false;
   PutBackDrawn(base);  // [claude-9b] before the frame's first game code
-  if (!SystemsStep() || msec <= 0) {
+  const bool empty_frame = g_empty_frame && msec == 0;
+  g_empty_frame = false;
+  if (!SystemsStep() || (msec <= 0 && !empty_frame)) {
     __imp__sub_823FFC10(ctx, base);
     return;
   }
+  // Com_Frame divided by this frame's 0 ms: 1000 / 1, as its millisecond count (at least 1) says.
+  if (empty_frame) g::WriteF32(base, kFrameTime + 16, 1000.0f);
   const int hz = Hz();
   ClockChange(hz);
   GameUpdates(ctx, base, hz, msec, true);
@@ -2297,6 +3249,7 @@ REX_HOOK_RAW(SV_Frame) {
     __imp__SV_Frame(ctx, base);
     cod3::binds::NoteGameUpdate();  // [input-port] 2026-11-24 a key tap waits for an update (FPS-RULE14 I4)
     ++g_clock.updates;
+    if (msec > 0) ++g_updates_total;  // [acct2-bro] 2026-11-29 fk2: one update with the frame's time, as the game
     if (msec > 0) g_clock.time += msec;  // only for the debug log's second (hz 0)
     g_kind = 1;
     g_es_msec = msec;  // [acct2-cod3-motion] cod3_debug_entity_steps
@@ -2352,6 +3305,8 @@ UpdateCamera g_upcam;
 bool SameCamera(const float a[6], const float b[6]) { return Same(a, b) && Same(a + 3, b + 3); }
 
 void SmoothUpdateCamera(uint8_t* base) {
+  // [rexglue-native thread2 motion] N1b: the camera was made from its inputs between u-1 and u (CameraFromInputs)
+  if (g_cam_inputs_applied) return;
   const uint32_t mode = g_cam_mode;
   const uint32_t local = g::ReadU32(base, kActiveLocalClient);
   if (g_clock.hz <= 0 || !REXCVAR_GET(cod3_server_smooth) || local > 3 || mode >= 23 ||
@@ -2443,6 +3398,12 @@ bool LinkedTurn(uint8_t* base, uint32_t cg, bool first_since_update, bool next) 
     for (int i = 0; i < 3; ++i) g_linked.aprev[i] = g_linked.acur[i] = a[i];
     return false;
   }
+  // [vmalign] cod3_server_smooth_linked_parent_turn drew this frame's view (the vehicle's turn at R already): its
+  // angles are not the game's, so they start no history, and nothing is turned a second time.
+  if (g_linked_parent_turned) {
+    for (int i = 0; i < 3; ++i) g_linked.aprev[i] = g_linked.acur[i] = a[i];
+    return false;
+  }
   if (!REXCVAR_GET(cod3_server_smooth_linked_turn) || Same(g_linked.aprev, g_linked.acur)) return false;
   for (int i = 0; i < 3; ++i)
     if (std::fabs(Turn(g_linked.aprev[i], g_linked.acur[i])) >= kMaxSmoothedTurn) return false;  // a cut
@@ -2473,6 +3434,7 @@ bool LinkedTurn(uint8_t* base, uint32_t cg, bool first_since_update, bool next) 
 namespace cod3::server_step {
 // [acct2-ocr] 2026-11-07 (server_step.h)
 void SmoothLinkedCamera(uint8_t* base, bool moved) {
+  if (g_cam_inputs_applied) return;  // [rexglue-native thread2 motion] N1b: made from its inputs between u-1 and u
   const bool upcam = g_upcam_drawn;
   g_upcam_trace = upcam;  // [acct2-cod3-motion] cod3_debug_view_trace
   const bool have_game_cam = g_game_cam_have;  // [acct2-cod3-motion] this frame's (NoteGameCamera)
@@ -2558,10 +3520,17 @@ REX_HOOK_RAW(sub_824505E8) {
   float now[3], draw[3];
   // [claude-9b-think] 2026-10-27 UNTESTED on a ridden vehicle with the view turned every frame (free look), the view
   // turned back by the update's turn not drawn yet (cod3_server_smooth_ride; the tank's turret keeps the first).
-  if (!ViewAnglesToDraw(base, at, now, draw) && !RideViewAngles(base, at, now, draw)) {
+  g_cam_inputs_applied = false;  // [rexglue-native thread2 motion] N1b
+  g_linked_parent_turned = false;  // [vmalign] set by LinkedViewAngles
+  if (!ViewAnglesToDraw(base, at, now, draw) && !RideViewAngles(base, at, now, draw) &&
+      !LinkedViewAngles(base, at, now, draw)) {
     __imp__sub_824505E8(ctx, base);
     NoteGameCamera(base);  // [acct2-cod3-motion] cod3_server_smooth_linked_keep
     RideTurnCamera(base);  // [claude-9b-think] a vehicle camera turned by the vehicle's pose
+    RideTurnDriverCamera(base);  // [vmalign] the driver's views turned with the hull's drawn yaw
+    // [rexglue-native thread2 motion] N1b: the camera of modes 15/21/12 from its inputs between u-1 and u (only the
+    // view setup's output is written; the inputs are left as the game has them)
+    g_cam_inputs_applied = CameraFromInputs(base);
     SmoothUpdateCamera(base);  // [acct2-ocr] a camera set in the updates alone (cod3_server_smooth_cams)
     TraceCamera(base);
     return;
@@ -2570,9 +3539,14 @@ REX_HOOK_RAW(sub_824505E8) {
   __imp__sub_824505E8(ctx, base);
   NoteGameCamera(base);  // [acct2-cod3-motion] cod3_server_smooth_linked_keep
   RideTurnCamera(base);  // [claude-9b-think] before the view angles go back: it compares the camera with them
+  RideTurnDriverCamera(base);  // [vmalign] the driver's views turned with the hull's drawn yaw
   float after[3];
   ReadVec(base, at, after);
   if (Same(after, draw)) WriteVec(base, at, now);  // unless the camera code set them itself
+  // [rexglue-native thread2 helper fixes1207] 2026-12-07 r4 merge (VMALIGN.md 10.7): after a frame LinkedViewAngles
+  // drew (mode 12, the vehicle's turn at R), N1b still places the camera between u-1 and u; its angle part is skipped
+  // then (CameraFromInputs: g_linked_parent_turned), or the camera would turn twice by the same update's turn
+  if (g_linked_parent_turned) g_cam_inputs_applied = CameraFromInputs(base);
   ++g_counts.views;
   TraceCamera(base);
 }
@@ -2787,7 +3761,7 @@ REX_HOOK_RAW(sub_82421AA8) {
   __imp__sub_82421AA8(ctx, base);
 }
 
-// [claude-9b] 2026-10-27 0x8253F438: G_RunFrame's last call (see cod3_server_step_draw).
+// [claude-9b] 2026-10-27 0x8253F438: G_RunFrame's last call (the marking pass, see GameUpdates).
 REX_HOOK_RAW(sub_8253F438) {
   g_game_armed = true;
   __imp__sub_8253F438(ctx, base);
@@ -2795,8 +3769,21 @@ REX_HOOK_RAW(sub_8253F438) {
   // [claude-9b-think] 2026-10-27 UNTESTED cod3_blend_ride_bones: the ridden vehicle's bones as this update left them.
   {
     const uint32_t client = PlayerClient(base);
-    cod3::ride_bones::AfterUpdate(ctx, base, client ? RiddenVehicle(base, client) : 0);
+    // [rexglue-native thread2] 2026-12-01 VEHICLES V4: the per-view form, the campaign's one player as view 0 (the
+    // update number is the animation's counter, read inside)
+    cod3::ride_bones::AfterUpdate(ctx, base, cod3::ride_bones::One(client ? RiddenVehicle(base, client) : 0), 0);
   }
+  // [rexglue-native thread2 turretaim] 2026-12-07 the mounted gun's aim and bones as this update left them (and the
+  // test mount, cod3_test_use_turret). The clock counts this update after SV_Frame returns: + 1.
+  cod3::turret_aim::AfterUpdate(ctx, base, PlayerEntity(base), g_cam_mode == 0, g_clock.updates + 1);
+  // [rexglue-native thread2 clocksweep v4] 2026-12-08 the ridden vehicle's gunner aim and bones as this update left
+  // them (cod3_draw_gunner_gun_at_frame)
+  {
+    const uint32_t client = PlayerClient(base);
+    cod3::turret_aim::GunnerAfterUpdate(ctx, base, PlayerEntity(base), client ? RiddenVehicle(base, client) : 0,
+                                        g_clock.updates + 1);
+  }
+  cod3::pose_blend::AfterUpdate(base);  // [acct2-main] 2026-11-28 round H: every animated model's bones as it left them
 }
 
 // [claude-9b] 2026-10-27 cod3_debug_pose: the renderer's draw of a scene node, before it runs.
@@ -2805,6 +3792,7 @@ REX_HOOK_RAW(sub_8242E450) {
   const int32_t want = REXCVAR_GET(cod3_debug_pose);
   if (want != 0) PoseAtDraw(base, ctx.r3.u32, want);
   cod3::ride_bones::AtDraw(base, ctx.r3.u32);  // [claude-9b-think] cod3_blend_ride_bones: drawn inside the blend?
+  cod3::pose_blend::AtDraw(base, ctx.r3.u32);  // [acct2-main] 2026-11-28 round H: the node's model between updates
   __imp__sub_8242E450(ctx, base);
 }
 
@@ -2824,6 +3812,56 @@ REX_HOOK_RAW(sub_82427D18) {
 }
 
 // CG_CalcEntityLerpPositions(entity): where the client game draws an entity this frame.
+namespace {
+constexpr int32_t kTrLinear = 2, kTrLinearStop = 3;  // Q3's numbering; checked against the game's own result below
+struct TrajectoryAt {
+  uint32_t type, time, duration, base, delta, drawn;
+};
+constexpr TrajectoryAt kPosTrajectory{kEntPosType, kEntPosType + 4, kEntPosType + 8, kEntTrBase, kEntTrBase + 12,
+                                      kEntDrawnOrigin};
+constexpr TrajectoryAt kAngleTrajectory{kEntAnglesPrev - 12, kEntAnglesPrev - 8, kEntAnglesPrev - 4, kEntAnglesPrev,
+                                        kEntAnglesNow, kEntDrawnAngles};
+
+void LinearAt(int32_t type, int32_t tr_time, int32_t duration, const float b[3], const float d[3], double t,
+              float out[3]) {
+  if (type == kTrLinearStop && t > double(tr_time) + double(duration)) t = double(tr_time) + double(duration);
+  double seconds = (t - double(tr_time)) * 0.001;
+  if (type == kTrLinearStop && seconds < 0.0) seconds = 0.0;
+  for (int i = 0; i < 3; ++i) out[i] = static_cast<float>(double(b[i]) + double(d[i]) * seconds);
+}
+
+bool CloseTo(const float a[3], const float b[3]) {
+  for (int i = 0; i < 3; ++i) {
+    if (!(std::fabs(a[i] - b[i]) <= 0.01f + 1e-5f * std::fabs(b[i]))) return false;
+  }
+  return true;
+}
+
+// lag_ms: how far the draw moment is behind the client game's clock
+void DrawTrajectoryAtMoment(uint8_t* base, uint32_t ent, const TrajectoryAt& tr, int32_t cg_time, double lag_ms,
+                            std::vector<Saved>& saved_list) {
+  const int32_t type = g::ReadS32(base, ent + tr.type);
+  if (type != kTrLinear && type != kTrLinearStop) return;
+  const int32_t tr_time = g::ReadS32(base, ent + tr.time), duration = g::ReadS32(base, ent + tr.duration);
+  float b[3], d[3], drawn[3], game[3], out[3];
+  ReadVec(base, ent + tr.base, b);
+  ReadVec(base, ent + tr.delta, d);
+  ReadVec(base, ent + tr.drawn, drawn);
+  if (d[0] == 0.0f && d[1] == 0.0f && d[2] == 0.0f) return;  // not moving
+  LinearAt(type, tr_time, duration, b, d, double(cg_time), game);
+  if (!CloseTo(game, drawn)) {
+    ++g_movers_unmatched;
+    return;
+  }
+  LinearAt(type, tr_time, duration, b, d, double(cg_time) - lag_ms, out);
+  if (Same(out, drawn)) return;
+  Saved saved{ent, {drawn[0], drawn[1], drawn[2]}, {out[0], out[1], out[2]}};
+  saved_list.push_back(saved);
+  WriteVec(base, ent + tr.drawn, out);
+  ++g_movers_drawn;
+}
+}  // namespace
+
 REX_EXTERN(__imp__CG_CalcEntityLerpPositions);
 REX_HOOK_RAW(CG_CalcEntityLerpPositions) {
   const uint32_t ent = ctx.r3.u32;
@@ -2857,6 +3895,17 @@ REX_HOOK_RAW(CG_CalcEntityLerpPositions) {
   // claude-9b-think FINDINGS-2026-10-27 section 1). A base that doesn't change isn't touched.
   const int32_t pos_type = g::ReadS32(base, ent + kEntPosType);
   const bool stationary = pos_type == kTrStationary && REXCVAR_GET(cod3_server_smooth_stationary);
+  // [thread2 clockalign] script movers at the same moment as the rest (cod3_draw_movers_at_instant)
+  double moment = 0.0;
+  if (REXCVAR_GET(cod3_draw_movers_at_instant) && ent != PlayerEntity(base) &&
+      cod3::server_step::DrawInstantMs(&moment)) {
+    const double lag = double(g_clock.time) - moment;
+    if (lag > 0.0 && lag < 100.0) {
+      const int32_t cg_time = g::ReadS32(base, kCgTime);
+      DrawTrajectoryAtMoment(base, ent, kPosTrajectory, cg_time, lag, g_saved);
+      DrawTrajectoryAtMoment(base, ent, kAngleTrajectory, cg_time, lag, g_saved_angles);  // types 2, 3 only
+    }
+  }
   if (pos_type != kTrInterpolate && !stationary) return;
   if (ent == PlayerEntity(base)) return;
   float now[3];
@@ -3020,6 +4069,120 @@ void CensusFrame(uint8_t* base);       // [acct2-cod3-motion] cod3_debug_drawn_c
 void CensusFrameDone(uint8_t* base);   // [acct2-cod3-motion]
 }  // namespace
 
+// [rexglue-native thread2 vmalign] 2026-12-07 cod3_debug_draw_moment (see the setting). The first-person weapon's
+// place as 0x8244F1D8 saved it at the end of this frame's placement (origin, then the three axes; cg + 0x1584,
+// cg = 0x82A98D90 + client x 5840: the block 0x8243FB88 reads for tag_flash on the next frame). Read only.
+constexpr uint32_t kCgGunPlaced = 0x1584;  // 0x82A9A314 - 0x82A98D90
+int32_t g_dm_left = 0, g_dm_asked = 0;
+uint64_t g_dm_early_last = 0;
+void DrawMomentLine(uint8_t* base, int32_t cg_time) {
+  const int32_t asked = REXCVAR_GET(cod3_debug_draw_moment);
+  if (asked != g_dm_asked) g_dm_left = g_dm_asked = asked;
+  if (g_dm_left <= 0) return;
+  const uint32_t client = g::ReadU32(base, kActiveLocalClient);
+  if (client > 3) return;
+  --g_dm_left;
+  const int hz = g_clock.hz;
+  const float back = Back();
+  double r_ms = static_cast<double>(g_clock.time);
+  if (hz > 0) {
+    const double last = static_cast<double>(TickEnd(g_clock.tick, hz));
+    const double step = last - static_cast<double>(TickEnd(g_clock.tick - 1, hz));
+    r_ms = last - static_cast<double>(back) * step;
+  }
+  const uint32_t cg = kCgBase + client * kCgSize;
+  float cam[3], ax[3][3], gun[3], local[3];
+  ReadVec(base, cg + kCgViewOrigin, cam);
+  for (int a = 0; a < 3; ++a) ReadVec(base, cg + kCgViewAxis + 12 * a, ax[a]);
+  ReadVec(base, cg + kCgGunPlaced, gun);
+  for (int a = 0; a < 3; ++a) {  // the weapon's place in the camera's axes (forward, left, up)
+    local[a] = 0.0f;
+    for (int k = 0; k < 3; ++k) local[a] += (gun[k] - cam[k]) * ax[a][k];
+  }
+  const uint64_t early = cod3::pose_blend::EarlyBlends();
+  const uint64_t early_now = early - g_dm_early_last;
+  g_dm_early_last = early;
+  REXLOG_INFO("cod3: dm1 {} view {} updates {} game {} cg {} R {:.3f} back {:.4f} cam {:.3f} {:.3f} {:.3f} gun {:.3f} "
+              "{:.3f} {:.3f} local {:.4f} {:.4f} {:.4f} early {}",
+              g_frame_number, client, g_kind ? g_draw_updates : 0, g_clock.time, cg_time, r_ms, back, cam[0], cam[1],
+              cam[2], gun[0], gun[1], gun[2], local[0], local[1], local[2], early_now);
+  // [rexglue-native thread2 clocksweep] 2026-12-08 dm4: every placement read of this frame by class, against the
+  // view's R. tags: CG_CalcMuzzlePoint's tag reads carried onto the drawn body / left at the update while the body is
+  // drawn elsewhere (a mismatch: dmcheck --sweep) / on a body drawn at its server pose (no mismatch), the largest carry
+  // in units. fx: the effects (render-job products: particles, heat haze, rain) drawn with this frame's own list or an
+  // older one (ngl_side EffectListCounts; an older list is a mismatch with cod3_native_effects_same_list on).
+  {
+    uint64_t fx_same = 0, fx_older = 0, fx_remapped = 0;
+    cod3::ngl_side::EffectListCounts(&fx_same, &fx_older, &fx_remapped);
+    REXLOG_INFO("cod3: dm4 {} view {} R {:.3f} tags carried {} at_update {} server_pose {} most {:.3f} fx same {} "
+                "older {} remapped {} treads blended {} at_update {} hull_at_update {}",
+                g_frame_number, client, r_ms, g_tag_reads.carried, g_tag_reads.at_update, g_tag_reads.on_server_pose,
+                g_tag_reads.most, fx_same, fx_older, fx_remapped, g_tread_reads.blended, g_tread_reads.at_update,
+                g_tread_reads.hull_at_update);
+  }
+  // [vmalign] 2026-12-07 dm3: a linked camera (cod3_server_smooth_linked's modes, no ridden vehicle): the camera's
+  // yaw, the update's delta_angles turn and whether this frame drew it (cod3_server_smooth_linked_parent_turn).
+  if (g_cam_mode < 23 && ((uint32_t(REXCVAR_GET(cod3_server_smooth_linked)) >> g_cam_mode) & 1u) != 0) {
+    float cam_a[3];
+    ReadVec(base, cg + kCgViewAngles, cam_a);
+    REXLOG_INFO("cod3: dm3 {} view {} mode {} cam_yaw {:.4f} lturn {:.4f} {:.4f} {:.4f} lturn_update {} drawn {} "
+                "linked_turn_trace {} back {:.4f}",
+                g_frame_number, client, g_cam_mode, cam_a[1], g_lpt.turn[0], g_lpt.turn[1], g_lpt.turn[2],
+                g_lpt.valid && g_lpt.update == g_clock.updates ? 1 : 0, g_linked_parent_turned ? 1 : 0,
+                g_linked_trace, back);
+  }
+  // [vmalign] 2026-12-07 dm2: the camera against the ridden vehicle (VMALIGN.md section 10). The hull's drawn pose (the
+  // ride's, the one PlaceVehicleBody draws it at), the update's yaw, and the camera in the drawn hull's axes: on a seat
+  // that never moves on the hull this stays put frame to frame except for the player's own look; a step of one
+  // update's move or turn there is the camera and the hull at two moments (dmcheck.py --ride).
+  const uint32_t pc = PlayerClient(base);
+  const uint32_t veh = pc ? RiddenVehicle(base, pc) : 0;
+  float h_o[3], h_a[3];
+  if (veh && RideDrawnPose(base, veh, h_o, h_a)) {
+    float h_ax[3][3], in_hull[3];
+    AnglesToAxis(h_a, h_ax);
+    for (int a = 0; a < 3; ++a) {
+      in_hull[a] = 0.0f;
+      for (int k = 0; k < 3; ++k) in_hull[a] += (cam[k] - h_o[k]) * h_ax[a][k];
+    }
+    float cam_a[3];
+    ReadVec(base, cg + kCgViewAngles, cam_a);
+    REXLOG_INFO("cod3: dm2 {} view {} mode {} hull {:.3f} {:.3f} {:.3f} yaw {:.3f} upd_yaw {:.3f} cam_in_hull {:.4f} "
+                "{:.4f} {:.4f} cam_yaw_rel {:.4f} driver_turned {}",
+                g_frame_number, client, g_cam_mode, h_o[0], h_o[1], h_o[2], h_a[1], g_ride.angles_cur[1], in_hull[0],
+                in_hull[1], in_hull[2], Turn(h_a[1], cam_a[1]), g_driver_turned);
+  }
+}
+
+// [rexglue-native thread2 clocksweep v4] 2026-12-08 TURRETAIM V4 (cod3_draw_gunner_gun_at_frame, game/turret_aim.h): the
+// gunner seat's gun at this frame's view. The view as this frame's camera takes it (the 0x824505E8 hook's own choice:
+// ViewAnglesToDraw, else RideViewAngles, else the angles as they are; LinkedViewAngles never applies on a vehicle); the
+// hull as this frame draws it (PlaceVehicleBody's rule: BodyPose with cod3_server_smooth_body, else its server angles);
+// the mount (whatever the gun sits on) where ride_bones draws the vehicle's bones: Back() when it blended them this
+// frame, else the update's. Reads only: BodyPose keys its history by the update (the draw's own call gets the same
+// answer), and ViewAnglesToDraw's one state, "turned since the update", is set the same way by the camera's call.
+namespace {
+void GunnerGunPose(uint8_t* base, bool mount_blended) {
+  const uint32_t client = PlayerClient(base);
+  const uint32_t veh = client ? RiddenVehicle(base, client) : 0;
+  // Only on a frame the gun will be posed: off (or not the gunner), nothing here is called (as before)
+  if (!veh || !cod3::turret_aim::GunnerWanted(base, PlayerEntity(base), veh)) return;
+  uint32_t at = 0;
+  float now[3], view[3];
+  if (!ViewAnglesToDraw(base, at, now, view) && !RideViewAngles(base, at, now, view))
+    ReadVec(base, client + kClientViewAngles, view);
+  float hull[3];
+  ReadVec(base, veh + kEntServerAngles, hull);
+  if (BodySetting() >= 1) {
+    float cur_o[3], cur_a[3], out_o[3], out_a[3];
+    if (BodyPose(base, veh, cur_o, cur_a, out_o, out_a))
+      for (int i = 0; i < 3; ++i) hull[i] = out_a[i];
+  }
+  cod3::turret_aim::GunnerPose(base, PlayerEntity(base), veh, view, hull, mount_blended ? Back() : 0.0f,
+                               g_clock.updates);
+}
+}  // namespace
+
 // CG_DrawActiveFrame(serverTime, ...): the client game's frame.
 REX_EXTERN(__imp__CG_DrawActiveFrame);
 REX_HOOK_RAW(CG_DrawActiveFrame) {
@@ -3054,12 +4217,56 @@ REX_HOOK_RAW(CG_DrawActiveFrame) {
   // two updates by Back(), as its hull and the camera are, before the camera reads tag_turret; PutBackDrawn undoes it.
   {
     const uint32_t client = g_clock.hz > 0 && REXCVAR_GET(cod3_server_smooth) ? PlayerClient(base) : 0;
-    cod3::ride_bones::Blend(base, client ? RiddenVehicle(base, client) : 0, Back());
+    // [rexglue-native thread2] 2026-12-01 VEHICLES V3: with the clock's update count, as pose_blend's FrameStart (an
+    // update without a snapshot, as while paused, stops the blend instead of replaying the last update's turn)
+    uint32_t ridden = client ? RiddenVehicle(base, client) : 0;
+    // [vmalign] cod3_server_smooth_ride_one_cut: the turret's bones stay where the update left them when the hull does
+    if (ridden && OneCut() && !RideParentBlends(base, ridden)) ridden = 0;
+    // [rexglue-native thread2 clocksweep v4] the gunner gun's last pose back before ride_bones puts its own back (the
+    // pose sits on that blend; Blend's own first step is that Restore, done here so the gunner's check sees the
+    // update's records), then this frame's pose on top of ride_bones' blend (cod3_draw_gunner_gun_at_frame)
+    cod3::turret_aim::GunnerRestore(base);
+    cod3::ride_bones::Restore(base);
+    cod3::turret_aim::GunnerBeforeBlend(base);
+    const uint64_t ride_blends = cod3::ride_bones::Totals(0).blended;
+    cod3::ride_bones::Blend(base, cod3::ride_bones::One(ridden), Back(), g_clock.updates);
+    if (client) GunnerGunPose(base, cod3::ride_bones::Totals(0).blended != ride_blends);
   }
+  // [rexglue-native thread2 turretaim] 2026-12-07 the mounted gun at this frame's aim, before the camera reads its
+  // tag (game/turret_aim.h); PutBackDrawn undoes it. The time since the last update: the part of it drawn already.
+  uint32_t gun_model = 0;
+  if (g_clock.hz > 0 && REXCVAR_GET(cod3_server_smooth)) {
+    const double step_ms = double(TickEnd(g_clock.tick + 1, g_clock.hz) - TickEnd(g_clock.tick, g_clock.hz));
+    const float since = float((1.0 - double(Back())) * step_ms / 1000.0);
+    gun_model = cod3::turret_aim::Pose(base, PlayerEntity(base), since, g_clock.updates);
+  } else {
+    cod3::turret_aim::Restore(base);
+  }
+  // [acct2-main] 2026-11-28 round H cod3_blend_pose_bones (FRAMERATE-AUDIT-2026-11-28 G5): every animated model drawn
+  // between its last two updates by the same Back(), each at its first draw of the frame (game/pose_blend.cpp);
+  // PutBackDrawn undoes it. Not with cod3_server_smooth off (nothing is drawn between then). The ridden vehicle is
+  // left to cod3_blend_ride_bones (its turret camera reads tag_turret before the draws).
+  {
+    const bool smooth = g_clock.hz > 0 && REXCVAR_GET(cod3_server_smooth);
+    const uint32_t client = PlayerClient(base);
+    const uint32_t ridden = client ? RiddenVehicle(base, client) : 0;
+    const uint32_t ridden_model = ValidGuest(ridden) ? g::ReadU32(base, ridden + 0x1FC) : 0;
+    // [acct2-main] round K: with the clock's update count (an update without a snapshot, as while paused, stops it)
+    // [rexglue-native thread2 turretaim] and the mounted gun drawn at the frame's aim (turret_aim) left alone too
+    uint32_t skip[cod3::pose_blend::kMaxSkip] = {};
+    skip[0] = ridden_model;
+    skip[1] = gun_model;
+    cod3::pose_blend::FrameStart(base, smooth ? Back() : 0.0f, skip, g_clock.updates);
+  }
+  g_tag_reads = TagReads{};  // [clocksweep] batch 1: this frame's counts (dm4)
+  g_tread_reads = TreadReads{};  // [clocksweep] V3: this frame's counts (dm4)
+  g_in_client_frame = true;  // [clocksweep] batch 1: CG_CalcMuzzlePoint's tags on the drawn body from here
   __imp__CG_DrawActiveFrame(ctx, base);
+  g_in_client_frame = false;
   EntityStepCamera(base);  // [acct2-cod3-motion] cod3_debug_entity_steps: the frame's camera
   cod3::movement::EndDrawnStepValues(base);  // [claude-9b] the game's aim and lean back after the client game's frame
   TraceFrame(base, out);
+  DrawMomentLine(base, out);  // [vmalign] cod3_debug_draw_moment
   CensusFrameDone(base);  // [acct2-cod3-motion] cod3_debug_drawn_census: the camera, the carried people (after the view
                           // trace, so a drawn trace line follows its frame's view trace line)
   PoseWorldLines(base);   // [rexglue-native npc] cod3_debug_pose_bones_near: the frame's scene nodes as drawn
@@ -3114,7 +4321,8 @@ REX_HOOK_RAW(CL_CreateNewCommands) {
   if (g_clock.hz > 0 && REXCVAR_GET(cod3_server_client_time) && client <= 3) {
     const uint32_t at = kClServerTime + client * kClSize;
     const int32_t sv = g::ReadS32(base, kSvTime);
-    int32_t t = sv + Lead();
+    // [rexglue-native thread2 turretaim] a usercmd between two updates is at the update's end (cod3_server_cmd_split)
+    int32_t t = sv + (g_split.mid ? 0 : Lead());
     if (sv >= g_cmd_last_sv && t < g_cmd_last_out) t = g_cmd_last_out;  // never backwards
     g::WriteU32(base, at, static_cast<uint32_t>(t));
     g_cmd_last_sv = sv;
@@ -3123,7 +4331,27 @@ REX_HOOK_RAW(CL_CreateNewCommands) {
   if (client <= 3) g_trace_cmd_time = g::ReadS32(base, kClServerTime + client * kClSize);  // [claude-9b] the trace
   g_trace_sv = g::ReadS32(base, kSvTime);
   g_trace_lead = Lead();
+  // [rexglue-native thread2 turretaim] cod3_server_cmd_split: this usercmd's share of the frame's turn (keys, stick)
+  if (g_split.mid) {
+    ++g_split.mid_hooked;
+  } else {
+    g_split.turn_share = g_split.final_share;
+  }
   __imp__CL_CreateNewCommands(ctx, base);
+  // [mouse8k qte] 2026-12-07 the client msec (0x829C41E4) as the game's one usercmd a frame leaves it, for what reads
+  // it as the frame's time between usercmds (ClientFrameMsec): the pieces of the usercmds between updates added back.
+  // With none, exactly the game's value.
+  if (g_split.mid) {
+    g_split.mid_cl_msec += g::ReadS32(base, kSplitClFrameMsec);
+  } else {
+    g_split.frame_cl_msec = g::ReadS32(base, kSplitClFrameMsec) + g_split.mid_cl_msec;
+    g_split.frame_cl_known = true;
+    g_split.mid_cl_msec = 0;
+  }
+  if (!g_split.mid) {
+    g_split.turn_share = 1.0;
+    g_split.final_share = 1.0;
+  }
 }
 
 // [claude-9b-think] 2026-11-02 UNTESTED The player's movement steps against the game's updates (claude-9b's lead from
@@ -3167,6 +4395,47 @@ int MoveStepPhase(uint8_t* base, int move_hz) {
   const int64_t origin = int64_t(cod3::guest::ReadS32(base, kSvTime)) - TickEnd(g_clock.tick, hz);
   return static_cast<int>(((origin % period) + period) % period);
 }
+
+// [acct2-bro] 2026-11-29 fk1, fk2: the game updates the current frame ran (GameUpdates' n: 0, 1 or more), 1 when the
+// game isn't in fixed updates (cod3_server_hz 0 or cod3_server_step_systems off: one update a frame, as the game). On
+// the game's main thread; ngl_side.cpp keeps it with each list it takes (cod3_native_light_reach_updates and
+// cod3_debug_frame_kinds).
+int FrameUpdates() { return Hz() > 0 && REXCVAR_GET(cod3_server_step_systems) ? g_draw_updates : 1; }
+
+// [acct2-bro] 2026-11-29 fk2: the game updates run since the program started, each counted once whichever path ran
+// it (GameUpdates' fixed updates, or SV_Frame's own with cod3_server_hz 0). The game moves everything only in its
+// updates, so two lists' difference is how far the game moved between them. Game thread only.
+uint64_t UpdatesTotal() { return g_updates_total; }
+
+// [thread2 clockalign] 2026-12-07 (game/server_step.h): drawn = update u less Back() of (u - (u-1)), so the moment is
+// TickEnd(tick) less Back() of the last update's length. The same Back() every between-updates draw this frame uses.
+bool DrawInstantMs(double* ms) {
+  const int hz = g_clock.hz;
+  if (hz <= 0 || Hz() <= 0 || !REXCVAR_GET(cod3_server_smooth) || !g_time_advancing) return false;
+  const int64_t last = TickEnd(g_clock.tick, hz), before = TickEnd(g_clock.tick - 1, hz);
+  *ms = double(last) - double(Back()) * double(last - before);
+  return true;
+}
+
+// [rexglue-native thread2 clocksweep b3] 2026-12-08 (game/server_step.h; game/tracer_native.cpp): Δ, how far this
+// frame's drawn moment is behind the game clock (the mover re-clock's own lag: g_clock.time less DrawInstantMs, used
+// only when 0 < lag < 100), B1's scope and its at-update tag reads, and the frame's number (dm1's). Read only.
+bool DrawLagMs(double* lag_ms) {
+  double moment = 0.0;
+  if (!DrawInstantMs(&moment)) return false;
+  const double lag = double(g_clock.time) - moment;
+  if (!(lag > 0.0 && lag < 100.0)) return false;
+  *lag_ms = lag;
+  return true;
+}
+bool InClientFrame() { return g_in_client_frame; }
+bool UpdateEndMs(double* ms) {
+  if (!g_in_update) return false;
+  *ms = double(g_update_end_ms);
+  return true;
+}
+uint32_t TagReadsAtUpdate() { return g_tag_reads.at_update; }
+uint64_t FrameNumber() { return g_frame_number; }
 
 }  // namespace cod3::server_step
 
@@ -4504,6 +5773,180 @@ REX_HOOK_RAW(sub_8244B610) {
   PlaceRiderBody(base, ent);
 }
 
+// [rexglue-native thread2 clocksweep] 2026-12-08 batch 1 (cod3_draw_tags_on_drawn_body): CG_CalcMuzzlePoint(entity
+// handle, out, tag name), the client game's muzzle point (82440000.c): for every entity but the local player the tag's
+// world point from 0x8254EC98 -> 0x8254D2A8. Only its calls inside the client frame are scoped; the server's
+// (Bullet_Fire_Extended -> 0x8244D320 -> 0x8244BAE8, inside an update) never are.
+REX_EXTERN(__imp__CG_CalcMuzzlePoint);
+REX_HOOK_RAW(CG_CalcMuzzlePoint) {
+  const bool scope = g_in_client_frame;
+  if (scope) ++t_tag_on_drawn_body;
+  __imp__CG_CalcMuzzlePoint(ctx, base);
+  if (scope) --t_tag_on_drawn_body;
+}
+
+// 0x8254D2A8(entity, bone, out): out = the bone's matrix x (AnglesToAxis(+352), +336) as 0x82524400 writes it: three
+// axis rows at floats 0, 4, 8 (w 0) and the place at floats 12..14. In CG_CalcMuzzlePoint's scope its output is moved
+// by the body's drawn move (MoveNode's maths on the scene node, so the tag and the body are one rigid pose). Nothing
+// else is read or written; the return value (r3) is the game's.
+REX_EXTERN(__imp__sub_8254D2A8);
+REX_HOOK_RAW(sub_8254D2A8) {
+  const uint32_t ent = ctx.r3.u32, out = ctx.r5.u32;
+  const bool scope = t_tag_on_drawn_body > 0;
+  __imp__sub_8254D2A8(ctx, base);
+  // the proof (CLOCKSWEEP.md 4.1) holds only for CG_CalcMuzzlePoint's own stack matrix: anything else is left alone
+  if (!scope || ctx.r3.u32 == 0 || !ValidGuest(out) || !OnGuestStack(ctx.r1.u32, out)) return;
+  BodyMove m;
+  if (!DrawnMoveOf(base, ent, m)) {
+    ++g_tag_reads.on_server_pose;
+    return;
+  }
+  float axis[3][3], place[3], moved[4][3];
+  for (int a = 0; a < 3; ++a) ReadVec(base, out + 16 * a, axis[a]);
+  ReadVec(base, out + 48, place);
+  for (int a = 0; a < 3; ++a) TurnBy(m, axis[a], moved[a]);
+  MoveBy(m, place, moved[3]);
+  bool finite = true;
+  for (const auto& v : moved)
+    for (float f : v) finite = finite && std::isfinite(f);
+  if (!finite || !REXCVAR_GET(cod3_draw_tags_on_drawn_body)) {
+    ++g_tag_reads.at_update;
+    return;
+  }
+  for (int a = 0; a < 3; ++a) WriteVec(base, out + 16 * a, moved[a]);
+  WriteVec(base, out + 48, moved[3]);
+  ++g_tag_reads.carried;
+  g_tag_reads.most = std::max(g_tag_reads.most, std::sqrt(Dist2(place, moved[3])));
+}
+
+// [rexglue-native thread2 clocksweep] 2026-12-08 V3 (cod3_draw_treads_on_drawn_body). The two tread distances of a
+// vehicle as its last update found and left them (0x8253B5F0 is their only per-update writer: 82530000.c; the other
+// writes are the vehicle's spawn, 82550000.c, and a copy, 820A0000.c, which the check at the draw sees as "changed").
+// A fixed table, no allocation: one row per vehicle entity, reused by the oldest.
+struct TreadRecord {
+  uint32_t ent = 0;
+  int32_t number = -1;
+  float before[2] = {}, after[2] = {};  // [0] +0x53C (right), [1] +0x540 (left)
+  uint32_t stamp = 0;
+};
+TreadRecord g_treads[32];
+uint32_t g_tread_stamp = 0;
+constexpr uint32_t kInfoTreadRight = 0x53C, kInfoTreadLeft = 0x540;  // in kEntVehicleInfo's (+540 = 0x21C) data
+TreadRecord* TreadOf(uint32_t ent, int32_t number, bool make) {
+  TreadRecord* oldest = &g_treads[0];
+  for (TreadRecord& r : g_treads) {
+    if (r.ent == ent && r.number == number) return &r;
+    if (r.stamp < oldest->stamp) oldest = &r;
+  }
+  if (!make) return nullptr;
+  *oldest = TreadRecord{};
+  oldest->ent = ent;
+  oldest->number = number;
+  return oldest;
+}
+
+// 0x8253B5F0(vehicle entity, msec): the update's tread distances (read before and after; nothing written).
+REX_EXTERN(__imp__sub_8253B5F0);
+REX_HOOK_RAW(sub_8253B5F0) {
+  const uint32_t ent = ctx.r3.u32;
+  const uint32_t info = ValidGuest(ent) ? g::ReadU32(base, ent + kEntVehicleInfo) : 0;
+  float before[2] = {};
+  if (ValidGuest(info)) {
+    before[0] = g::ReadF32(base, info + kInfoTreadRight);
+    before[1] = g::ReadF32(base, info + kInfoTreadLeft);
+  }
+  __imp__sub_8253B5F0(ctx, base);
+  if (!ValidGuest(info)) return;
+  TreadRecord* r = TreadOf(ent, g::ReadS32(base, ent + kEntNumber), true);
+  r->before[0] = before[0];
+  r->before[1] = before[1];
+  r->after[0] = g::ReadF32(base, info + kInfoTreadRight);
+  r->after[1] = g::ReadF32(base, info + kInfoTreadLeft);
+  r->stamp = ++g_tread_stamp;
+}
+
+// 0x8241CAD0(vehicle entity, tag hash, draw parameters): when it returns 1 it has just taken a 4x4 block from the frame's
+// scratch (0x8290E9BC) and put the offset product (distance x the tag's factor, one fmuls) in its row 3 (the c16.xy the
+// Render and ngl_side's UvOffset read), and named the block in this draw's parameter list (slot *0x82909EF0 + 2). With
+// the switch on and the hull drawn between updates, that one float of that block is written again with the distance at
+// the hull's moment: the block is this call's own (CLOCKSWEEP.md 4.3), so nothing else is touched.
+REX_EXTERN(__imp__sub_8241CAD0);
+REX_HOOK_RAW(sub_8241CAD0) {
+  const uint32_t ent = ctx.r3.u32, tag = ctx.r4.u32, params = ctx.r5.u32;
+  __imp__sub_8241CAD0(ctx, base);
+  if (ctx.r3.u32 != 1 || !g_in_client_frame || !ValidGuest(ent) || !ValidGuest(params)) return;
+  // the hull's moment, by the draws' own rule (PlaceVehicleBody: BodyPose, Back())
+  float cur_o[3], cur_a[3], out_o[3], out_a[3];
+  if (BodySetting() < 1 || !BodyPose(base, ent, cur_o, cur_a, out_o, out_a)) {
+    ++g_tread_reads.hull_at_update;
+    return;
+  }
+  const uint32_t info = g::ReadU32(base, ent + kEntVehicleInfo);
+  const TreadRecord* r = TreadOf(ent, g::ReadS32(base, ent + kEntNumber), false);
+  if (!REXCVAR_GET(cod3_draw_treads_on_drawn_body) || !ValidGuest(info) || !r) {
+    ++g_tread_reads.at_update;
+    return;
+  }
+  // 0x8241CAD0's choice (82410000.c:8255-8280, the disassembly at 0x8241CBBC-0x8241CC2C): tread_left +0x540 x 0.0045,
+  // tread_right +0x53C x 0.0045, gear_left +0x540 x -1/3750, gear_right +0x53C x -1/3750, any other tag +0x53C x 0.001.
+  // The factors are the game's own constants (0x8207C934, 0x8207C930, 0x8207C614), read so the product is bit-exact.
+  constexpr uint32_t kTagTreadLeft = 0x82AB21C0, kTagTreadRight = 0x82AB21BC, kTagGearLeft = 0x82AB21B8,
+                     kTagGearRight = 0x82AB21B4;
+  constexpr uint32_t kTreadFactor = 0x8207C934, kGearFactor = 0x8207C930, kOtherFactor = 0x8207C614;
+  int side = 0;  // 0: +0x53C, 1: +0x540
+  uint32_t factor_at = kOtherFactor;
+  if (tag == g::ReadU32(base, kTagTreadLeft)) {
+    side = 1, factor_at = kTreadFactor;
+  } else if (tag == g::ReadU32(base, kTagTreadRight)) {
+    factor_at = kTreadFactor;
+  } else if (tag == g::ReadU32(base, kTagGearLeft)) {
+    side = 1, factor_at = kGearFactor;
+  } else if (tag == g::ReadU32(base, kTagGearRight)) {
+    factor_at = kGearFactor;
+  }
+  const float factor = g::ReadF32(base, factor_at);
+  const float now = g::ReadF32(base, info + (side ? kInfoTreadLeft : kInfoTreadRight));
+  // the distance must still be the one the last update left (else something else wrote it: leave the draw as it is)
+  uint32_t now_bits, after_bits;
+  std::memcpy(&now_bits, &now, 4);
+  std::memcpy(&after_bits, &r->after[side], 4);
+  const uint32_t id = g::ReadU32(base, 0x82909EF0);
+  const uint32_t block = g::ReadU32(base, params);
+  if (now_bits != after_bits || id > 0x3FFFFFFu || !ValidGuest(block)) {
+    ++g_tread_reads.at_update;
+    return;
+  }
+  const uint32_t matrix = g::ReadU32(base, block + (id + 2u) * 4u);
+  if (!ValidGuest(matrix)) {
+    ++g_tread_reads.at_update;
+    return;
+  }
+  const uint32_t row = (matrix + 0x30u) & ~0xFu;
+  const float product = now * factor;  // one single-precision product, as the game's fmuls
+  uint32_t product_bits;
+  std::memcpy(&product_bits, &product, 4);
+  int at = -1, matches = 0;
+  for (int k = 0; k < 2; ++k) {
+    const float v = g::ReadF32(base, row + 4u * k);
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    if (bits == product_bits) at = k, ++matches;
+  }
+  if (matches != 1 || product == 0.0f) {  // not where it was expected, or no scroll yet: leave it
+    ++g_tread_reads.at_update;
+    return;
+  }
+  const float back = Back();
+  const float drawn = now + (r->before[side] - now) * back;  // the hull's rule: cur + (prev - cur) x Back()
+  const float moved = drawn * factor;
+  if (!std::isfinite(moved)) {
+    ++g_tread_reads.at_update;
+    return;
+  }
+  g::WriteF32(base, row + 4u * static_cast<uint32_t>(at), moved);
+  ++g_tread_reads.blended;
+}
+
 // RE_AddRefEntityToScene(refEntity): a model into the renderer's scene.
 REX_EXTERN(__imp__RE_AddRefEntityToScene);
 REX_HOOK_RAW(RE_AddRefEntityToScene) {
@@ -4622,4 +6065,33 @@ REX_HOOK_RAW(sub_824AFE78) {
     }
   }
   __imp__sub_824AFE78(ctx, base);
+}
+
+// [rexglue-native thread2] 2026-12-08 The server-time check (<work>/thread2/helpers/servertime/SERVERTIME.md;
+// BRO's same bug: W/results/waw-decomp-bro1/proof/servertime/REVIEW.md). G_RunEntity skips an entity already run on
+// level.framenum (level +152), so a game frame run twice on one framenum loses its second run for every entity
+// (vehicles, movers, physics objects would think less often than the steps). In the campaign the clock advance (vmMain
+// 0x8256E920 case 10, from SV_RunGameFrame 0x82514198) and the game frame pair up in each SV_Frame only while the
+// skipped snapshot sends clear the "game frame ran, not sent" flag; this counts any break of that pairing. Expected: no
+// "server time:" warning at any frame rate.
+namespace {
+constexpr uint32_t kLevelFramenum = 0x82A4E790 + 152;  // level.framenum
+uint32_t g_last_run_framenum = 0;
+bool g_framenum_seen = false;
+uint64_t g_same_framenum_runs = 0;
+}  // namespace
+REX_EXTERN(__imp__G_RunFrame);
+REX_HOOK_RAW(G_RunFrame) {
+  const uint32_t framenum = g::ReadU32(base, kLevelFramenum);
+  if (!g_framenum_seen) {
+    g_framenum_seen = true;
+    REXLOG_INFO("cod3: server time check on: one game frame per level.framenum (frame number {})", framenum);
+  } else if (framenum == g_last_run_framenum) {
+    const uint64_t n = ++g_same_framenum_runs;
+    if ((n & (n - 1)) == 0 || n % 3600 == 0)
+      REXLOG_WARN("cod3: server time: the game frame ran again on frame number {} ({} times so far): entities "
+                  "skip that run", framenum, n);
+  }
+  g_last_run_framenum = framenum;
+  __imp__G_RunFrame(ctx, base);
 }

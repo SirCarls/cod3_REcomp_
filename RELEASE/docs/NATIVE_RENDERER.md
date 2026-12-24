@@ -12,7 +12,7 @@ to check your work against the game.
 | Game | How it uses ngl_vk | Platforms |
 |---|---|---|
 | Big Red One | the only renderer: NGL's functions are replaced by our C versions (`bro/src/ngl/`) | Linux, Windows |
-| Call of Duty 3 (campaign and cod3mp) | the GPU emulation still draws the game by default. The game's NGL lists are read from its memory and drawn natively beside it as a check (`game/ngl_side.cpp`, setting `cod3_debug_ngl_side`), or instead of it, in development (`cod3_native_vulkan`) | Linux (Windows: see "Building") |
+| Call of Duty 3 (campaign and cod3mp) | the native renderer draws the game by default (`cod3_native_vulkan`, default true in `game/ngl_side.cpp`): the game's NGL lists are read from its memory and drawn with ngl_vk. *(Doc review 2026-12-08: this row used to say the GPU emulation drew by default.)* The side check (`cod3_debug_ngl_side`) draws natively beside the emulated picture and is a debug path only | Linux (Windows: see "Building") |
 
 ## Where the code is
 
@@ -47,12 +47,11 @@ add_subdirectory(path/to/ngl_vk ${CMAKE_BINARY_DIR}/ngl_vk)
 target_link_libraries(your_game PRIVATE ngl_vk)
 ```
 
-Big Red One also uses SDL3 for its window, sound and controllers: the static SDL3 the rexglue SDK builds for Call of
-Duty 3, so both games use one SDL. Pass its headers and library to Big Red One's CMake with `-DBRO_SDL3_INCLUDE_DIR`
-and `-DBRO_SDL3_LIBRARY`.
-
-Without `-DBRO_SDL3_*`, Big Red One's CMake takes an SDL3 that `find_package(SDL3)` finds; with no SDL3 at all it
-still builds, but draws offscreen, with no sound out and no pads.
+Big Red One and Finest Hour also use SDL3 for their window, sound and controllers: always the static SDL3 that the
+project's ReXGlue SDK builds, the same one as in every other game here. Pass it with
+`-DSDL3_DIR=<work folder>/rexglue-sdk/out/install/linux-amd64/lib/cmake/SDL3`. Without it their CMake stops and says so; an
+SDL3 installed on the PC is never used, because it lacks the project's fixes and the game would then need it on every
+PC (`../xplat/cmake/XplatSdl3.cmake`).
 
 ### Linux
 
@@ -215,14 +214,15 @@ Settings are environment variables (`bro/README.md` lists them all). For the ren
 
 ### Call of Duty 3
 
-The side check runs inside a normal game with the GPU emulation drawing what you see. Settings (`--name=value` on
+The side check runs inside a game with the GPU emulation drawing what you see, so it needs `cod3_native_vulkan=false`
+(a debug path only: under the native-only rule the emulated picture is not a reference). Settings (`--name=value` on
 the command line, or in the game's settings file):
 
 | Setting | Effect |
 |---|---|
 | `cod3_debug_ngl_side=true` | every 10 s for the first 80 s (frames 600 to 4800), draw the frame natively too and save both pictures |
 | `cod3_ngl_side_live=true` | draw every frame natively too (pictures are still saved only every 10 s); the log says how long it takes |
-| `cod3_native_vulkan=true` | in development: the GPU emulation is off and every frame is drawn natively in the game's window (takes effect at the next start) |
+| `cod3_native_vulkan=true` | the default: the GPU emulation is off and every frame is drawn natively in the game's window (takes effect at the next start) |
 | `cod3_debug_ngl_side_world_light` | the lightmapped world lit as the game's shaders do (on by default; off: the lightmap doubled, the old way) |
 | `cod3_debug_ngl_side_world_shadow` | the lightmapped world takes the native sun shadow in its sun's part (on by default) |
 | `cod3_debug_ngl_side_shadow` | the native sun shadow (on by default), cast along the scene's sun (the node shader state's `cod_shadow_position`) |
@@ -279,7 +279,8 @@ Call of Duty 3, natively:
 - the guns' sheen, the trucks' glass reflections, Mayenne's haze, one kind of glow;
 - depth of field when aiming down the sights;
 - cod3mp: the models' irradiance (it needs cod3mp's addresses for the pass and the draw);
-- `cod3_native_vulkan` is not yet the default: the emulation still draws what the player sees.
+- ~~`cod3_native_vulkan` is not yet the default: the emulation still draws what the player sees.~~ Done: it is the
+  default (doc review 2026-12-08, checked in `game/ngl_side.cpp`).
 
 The running record of what was found and tried is in the project's development notes. This page should be updated
 whenever the interface or the shading model changes.

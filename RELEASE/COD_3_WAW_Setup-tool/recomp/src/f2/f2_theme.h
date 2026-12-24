@@ -55,6 +55,15 @@ struct LookSettings {
   int32_t& (*text_size)() = nullptr;
   const char* opacity_name = nullptr;
   double& (*opacity)() = nullptr;
+  // [menus-native] 2026-12-07 f2colors: the window's own colors (f2_custom_colors.h), "" = the theme's
+  const char* colors_name = nullptr;
+  std::string& (*colors)() = nullptr;
+  // The game's main-menu colors, "RRGGBB,RRGGBB,RRGGBB,RRGGBB" (background, panels, highlight, text): when
+  // given, the game's own theme (own_id) is made from them over Call of Duty 3's and listed first.
+  const char* own_id = nullptr;
+  const char* own_label = nullptr;
+  const char* own_description = nullptr;
+  const char* own_colors = nullptr;
   Theme own{};  // the game's own colors: listed first, and the default
 };
 
@@ -80,5 +89,12 @@ void ApplyThemeIfChanged();
 
 // A section heading: the bold font in the accent color, with a rule (Call of Duty 3's Section).
 void Section(const char* title);
+
+// [menus-native] 2026-12-07 f2colors: INTERFACE > This window, under Theme: the four color rows and "Reset
+// colors" (saved under LookSettings::colors_name). True when the setting changed.
+bool DrawColorRows();
+inline constexpr const char kColorsHelp[] =
+    "The window's own colors. Each starts at the theme's; change any of them and the rest of the window "
+    "follows. Reset colors puts back the theme's.";
 
 }  // namespace f2

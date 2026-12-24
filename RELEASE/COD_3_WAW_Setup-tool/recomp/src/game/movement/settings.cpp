@@ -17,9 +17,6 @@
 REXCVAR_DEFINE_BOOL(cod3_sprint, true, "cod3/Movement",
                     "Sprint in the campaign (the Sprint / hold breath key, Shift by default; the pad's L3 while "
                     "pushing forward; +sprint). Off: as on the console, no sprint");
-REXCVAR_DEFINE_BOOL(cod3_sprint_toggle, false, "cod3/Movement",
-                    "Sprint button: false = hold to sprint, true = press to sprint (ends when you stop "
-                    "moving forward, aim, fire or press again)");
 REXCVAR_DEFINE_BOOL(cod3_cod4_movement, false, "cod3/Movement",
                     "Your movement style: false = Call of Duty 3 (as on the console), true = Call of Duty 4 "
                     "(with the cod3_cod4_* parts). In a match the server's alternate_movement decides");
@@ -93,8 +90,6 @@ bool SetCvar(const char* name, const char* value) {
 // ---------------------------------------------------------------------------
 bool SprintSetting() { return kProgram.sprint_is_a_setting ? REXCVAR_GET(cod3_sprint) : true; }
 
-SprintMode SprintButtonMode() { return REXCVAR_GET(cod3_sprint_toggle) ? SprintMode::kToggle : SprintMode::kHold; }
-
 Preference OwnPreference() {
   Preference p;
   p.cod4 = REXCVAR_GET(cod3_cod4_movement);
@@ -147,7 +142,9 @@ const char* RowHelp(int row) {
       return "Sprint in the campaign: the Sprint key (Shift by default), or L3 while pushing the left stick forward. Off is "
              "the console game.";  // [acct2-main] 2026-11-14 the key can be bound to another
     case kRowSprintButton:
-      return "Hold to sprint, or press once: a toggle ends when you stop moving forward, aim, fire or press again.";
+      return "Hold: you sprint while the button is held. Tap or hold: a short tap also keeps you sprinting until you "
+             "stop moving forward, aim, fire or tap again; holding still works. How long Use is held is a separate "
+             "setting (Controls > Controller).";
     case kRowStyle:
       return "COD3 moves as on the console (Call of Duty 3); COD4 uses the Call of Duty 4 parts below.";
     case kRowCod4Sprint:
@@ -166,7 +163,7 @@ std::string RowValue(int row) {
   const MoveRules effective = LocalRules();
   switch (row) {
     case kRowSprint: return SprintSetting() ? "ON" : "OFF";
-    case kRowSprintButton: return SprintButtonMode() == SprintMode::kToggle ? "TOGGLE" : "HOLD";
+    case kRowSprintButton: return SprintChoice::For(0) == SprintMode::kTapOrHold ? "TAP OR HOLD" : "HOLD";
     case kRowStyle:
       // Short: "CALL OF DUTY 3" is wider than the menu's value box (rebase run
       // 2026-10-16: it ran into the right arrow).
@@ -201,7 +198,8 @@ bool StepRow(int row, bool right) {
   switch (row) {
     case kRowSprint: ok = SetCvar("cod3_sprint", SprintSetting() ? "false" : "true"); break;
     case kRowSprintButton:
-      ok = SetCvar("cod3_sprint_toggle", SprintButtonMode() == SprintMode::kToggle ? "false" : "true");
+      ok = SprintChoice::Pick(0, SprintChoice::OwnOf(0) == SprintChoice::kHold ? SprintChoice::kTapOrHold
+                                                                              : SprintChoice::kHold);
       break;
     case kRowStyle: ok = SetCvar("cod3_cod4_movement", OwnPreference().cod4 ? "false" : "true"); break;
     default: {
@@ -295,8 +293,8 @@ bool DrawF2Section() {
 
   if (kProgram.sprint_is_a_setting)
     changed |= TwoValueRow(kRowSprint, "Sprint", "Off", "On", SprintSetting());
-  changed |= TwoValueRow(kRowSprintButton, "Sprint button", "Hold", "Toggle",
-                         SprintButtonMode() == SprintMode::kToggle);
+  changed |= TwoValueRow(kRowSprintButton, "Sprint button", "Hold", "Tap or hold",
+                         SprintChoice::For(0) == SprintMode::kTapOrHold);
   const bool show_server = RuleDecidesStyle();
   changed |= TwoValueRow(kRowStyle, "Movement style", "CoD3 (as on the console)", "CoD4",
                          show_server ? effective.cod4 : OwnPreference().cod4);

@@ -26,6 +26,7 @@ def load_make_release():
 class MakeReleaseFilesTest(unittest.TestCase):
     KEPT = [
         "bro/src/input/bro_pad.c",
+        "docs/CLASSES.md",
         "COD_3_WAW_Setup-tool/data/input/gamecontrollerdb.txt",
         "COD_3_WAW_Setup-tool/data/insignia_textures.txt",
         "COD_3_WAW_Setup-tool/recomp/menus/cod3/pause_options.toml",
@@ -44,6 +45,10 @@ class MakeReleaseFilesTest(unittest.TestCase):
         "bro/build/out.txt",               # build output at any depth
         "engine/target/debug/x.txt",
         "tools/__pycache__/x.pyc",
+        "docs/ORACLES.md",                 # pages for work on this project only
+        "docs/CLASSES-TOOLS.md",
+        "docs/SEAMLESS-SWAP.md",
+        "docs/CLOCK_EFFECTS_AUDIT.md",
     ]
 
     def test_chooses_source_and_leaves_out_user_data(self):

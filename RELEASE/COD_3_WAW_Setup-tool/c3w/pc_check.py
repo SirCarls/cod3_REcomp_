@@ -22,15 +22,15 @@ from pathlib import Path
 from typing import Iterable, List, Optional
 
 from . import common
+from .linux_libraries import LINUX_LIBRARIES
 
 # Notes on how bad something is: the build can't work, it may fail or crawl,
 # or it's worth knowing.
 ERROR, WARN, INFO = "error", "warn", "info"
 
 PYTHON_ORG = "https://www.python.org/downloads/windows/"
-VS_BUILD_TOOLS_PAGE = "https://visualstudio.microsoft.com/visual-cpp-build-tools/"
 # The short folder the build reaches a long work folder through (common.build_path).
-SHORT_LINK_HINT = r"C:\c3w-work-<8 hex digits>"   # [waw-decomp] 2026-11-17 (rc2-paths S9): one per work folder
+SHORT_LINK_HINT = "c3w-work-<8 hex digits>"   # [waw-decomp] 2026-11-17 (rc2-paths S9): one per work folder
 # Space a first full build takes, roughly: the SDK and the game's objects in
 # the work folder (pipeline.WORK_NEEDED_RECOMP plus the ripper's), and the
 # rips and the game in the output folder.
@@ -74,14 +74,12 @@ def tool_notes(tc, recomp: bool = True, rust: bool = True) -> List[Note]:
                               "written in Rust. A release download with engine/bin/ has it built already.",
                               build_button if win else "Press Build: it installs Rust with rustup into "
                               "work/tools/rust after your approval (or install it from https://rustup.rs)."))
-        if win and tc.cargo and tc.needs_msvc_linker():
-            notes.append(Note(ERROR, "Rust here links with Microsoft's linker (link.exe), which isn't installed",
-                              f"This Rust ({tc.rust_host}) uses the Visual Studio Build Tools' linker, and they "
-                              "aren't on this PC.",
-                              "Leave \"Also build the playable Call of Duty 3\" on and press Build: it installs "
-                              "the Build Tools (with your approval). Or install them yourself from "
-                              f"{VS_BUILD_TOOLS_PAGE} (\"Desktop development with C++\"), or switch Rust to its "
-                              "GNU toolchain: rustup default stable-x86_64-pc-windows-gnu"))
+        if win and tc.links_with_visual_studio():
+            notes.append(Note(ERROR, "Rust here links with Microsoft's linker (link.exe)",
+                              f"This Rust ({tc.rust_host}) needs Visual Studio's linker. The setup tool neither uses "
+                              "nor installs Visual Studio.",
+                              build_button + " (a Rust of the project's own, which brings its linker; yours stays as "
+                              "it is)"))
         if common.IS_LINUX and not tc.linker:
             notes.append(Note(ERROR, "A C compiler for linking (cc)",
                               "Rust links the ripper through the system's C compiler.",
@@ -106,60 +104,37 @@ def tool_notes(tc, recomp: bool = True, rust: bool = True) -> List[Note]:
                           build_button if win else "Build downloads it into work/tools after your approval."))
     if not tc.cc or tc.clang_version < deps.MIN_CLANG:
         have = f" (found clang {tc.clang_version})" if tc.cc and tc.clang_version else ""
-        notes.append(Note(ERROR, f"Clang {deps.MIN_CLANG} or newer{have}",
+        notes.append(Note(ERROR, "The C++ compiler (llvm-mingw)" if win else
+                          f"Clang {deps.MIN_CLANG} or newer{have}",
                           "The SDK and the recompiled game are built with clang (the SDK's own choice)."
-                          + (" On Windows it must be the x86-64 MSVC kind (LLVM's Windows release): MSYS2's "
-                             "clang and 32-bit LLVM can't use Visual Studio's libraries." if win else ""),
-                          build_button + " (LLVM 20, unpacked, its installer isn't run)" if win else
+                          + (" On Windows it comes with its own linker, C++ library and Windows headers, so Visual "
+                             "Studio isn't needed." if win else ""),
+                          build_button + " (unpacked, nothing is installed)" if win else
                           "Build installs clang from your distribution, or LLVM 20 into work/tools."))
-    if win:
-        if not tc.vs_path:
-            notes.append(Note(ERROR, "Visual Studio Build Tools with C++ (MSVC x64 tools and a Windows SDK)",
-                              "Clang on Windows uses Microsoft's C++ library, linker (link.exe), resource "
-                              "compiler and the Windows SDK's headers and libraries (Direct3D 12, DXGI, XInput). "
-                              "Visual Studio without the C++ parts doesn't count.",
-                              "Press Build or \"Install missing\": after your approval it installs the Build "
-                              "Tools 2022 with Microsoft's installer (a UAC prompt appears; 3-6 GB in Program "
-                              "Files, the only thing outside the project folder). Or install them yourself from "
-                              f"{VS_BUILD_TOOLS_PAGE}: workload \"Desktop development with C++\", with \"MSVC "
-                              "v143 x64/x86 build tools\" and a \"Windows 11 SDK\"."))
-        elif tc.vs_env_error:
-            notes.append(Note(ERROR, "Visual Studio is installed, but its build environment didn't start",
-                              f"vcvars64.bat in {tc.vs_path} failed: {tc.vs_env_error}",
-                              "Open the Visual Studio Installer, choose Repair on that installation (or Modify "
-                              "and tick \"Desktop development with C++\"), then build again."))
-        elif not tc.windows_sdk:
-            notes.append(Note(ERROR, "The Windows SDK (part of the Visual Studio Build Tools)",
-                              f"Visual Studio in {tc.vs_path} has the C++ compiler but no complete Windows SDK "
-                              "(windows.h, d3d12.h, dxgi1_6.h, Xinput.h and their .lib files).",
-                              "Press Build or \"Install missing\": it adds the Windows 11 SDK to the Build Tools "
-                              "(UAC prompt). Or in the Visual Studio Installer: Modify, Individual components, "
-                              "tick \"Windows 11 SDK (10.0.22621.0)\" or newer."))
     if common.IS_LINUX and tc.missing_libs:
-        notes.append(Note(ERROR, "Development libraries: " + ", ".join(tc.missing_libs),
+        names = LINUX_LIBRARIES.describe(tc.missing_libs, deps._linux_package_manager())
+        notes.append(Note(ERROR, "Development libraries: " + names,
                           "The SDK's window, sound and input code (SDL3, GTK file dialogs, Vulkan) needs them.",
                           "Build installs them with your package manager after your approval."))
-    # [rexglue-native-settings] 2026-11-11 (coordinator 08:30, dependency audit): glslc is optional (not in
-    # tc.problems()), so this is the one note without a problem: a warning, because without glslc the build quietly
-    # leaves the native renderer out (recomp/CMakeLists.txt: "cod3: no ngl_vk (Vulkan headers or glslc missing)").
-    # [rexglue-native-settings] 2026-11-11 (coordinator 08:54, P5): the same note names the Vulkan headers (found
-    # where CMake's FindVulkan looks, deps.vulkan_headers), which ngl_vk needs as well.
-    # [setup-layout] 2026-12-01 glslang counts as glslc: the build takes it in glslc's place (xplat_find_glslc)
+    for note in tc.optional_library_notes():  # [missing-deps] 2026-12-23
+        notes.append(Note(WARN, "Optional library", note))
+    # [rexglue-native-settings] 2026-11-11 (coordinator 08:54, P5): the native renderer's glslc and Vulkan headers
+    # (found where CMake's FindVulkan looks, deps.vulkan_headers). [setup-layout] 2026-12-01 glslang counts as glslc.
+    # [missing-deps] 2026-12-23 a problem, not a warning: the build stops without them (COD3_REQUIRE_NGL_VK).
     glslc = getattr(tc, "glslc", None) or getattr(tc, "glslang", None)
     missing = [what for what, have in (("glslc", glslc),  # [rexglue-native-settings]
                                        ("the Vulkan headers", getattr(tc, "vulkan_headers", None))) if not have]  # [rexglue-native-settings]
     if common.IS_LINUX and missing:  # [rexglue-native-settings]
-        fixes = {"glslc": "glslc: the package glslc (Debian, Ubuntu, Mint, Fedora) or shaderc (Arch, openSUSE, "
-                          "Void)",  # [rexglue-native-settings]
+        fixes = {"glslc": "glslc: the package glslc (Debian, Ubuntu, Mint, Fedora; Ubuntu 22.04 and Mint 21 "
+                          "have only glslang-tools, which serves too) or shaderc (Arch, openSUSE, Void)",
                  "the Vulkan headers": "the Vulkan headers: libvulkan-dev (Debian, Ubuntu, Mint), vulkan-headers "
                                        "(Fedora, Arch), vulkan-devel (openSUSE) or Vulkan-Headers (Void)"}  # [rexglue-native-settings]
-        notes.append(Note(WARN, "Optional, for the native renderer: " + " and ".join(missing),  # [rexglue-native-settings]
-                          "The game's native Vulkan renderer (ngl_vk, cod3_native_vulkan in F2) is compiled with the "
-                          "Vulkan headers and has its shaders compiled with glslc while the game is built. Without "
-                          "them the game is built without the native renderer; everything else works as before.",
-                          "Build installs them with the other build packages when it installs those (after your "
-                          "approval). Otherwise install " + "; and ".join(fixes[m] for m in missing) +
-                          "; then build again."))  # [rexglue-native-settings]
+        notes.append(Note(ERROR, "For the native renderer: " + " and ".join(missing),  # [rexglue-native-settings]
+                          "The game's native Vulkan renderer (ngl_vk) is compiled with the Vulkan headers and has its "
+                          "shaders compiled with glslc while the game is built. Call of Duty 3's build stops without "
+                          "them.",
+                          "Build installs them with the other build packages (after your approval). Otherwise "
+                          "install " + "; and ".join(fixes[m] for m in missing) + "; then build again."))
     return notes
 
 
@@ -245,6 +220,20 @@ def controlled_folder_access() -> Optional[bool]:
         return None
 
 
+def smart_app_control() -> str:
+    """Windows 11's Smart App Control: "on" (it stops programs that have no known signature), "evaluation" (it only
+    watches), "off", or "" where Windows doesn't have it."""
+    if not common.IS_WINDOWS:
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\CI\Policy") as k:
+            state = winreg.QueryValueEx(k, "VerifiedAndReputablePolicyState")[0]
+    except (ImportError, OSError):
+        return ""
+    return {0: "off", 1: "on", 2: "evaluation"}.get(state, "")
+
+
 def in_protected_user_folder(path: Path) -> bool:
     """`path` is in a folder Controlled folder access guards by default."""
     home = os.environ.get("USERPROFILE")
@@ -295,6 +284,14 @@ def system_notes(work: Path, out: Optional[Path] = None) -> List[Note]:
     work = Path(work)
     if common.IS_WINDOWS:
         notes += _windows_python_notes()
+        if smart_app_control() == "on":
+            notes.append(Note(ERROR, "Smart App Control is on",
+                              "It stops every program that has no known signature. The game made here is compiled on "
+                              "this PC, so it has none, and Windows would refuse to start it (the build's own "
+                              "programs too).",
+                              "Windows Security, App & browser control, Smart App Control settings, Off. There is no "
+                              "exception for single programs. A Windows 11 without the updates of spring 2026 "
+                              "can't turn it on again without a reset of the PC, so this is your choice to make."))
         if is_arm64_windows():
             notes.append(Note(WARN, "Windows on ARM",
                               "The game is built for x86-64; Windows 11 on ARM runs it, and the build tools, "
@@ -328,9 +325,10 @@ def system_notes(work: Path, out: Optional[Path] = None) -> List[Note]:
         if trouble:
             notes.append(Note(INFO, f"The work folder's path has {', '.join(trouble)}",
                               "Some build tools choke on that, and Windows limits most paths to 260 characters.",
-                              f"Nothing to do: the build reaches it through a short link ({SHORT_LINK_HINT} or "
-                              "c3w-work-... in your AppData\\Local folder), made without admin rights. If that link "
-                              "can't be made, move the project folder to a short plain path like C:\\Games\\COD3."))
+                              f"Nothing to do: the build reaches it through a short link ({SHORT_LINK_HINT}, in "
+                              "your AppData\\Local folder, or beside the project when that is on another drive), "
+                              "made without admin rights. If that link can't be made, move the project folder to a "
+                              "short plain path like C:\\Games\\COD3."))
         lp = long_paths_enabled()
         if lp is False:
             notes.append(Note(INFO, "Windows' long path support is off (the default)",
@@ -356,9 +354,9 @@ def system_notes(work: Path, out: Optional[Path] = None) -> List[Note]:
                               "from that same window."))
         if common.UNDER_WINE:
             notes.append(Note(INFO, f"Running under Wine ({common.wine_version()})",
-                              "The rips work here. Visual Studio's Build Tools don't install under Wine, so the "
-                              "playable game isn't compiled here.",
-                              "On Linux, run sh setup.sh: it builds the Windows version (cod3.exe) natively."))
+                              "The rips and the build work here, but the build takes much longer than on Linux "
+                              "itself.",
+                              "On Linux, run sh setup.sh: it makes the same Windows version (cod3.exe) faster."))
     try:
         free = common.free_space(work)
     except OSError:
@@ -405,17 +403,12 @@ def system_lines(tc=None) -> List[str]:
     if common.IS_WINDOWS:
         lp = long_paths_enabled()
         lines.append("Windows long paths: " + ("on" if lp else "off (the default)" if lp is False else "unknown")
-                     + f"; winget: {'yes' if _which('winget') else 'no'}"
+                     + f"; Smart App Control: {smart_app_control() or 'not there'}"
                      + f"; proxy: {'Windows setting' if windows_proxy_set() else 'none'}"
                      + (", HTTPS_PROXY set" if proxy_env_set() else ""))
         if is_arm64_windows():
             lines.append("Windows on ARM (x64 emulation)")
     return lines
-
-
-def _which(name: str) -> Optional[str]:
-    import shutil
-    return shutil.which(name)
 
 
 # ---------------------------------------------------------------------------
@@ -424,10 +417,6 @@ def _which(name: str) -> Optional[str]:
 # (what the output says, lower case) -> what to do. The first match wins, so
 # the specific ones come first.
 _WINDOWS_HINTS = [
-    (("stl1000", "unexpected compiler version"),
-     "Visual Studio's C++ library needs a newer clang than the one found. Remove the older LLVM from PATH (or "
-     "uninstall it) so the setup tool uses its own LLVM 20 (it downloads it with your approval), or install "
-     "LLVM 20 or newer from https://github.com/llvm/llvm-project/releases."),
     (("filename too long", "file name too long", "path too long", "filename or extension is too long",
       "max_path"),
      "A path got longer than Windows allows (260 characters). Move the project folder to a short plain path "
@@ -446,21 +435,18 @@ _WINDOWS_HINTS = [
     (("not enough space on the disk", "no space left on device", "there is not enough space"),
      "The disk is full. Free some space (a first build needs about 8 GB in the work folder and 12 GB in the "
      "output folder), or pick a work folder on another drive, and build again."),
-    (("being used by another process", "access is denied", "permission denied", "lnk1104", "unable to unlink",
+    (("virus or potentially unwanted software", "application control policy has blocked",
+      "blocked by your organization", "blocked by group policy"),
+     "Windows Security or Smart App Control stopped a program the build uses or has just made. Smart App Control: "
+     "Windows Security, App & browser control. An antivirus: restore the file from its quarantine and add the work "
+     "folder to its exclusions. Then build again; it continues where it stopped."),
+    (("being used by another process", "access is denied", "permission denied", "unable to unlink",
       "device or resource busy", "the process cannot access the file"),
      "Windows wouldn't let the build change a file: it's open somewhere. Close the game (cod3.exe) and any "
      "File Explorer window inside the work folder, wait for OneDrive or the antivirus to let go of it (move the "
      "project folder out of OneDrive; add it to the antivirus's exclusions if this keeps happening), and build "
      "again."),
-    (("'windows.h' file not found", "cannot open include file", "kernel32.lib", "lnk1181", "lnk1158",
-      "no cmake_rc_compiler", "rc.exe", "could not find the windows sdk", "msvcrt.lib", "ucrt.lib"),
-     "Visual Studio's Build Tools or their Windows SDK are incomplete. In the Visual Studio Installer, choose "
-     "Modify on the Build Tools and tick \"Desktop development with C++\" with \"MSVC v143 x64/x86 build tools\" "
-     "and \"Windows 11 SDK\" (or press Repair), then build again."),
-    (("linker `link.exe` not found", "link.exe' not found", "link.exe not found"),
-     "Microsoft's linker (link.exe) is missing: install the Visual Studio Build Tools with \"Desktop "
-     "development with C++\" (Build does it with your approval)."),
-    (("out of memory", "virtual memory", "c1060", "std::bad_alloc", "killed signal"),
+    (("out of memory", "virtual memory", "std::bad_alloc", "killed signal"),
      "The compiler ran out of memory. Lower \"Build threads\" (Set up page, \"Show more options\"; each takes "
      "about 2 GB) and build again; it continues where it stopped."),
     (("is not recognized as an internal or external command", "program not found"),
@@ -481,30 +467,6 @@ def failure_hint(lines: Iterable[str]) -> str:
     return ""
 
 
-# The Visual Studio installer's exit codes (Microsoft: "Use command-line
-# parameters to install Visual Studio", exit codes).
-VS_INSTALLER_CODES = {
-    0: "done",
-    740: "it needs administrator rights (approve the UAC prompt, or start setup.bat as administrator)",
-    1001: "the Visual Studio Installer is already running (close it and build again)",
-    1003: "Visual Studio is in use (close it and build again)",
-    1602: "it was canceled (the UAC prompt or the installer window was closed)",
-    1618: "another installation is running (wait for it, or restart Windows, and build again)",
-    1641: "done; Windows needs a restart",
-    3010: "done; Windows needs a restart",
-    5003: "the installer couldn't download its own files (check the internet connection)",
-    8006: "Visual Studio programs are running (close them and build again)",
-}
-
-
-def vs_installer_result(rc: int) -> str:
-    meaning = VS_INSTALLER_CODES.get(rc)
-    if meaning:
-        return f"exit code {rc}: {meaning}"
-    return (f"exit code {rc}; Microsoft's installer logs are the dd_*.log files in your TEMP folder "
-            "(type %TEMP% in File Explorer's address bar)")
-
-
 __all__ = ["Note", "ERROR", "WARN", "INFO", "tool_notes", "system_notes", "system_lines", "python_kind",
-           "python_line", "is_arm64_windows", "long_paths_enabled", "onedrive_folder", "path_trouble",
-           "failure_hint", "vs_installer_result"]
+           "python_line", "is_arm64_windows", "long_paths_enabled", "smart_app_control", "onedrive_folder",
+           "path_trouble", "failure_hint"]

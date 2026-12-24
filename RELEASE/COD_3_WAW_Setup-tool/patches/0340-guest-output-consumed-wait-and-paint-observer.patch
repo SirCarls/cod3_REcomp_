@@ -1,0 +1,127 @@
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -420,6 +420,38 @@
+             guest_output_scaled_.load(std::memory_order_relaxed)};
+   }
+ 
++  // [cod3 0340] For a program that hands every guest output picture over at a planned time and needs each one shown,
++  // in order (Call of Duty 3's cod3_native_present_plan). While a UI drawer is registered, the guest output is painted
++  // by the UI thread on request, and a newer published picture replaces the ready one that the UI thread hasn't taken
++  // yet (PublishRefreshedGuestOutput). These let the producer see and wait for each picture being taken, and see when
++  // each paint ran, without changing either thread's behavior.
++  // Every published picture gets a number, from 1. Any thread.
++#define REX_UI_PRESENTER_GUEST_OUTPUT_CONSUMED_WAIT 1
++  uint64_t GetGuestOutputPublishedCount() const {
++    return guest_output_published_count_.load(std::memory_order_acquire);
++  }
++  // The number of the newest picture a paint (or another consumer) has taken; 0: none yet. Any thread.
++  uint64_t GetGuestOutputConsumedNumber() const {
++    return guest_output_consumed_number_.load(std::memory_order_acquire);
++  }
++  // Waits until picture publish_number, or a later one, has been taken, or until deadline (true: taken). Never on the
++  // UI thread: it is the one that takes them.
++  bool WaitForGuestOutputConsumed(uint64_t publish_number, std::chrono::steady_clock::time_point deadline);
++  // Called after each PaintAndPresent, on the thread that painted: the number of the picture it showed (0: none), the
++  // paint's start and end (steady clock ns; the end is the present call's return), and whether it presented. Must be
++  // quick and must not call back into the presenter. nullptr: none. Any thread.
++  struct GuestOutputPaintRecord {
++    uint64_t publish_number = 0;
++    int64_t start_ns = 0;
++    int64_t end_ns = 0;
++    bool ui_thread = false;
++    bool presented = false;
++  };
++  using GuestOutputPaintObserver = void (*)(const GuestOutputPaintRecord& record);
++  void SetGuestOutputPaintObserver(GuestOutputPaintObserver observer) {
++    guest_output_paint_observer_.store(observer, std::memory_order_release);
++  }
++
+  protected:
+   enum class PaintResult {
+     kPresented,
+@@ -784,6 +816,16 @@
+   mutable std::atomic<uint64_t> guest_output_painted_{0};
+   mutable std::atomic<uint64_t> guest_output_scaled_{0};
+ 
++  // [cod3 0340] The publish numbers (guest_output_publish_numbers_ by mailbox image: written by the producer for the
++  // writable image before it is published, read by the consumer after it is acquired, so the mailbox's own
++  // acquire/release orders them), the newest taken, and the wait for it.
++  std::atomic<uint64_t> guest_output_published_count_{0};
++  uint64_t guest_output_publish_numbers_[3] = {};
++  std::atomic<uint64_t> guest_output_consumed_number_{0};
++  std::mutex guest_output_consumed_mutex_;
++  std::condition_variable guest_output_consumed_condition_;
++  std::atomic<GuestOutputPaintObserver> guest_output_paint_observer_{nullptr};
++
+   enum class PaintMode {
+     // Don't paint at all.
+     // Painting lifecycle is accessible only by the UI thread.
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -701,6 +701,9 @@
+   // after switching from UI thread painting to doing it in the guest output
+   // thread, will immediately recover to having the latest frame always sent to
+   // the host present call on the CPU and all frames reaching a present call).
++  // [cod3 0340] This picture's number, set while the image is still the producer's own (see the header).
++  guest_output_publish_numbers_[guest_output_mailbox_writable_] =
++      guest_output_published_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+   uint32_t last_acquired_and_ready =
+       guest_output_mailbox_acquired_and_ready_.load(std::memory_order_relaxed);
+   // Desired acquired = current acquired (changed only by the consumers).
+@@ -957,6 +960,18 @@
+         (old_acquired_and_ready & ~uint32_t(3)) | (old_acquired_and_ready >> 2);
+   }
+   uint32_t mailbox_index = desired_acquired_and_ready & 3;
++  // [cod3 0340] The newest picture taken, for GetGuestOutputConsumedNumber and WaitForGuestOutputConsumed (only when
++  // it changed: the same image taken again changes nothing).
++  {
++    const uint64_t number = guest_output_publish_numbers_[mailbox_index];
++    if (number > guest_output_consumed_number_.load(std::memory_order_relaxed)) {
++      {
++        std::lock_guard<std::mutex> consumed_lock(guest_output_consumed_mutex_);
++        guest_output_consumed_number_.store(number, std::memory_order_release);
++      }
++      guest_output_consumed_condition_.notify_all();
++    }
++  }
+   // Give the current acquired image to the caller, or UINT32_MAX if it's
+   // inactive.
+   const GuestOutputProperties& properties = guest_output_properties_[mailbox_index];
+@@ -1659,10 +1674,35 @@
+ #endif  // XE_PLATFORM
+ }
+ 
++// [cod3 0340] See the header.
++bool Presenter::WaitForGuestOutputConsumed(uint64_t publish_number,
++                                           std::chrono::steady_clock::time_point deadline) {
++  std::unique_lock<std::mutex> consumed_lock(guest_output_consumed_mutex_);
++  return guest_output_consumed_condition_.wait_until(consumed_lock, deadline, [this, publish_number]() {
++    return guest_output_consumed_number_.load(std::memory_order_acquire) >= publish_number;
++  });
++}
++
+ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
+   assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
++  // [cod3 0340] The paint's start and end for the observer (two clock reads a paint when there is one).
++  const GuestOutputPaintObserver paint_observer =
++      guest_output_paint_observer_.load(std::memory_order_acquire);
++  const auto paint_start = paint_observer ? std::chrono::steady_clock::now()
++                                          : std::chrono::steady_clock::time_point{};
+   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
++  if (paint_observer) {
++    GuestOutputPaintRecord record;
++    record.publish_number = guest_output_consumed_number_.load(std::memory_order_acquire);
++    record.start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(paint_start.time_since_epoch()).count();
++    record.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    record.ui_thread = is_in_ui_thread_paint_;
++    record.presented = result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal;
++    paint_observer(record);
++  }
+   if (result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal) {
+     graphics::stats::Add(graphics::stats::Counter::kPresents);
+   }

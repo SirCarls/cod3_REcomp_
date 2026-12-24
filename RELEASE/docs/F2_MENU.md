@@ -86,6 +86,9 @@ Reset puts every video subtab back, Renderer, GPU speed-ups and Native code too.
 
 Who draws the game, and how the Xbox 360's GPU is emulated (the defaults are the tested ones).
 
+*(Doc review 2026-12-08: the native renderer is on by default (`cod3_native_vulkan` true in `game/ngl_side.cpp`),
+and emulation is no longer a project goal; the emulation rows below only matter with it off, as a debug path.)*
+
 - **Native renderer (Vulkan):** the port's own renderer instead of the GPU emulation (`cod3_native_vulkan`; after
   a restart). With it on, the emulation rows below and GPU speed-ups do nothing.
 - **Render memory:** render target path (`render_target_path_vulkan`, `_d3d12`; after a restart), "Draw the
@@ -151,6 +154,23 @@ the split-screen players' own fields of view. (The prompts and cutscene rows are
 | Left-handed weapon (mirrored) | Mirrors the weapon and hands. A key can flip it too. | `cod3_viewmodel_flip` |
 | Player 2 to 4: left-handed weapon (*MP*, *per player*) | Each split-screen player's own. | `cod3_viewmodel_flip_2` .. `_4` |
 
+### Camos
+
+Gun camos and first-person arms from your other Call of Duty games; [CONVERTERS.md](CONVERTERS.md) says how to add them.
+Both need the native renderer, and only you see them.
+
+| row | what it does | setting |
+|---|---|---|
+| Player (*MP*) | Whose choices the rows below are. | |
+| Camos on the guns | All camos on or off. | `cod3_camo` |
+| All guns, and one row for each gun you have held (*per player*) | The camo of every gun, or of this gun: the same as all guns, none, or its own. | `cod3_camo_choices` |
+| Camo strength | How strongly the camo covers the gun. | `cod3_camo_strength` |
+| Other arms and gloves | All worn arms on or off. | `cod3_gloves_on` |
+| All guns, and one row for each gun you have held (*per player*) | The same for the arms you wear while you hold the gun. | `cod3_glove_choices` |
+| Motion speed | How fast moving camos and gloves move, 0% (still) to 400%. | `cod3_camo_crawl` |
+| Largest size | The largest side a picture is used at; lower it when video memory is short. | `cod3_camo_largest_side` |
+| Look again (one for camos, one for arms) | Reads the list again after the setup tool added or removed something. | |
+
 ### Aim (*SP*)
 
 | row | what it does | setting |
@@ -159,7 +179,7 @@ the split-screen players' own fields of view. (The prompts and cutscene rows are
 
 ### Movement (*SP*)
 
-The same rows as the game's Pause > Options > MOVEMENT (`game/movement/settings.cpp`): sprint and its toggle,
+The same rows as the game's Pause > Options > MOVEMENT (`game/movement/settings.cpp`): sprint and its button,
 the movement style (Call of Duty 3's or Call of Duty 4's movement, speeds, jumps and sprint) and the movement
 rate. Settings: `cod3_sprint`, `cod3_sprint_toggle`, `cod3_cod4_movement`, `cod3_cod4_speeds`, `cod3_cod4_jumps`,
 `cod3_cod4_sprint`, `cod3_move_hz`, `cod3_move_hz_sync`. docs/MOVEMENT.md has the details. In multiplayer the
@@ -220,7 +240,9 @@ The mouse and keyboard are player 1's.
 | Stick sensitivity | With Mouse aim on right-stick emulation: how far the mouse pushes the stick. | `mnk_sensitivity` |
 | Vibrate while using keyboard and mouse | Lets the first controller vibrate while you play with the keyboard and mouse. | `cod3_rumble_with_keys` |
 | Buttons (*per player*) | What each button does, up to three actions; "Layout" gives one back the game's. | `cod3_binds_pad_p1` .. `_p4` |
-| Hold Use for (*per player* in MP) | How long Use is held to pick up, man a gun or enter a vehicle; 0 = a press (was GAME > Prompts). | `cod3_use_hold_ms` (`_p2`..`_p4`) |
+| Hold or press: Sprint button (*per player* in MP) | Hold, or Tap or hold: a tap also keeps you sprinting. | `cod3_sprint_toggle` (`_p2`..`_p4`) |
+| Hold or press: Use on controller (*per player* in MP) | How long Use is held to pick up, man a gun or enter a vehicle: a press, or a time. | `cod3_use_hold_ms` (`_p2`..`_p4`) |
+| Hold or press: Use on keyboard | The same for the keyboard's Use key; it starts as a press. | `cod3_use_hold_kbm_ms` |
 | Controllers (*MP*) | Which player each controller plays as in split screen; "Reset to connection order". The keyboard and mouse are always player 1 (was GAME > Player). | `input_player_order` |
 
 The stick and button layouts and Sticky Aim are the game's own rows (Options > Controls / Gameplay;

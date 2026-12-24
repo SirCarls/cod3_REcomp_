@@ -1,0 +1,63 @@
+diff --git a/src/core/clock.cpp b/src/core/clock.cpp
+--- a/src/core/clock.cpp
++++ b/src/core/clock.cpp
+@@ -22,6 +22,13 @@
+ 
+ REXCVAR_DEFINE_BOOL(clock_source_raw, false, "Clock", "Use raw clock source without scaling");
+ 
++// [acct2-cod3-fx] 2026-11-08 draft; [win-builds] 2026-11-30: off until a same-moment A/B passes (rule 23), then default
++// true. See UpdateGuestClock.
++REXCVAR_DEFINE_BOOL(clock_update_under_lock, false, "Clock",
++                    "Read the host tick count after taking the clock's lock and keep the remainder of each "
++                    "conversion (false: the old order, where a thread delayed between the read and the lock "
++                    "moves the clock's host count back and the next update counts that time twice)");
++
+ namespace rex::chrono {
+ 
+ // Time scalar applied to all time operations.
+@@ -41,6 +48,9 @@
+ uint64_t last_host_tick_count_ = Clock::QueryHostTickCount();
+ // Mutex to ensure last_host_tick_count_ and last_guest_tick_count_ are in sync
+ std::mutex tick_mutex_;
++// [win-builds] 2026-11-30 (acct2-cod3-fx draft): host ticks times the ratio's numerator left over from the last
++// conversion (below one guest tick), with clock_update_under_lock
++uint64_t guest_tick_remainder_ = 0;
+ 
+ void RecomputeGuestTickScalar() {
+   // Create a rational number with numerator (first) and denominator (second)
+@@ -59,6 +69,7 @@
+ 
+   std::lock_guard<std::mutex> lock(tick_mutex_);
+   guest_tick_ratio_ = frac;
++  guest_tick_remainder_ = 0;  // [win-builds] 2026-11-30: a new ratio, a new remainder
+ }
+ 
+ // Update the guest timer for all threads.
+@@ -72,6 +83,27 @@
+   }
+ 
+   std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
++  if (REXCVAR_GET(clock_update_under_lock)) {
++    // [acct2-cod3-fx] 2026-11-08 draft, [win-builds] 2026-11-30: the host count is read while holding the lock, so
++    // last_host_tick_count_ never goes back. Read before the lock (the old order), a thread delayed between
++    // the read and the lock (preempted: up to a scheduler quantum, longer on Windows than Linux) set it to an
++    // older count than another thread had already used, and the next update counted that span twice: the
++    // guest clock runs fast, more often the more threads read it. The remainder of each conversion is kept,
++    // so the guest count is floor((host now - host start) * ratio) whatever the number of updates.
++    if (!lock.try_lock()) {
++      lock.lock();  // another thread is updating: wait for it and return its count, as before
++      return last_guest_tick_count_;
++    }
++    const uint64_t now = Clock::QueryHostTickCount();
++    if (now > last_host_tick_count_) {
++      const uint64_t scaled =
++          (now - last_host_tick_count_) * guest_tick_ratio_.first + guest_tick_remainder_;
++      last_guest_tick_count_ += scaled / guest_tick_ratio_.second;
++      guest_tick_remainder_ = scaled % guest_tick_ratio_.second;
++      last_host_tick_count_ = now;
++    }
++    return last_guest_tick_count_;
++  }
+   if (lock.try_lock()) {
+     // Translate host tick count to guest tick count.
+     uint64_t host_tick_delta =

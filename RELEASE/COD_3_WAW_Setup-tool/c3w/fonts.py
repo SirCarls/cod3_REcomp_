@@ -1,213 +1,133 @@
-"""The project's own font for the setup tool's tabs, main buttons and Call
-of Duty 3's title: Barlow Semi Condensed SemiBold (SIL Open Font License
-1.1), the font of the game's F2 window. The game embeds it in
-recomp/src/ui/fonts/barlow_semibold.inc as Dear ImGui's compressed base85
-text (misc/fonts/binary_to_compressed_c); this module turns that back into
-the .ttf and lets this program, and only it, use the font:
+"""The type of the titles in the setup tool's window: fonts that come with the tool (menu_lettering.py says which game has
+which), so a title looks the same on every PC. (Until 2026-12-22 it took the first font of a list that the system happened to have.)
 
-- Windows: AddFontResourceExW with FR_PRIVATE;
-- Linux: fontconfig's FcConfigAppFontAddFile (this process's own fonts).
-
-The .ttf (with its licence) is written once to config/fonts in the project
-folder. Nothing is downloaded or installed into the system. If anything
-fails, the tool keeps to system fonts (theme.DISPLAY_FONTS).
-
-No Tk is needed to decode, so the tests check the decoder without a window.
-"""
+Only this program sees the fonts; nothing is installed into the system."""
 from __future__ import annotations
 
+import ctypes
 import os
-import zlib
+import struct
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from .common import IS_WINDOWS
 
-SOURCE = Path("recomp") / "src" / "ui" / "fonts" / "barlow_semibold.inc"
-LICENSE = SOURCE.with_name("OFL.txt")
-TTF_NAME = "BarlowSemiCondensed-SemiBold.ttf"
-# The names a system may list it under: Windows (GDI) keeps the weight in
-# the family's name; fontconfig lists the family and the weight apart.
-FAMILIES = (("Barlow Semi Condensed SemiBold", "normal"), ("Barlow Semi Condensed", "bold"))
+
+class FontFace(NamedTuple):
+    """One font as Tk is asked for it: family, weight, and how tall its capitals are."""
+    family: str
+    weight: str                     # "normal" or "bold", as Tk takes it
+    capital_height: float = 0.7     # beside the font's size; 0.7 is about what the usual UI fonts have
 
 
-def decode85(text: str) -> bytes:
-    """Dear ImGui's base85 (Decode85): 5 characters to 4 bytes, little-endian."""
-    data = text.encode("ascii")
-    out = bytearray()
-    for i in range(0, len(data) - len(data) % 5, 5):
-        value = 0
-        for ch in reversed(data[i:i + 5]):
-            value = value * 85 + (ch - 36 if ch >= 0x5C else ch - 35)   # 0x5C: backslash isn't used
-        out += (value & 0xFFFFFFFF).to_bytes(4, "little")
-    return bytes(out)
+class FontFile:
+    """What Tk doesn't tell about a font: how tall its capitals are, and which letters it has. Read from the file's own
+    tables."""
+    TABLES_START, TABLE_ENTRY = 12, 16
+    UNITS_PER_EM_AT = 18            # in the "head" table
+    CAPITAL_HEIGHT_AT = 88          # in the "OS/2" table, from its version 2 on
+    LETTER_RANGES = 4               # the kind of list in the "cmap" table that every font has
+
+    def __init__(self, path: Path) -> None:
+        self._data = path.read_bytes()
+
+    def capital_height(self) -> float:
+        units = struct.unpack_from(">H", self._data, self._table(b"head") + self.UNITS_PER_EM_AT)[0]
+        return struct.unpack_from(">h", self._data, self._table(b"OS/2") + self.CAPITAL_HEIGHT_AT)[0] / units
+
+    def lacks(self, text: str) -> str:
+        """The letters of the text that aren't in it."""
+        ranges = self._letter_ranges()
+        return "".join(letter for letter in dict.fromkeys(text)
+                       if not any(first <= ord(letter) <= last for first, last in ranges))
+
+    def _letter_ranges(self) -> List[Tuple[int, int]]:
+        letters = self._table(b"cmap")
+        for number in range(struct.unpack_from(">H", self._data, letters + 2)[0]):
+            start = letters + struct.unpack_from(">I", self._data, letters + 4 + 8 * number + 4)[0]
+            if struct.unpack_from(">H", self._data, start)[0] == self.LETTER_RANGES:
+                count = struct.unpack_from(">H", self._data, start + 6)[0] // 2
+                last = struct.unpack_from(f">{count}H", self._data, start + 14)
+                first = struct.unpack_from(f">{count}H", self._data, start + 16 + 2 * count)
+                return list(zip(first, last))
+        raise ValueError("no list of letters")
+
+    def _table(self, name: bytes) -> int:
+        count = struct.unpack_from(">H", self._data, 4)[0]
+        for entry in range(self.TABLES_START, self.TABLES_START + count * self.TABLE_ENTRY, self.TABLE_ENTRY):
+            if self._data[entry:entry + 4] == name:
+                return struct.unpack_from(">I", self._data, entry + 8)[0]
+        raise ValueError(f"no {name.decode()} table")
 
 
-def stb_decompress(src: bytes) -> bytes:
-    """stb_compress's format, as Dear ImGui's stb_decompress reads it: a
-    16-byte header (signature, length), then literal runs and back
-    references, then an Adler-32 of the output. Raises ValueError on
-    anything that doesn't fit."""
-    def in2(i: int) -> int:
-        return (src[i] << 8) | src[i + 1]
+class ShippedFont:
+    """A font file in data/fonts/, with its licence beside it."""
+    FOLDER = Path(__file__).resolve().parent.parent / "data" / "fonts"
+    WINDOWS_ONLY_THIS_PROGRAM = 0x10                     # AddFontResourceExW's FR_PRIVATE
+    FONTCONFIG = ("libfontconfig.so.1", "libfontconfig.so")
 
-    def in3(i: int) -> int:
-        return (src[i] << 16) | in2(i + 1)
+    def __init__(self, file: str, family: str, weight: str) -> None:
+        self.path = self.FOLDER / file
+        self.family = family
+        self.weight = weight
 
-    def in4(i: int) -> int:
-        return (src[i] << 24) | in3(i + 1)
-
-    if len(src) < 18 or in4(0) != 0x57BC0000 or in4(4) != 0:
-        raise ValueError("not stb_compress data")
-    size = in4(8)
-    out = bytearray()
-
-    def match(back: int, length: int) -> None:
-        start = len(out) - back
-        if start < 0 or len(out) + length > size:
-            raise ValueError("bad back reference")
-        if back >= length:
-            out.extend(out[start:start + length])
-        else:                               # overlapping: byte by byte, as the original does
-            for k in range(length):
-                out.append(out[start + k])
-
-    def literal(at: int, length: int) -> None:
-        if len(out) + length > size or at + length > len(src):
-            raise ValueError("bad literal run")
-        out.extend(src[at:at + length])
-
-    i = 16
-    while True:
-        if i >= len(src):
-            raise ValueError("no end marker")
-        c = src[i]
-        if c >= 0x80:
-            match(src[i + 1] + 1, c - 0x80 + 1)
-            i += 2
-        elif c >= 0x40:
-            match(in2(i) - 0x4000 + 1, src[i + 2] + 1)
-            i += 3
-        elif c >= 0x20:
-            n = c - 0x20 + 1
-            literal(i + 1, n)
-            i += 1 + n
-        elif c >= 0x18:
-            match(in3(i) - 0x180000 + 1, src[i + 3] + 1)
-            i += 4
-        elif c >= 0x10:
-            match(in3(i) - 0x100000 + 1, in2(i + 3) + 1)
-            i += 5
-        elif c >= 0x08:
-            n = in2(i) - 0x0800 + 1
-            literal(i + 2, n)
-            i += 2 + n
-        elif c == 0x07:
-            n = in2(i + 1) + 1
-            literal(i + 3, n)
-            i += 3 + n
-        elif c == 0x06:
-            match(in3(i + 1) + 1, src[i + 4] + 1)
-            i += 5
-        elif c == 0x04:
-            match(in3(i + 1) + 1, in2(i + 4) + 1)
-            i += 6
-        elif c == 0x05 and src[i + 1] == 0xFA:
-            break
-        else:
-            raise ValueError("unknown token")
-    if len(out) != size or zlib.adler32(bytes(out)) != in4(i + 2):
-        raise ValueError("checksum doesn't match")
-    return bytes(out)
-
-
-def font_from_inc(text: str) -> bytes:
-    """The font file in an ImGui `..._compressed_data_base85` source file."""
-    start = text.index("=", text.index("compressed_data_base85"))
-    # "??" is written "?\?" there (old compilers read ??x as a trigraph).
-    body = "".join(part for part in _c_strings(text[start:])).replace("\\?", "?")
-    data = stb_decompress(decode85(body))
-    if data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
-        raise ValueError("not a font file")
-    return data
-
-
-def _c_strings(text: str):
-    """The contents of the C string literals in `text`, in order (the
-    base85 alphabet has no double quote, and its only escape is \\?)."""
-    pos = 0
-    while True:
-        a = text.find('"', pos)
-        if a < 0:
-            return
-        b = text.find('"', a + 1)
-        if b < 0:
-            return
-        yield text[a + 1:b]
-        pos = b + 1
-
-
-def ttf_path(config_dir: Path) -> Path:
-    return Path(config_dir) / "fonts" / TTF_NAME
-
-
-def write_font(tool_root: Path, config_dir: Path) -> Optional[Path]:
-    """The .ttf in config/fonts, made from the project's copy when it isn't
-    there yet. None when the project has no copy."""
-    src = Path(tool_root) / SOURCE
-    dest = ttf_path(config_dir)
-    if dest.is_file() and dest.stat().st_size > 1000:
-        return dest
-    if not src.is_file():
-        return None
-    data = font_from_inc(src.read_text(encoding="ascii", errors="replace"))
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".partial")
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
-    lic = Path(tool_root) / LICENSE
-    if lic.is_file():
-        (dest.parent / "OFL.txt").write_bytes(lic.read_bytes())
-    return dest
-
-
-def register(path: Path) -> bool:
-    """Makes the font usable by this process only. False when the system
-    doesn't allow it."""
-    import ctypes
-    if IS_WINDOWS:
-        fr_private = 0x10
-        return ctypes.windll.gdi32.AddFontResourceExW(str(path), fr_private, 0) > 0
-    lib = None
-    for name in ("libfontconfig.so.1", "libfontconfig.so"):
+    def load(self, root) -> Optional[FontFace]:
+        """The font as Tk knows it in this window; None when the system doesn't take it."""
+        import tkinter.font as tkfont
         try:
-            lib = ctypes.CDLL(name)
-            break
-        except OSError:
-            continue
-    if lib is None:
-        return False
-    lib.FcConfigAppFontAddFile.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    lib.FcConfigAppFontAddFile.restype = ctypes.c_int
-    return bool(lib.FcConfigAppFontAddFile(None, os.fsencode(str(path))))
-
-
-def load_project_font(root, tool_root: Path, config_dir: Path) -> Optional[tuple]:
-    """Loads Barlow Semi Condensed SemiBold for this window; returns its
-    (family, weight) as Tk knows it, or None (then system fonts are used)."""
-    import tkinter.font as tkfont
-    try:
-        have = {f.lower(): f for f in tkfont.families(root)}
-        for family, weight in FAMILIES:          # already installed on this system
-            if family.lower() in have:
-                return have[family.lower()], weight
-        path = write_font(tool_root, config_dir)
-        if path is None or not register(path):
+            if not self.path.is_file() or not self._register():
+                return None
+            there = {family.lower(): family for family in tkfont.families(root)}
+            family = there.get(self.family.lower())
+            return FontFace(family, self.weight, FontFile(self.path).capital_height()) if family else None
+        except Exception:  # noqa: BLE001 - whatever is wrong with fonts here, the window opens without this one
             return None
-        have = {f.lower(): f for f in tkfont.families(root)}
-        for family, weight in FAMILIES:
-            if family.lower() in have:
-                return have[family.lower()], weight
-    except Exception:  # noqa: BLE001 - any failure: system fonts
+
+    def has(self, letters: str) -> bool:
+        return self.path.is_file() and not FontFile(self.path).lacks(letters)
+
+    def _register(self) -> bool:
+        if IS_WINDOWS:
+            return ctypes.windll.gdi32.AddFontResourceExW(str(self.path), self.WINDOWS_ONLY_THIS_PROGRAM, 0) > 0
+        library = self._fontconfig()
+        if library is None:
+            return False
+        add_file = library.FcConfigAppFontAddFile
+        add_file.argtypes, add_file.restype = [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_int
+        return bool(add_file(None, os.fsencode(str(self.path))))
+
+    @classmethod
+    def _fontconfig(cls) -> Optional[ctypes.CDLL]:
+        for name in cls.FONTCONFIG:
+            try:
+                return ctypes.CDLL(name)
+            except OSError:
+                continue
         return None
-    return None
+
+
+class TitleFonts:
+    """Which font each game's titles have in one window. A font that lacks a letter of the language the window speaks isn't used
+    at all: a title half in another font looks broken. Then the next one in line takes its place."""
+
+    def __init__(self, root, shared: Sequence[ShippedFont], by_game: Dict[str, Sequence[ShippedFont]],
+                 otherwise: FontFace, letters: str = "") -> None:
+        """Each game's fonts, best first. `otherwise`: the system's own, for a language none of them has and for a system
+        that takes no fonts from a program. `letters`: those of the window's language besides A to Z."""
+        self._root = root
+        self._by_game = by_game
+        self._letters = letters
+        self._loaded: Dict[str, FontFace] = {}
+        self.shared = self._first_that_works(shared) or otherwise
+
+    def of_game(self, game_id: str) -> FontFace:
+        if game_id not in self._loaded:
+            self._loaded[game_id] = self._first_that_works(self._by_game.get(game_id, ())) or self.shared
+        return self._loaded[game_id]
+
+    def _first_that_works(self, fonts: Sequence[ShippedFont]) -> Optional[FontFace]:
+        for font in fonts:
+            face = font.load(self._root) if font.has(self._letters) else None
+            if face is not None:
+                return face
+        return None

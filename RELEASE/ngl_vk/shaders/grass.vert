@@ -6,6 +6,14 @@
 // shader's names (r0..r7, c0..c95); c12..c15 hold the view-projection the meshes use, as Direct3D's columns.
 #version 450
 
+// [rexglue-native thread2] 2026-12-01 weapon-p1: the same position from every pipeline built on this module
+// (helpers/weapon/WEAPON.md section 1; mesh.vert says why). Only `invariant`: the grass is drawn by one pass, and
+// `precise` would unfuse every multiply-add of the game's translated microcode below. NGL_VK_LOOSE_POSITION, proof
+// only: without it, as before.
+#ifndef NGL_VK_LOOSE_POSITION
+invariant gl_Position;
+#endif
+
 layout(location = 0) in vec2 position;      // 16_16 signed: the root on the patch, -1..1
 layout(location = 1) in vec4 shape;         // 8_8_8_8 signed: x the side and height along the blade, yzw its look
 layout(location = 2) in vec4 variety;       // 8_8_8_8 signed: x the wind's phase, y the height, z w the color
@@ -30,6 +38,26 @@ layout(location = 1) out vec2 blade_uv;     // o1
 // r6.w = rsq(0) infinite) would be NaN under IEEE's 0 * inf. The game's blades never are (a tip's shape x is 1/127),
 // so this only keeps the GPU's rule; side71-73: the shards came from reading the wrong vertex buffer.
 float xmul(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
+// [rexglue-native thread2] 2026-12-01 tr8 (flicker1130/PATTERNS.md P13b F1-F3, H6): that rule is not GPU upkeep but
+// the defined result of every Xenos mul/mad/dp (the SDK's ZeroIfAnyOperandIsZero), and the game's shader relies on it
+// at three more places where an IEEE rsq or rcp can be infinite: 32 `mul r6.xyz, r6, r6.wwww`, 33 `mad r5.xyz, r6,
+// -r3.zzzz, r5` (the bend, r3.z = 0 with c42 exactly on a root: the console bends nothing) and 42 `mul r5.xyz, r5,
+// r5.wwww` (r5 = 0 by exact cancellation). lmul is that multiply per component; rsq and rcp stay IEEE.
+vec3 lmul(vec3 a, float b) { return vec3(xmul(a.x, b), xmul(a.y, b), xmul(a.z, b)); }
+
+// [rexglue-native thread2] 2026-12-01 tr7 F1 probe (FOLIAGE.md section 13; ngl_vk.h ngl_vk_set_f1_probe): set only in
+// the probe's multisampled grass twin, one switch per candidate cause of rn113a/b's device loss; 0 (every other
+// pipeline, the one-sample grass included) is the shader exactly as before.
+//  PROBE_FINITE: no infinite or NaN position: the Xenos rule (xmul) where an inverse square root can be infinite
+//    (41/42's and the bend's), and a vertex still not finite put behind the far plane.
+//  PROBE_NO_VERTEX_TEXTURES: no texture read in the vertex stage: the color texel a mid gray at full density, the cell
+//    texel at mid height with the density 1 (17: r7.z = cell.x c28 - c29 = 1), so every blade is drawn.
+layout(constant_id = 2) const int PROBE_FINITE = 0;
+layout(constant_id = 3) const int PROBE_NO_VERTEX_TEXTURES = 0;
+// [rexglue-native thread2] 2026-12-01 tr8 PROOF ONLY (removed at landing with its plain branches; ngl_vk.h
+// ngl_vk_debug_grass_plain_multiply): 1 multiplies at 32, 33 and 42 the IEEE way, as before tr8; 0 (the default, every
+// pipeline made without it) the Xenos way (lmul). The F1 probe's PROBE_FINITE keeps its own form where it is set.
+layout(constant_id = 4) const int PLAIN_MULTIPLY = 0;
 
 // the shader's literal constants
 const vec4 c252 = vec4(0.0, 0.0, 0.0, 0.4);
@@ -54,9 +82,14 @@ void main()
     r6.z = 0.0;
     r1.y = r1.y * k.c[36].x + r5.y;                         // 14
     r5.x = fract(r5.w);
-    r4 = textureLod(color_texture, r3.xy, 0.0);             // 15
     t = 0.0;
-    {
+    if (PROBE_NO_VERTEX_TEXTURES != 0) {                    // (tr7 F1 probe: 15 and 16 without a texture)
+        r4 = vec4(0.5, 0.5, 0.5, 1.0);
+        r3.x = k.c[28].x != 0.0 ? (1.0 + k.c[29].x) / k.c[28].x : 0.0;
+        r3.y = 0.5;
+        r3.w = 0.5;
+    } else {
+        r4 = textureLod(color_texture, r3.xy, 0.0);         // 15
         vec4 cell = textureLod(cell_texture, r3.xy, 0.0);   // 16: r3.xy_w
         r3.x = cell.x;
         r3.y = cell.y;
@@ -99,9 +132,24 @@ void main()
         r6.xyz = r6.xyz * k.c[43].x;
         r6.w = t;
         t = 1.0 / r3.z;                                     // 32
-        r6.xyz = r6.xyz * r6.w;
+        if (PROBE_FINITE != 0)
+            r6.xyz = vec3(xmul(r6.x, r6.w), xmul(r6.y, r6.w), xmul(r6.z, r6.w));
+        else if (PLAIN_MULTIPLY == 0)
+            r6.xyz = lmul(r6.xyz, r6.w);                    // tr8 F1: Xenos mul
+        else
+            r6.xyz = r6.xyz * r6.w;
         r3.z = t;
-        r5.xyz = r6.xyz * -r3.z + r5.xyz;                   // 33
+        if (PROBE_FINITE != 0) {
+            r5.xyz = vec3(xmul(r6.x, -r3.z), xmul(r6.y, -r3.z), xmul(r6.z, -r3.z)) + r5.xyz;    // 33
+        } else if (PLAIN_MULTIPLY == 0) {
+            // tr8 F2: Xenos mad, the product then the add. Not `precise`: in GLSL it reaches back through every
+            // operation feeding the product (the bend's whole chain), which would unfuse the game's other mads
+            // (weapon-p1's reason for `invariant` alone); the product here is a select (lmul), which no multiply-add
+            // can absorb, so the add is a separate rounding anyway
+            r5.xyz = lmul(r6.xyz, -r3.z) + r5.xyz;
+        } else {
+            r5.xyz = r6.xyz * -r3.z + r5.xyz;               // 33
+        }
     }
     t = -r7.z;                                              // 34
     r6.x = r7.x > 0.0 ? r7.y : -r7.y;
@@ -122,7 +170,12 @@ void main()
     r5.xyz = r5.xyz * r7.z;
     r5.w = t;
     t = log2(r0.w);                                         // 42
-    r5.xyz = r5.xyz * r5.w;
+    if (PROBE_FINITE != 0)
+        r5.xyz = vec3(xmul(r5.x, r5.w), xmul(r5.y, r5.w), xmul(r5.z, r5.w));
+    else if (PLAIN_MULTIPLY == 0)
+        r5.xyz = lmul(r5.xyz, r5.w);                        // tr8 F3: Xenos mul
+    else
+        r5.xyz = r5.xyz * r5.w;
     r4.w = t;
     r1.xyz = r1.z > 0.0 ? k.c[24].xyz : k.c[25].xyz;       // 43
     r1.xyz = r1.www * k.c[26].x + r1.xyz;                   // 44
@@ -156,6 +209,8 @@ void main()
 
     gl_Position = vec4(dot(r1, k.c[12]), dot(r1, k.c[13]), dot(r1, k.c[14]), dot(r1, k.c[15]));   // 58-61
     gl_Position.y = -gl_Position.y;         // Direct3D's clip space has y up, Vulkan's down; z is 0..1 in both
+    if (PROBE_FINITE != 0 && (any(isnan(gl_Position)) || any(isinf(gl_Position))))
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);             // (tr7 F1 probe: as a blade that isn't there, 70)
     color = vec4(r3.xyz * r4.w + r4.xyz, 1.0);              // 62
     blade_uv = vec2(r0.x * c253.w + c253.w, r0.w * c253.x + c253.y);   // 63
 }

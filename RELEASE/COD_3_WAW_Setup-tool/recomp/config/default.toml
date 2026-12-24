@@ -236,3 +236,23 @@ registers = ["r31", "base"]
 address = 0x8254A4F8
 name = "Cod3UseHoldTime"
 registers = ["r11"]
+
+# ---------------------------------------------------------------------------
+# [rexglue-native thread2] V2: the held gun's stance offsets at the console's
+# speed at any frame rate (src/game/gun_approach.cpp; cod3mp's twins come from
+# mp/config/campaign_map.tsv through tools/mp_aliases.py). In the gun's angle
+# (0x82437108) and position (0x82437490) offset steps, each axis multiplies
+# the gap by K and the frame's ms and 0.001 into f0, then branches on the
+# direction (cr6, set before). Before that branch f0 is the game's Euler step,
+# f11 the offset, f12 the target, f13 the frame's ms: the hook makes f0 the
+# console's step for that time. cod3_debug_gun_approach_old leaves f0 alone.
+# ---------------------------------------------------------------------------
+[[midasm_hook]]
+address = 0x824373A0
+name = "Cod3GunAnglesApproach"
+registers = ["f0", "f11", "f12", "f13", "base"]
+
+[[midasm_hook]]
+address = 0x824377CC
+name = "Cod3GunPositionApproach"
+registers = ["f0", "f11", "f12", "f13", "base"]

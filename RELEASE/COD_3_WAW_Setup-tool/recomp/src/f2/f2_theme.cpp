@@ -4,6 +4,7 @@
 // from that game's title and loading screens), so every game's window looks and behaves like Call of Duty 3's.
 
 #include "f2/f2_theme.h"
+#include "f2/f2_custom_colors.h"  // [menus-native] f2colors
 
 #include <cmath>
 #include <iterator>
@@ -77,6 +78,17 @@ ImFont* g_mono = nullptr;
 std::string g_applied_theme;
 int32_t g_applied_size = -1;
 double g_applied_opacity = -1.0;
+std::string g_applied_colors;  // [menus-native] f2colors
+
+// [menus-native] 2026-12-07 f2colors: the game's own theme made from its main-menu colors, and the live colors
+ThemeColors g_own_colors;
+ThemeColors g_live;
+std::string g_live_key;
+
+const std::string& ColorsSetting() {
+  static const std::string kNone;
+  return g_look.colors ? g_look.colors() : kNone;
+}
 
 int32_t TextSize() { return g_look.text_size ? g_look.text_size() : 16; }
 double Opacity() { return g_look.opacity ? g_look.opacity() : 0.94; }
@@ -95,7 +107,12 @@ ImVec4 WithAlpha(ImVec4 c, float a) { return ImVec4(c.x, c.y, c.z, a); }
 
 void SetLook(const LookSettings& look) {
   g_look = look;
-  g_themes[0] = look.own.colors ? look.own : kShared[0];
+  if (look.own_colors && look.own_colors[0] && look.own_id) {  // [menus-native] f2colors
+    g_own_colors = custom_colors::Derive(kCod3, look.own_colors);
+    g_look.own = {look.own_id, look.own_label ? look.own_label : look.own_id,
+                  look.own_description ? look.own_description : "", &g_own_colors};
+  }
+  g_themes[0] = g_look.own.colors ? g_look.own : kShared[0];
   for (size_t i = 0; i < std::size(kShared); ++i) g_themes[1 + i] = kShared[i];
 }
 
@@ -124,7 +141,18 @@ const Theme& CurrentTheme() {
   return themes[0];
 }
 
-const ThemeColors& CurrentColors() { return *CurrentTheme().colors; }
+const ThemeColors& CurrentColors() {
+  // [menus-native] 2026-12-07 f2colors: the theme with the player's own colors in it
+  const Theme& theme = CurrentTheme();
+  const std::string& colors = ColorsSetting();
+  if (colors.empty()) return *theme.colors;
+  const std::string key = std::string(theme.id) + "|" + colors;
+  if (key != g_live_key) {
+    g_live = custom_colors::Derive(*theme.colors, colors);
+    g_live_key = key;
+  }
+  return g_live;
+}
 
 void ConfigureFonts(ImFontAtlas* atlas) {
   // The SDK added its ProggyTiny first; it stays as the fixed-width font.
@@ -258,11 +286,14 @@ void ApplyTheme(ImGuiStyle& style) {
   g_applied_theme = g_look.theme ? g_look.theme() : std::string();
   g_applied_size = TextSize();
   g_applied_opacity = Opacity();
+  g_applied_colors = ColorsSetting();
 }
 
 void ApplyThemeIfChanged() {
   const bool theme_changed = g_look.theme && g_look.theme() != g_applied_theme;
-  if (theme_changed || TextSize() != g_applied_size || Opacity() != g_applied_opacity) ApplyTheme(ImGui::GetStyle());
+  if (theme_changed || TextSize() != g_applied_size || Opacity() != g_applied_opacity ||
+      ColorsSetting() != g_applied_colors)
+    ApplyTheme(ImGui::GetStyle());
 }
 
 void Section(const char* title) {
@@ -272,6 +303,13 @@ void Section(const char* title) {
   ImGui::SeparatorText(title);
   ImGui::PopStyleColor();
   ImGui::PopFont();
+}
+
+bool DrawColorRows() {
+  if (!g_look.colors_name) return false;
+  std::string next;
+  if (!custom_colors::DrawRows(*CurrentTheme().colors, ColorsSetting(), &next)) return false;
+  return rex::cvar::SetFlagByName(g_look.colors_name, next);
 }
 
 }  // namespace f2

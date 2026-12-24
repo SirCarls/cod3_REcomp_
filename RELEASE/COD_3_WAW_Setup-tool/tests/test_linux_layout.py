@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import pipeline, profiles  # noqa: E402
+from c3w import packaging, pipeline, profiles  # noqa: E402
 from c3w.common import Log  # noqa: E402
 from c3w.pipeline import APPIMAGE_NAME, BuildOptions, Pipeline  # noqa: E402
 
@@ -53,15 +53,28 @@ class DefaultsTests(unittest.TestCase):
 
 
 class LauncherTests(unittest.TestCase):
-    def test_bin_launcher_is_the_one_older_builds_wrote(self):
-        self.assertEqual(pipeline.linux_launcher("cod3", appimage=False),
-                         '#!/bin/sh\ncd "$(dirname "$0")" && exec ./bin/cod3 "$@"\n')
+    def test_bin_launcher_checks_and_then_starts_from_bin(self):
+        # [missing-deps] 2026-12-23: the start check (c3w/start_check.py) runs first; it was one line before
+        text = pipeline.linux_launcher("cod3", appimage=False)
+        self.assertTrue(text.startswith('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n'))
+        self.assertTrue(text.endswith('check_start ./bin/cod3 "$(basename "$0" .sh)" || exit 127\n'
+                                      'exec ./bin/cod3 "$@"\n'))
+
+    def test_an_older_builds_one_line_launcher_is_still_the_tools_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "Call of Duty 3.sh"
+            old.write_text('#!/bin/sh\ncd "$(dirname "$0")" && exec ./bin/cod3 "$@"\n', encoding="utf-8")
+            self.assertTrue(pipeline.is_own_launcher(old))
 
     def test_appimage_launchers_name_their_program(self):
         for program in ("cod3", "cod3mp"):
             text = pipeline.linux_launcher(program, appimage=True)
-            self.assertIn(f"COD3_PROGRAM={program} exec ./{APPIMAGE_NAME} \"$@\"", text)
-            self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", text)
+            self.assertTrue(text.endswith(f"COD3_PROGRAM={program}; export COD3_PROGRAM\n"
+                                          f"start_appimage \"$PWD/{APPIMAGE_NAME}\" \"$@\"\n"))
+            # [portable-1221] without FUSE the shared start unpacks beside the AppImage (tests/test_packaging.py,
+            # UnpackedCopy); the AppImage is never told to unpack itself into the temp folder
+            self.assertIn(packaging.appimage_start_sh(), text)
+            self.assertNotIn("APPIMAGE_EXTRACT_AND_RUN=1", text)
 
     @unittest.skipUnless(SH and os.name == "posix", "needs a POSIX shell")
     def test_launchers_start_the_right_program(self):
@@ -71,14 +84,18 @@ class LauncherTests(unittest.TestCase):
             for rel in (APPIMAGE_NAME, "bin/cod3", "bin/cod3mp"):
                 p = write(out / rel, fake.encode())
                 p.chmod(0o755)
+            helpers = Path(tmp) / "helpers"   # this PC as one that mounts AppImages: FUSE's helper and device
+            write(helpers / "fusermount", b"#!/bin/sh\n").chmod(0o755)
             for appimage, program, expected in ((True, "cod3", f"{APPIMAGE_NAME} program=cod3"),
                                                 (True, "cod3mp", f"{APPIMAGE_NAME} program=cod3mp"),
                                                 (False, "cod3", "cod3 program="),
                                                 (False, "cod3mp", "cod3mp program=")):
                 launcher = out / "launch.sh"
-                launcher.write_text(pipeline.linux_launcher(program, appimage), encoding="utf-8")
+                with mock.patch.object(packaging, "FUSE_DEVICE", str(helpers)):
+                    launcher.write_text(pipeline.linux_launcher(program, appimage), encoding="utf-8")
                 launcher.chmod(0o755)
                 env = {k: v for k, v in os.environ.items() if k != "COD3_PROGRAM"}
+                env["PATH"] = f"{helpers}{os.pathsep}{env.get('PATH', '')}"
                 env["COD3_PROGRAM"] = "cod3mp" if program == "cod3" else "cod3"   # an inherited value loses
                 if not appimage:
                     env.pop("COD3_PROGRAM")

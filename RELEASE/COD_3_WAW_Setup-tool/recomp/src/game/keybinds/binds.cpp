@@ -54,6 +54,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -73,12 +74,18 @@
 #include "game/addresses.h"
 #include "game/cheat_guard.h"
 #include "game/decomp_trace.h"
+#include "game/game_time.h"
+#include "game/engine.h"
 #include "game/guest.h"
 #include "game/keybinds/model.h"
 #include "game/keybinds/pad_binds.h"  // [acct2-main] the controller's own binds
 #include "game/keybinds/sdk_spelling.h"
+#include "game/keybinds/vehicle_reads.h"
 #include "game/program.h"
 #include "game/screenshot.h"
+#include "game/use_hold.h"
+#include "test_input.h"       // ScriptedInputDriver::ScriptSeconds
+#include "ui/game_console.h"  // Submit, for a scripted console line
 #include "ui/theme.h"
 
 REXCVAR_DEFINE_STRING(cod3_binds_kbm_p1, "", "cod3/Binds",
@@ -99,7 +106,8 @@ REXCVAR_DEFINE_BOOL(cod3_debug_binds, false, "cod3",
 // pads only, so keys and wheel notches get a script of their own, fed in where the window's real events come in.
 REXCVAR_DEFINE_STRING(cod3_test_keys, "", "cod3",
                       "Test switch, from the command line only: keyboard keys and mouse wheel notches fed to the key "
-                      "binds as if typed, at seconds after start, e.g. \"30:kb:F:down;30.1:kb:F:up;40:wheel:+1\" "
+                      "binds as if typed, and console lines, at seconds after start (on cod3_test_input's clock when "
+                      "that is given too), e.g. \"30:kb:F:down;30.1:kb:F:up;40:wheel:+1;45:cmd:com_maxfps 30\" "
                       "(any key name the binds take: F, MOUSE2, SPACE ...); empty = none");
 REXCVAR_DEFINE_STRING(cod3_test_vehicle_hold, "", "cod3",
                       "Test switch, from the command line only: Vehicle actions (tank_gun, veh_gas ...) held as if "
@@ -120,6 +128,17 @@ REXCVAR_DEFINE_INT32(cod3_binds_version, 0, "cod3",
                      "Which one-time changes of the key binds have run (set by the game)");
 REXCVAR_DEFINE_INT32(cod3mp_binds_version, 0, "cod3",
                      "Multiplayer: which one-time changes of the key binds have run (set by the game)");
+#if defined(COD3_MP)
+// [acct2-bro] 2026-11-29 (binds.h KbmSlots, KbmPad) owner 02:18.
+REXCVAR_DEFINE_INT32(cod3_kbm_player, 1, "cod3/Mouse",
+                     "Split screen: the player the keyboard and mouse play as. 1: player 1, with controller 1 (as "
+                     "before). 2-4: controller 2-4's place, a controller of its own, so one controller and the "
+                     "keyboard and mouse can play split screen (join with the keyboard's Start key); a controller "
+                     "in that place too plays the same player. The controllers keep their places. Applies at once: a "
+                     "player left with no controller gets the game's controller-disconnected pause")
+    .range(1, 4)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
 
 namespace cod3::binds {
 
@@ -184,14 +203,20 @@ uint32_t LocalClient(uint8_t* base) {
 // controller's player (0x82521BD0: the first local client in use, state
 // != 0, with that controller); the others keep their own controllers.
 // Player 1 when none (the front end; one player on another controller).
+// [acct2-bro] 2026-11-29 the controller is KbmPad()'s (cod3_kbm_player). With the keyboard and mouse on a
+// controller of their own (2-4) and players in the game but none on it: kNoKeyboardClient (binds.h); the callers
+// below never index a client by it.
 uint32_t KbmClient(uint8_t* base) {
   if (!cod3::kMultiplayer || !kb::kLocalClientState) return cod3::kMultiplayer ? 0 : LocalClient(base);
+  const uint32_t kbm_pad = KbmPad();
+  bool anyone = false;
   for (uint32_t cl = 0; cl < 4; ++cl) {
     const uint32_t client = kb::kLocalClients + cl * kb::kLocalClientStride;
-    if (ReadU32(base, client + kb::kLocalClientState) != 0 && ReadU32(base, client + kb::kLocalClientPad) == 0)
-      return cl;
+    if (ReadU32(base, client + kb::kLocalClientState) == 0) continue;
+    anyone = true;
+    if (ReadU32(base, client + kb::kLocalClientPad) == kbm_pad) return cl;
   }
-  return 0;
+  return anyone && kbm_pad != 0 ? kNoKeyboardClient : 0;
 }
 
 // The game's binding of a controller key ("+binoculars"), "" when none.
@@ -262,18 +287,12 @@ std::atomic<uint32_t> g_release_gen{0};
 // is that action's (KeyAction), and Vehicle: change view's key while it reads
 // any; otherwise the same keys keep their on-foot actions. Each alias of each
 // context counts on its own (a tank that reads only AlignTurret and FireCoax
-// leaves W and S to the movement rows). A read counts for kVehiclePolls pad
-// polls in play and kVehicleMs, whichever is longer: menus and the pause stop
-// the poll count, so a key pressed right after them still counts for the
-// vehicle, and the time covers high frame rates. Play coming back after more
-// than 3 s (a level load, a mission's end) clears the poll count.
-constexpr int kVehicleContexts = 2;  // the game's alias contexts: 0 Vehicle (the jeep), 1 VehicleTank
-constexpr int kAliasIds = 8;         // alias ids answered (0 Gas ... 4 FireCoax; cod3mp reads a 5 too)
-constexpr int kVehiclePolls = 15;
-constexpr int64_t kVehicleMs = 250;
-// Per context * kAliasIds + alias: the last read's countdown and time.
-std::array<std::atomic<int>, kVehicleContexts * kAliasIds> g_alias_polls{};
-std::array<std::atomic<int64_t>, kVehicleContexts * kAliasIds> g_alias_until_ms{};
+// leaves W and S to the movement rows). How long a read counts: VehicleReads.
+// Play coming back after more than 3 s (a level load, a mission's end) forgets
+// the reads.
+constexpr int kVehicleContexts = VehicleReads::kContexts;
+constexpr int kAliasIds = VehicleReads::kAliases;
+VehicleReads g_vehicle_reads;
 // The controller the last read of each context asked for (its alias table row).
 std::array<std::atomic<uint32_t>, kVehicleContexts> g_vehicle_pad{};
 // The aliases the Vehicle actions hold now, bit = alias id (the game thread
@@ -286,14 +305,22 @@ std::atomic<uint32_t> g_view_press_poll{0};
 std::array<uint32_t, kVehicleContexts> g_vehicle_was{};  // game thread: ReadingMask at the last pad poll
 int64_t g_play_stopped_ms = 0;                            // game thread: when the game last stopped taking presses
 
-// [input-port] cod3_test_keys. Times count from the program's start, as cod3_test_input's do (near enough: both
-// start before the first frame), so a key and a pad press can be lined up in one run.
+// [input-port] cod3_test_keys. [sens-1222] 2026-12-22 One clock for keys, console lines and pads: with cod3_test_input the
+// times are on its clock. They used to count from the program's start, 1 to 9 s before the pads' (the busier the PC, the
+// more), so a key meant for the middle of a pad's walk came before it.
 const std::chrono::steady_clock::time_point g_program_start = std::chrono::steady_clock::now();
 struct TestKey {
   double at = 0;      // seconds after start
   KeyCode code = kNoKey;
-  int kind = 0;       // 1 down, 2 up, 3 wheel (code: kWheelUp or kWheelDown)
+  int kind = 0;       // 1 down, 2 up, 3 wheel (code: kWheelUp or kWheelDown), 4 a console line
+  std::string line;   // kind 4
 };
+// Now, on the clock of the entries' times. Below 0 until the scripted pads are there.
+double TestSeconds() {
+  static const bool with_pads = !rex::cvar::GetFlagByName("cod3_test_input").empty();
+  if (with_pads) return ScriptedInputDriver::ScriptSeconds();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_program_start).count();
+}
 std::vector<TestKey> g_test_keys;  // written once before g_test_keys_on, then read by the UI thread only
 size_t g_test_key_next = 0;        // UI thread
 // A script was given: the window counts as focused (a headless run has no focus). Publishes g_test_keys.
@@ -307,20 +334,10 @@ int64_t SteadyMs() {
 }
 
 // A vehicle of `context` read `alias` lately.
-bool AliasReading(int context, int alias) {
-  if (context < 0 || context >= kVehicleContexts || alias < 0 || alias >= kAliasIds) return false;
-  const size_t i = size_t(context * kAliasIds + alias);
-  return g_alias_polls[i].load(std::memory_order_relaxed) > 0 ||
-         SteadyMs() < g_alias_until_ms[i].load(std::memory_order_relaxed);
-}
+bool AliasReading(int context, int alias) { return g_vehicle_reads.Reading(context, alias); }
 
 // The aliases a vehicle of `context` read lately (bit = alias id).
-uint32_t ReadingMask(int context) {
-  uint32_t mask = 0;
-  for (int a = 0; a < kAliasIds; ++a)
-    if (AliasReading(context, a)) mask |= 1u << a;
-  return mask;
-}
+uint32_t ReadingMask(int context) { return g_vehicle_reads.Mask(context); }
 
 // A Vehicle action counts now: a vehicle reads its alias (Vehicle: change
 // view: a vehicle reads any).
@@ -372,7 +389,7 @@ uint32_t AliasBits(std::string_view text) {
 }
 
 // [input-port] cod3_test_keys, from the command line only (left in cod3.toml it would type keys in every game).
-// Entries: <seconds>:kb:<key>:down|up, or <seconds>:wheel:+1|-1; joined with ';'.
+// Entries: <seconds>:kb:<key>:down|up, <seconds>:wheel:+1|-1 or <seconds>:cmd:<console line>; joined with ';'.
 void LoadTestKeys() {
   const std::string text = rex::cvar::GetFlagByName("cod3_test_keys");
   if (text.empty()) return;
@@ -405,11 +422,16 @@ void LoadTestKeys() {
       k.kind = 3;
       k.code = parts[2] == "+1" ? kWheelUp : parts[2] == "-1" ? kWheelDown : kNoKey;
       ok = k.code != kNoKey;
+    } else if (ok && SameText(parts[1], "cmd")) {
+      k.kind = 4;
+      k.line = entry.substr(parts[0].size() + parts[1].size() + 2);
+      ok = !k.line.empty();
     } else {
       ok = false;
     }
     if (!ok) {
-      REXLOG_WARN("cod3: cod3_test_keys: \"{}\" not understood (<seconds>:kb:<key>:down|up or <seconds>:wheel:+1|-1)",
+      REXLOG_WARN("cod3: cod3_test_keys: \"{}\" not understood (<seconds>:kb:<key>:down|up, <seconds>:wheel:+1|-1 or "
+                  "<seconds>:cmd:<console line>)",
                   entry);
       continue;
     }
@@ -566,6 +588,7 @@ struct Event {
   uint8_t slot;
   Kind kind;
   uint16_t code;
+  int64_t at_ms = 0;  // when the key moved (SteadyMs; Push notes it)
 };
 // One producer (the UI thread), one consumer (the game thread).
 constexpr uint32_t kRingSize = 128;
@@ -585,6 +608,7 @@ void Push(const Event& e) {
     return;  // a press is dropped when full
   }
   g_ring[head % kRingSize] = e;
+  g_ring[head % kRingSize].at_ms = SteadyMs();
   g_ring_head.store(head + 1, std::memory_order_release);
 }
 
@@ -594,6 +618,16 @@ bool Pop(Event* out) {
   *out = g_ring[tail % kRingSize];
   g_ring_tail.store(tail + 1, std::memory_order_release);
   return true;
+}
+
+// The first release of `action`'s key `slot` that waits in the ring: when the key went up (SteadyMs). The game thread.
+std::optional<int64_t> WaitingRelease(Action action, int slot) {
+  const uint32_t head = g_ring_head.load(std::memory_order_acquire);
+  for (uint32_t i = g_ring_tail.load(std::memory_order_relaxed); i != head; ++i) {
+    const Event& e = g_ring[i % kRingSize];
+    if (e.kind == Kind::kUp && e.action == uint8_t(action) && e.slot == slot) return e.at_ms;
+  }
+  return std::nullopt;
 }
 
 std::atomic<bool> g_mnk_mode{true};
@@ -714,13 +748,24 @@ class Listener final : public rex::ui::WindowInputListener, public rex::ui::Wind
     return g_test_keys_on.load(std::memory_order_acquire) || !window || window->HasFocus();
   }
 
+  // On the game's thread, as cod3_autoexec's lines.
+  static void RunConsoleLine(const std::string& line) {
+    Engine::Get().QueueGuestTask([line](PPCContext&, uint8_t*) {
+      ui::GameConsole::Get().Submit(line, cheats::Source::kAutoexec);
+    });
+  }
+
   // [input-port] cod3_test_keys: the entries due now, through the same paths as the window's own events.
   void RunTestKeys() {
     if (!g_test_keys_on.load(std::memory_order_acquire) || g_test_key_next >= g_test_keys.size()) return;
-    const double now =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - g_program_start).count();
+    const double now = TestSeconds();
     while (g_test_key_next < g_test_keys.size() && g_test_keys[g_test_key_next].at <= now) {
       const TestKey& k = g_test_keys[g_test_key_next++];
+      if (k.kind == 4) {
+        REXLOG_INFO("cod3: test keys: cmd {} ({:.2f} s)", k.line, now);
+        RunConsoleLine(k.line);
+        continue;
+      }
       bool taken = true;
       if (k.kind == 1) taken = Down(k.code, false);
       else if (k.kind == 2) Up(k.code);
@@ -834,6 +879,7 @@ struct Slot {
   bool tap_marked = false;
   uint32_t tap_updates = 0;
   int64_t tap_ms = 0;
+  int64_t up_ms = 0;  // kDirect tap: when the key itself went up again (the release goes out later)
 };
 constexpr uint8_t kPadQueueMax = 4;  // [rexglue-native qte] 2026-11-09
 // [input-port] 2026-11-24 The longest a tap waits for a game update: none run while the game is paused or loading,
@@ -855,11 +901,17 @@ bool g_port_held[kActionCount][kSlots] = {};  // [claude-9b] a port setting's ke
 bool g_frag_added_x[kSlots] = {};
 uint32_t g_poll = 0;
 bool g_was_in_play = false;
+// [acct2-bro] 2026-11-29 the local client this pad poll's deliveries go to (AfterPadPoll), and the keyboard's client
+// BeforePadPoll found: when they differ (cod3_kbm_player changed, its player joined or left) the actions held go up
+// for the one that had them, in this poll, and the keys are the new one's from the next.
+uint32_t g_delivery_cl = 0;
+uint32_t g_kbm_cl_now = 0;
 
 // A press or release to call after the pad poll (model.h's Delivery says how).
 struct Pending {
   uint8_t action, slot;
   bool down;
+  int64_t at_ms;  // when the key moved (SteadyMs)
 };
 // Every event of a full ring, the taps let go and the overflow releases fit.
 std::array<Pending, 2 * kRingSize + kSlotCount> g_deliveries;
@@ -1065,17 +1117,16 @@ int NoteVehicleRead(uint8_t* base, uint32_t table, uint32_t pad, int32_t alias) 
   if (context >= uint32_t(kVehicleContexts)) return -1;
   if constexpr (cod3::kMultiplayer) {
     // Only the keyboard player's vehicle (split-screen players have controllers of their own).
-    const uint32_t client = kb::kLocalClients + KbmClient(base) * kb::kLocalClientStride;
+    const uint32_t kbm_cl = KbmClient(base);  // [acct2-bro] 2026-11-29 none: not the keyboard's
+    if (kbm_cl >= kNoKeyboardClient) return -1;
+    const uint32_t client = kb::kLocalClients + kbm_cl * kb::kLocalClientStride;
     if (pad != ReadU32(base, client + kb::kLocalClientPad)) return -1;
   }
   g_vehicle_pad[context].store(pad, std::memory_order_relaxed);
   // Only the aliases a Vehicle action answers count as "the vehicle reads its
   // controls" (cod3mp reads a 5 too, which nothing answers).
-  if (alias >= 0 && alias < kAliasIds && VehicleActionForAlias(alias) != Action::kCount) {
-    const size_t i = size_t(context) * kAliasIds + size_t(alias);
-    g_alias_polls[i].store(kVehiclePolls, std::memory_order_relaxed);
-    g_alias_until_ms[i].store(SteadyMs() + kVehicleMs, std::memory_order_relaxed);
-  }
+  if (alias >= 0 && alias < kAliasIds && VehicleActionForAlias(alias) != Action::kCount)
+    g_vehicle_reads.Note(int(context), alias);
   return int(context);
 }
 
@@ -1191,21 +1242,23 @@ const PadInput* PadInputFor(uint8_t* base, uint32_t cl, Action action, bool skip
 
 const char* HolderName(int slot) { return slot == 0 ? "AUX1" : "AUX2"; }
 
-void Queue(int a, int s, bool down) {
-  if (g_delivery_count < g_deliveries.size()) g_deliveries[g_delivery_count++] = {uint8_t(a), uint8_t(s), down};
+// `at_ms`: when the key moved. The game gets that time, not the frame's: it tells a tap from a hold by it.
+void Queue(int a, int s, bool down, int64_t at_ms) {
+  if (g_delivery_count < g_deliveries.size()) g_deliveries[g_delivery_count++] = {uint8_t(a), uint8_t(s), down, at_ms};
 }
 
 // A delivery kind with one game state per action (not two holders): the press
 // goes out for the first key down, the release for the last key up.
 bool OneState(Delivery d) { return d != Delivery::kButton && d != Delivery::kAim; }
 
-void PressDirect(int a, int s, bool tap) {
+void PressDirect(int a, int s, bool tap, int64_t at_ms) {
   const ActionDef& def = Def(static_cast<Action>(a));
   Slot& slot = g_slots[a][s];
   const bool toggle = def.delivery == Delivery::kAim && REXCVAR_GET(cod3_aim_toggle_kbm_p1) && g_aim_toggle;
   const bool other_down = g_slots[a][1 - s].mode == Mode::kDirect;
   slot = {Mode::kDirect, 0, 0, g_poll, false, tap, (OneState(def.delivery) || toggle) && other_down, toggle};
-  if (!slot.silent) Queue(a, s, true);
+  slot.up_ms = at_ms;  // a wheel notch is up again at once; a key's own release says when
+  if (!slot.silent) Queue(a, s, true, at_ms);
 }
 
 // [input-port] 2026-11-24 FPS-RULE14 I4: may the kDirect tap in `slot` go up at this poll? The usercmd built in the
@@ -1233,7 +1286,7 @@ bool TapMayGoUp(int a, Slot& slot) {
   return updates != slot.tap_updates || now - slot.tap_ms >= std::max(kTapMaxMs, gap2);
 }
 
-void ReleaseDirect(int a, int s) {
+void ReleaseDirect(int a, int s, int64_t at_ms) {
   const ActionDef& def = Def(static_cast<Action>(a));
   Slot& slot = g_slots[a][s];
   Slot& other = g_slots[a][1 - s];
@@ -1241,7 +1294,7 @@ void ReleaseDirect(int a, int s) {
     // The other key still holds the action: it sends the release.
     if (!slot.silent) other.silent = false;
   } else if (!slot.silent && !slot.toggle && def.delivery != Delivery::kOnce) {
-    Queue(a, s, false);
+    Queue(a, s, false, at_ms);
   }
   slot = {};
 }
@@ -1261,7 +1314,7 @@ void SwitchPortSetting(const ActionDef& def, uint32_t cl) {
   REXLOG_INFO("cod3: binds: {} switched {} ({})", def.id, on ? "off" : "on", name);
 }
 
-void Press(PPCContext& ctx, uint8_t* base, uint32_t cl, int a, int s, bool tap) {
+void Press(PPCContext& ctx, uint8_t* base, uint32_t cl, int a, int s, bool tap, int64_t at_ms) {
   Slot& slot = g_slots[a][s];
   // [rexglue-native qte] 2026-11-09 (owner 14:36: "frame rate shouldn't softlock the user within QTEs"): pressed again
   // before the game saw the button let go: pressed again after one poll up, not dropped (a battle action that counts
@@ -1286,8 +1339,11 @@ void Press(PPCContext& ctx, uint8_t* base, uint32_t cl, int a, int s, bool tap) 
     // game binds to this action.
     // A button the vehicle being driven reads as one of its own controls (the
     // jeep's RT is its gas in layout A) is the Vehicle action's key's only:
-    // never pressed for an on-foot action.
-    if (const PadInput* p = PadInputFor(base, cl, action, /*skip_vehicle=*/true)) {
+    // never pressed for an on-foot action. Except Use: getting out has no Vehicle
+    // action, and in multiplayer its button (X) is the jeep's handbrake as well,
+    // so the key does what the button does.
+    const bool gets_out = action == Action::kUse;
+    if (const PadInput* p = PadInputFor(base, cl, action, /*skip_vehicle=*/!gets_out)) {
       slot = {Mode::kPad, p->button, p->trigger, g_poll, tap, false};
       if (Debug()) REXLOG_INFO("cod3: binds: {} down -> the controller's {} ({})", Def(action).id, p->name, pad_mode);
     } else if (Debug()) {
@@ -1323,10 +1379,10 @@ void Press(PPCContext& ctx, uint8_t* base, uint32_t cl, int a, int s, bool tap) 
       }
     }
   }
-  PressDirect(a, s, tap);
+  PressDirect(a, s, tap, at_ms);
 }
 
-void Release(int a, int s) {
+void Release(int a, int s, int64_t at_ms) {
   if (Def(static_cast<Action>(a)).delivery == Delivery::kPort) {  // [claude-9b]
     g_port_held[a][s] = false;
     return;
@@ -1338,9 +1394,10 @@ void Release(int a, int s) {
     // be lost entirely).
     if (slot.since_poll == g_poll) {
       slot.tap = true;
+      slot.up_ms = at_ms;
       return;
     }
-    ReleaseDirect(a, s);
+    ReleaseDirect(a, s, at_ms);
   } else if (slot.mode == Mode::kPad) {
     slot.release_pending = true;
     slot.held = false;  // [rexglue-native qte] 2026-11-09
@@ -1357,7 +1414,7 @@ void ReleaseEverything(const char* why, bool keep_menu_held = false) {
       if (keep_menu_held && KeptThroughMenus(a)) continue;  // [claude-9b]
       Slot& slot = g_slots[a][s];
       if (slot.mode == Mode::kDirect) {
-        ReleaseDirect(a, s);
+        ReleaseDirect(a, s, SteadyMs());
         any = true;
       } else if (slot.mode == Mode::kPad) {
         slot = {};
@@ -1393,10 +1450,19 @@ void BeforePadPoll(PPCContext& ctx, uint8_t* base) {
                   why);
   }
   const uint32_t cl = KbmClient(base);
+  // [acct2-bro] 2026-11-29 a new keyboard player: nothing is in play for this poll (see g_delivery_cl).
+  g_kbm_cl_now = cl;
+  if (cl != g_delivery_cl)
+    REXLOG_INFO("cod3mp: the keyboard and mouse play as {} (controller {}, cod3_kbm_player)",
+                cl < kNoKeyboardClient ? "local player " + std::to_string(cl + 1) : std::string("no one in the game"),
+                KbmPad() + 1);
   // Is the game taking the player's presses? The listener takes the keys
   // only then (otherwise they press the keyboard rows' controller buttons).
   const char* why = "turned off (cod3_binds_actions)";
-  const bool in_play = REXCVAR_GET(cod3_binds_actions) && PollTakesPresses(ctx, base, cl, &why);
+  if (cl != g_delivery_cl) why = "the keyboard and mouse moved to another player";
+  else if (cl >= kNoKeyboardClient) why = "no player has the keyboard and mouse";
+  const bool in_play = cl == g_delivery_cl && cl < kNoKeyboardClient && REXCVAR_GET(cod3_binds_actions) &&
+                       PollTakesPresses(ctx, base, cl, &why);
   g_in_play.store(in_play, std::memory_order_relaxed);
   // [claude-9b] a game menu (the objectives page the scores key opened, among others) keeps that key's action held.
   if (g_was_in_play && !in_play) ReleaseEverything(why, std::string_view(why) == "a game menu is open");
@@ -1406,19 +1472,15 @@ void BeforePadPoll(PPCContext& ctx, uint8_t* base) {
   if (!in_play && g_was_in_play) g_play_stopped_ms = SteadyMs();
   const bool long_stop = in_play && !g_was_in_play && SteadyMs() - g_play_stopped_ms > 3000;
   g_was_in_play = in_play;
-  // A vehicle's last read counts down in play only (NoteVehicleRead); a level
-  // load or a long pause clears it (the vehicle reads again first).
-  for (auto& polls : g_alias_polls) {
-    if (long_stop) polls.store(0, std::memory_order_relaxed);
-    if (in_play && polls.load(std::memory_order_relaxed) > 0) polls.fetch_sub(1, std::memory_order_relaxed);
-  }
+  if (long_stop) g_vehicle_reads.Forget();
+  g_vehicle_reads.Poll(cod3::GameTime().Frame().play_ms, in_play);
   NoteVehicleChanges();
   // Taps from the last poll, and controller buttons that were seen once.
   for (int a = 0; a < kActionCount; ++a)
     for (int s = 0; s < kSlots; ++s) {
       Slot& slot = g_slots[a][s];
       if (slot.mode == Mode::kDirect && slot.tap && slot.since_poll < g_poll && TapMayGoUp(a, slot))
-        ReleaseDirect(a, s);
+        ReleaseDirect(a, s, slot.up_ms);
       // [rexglue-native qte] 2026-11-09 a button let go stays up for one poll (gap) before its slot is free; a press
       // that came meanwhile (Press: queued) goes down after that poll, for at least one poll. So a press handed over
       // in the same poll as the release before it is a press of its own (before, it went down at once and the game
@@ -1445,9 +1507,9 @@ void BeforePadPoll(PPCContext& ctx, uint8_t* base) {
   while (Pop(&e)) {
     if (e.action >= kActionCount || e.slot >= kSlots) continue;
     if (e.kind == Kind::kUp)
-      Release(e.action, e.slot);
+      Release(e.action, e.slot, e.at_ms);
     else if (in_play)
-      Press(ctx, base, cl, e.action, e.slot, e.kind == Kind::kTap);
+      Press(ctx, base, cl, e.action, e.slot, e.kind == Kind::kTap, e.at_ms);
   }
   // Releases that didn't fit in the ring, after it (their presses were in it).
   for (size_t w = 0; w < g_release_overflow.size(); ++w)
@@ -1455,7 +1517,7 @@ void BeforePadPoll(PPCContext& ctx, uint8_t* base) {
       for (int b = 0; b < 32; ++b)
         if (overflow & (1u << b)) {
           const int i = int(w) * 32 + b;
-          if (i < kSlotCount) Release(i / kSlots, i % kSlots);
+          if (i < kSlotCount) Release(i / kSlots, i % kSlots, SteadyMs());
         }
   uint32_t buttons = 0, triggers = 0;
   for (auto& action : g_slots)
@@ -1515,7 +1577,8 @@ bool HoldsX(uint8_t* base) {
   return ReadU32(base, button) == uint32_t(kPadX) || ReadU32(base, button + 4) == uint32_t(kPadX);
 }
 
-void Deliver(PPCContext& ctx, uint8_t* base, uint32_t now, const Pending& d) {
+// `time`: when the key moved, on the game's clock (Sys_Milliseconds).
+void Deliver(PPCContext& ctx, uint8_t* base, uint32_t time, const Pending& d) {
   const ActionDef& def = Def(static_cast<Action>(d.action));
   const Handlers& h = g_handlers[d.action];
   Slot& slot = g_slots[d.action][d.slot];
@@ -1527,7 +1590,7 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t now, const Pending& d) {
       // The aim toggle: the game's own (aimToggle[cl] = !aimToggle[cl]), once per press.
       const bool toggle = def.delivery == Delivery::kAim && d.down && slot.toggle;
       if (toggle) {
-        Call(ctx, base).Invoke(g_aim_toggle, {key, now});
+        Call(ctx, base).Invoke(g_aim_toggle, {key, time});
         how = ", toggle";
         break;
       }
@@ -1536,13 +1599,13 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t now, const Pending& d) {
       // keyboard player would be left holding "use" after the throw.
       const bool frag = static_cast<Action>(d.action) == Action::kFrag;
       const bool held_x = frag && HoldsX(base);
-      Call(ctx, base).Invoke(d.down ? h.down : h.up, {key, now});
+      Call(ctx, base).Invoke(d.down ? h.down : h.up, {key, time});
       if (frag && d.down) g_frag_added_x[d.slot] = !held_x && HoldsX(base);
       if (frag && !d.down && g_frag_added_x[d.slot]) {
         g_frag_added_x[d.slot] = false;
         const uint32_t up = g_handlers[int(Action::kUseReload)].up;  // -activatereload
         if (HoldsX(base) && up) {
-          Call(ctx, base).Invoke(up, {uint64_t(kPadX), now});
+          Call(ctx, base).Invoke(up, {uint64_t(kPadX), time});
           how = ", and -activatereload 211 (the throw-back's X)";
         }
       }
@@ -1672,16 +1735,31 @@ void WatchState(PPCContext& ctx, uint8_t* base, uint32_t cl) {
 }
 #endif  // !COD3_MP
 
+// A Use key that is up again already, in the frame it went down in: its release goes out once an update has seen the
+// press (TapMayGoUp), so the hold is told now when the key itself went up.
+void EndHoldsOfTappedKeys(uint8_t* base, uint32_t now, int64_t now_ms) {
+  for (const Action action : {Action::kUse, Action::kUseReload})
+    for (int s = 0; s < kSlots; ++s) {
+      const Slot& slot = g_slots[int(action)][s];
+      if (slot.mode == Mode::kDirect && slot.tap)
+        use_hold::NoteKeyUp(base, kKeyAux1 + s, static_cast<int32_t>(now - static_cast<uint32_t>(now_ms - slot.up_ms)));
+    }
+}
+
 void AfterPadPoll(PPCContext& ctx, uint8_t* base) {
+  // [acct2-bro] 2026-11-29 to the client the actions were held for (g_delivery_cl); none: dropped.
+  if (g_delivery_count && g_delivery_cl >= kNoKeyboardClient) g_delivery_count = 0;
   if (g_delivery_count) {
-    const uint32_t cl = KbmClient(base);
+    const uint32_t cl = g_delivery_cl;
     PlayerButtons player(base, cl);  // cod3mp: player 1's buttons
     const uint32_t now = static_cast<uint32_t>(Call(ctx, base).Invoke(kb::kSysMilliseconds));
-    for (size_t i = 0; i < g_delivery_count; ++i) {
-      Deliver(ctx, base, now, g_deliveries[i]);
-    }
+    const int64_t now_ms = SteadyMs();
+    for (size_t i = 0; i < g_delivery_count; ++i)
+      Deliver(ctx, base, now - static_cast<uint32_t>(now_ms - g_deliveries[i].at_ms), g_deliveries[i]);
+    EndHoldsOfTappedKeys(base, now, now_ms);
     g_delivery_count = 0;
   }
+  g_delivery_cl = g_kbm_cl_now;  // [acct2-bro] 2026-11-29 the next poll's
 #if !defined(COD3_MP)
   if (Debug()) WatchState(ctx, base, LocalClient(base));
 #endif
@@ -1703,6 +1781,56 @@ void NoteGameUpdate() {
 }
 
 uint32_t KeyboardClient(uint8_t* base) { return base ? KbmClient(base) : 0; }
+
+std::optional<int64_t> MsSinceWaitingUseRelease(int key) {
+  const int slot = key - kKeyAux1;
+  if (slot < 0 || slot >= kSlots) return std::nullopt;  // a controller's button
+  for (const Action action : {Action::kUse, Action::kUseReload})
+    if (const auto up_ms = WaitingRelease(action, slot)) return SteadyMs() - *up_ms;
+  return std::nullopt;
+}
+
+// [acct2-bro] 2026-11-29 (binds.h)
+namespace {
+std::atomic<bool> g_kbm_slots_on{false};  // a KbmSlots routes the devices (the keyboard can leave user 0)
+}  // namespace
+
+uint32_t KbmPad() {
+#if defined(COD3_MP)
+  if (!g_kbm_slots_on.load(std::memory_order_relaxed)) return 0;
+  return uint32_t(std::clamp(REXCVAR_GET(cod3_kbm_player), 1, 4) - 1);
+#else
+  return 0;
+#endif
+}
+
+void KbmSlots::OnDevicesChanged(const std::vector<rex::input::DeviceInfo>& devices) {
+  std::vector<rex::input::DeviceId> kbm;
+  for (const auto& d : devices)
+    if (d.synthetic && d.family == rex::input::ControllerFamily::kKeyboardMouse) kbm.push_back(d.id);
+  std::lock_guard lock(mutex_);
+  slots_.OnDevicesChanged(devices);
+  kbm_ = std::move(kbm);
+  g_kbm_slots_on.store(true, std::memory_order_relaxed);
+}
+
+void KbmSlots::DevicesForUser(uint32_t user_index, std::vector<rex::input::DeviceId>& out) const {
+  std::lock_guard lock(mutex_);
+  slots_.DevicesForUser(user_index, out);  // the SDK's: the keyboard and mouse with user 0's pads
+  const uint32_t user = KbmPad();
+  static std::atomic<uint32_t> logged{0};
+  if (logged.exchange(user + 1, std::memory_order_relaxed) != user + 1 && !kbm_.empty())
+    REXLOG_INFO("cod3mp: the keyboard and mouse feed controller {}{}", user + 1,
+                user ? " (a place of their own; cod3_kbm_player)" : " (with the first controller)");
+  if (user == 0 || kbm_.empty()) return;
+  if (user_index == 0)
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [&](rex::input::DeviceId id) {
+                               return std::find(kbm_.begin(), kbm_.end(), id) != kbm_.end();
+                             }),
+              out.end());
+  if (user_index == user) out.insert(out.end(), kbm_.begin(), kbm_.end());
+}
 
 uint32_t ClientPad(uint8_t* base, uint32_t client) {
   if (!base || !cod3::kMultiplayer || !kb::kLocalClientState || client >= 4) return 0;
@@ -1874,7 +2002,9 @@ std::string KeyNameForCommand(std::string_view binding) {
         if (!eq || pass == 0) break;
         match |= SameText(binding, eq);
       }
-      if (match && set.key[a][0] != kNoKey) return PromptName(set.key[a][0]);
+      if (match)  // the first key the action has: a player may have cleared the first slot and kept the second
+        for (const KeyCode key : set.key[a])
+          if (key != kNoKey) return PromptName(key);
     }
   return "";
 }

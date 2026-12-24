@@ -1,0 +1,273 @@
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -32,6 +32,10 @@
+ #include <bit>
+ #include <cstdint>
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>  // FMA3 for the VMX multiply-adds, picked at run time [patch 0359]
++#endif
++
+ namespace rex::ppc {
+ 
+ //=============================================================================
+@@ -498,6 +502,155 @@
+   return out(double(side > 0 ? above : below));
+ }
+ 
++//=============================================================================
++// VMX multiply-add (vmaddfp, vnmsubfp, vmaddfp128, vmaddcfp128, vnmsubfp128)
++//=============================================================================
++// Each lane is the exact a*c + b rounded once to single, to nearest even, as the PS3's VMX does (checked bit for
++// bit on 8000 stored PS3 records). The game never writes VSCR, so NJ stays set: a denormal input reads as a zero of
++// the same sign, and an exact result below 2^-126 gives a zero of its sign; that is decided on the exact value,
++// before rounding, so 2^-126 - 2^-153 gives 0 (a PS3 record shows it). NaN lanes: the first NaN of vA, vB, vC,
++// quieted; an invalid operation (inf*0, inf-inf) gives 0x7FC00000; vnmsubfp doesn't negate a NaN.
++// How, on x86-64 with FMA3 (checked once at start-up; the builds target SSE4.1 on Linux and x86-64-v2 on Windows,
++// neither of which has FMA3): vfmadd rounds once in hardware. Inputs are read under the VMX flush mode's DAZ, the
++// same as NJ. FTZ flushes after rounding, which differs from the PS3 only when the result rounds to exactly 2^-126;
++// those lanes, and NaN lanes (the hardware's NaN order and default NaN differ), go to the exact per-lane path.
++// Without FMA3: a product of two singles is exact in double, so a*c + b in double is one rounding, with its error
++// exact from TwoSum; a lane whose double is halfway between two singles, at or below 2^-126, or NaN goes to the
++// exact path. Like the other VMX builders, this assumes the host rounds to nearest (VMX always does).
++// [rexglue-native thread2 sdkcheck, patch 0359]
++namespace fused_detail {
++
++inline uint32_t VectorFlushDenormal(uint32_t x) noexcept {
++  return (x & 0x7F800000u) == 0 ? (x & 0x80000000u) : x;
++}
++
++// One lane, exactly. negate: vnmsubfp's -(a*c - b).
++inline uint32_t VectorMultiplyAddLane(uint32_t a_bits, uint32_t c_bits, uint32_t b_bits, bool negate) noexcept {
++  a_bits = VectorFlushDenormal(a_bits);
++  b_bits = VectorFlushDenormal(b_bits);
++  c_bits = VectorFlushDenormal(c_bits);
++  for (uint32_t x : {a_bits, b_bits, c_bits})
++    if ((x & 0x7FFFFFFFu) > 0x7F800000u)
++      return x | 0x00400000u;
++  const double a = std::bit_cast<float>(a_bits);
++  const double c = std::bit_cast<float>(c_bits);
++  const double b = negate ? -double(std::bit_cast<float>(b_bits)) : double(std::bit_cast<float>(b_bits));
++  const double product = a * c;  // exact: two 24-bit significands fit in 53 bits
++  double r, err;
++  TwoSum(product, b, r, err);
++  if (std::isnan(r))
++    return 0x7FC00000u;
++  float result;
++  if (std::isinf(r)) {
++    result = float(r);
++  } else if (std::fabs(r) < 0x1p-126 || (std::fabs(r) == 0x1p-126 && err != 0.0 && (err < 0.0) == (r > 0.0))) {
++    result = std::copysign(0.0f, float(r));  // NJ: below 2^-126 before rounding (r == 0 keeps IEEE's sign)
++  } else {
++    result = float(r);
++    const uint64_t bits = std::bit_cast<uint64_t>(r);
++    const uint32_t exponent_field = uint32_t(bits >> 52) & 0x7FF;
++    if (exponent_field <= 1023 + 127 && (bits & 0x1FFFFFFFull) == 0x10000000ull && err != 0.0) {
++      const bool even_is_above = double(result) > r;  // the tie went to even; the exact value says which side
++      if ((err > 0.0) != even_is_above)
++        result = std::nextafterf(result, even_is_above ? -INFINITY : INFINITY);
++    }
++  }
++  if (negate)
++    result = -result;
++  return std::bit_cast<uint32_t>(result);
++}
++
++inline void VectorMultiplyAddExact(float* d, const float* va, const float* vc, const float* vb, bool negate) noexcept {
++  uint32_t a_bits[4], c_bits[4], b_bits[4], out[4];
++  std::memcpy(a_bits, va, 16);
++  std::memcpy(c_bits, vc, 16);
++  std::memcpy(b_bits, vb, 16);
++  for (int i = 0; i < 4; ++i)
++    out[i] = VectorMultiplyAddLane(a_bits[i], c_bits[i], b_bits[i], negate);
++  std::memcpy(d, out, 16);
++}
++
++// Without FMA3: widened to double.
++inline void VectorMultiplyAddSoftware(float* d, const float* va, const float* vc, const float* vb,
++                                      bool negate) noexcept {
++  const simde__m128i exponent_mask = simde_mm_set1_epi32(0x7F800000);
++  const simde__m128i sign_mask = simde_mm_set1_epi32(int(0x80000000u));
++  const simde__m128i zero = simde_mm_setzero_si128();
++  auto flush = [&](const float* p) {
++    const simde__m128i x = simde_mm_castps_si128(simde_mm_loadu_ps(p));
++    const simde__m128i denormal = simde_mm_cmpeq_epi32(simde_mm_and_si128(x, exponent_mask), zero);
++    return simde_mm_castsi128_ps(simde_mm_blendv_epi8(x, simde_mm_and_si128(x, sign_mask), denormal));
++  };
++  const simde__m128 a = flush(va), c = flush(vc);
++  simde__m128 b = flush(vb);
++  if (negate)
++    b = simde_mm_xor_ps(b, simde_mm_castsi128_ps(sign_mask));
++  const simde__m128d r_low = simde_mm_add_pd(simde_mm_mul_pd(simde_mm_cvtps_pd(a), simde_mm_cvtps_pd(c)),
++                                             simde_mm_cvtps_pd(b));
++  const simde__m128d r_high = simde_mm_add_pd(
++      simde_mm_mul_pd(simde_mm_cvtps_pd(simde_mm_movehl_ps(a, a)), simde_mm_cvtps_pd(simde_mm_movehl_ps(c, c))),
++      simde_mm_cvtps_pd(simde_mm_movehl_ps(b, b)));
++  auto needs_slow_path = [](simde__m128d r) {
++    const simde__m128i bits = simde_mm_castpd_si128(r);
++    const simde__m128i halfway = simde_mm_cmpeq_epi64(simde_mm_and_si128(bits, simde_mm_set1_epi64x(0x1FFFFFFF)),
++                                                      simde_mm_set1_epi64x(0x10000000));
++    const simde__m128d magnitude = simde_mm_and_pd(r, simde_mm_castsi128_pd(simde_mm_set1_epi64x(INT64_MAX)));
++    const simde__m128d tiny = simde_mm_and_pd(simde_mm_cmple_pd(magnitude, simde_mm_set1_pd(0x1p-126)),
++                                              simde_mm_cmpneq_pd(r, simde_mm_setzero_pd()));
++    const simde__m128d nan = simde_mm_cmpunord_pd(r, r);
++    return simde_mm_movemask_pd(simde_mm_or_pd(simde_mm_or_pd(simde_mm_castsi128_pd(halfway), tiny), nan));
++  };
++  if (needs_slow_path(r_low) | needs_slow_path(r_high)) [[unlikely]] {
++    VectorMultiplyAddExact(d, va, vc, vb, negate);
++    return;
++  }
++  simde__m128 result = simde_mm_movelh_ps(simde_mm_cvtpd_ps(r_low), simde_mm_cvtpd_ps(r_high));
++  if (negate)
++    result = simde_mm_xor_ps(result, simde_mm_castsi128_ps(sign_mask));
++  simde_mm_storeu_ps(d, result);
++}
++
++#if defined(__x86_64__) || defined(_M_X64)
++// With FMA3. vnmsubfp is fmsub then a sign flip, not fnmadd: -(a*c) + b gives +0 where the PS3's -(a*c - b) gives -0.
++__attribute__((target("fma"))) inline void VectorMultiplyAddFma(float* d, const float* va, const float* vc,
++                                                                const float* vb, bool negate) noexcept {
++  const __m128 a = _mm_loadu_ps(va), c = _mm_loadu_ps(vc), b = _mm_loadu_ps(vb);
++  const __m128 r = negate ? _mm_fmsub_ps(a, c, b) : _mm_fmadd_ps(a, c, b);
++  const __m128 magnitude = _mm_and_ps(r, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
++  const __m128 edge = _mm_or_ps(_mm_cmpunord_ps(r, r),
++                                _mm_cmpeq_ps(magnitude, _mm_castsi128_ps(_mm_set1_epi32(0x00800000))));
++  if (_mm_movemask_ps(edge)) [[unlikely]] {
++    VectorMultiplyAddExact(d, va, vc, vb, negate);
++    return;
++  }
++  _mm_storeu_ps(d, negate ? _mm_xor_ps(r, _mm_castsi128_ps(_mm_set1_epi32(int(0x80000000u)))) : r);
++}
++
++inline const bool kHostHasFma = __builtin_cpu_supports("fma");  // also checks the OS saves the AVX state
++#endif
++
++inline void VectorMultiplyAdd(float* d, const float* va, const float* vc, const float* vb, bool negate) noexcept {
++#if defined(__x86_64__) || defined(_M_X64)
++  if (kHostHasFma) [[likely]] {
++    VectorMultiplyAddFma(d, va, vc, vb, negate);
++    return;
++  }
++#endif
++  VectorMultiplyAddSoftware(d, va, vc, vb, negate);
++}
++
++}  // namespace fused_detail
++
++// vmaddfp: vD = vA*vC + vB, each lane rounded once (the VMX128 forms pass their own registers in this order).
++inline void VectorMultiplyAdd(float* d, const float* a, const float* c, const float* b) noexcept {
++  fused_detail::VectorMultiplyAdd(d, a, c, b, false);
++}
++
++// vnmsubfp: vD = -(vA*vC - vB), each lane rounded once.
++inline void VectorNegativeMultiplySubtract(float* d, const float* a, const float* c, const float* b) noexcept {
++  fused_detail::VectorMultiplyAdd(d, a, c, b, true);
++}
++
+ }  // namespace rex::ppc
+ 
+ //=============================================================================
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -91,25 +91,22 @@
+ }
+ 
+ bool build_vmaddfp(BuilderContext& ctx) {
++  // vD = vA*vC + vB with one rounding per lane and VSCR[NJ] (rex::ppc::VectorMultiplyAdd). The disassembler gives
++  // the VMX128 forms in the same operand order: vmaddfp128 vD, vA, vB, vD and vmaddcfp128 vD, vA, vD, vB.
++  // [rexglue-native thread2 sdkcheck, patch 0359]
+   ctx.emit_set_flush_mode(true);
+-  ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_add_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)));",
+-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
+-      ctx.v(ctx.insn.operands[3]));
++  ctx.println("\trex::ppc::VectorMultiplyAdd({}.f32, {}.f32, {}.f32, {}.f32);", ctx.v(ctx.insn.operands[0]),
++              ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]), ctx.v(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+ bool build_vnmsubfp(BuilderContext& ctx) {
+-  // vnmsubfp: vD = -(vA * vB - vC) - negation done by XOR with sign bit (0x80000000)
++  // vD = -(vA*vC - vB), one rounding per lane; a NaN isn't negated (rex::ppc::VectorNegativeMultiplySubtract).
++  // [rexglue-native thread2 sdkcheck, patch 0359]
+   ctx.emit_set_flush_mode(true);
+-  ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, "
+-      "simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)), "
+-      "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
+-      ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
+-      ctx.v(ctx.insn.operands[3]));
++  ctx.println("\trex::ppc::VectorNegativeMultiplySubtract({}.f32, {}.f32, {}.f32, {}.f32);",
++              ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
++              ctx.v(ctx.insn.operands[3]));
+   return true;
+ }
+ 
+diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
+--- a/src/system/runtime.cpp
++++ b/src/system/runtime.cpp
+@@ -17,6 +17,7 @@
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
+ #include <rex/ppc/context.h>          // PPCFuncMapping
++#include <rex/ppc/intrinsics.h>       // kHostHasFma (VMX multiply-add path) [patch 0359]
+ #include <rex/platform/exceptions.h>  // SEH exception support
+ #include <rex/kernel/crt/heap.h>
+ #include <rex/runtime.h>
+@@ -28,6 +29,10 @@
+ #include <rex/system/xthread.h>
+ #include <rex/thread.h>
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++#include <cpuid.h>
++#endif
++
+ REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
+ REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
+ REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
+@@ -88,6 +93,32 @@
+   return FindEmbeddedMetadataAsset(relative_path);
+ }
+ 
++namespace {
++
++// Says once per process which path vmaddfp/vnmsubfp take (rex::ppc::VectorMultiplyAdd), with the two facts the
++// choice rests on: the CPU's FMA3 bit and whether the OS saves the AVX state (CPUID.1:ECX.OSXSAVE and XCR0 bits
++// 1-2). [rexglue-native thread2 sdkcheck, patch 0359]
++void LogVectorMultiplyAddPath() {
++#if defined(__x86_64__) || defined(_M_X64)
++  unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
++  const bool have_leaf1 = __get_cpuid(1, &eax, &ebx, &ecx, &edx);
++  const bool cpu_fma3 = have_leaf1 && (ecx & (1u << 12));
++  bool os_avx_state = false;
++  if (have_leaf1 && (ecx & (1u << 27))) {  // OSXSAVE: xgetbv is allowed
++    unsigned xcr0_low = 0, xcr0_high = 0;
++    __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
++    os_avx_state = (xcr0_low & 0x6) == 0x6;
++  }
++  REXSYS_INFO("VMX multiply-add: {} path (CPU FMA3 {}, OS AVX state {})",
++              rex::ppc::fused_detail::kHostHasFma ? "FMA3" : "software", cpu_fma3 ? "yes" : "no",
++              os_avx_state ? "saved" : "not saved");
++#else
++  REXSYS_INFO("VMX multiply-add: software path (not x86-64)");
++#endif
++}
++
++}  // namespace
++
+ X_STATUS Runtime::Setup(RuntimeConfig config) {
+   if (instance_ != nullptr) {
+     REXSYS_ERROR("Runtime::Setup() called but global instance already exists");
+@@ -104,6 +135,8 @@
+   // Initialize SEH exception support for hardware exception handling
+   rex::initialize_seh();
+ 
++  LogVectorMultiplyAddPath();
++
+   // Initialize clock
+   chrono::Clock::set_guest_tick_frequency(50000000);
+   chrono::Clock::set_guest_system_time_base(chrono::Clock::QueryHostSystemTime());

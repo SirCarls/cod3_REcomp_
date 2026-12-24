@@ -782,10 +782,6 @@ REXCVAR_DEFINE_BOOL(cod3_debug_grass_plain_multiply, false, "cod3/Debug",
                     "square roots and reciprocal as plain IEEE products, as before tr8 (0 times infinity is NaN); off "
                     "(the default): as the Xbox 360's shader does (zero times anything is zero)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(cod3_debug_weapon_camo_bias, false, "cod3/Debug",
-                    "Proof (weapon-p1): with cod3_native_vulkan, the camo pass pulled one depth step toward the eye, "
-                    "as before weapon-p1; off (the default): at its gun's own depth")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_debug_weapon_foliage_kill, true, "cod3/Debug",
                     "Proof (weapon-p1, FOLIAGE.md F4b): with cod3_native_vulkan, the foliage shader's cut-outs kept "
                     "where the texture's alpha is 128/255 or more, as its kill (alpha - 0.501961 < 0) keeps them, in "

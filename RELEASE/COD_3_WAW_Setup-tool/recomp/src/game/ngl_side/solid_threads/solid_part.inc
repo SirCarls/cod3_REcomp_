@@ -16,6 +16,7 @@ struct SolidFrame {
   bool from_game = false;    // cod3_ngl_model_light "game"
   bool common_sun = false;   // a draw whose node has no sun takes the frame's common one (rn57k)
   bool flicker_log = false;  // cod3_debug_ngl_side_flicker
+  bool debug_log = false;    // cod3_debug_ngl_side
   bool trace2_on = false;    // cod3_debug_flicker_trace2
   bool blended_only = false;  // cod3_debug_ngl_side_unlit_blended_only (rn57j)
   bool laps_on = false;       // cod3_debug_ngl_side_solid_laps (rn73b)

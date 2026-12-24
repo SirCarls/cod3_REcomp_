@@ -30,7 +30,8 @@ set(NGL_VK_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(NGL_VK_SHADERS)
 # [rexglue-native thread2 helper frontband-nets] 2026-12-01 fb1: what the shaders #include (the depth readers'
 # one remap): every shader rule depends on it, so a change rebuilds them
-set(NGL_VK_SHADER_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/shaders/depth_band.glsl")
+set(NGL_VK_SHADER_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/shaders/depth_band.glsl"
+                           "${CMAKE_CURRENT_SOURCE_DIR}/shaders/lamp_light.glsl")
 foreach(shader quad.vert quad.frag quad2d.vert quad2d.frag mesh.vert mesh.frag grass.vert grass.frag
                shadow.frag dof_blur.frag dof_mix.frag tint.frag output.frag)
     set(spirv "${NGL_VK_SHADER_DIR}/${shader}.inc")
@@ -38,7 +39,20 @@ foreach(shader quad.vert quad.frag quad2d.vert quad2d.frag mesh.vert mesh.frag g
         OUTPUT "${spirv}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}
+        COMMENT "Compiling ${shader} to SPIR-V")
+    list(APPEND NGL_VK_SHADERS "${spirv}")
+endforeach()
+# The sea's shaders (ngl_vk/sea_water.h; src/scene/sea_water.cpp), and those of the shapes that it stays out of
+# (ngl_vk/cut_outs.h; src/scene/cut_outs.cpp)
+foreach(shader sea_sheet.vert sea_tile.vert sea_water.frag cut_out.vert cut_out.frag)
+    set(spirv "${NGL_VK_SHADER_DIR}/${shader}.inc")
+    add_custom_command(
+        OUTPUT "${spirv}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"
+        COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sea_water_draw.glsl"
         COMMENT "Compiling ${shader} to SPIR-V")
     list(APPEND NGL_VK_SHADERS "${spirv}")
 endforeach()
@@ -50,7 +64,7 @@ add_custom_command(                                                             
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                     # [rexglue-native]
     COMMAND "${NGL_VK_GLSLC}" -mfmt=c -DNGL_VK_FOUR_SETS -fshader-stage=frag                # [rexglue-native]
             -o "${NGL_VK_FOUR_SETS_SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag"  # [rexglue-native]
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag" "${NGL_VK_SHADER_INCLUDES}"  # [rexglue-native]
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag" ${NGL_VK_SHADER_INCLUDES}  # [rexglue-native]
     COMMENT "Compiling mesh.frag without the fabric to SPIR-V")                             # [rexglue-native]
 list(APPEND NGL_VK_SHADERS "${NGL_VK_FOUR_SETS_SPIRV}")                                     # [rexglue-native]
 # [rexglue-native] 2026-11-10: the effect layer's two shaders (ngl_vk.h effect_layer; src/ngl_vk.cpp make_effect_layer)
@@ -61,7 +75,7 @@ foreach(shader effect_depth.frag effect_back.frag glow_first.frag glow_blur.frag
         OUTPUT "${spirv}"                                                                   # [rexglue-native]
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [rexglue-native]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [rexglue-native]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [rexglue-native]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}  # [rexglue-native]
         COMMENT "Compiling ${shader} to SPIR-V")                                            # [rexglue-native]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [rexglue-native]
 endforeach()                                                                                # [rexglue-native]
@@ -72,7 +86,7 @@ foreach(shader bloom_first.frag bloom_blur.frag sky_bleed.frag)                 
         OUTPUT "${spirv}"                                                                   # [cod2-native]
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [cod2-native]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [cod2-native]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [cod2-native]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}  # [cod2-native]
         COMMENT "Compiling ${shader} to SPIR-V")                                            # [cod2-native]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [cod2-native]
 endforeach()                                                                                # [cod2-native]
@@ -83,7 +97,7 @@ foreach(shader heat_warp.vert heat_warp.frag)                                   
         OUTPUT "${spirv}"                                                                   # [rexglue-native-fx]
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [rexglue-native-fx]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [rexglue-native-fx]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [rexglue-native-fx]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}  # [rexglue-native-fx]
         COMMENT "Compiling ${shader} to SPIR-V")                                            # [rexglue-native-fx]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [rexglue-native-fx]
 endforeach()                                                                                # [rexglue-native-fx]
@@ -95,7 +109,7 @@ foreach(shader window_cas.frag window_easu.frag window_rcas.frag)               
         OUTPUT "${spirv}"                                                                   # [acct2-fh]
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [acct2-fh]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [acct2-fh]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [acct2-fh]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}  # [acct2-fh]
         COMMENT "Compiling ${shader} to SPIR-V")                                            # [acct2-fh]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [acct2-fh]
 endforeach()                                                                                # [acct2-fh]
@@ -107,7 +121,7 @@ add_custom_command(                                                             
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                     # [acct2-bro]
     COMMAND "${NGL_VK_GLSLC}" -mfmt=c -DNGL_VK_MSAA_COVERAGE -fshader-stage=frag            # [acct2-bro]
             -o "${NGL_VK_MSAA_MESH_SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag"  # [acct2-bro]
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag" "${NGL_VK_SHADER_INCLUDES}"  # [acct2-bro]
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag" ${NGL_VK_SHADER_INCLUDES}  # [acct2-bro]
     COMMENT "Compiling mesh.frag with the cut-outs' coverage to SPIR-V")                    # [acct2-bro]
 list(APPEND NGL_VK_SHADERS "${NGL_VK_MSAA_MESH_SPIRV}")                                     # [acct2-bro]
 # [acct2-bro] 2026-11-22 rn113: MSAA's depth pass (ngl_vk.h ngl_vk_set_msaa; src/ngl_vk.cpp msaa_resolve_depth)
@@ -117,34 +131,33 @@ foreach(shader msaa_depth.frag)                                                 
         OUTPUT "${spirv}"                                                                   # [acct2-bro]
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [acct2-bro]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [acct2-bro]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [acct2-bro]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" ${NGL_VK_SHADER_INCLUDES}  # [acct2-bro]
         COMMENT "Compiling ${shader} to SPIR-V")                                            # [acct2-bro]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [acct2-bro]
 endforeach()                                                                                # [acct2-bro]
 
-# [acct2-bro] 2026-11-22 Camo lane: the camo pass's two shaders (ngl_vk.h camo_texture; src/ngl_vk.cpp make_camo)
-foreach(shader camo.vert camo.frag)                                                         # [acct2-bro]
-    set(spirv "${NGL_VK_SHADER_DIR}/${shader}.inc")                                         # [acct2-bro]
-    add_custom_command(                                                                     # [acct2-bro]
-        OUTPUT "${spirv}"                                                                   # [acct2-bro]
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [acct2-bro]
-        COMMAND "${NGL_VK_GLSLC}" -mfmt=c -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"  # [acct2-bro]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${NGL_VK_SHADER_INCLUDES}"  # [acct2-bro]
-        COMMENT "Compiling ${shader} to SPIR-V")                                            # [acct2-bro]
-    list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [acct2-bro]
-endforeach()                                                                                # [acct2-bro]
+# [camoconv-1221] 2026-12-22: mesh.frag again with a weapon camo painted on before the light (shaders/camo_paint.glsl),
+# for the draws that wear one alone (src/scene/camo_paint.cpp); every other pipeline keeps the builds above
+set(NGL_VK_CAMO_MESH_SPIRV "${NGL_VK_SHADER_DIR}/mesh_camo.frag.inc")
+add_custom_command(
+    OUTPUT "${NGL_VK_CAMO_MESH_SPIRV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"
+    COMMAND "${NGL_VK_GLSLC}" -mfmt=c -DNGL_VK_CAMO_PAINT -fshader-stage=frag
+            -o "${NGL_VK_CAMO_MESH_SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/camo_paint.glsl"
+            ${NGL_VK_SHADER_INCLUDES}
+    COMMENT "Compiling mesh.frag with a weapon camo painted on to SPIR-V")
+list(APPEND NGL_VK_SHADERS "${NGL_VK_CAMO_MESH_SPIRV}")
 
-# [rexglue-native thread2] 2026-12-01 weapon-p1, debug builds of shaders above: mesh.vert, camo.vert and grass.vert
+# [rexglue-native thread2] 2026-12-01 weapon-p1, debug builds of shaders above: mesh.vert and grass.vert
 # without the cross-pass invariance (NGL_VK_LOOSE_POSITION: the A/B switch ngl_vk_debug_loose_positions), and mesh.frag's
-# three builds and camo.frag with the one-pixel depth probe (NGL_VK_ZPROBE, ngl_vk_debug_zprobe; see mesh.frag). Each
+# three builds with the one-pixel depth probe (NGL_VK_ZPROBE, ngl_vk_debug_zprobe; see mesh.frag). Each
 # row: source, built name, two defines (the same one twice when there is only one); glslc takes the stage from the name.
 foreach(variant "mesh.vert;mesh_loose.vert;NGL_VK_LOOSE_POSITION;NGL_VK_LOOSE_POSITION"     # [thread2 weapon-p1]
-                "camo.vert;camo_loose.vert;NGL_VK_LOOSE_POSITION;NGL_VK_LOOSE_POSITION"     # [thread2 weapon-p1]
                 "grass.vert;grass_loose.vert;NGL_VK_LOOSE_POSITION;NGL_VK_LOOSE_POSITION"   # [thread2 weapon-p1]
                 "mesh.frag;mesh_zprobe.frag;NGL_VK_ZPROBE;NGL_VK_ZPROBE"                    # [thread2 weapon-p1]
                 "mesh.frag;mesh_four_sets_zprobe.frag;NGL_VK_FOUR_SETS;NGL_VK_ZPROBE"       # [thread2 weapon-p1]
-                "mesh.frag;mesh_msaa_zprobe.frag;NGL_VK_MSAA_COVERAGE;NGL_VK_ZPROBE"        # [thread2 weapon-p1]
-                "camo.frag;camo_zprobe.frag;NGL_VK_ZPROBE;NGL_VK_ZPROBE")                   # [thread2 weapon-p1]
+                "mesh.frag;mesh_msaa_zprobe.frag;NGL_VK_MSAA_COVERAGE;NGL_VK_ZPROBE")       # [thread2 weapon-p1]
     list(GET variant 0 source)                                                              # [thread2 weapon-p1]
     list(GET variant 1 built)                                                               # [thread2 weapon-p1]
     list(GET variant 2 define)                                                              # [thread2 weapon-p1]
@@ -155,7 +168,7 @@ foreach(variant "mesh.vert;mesh_loose.vert;NGL_VK_LOOSE_POSITION;NGL_VK_LOOSE_PO
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${NGL_VK_SHADER_DIR}"                 # [thread2 weapon-p1]
         COMMAND "${NGL_VK_GLSLC}" -mfmt=c "-D${define}" "-D${also}"                         # [thread2 weapon-p1]
                 -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}"               # [thread2 weapon-p1]
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}" "${NGL_VK_SHADER_INCLUDES}" # [thread2 weapon-p1]
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}" ${NGL_VK_SHADER_INCLUDES} # [thread2 weapon-p1]
         COMMENT "Compiling ${source} (${define} ${also}) to SPIR-V")                        # [thread2 weapon-p1]
     list(APPEND NGL_VK_SHADERS "${spirv}")                                                  # [thread2 weapon-p1]
 endforeach()                                                                                # [thread2 weapon-p1]

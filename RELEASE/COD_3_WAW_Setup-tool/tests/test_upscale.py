@@ -78,12 +78,12 @@ BOTH = frozenset({"diffuse", "normal"})
 
 class UpscaleTests(unittest.TestCase):
     def test_pinned_for_both_systems(self):
-        for key, folder in (("waifu2x-linux", "waifu2x-ncnn-vulkan-20220728-ubuntu"),
-                            ("waifu2x-win", "waifu2x-ncnn-vulkan-20220728-windows")):
-            url, sub, sha = deps.PORTABLE[key]
-            self.assertTrue(url.startswith("https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/"))
-            self.assertEqual(sub, folder)
-            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        for key, ending in (("waifu2x-linux", "ubuntu"), ("waifu2x-win", "windows")):
+            tool = deps.PORTABLE[key]
+            self.assertTrue(tool.file.addresses[0].startswith(
+                "https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/"))
+            self.assertEqual(tool.folder, f"waifu2x-ncnn-vulkan-{tool.release.version}-{ending}")
+            self.assertRegex(tool.file.sha256, r"^[0-9a-f]{64}$")
             self.assertIn(key, deps.STEP_ONLY)   # never put on PATH for the build
 
     def test_normal_maps_by_name(self):

@@ -1,0 +1,41 @@
+{
+  "about": ["What the names in the games' files and in packs mean. All in small letters but the words of materials."],
+  "pictures": {
+    "about": "camos/picture_name.py. The longest ending that fits counts.",
+    "endings": {
+      "colour": ["_c", "_col", "_color", "_colour", "_d", "_diff", "_diffuse", "_albedo"],
+      "specular": ["_s", "_spec", "_spc", "_specular"],
+      "environment": ["_env"],
+      "glow": ["_scroll"],
+      "unused": ["_n", "_nml", "_nrml", "_normal", "_g", "_gloss", "_o", "_ao", "_occ", "_e", "_emissive", "_m", "_mask"]
+    },
+    "camo_words": ["camo", "camos", "camouflage", "packapunch", "pap"],
+    "before_camo": ["i", "mc", "mtl", "weapon", "weapons", "wpn", "gun", "mp", "sp", "zm"],
+    "games": ["iw", "bo", "t", "h", "s", "cod", "mw"],
+    "not_a_guns": ["net", "nets", "netting", "menu"],
+    "of_a_menu": ["menu", "ui", "hud", "unlock", "icon", "cardtitle", "cardicon", "emblem", "loadscreen"],
+    "left_out_beside_a_still_camo": "packapunch_mov"
+  },
+  "arms": {
+    "about": "gloves/arm_bone_name.py: the words for each part, in the later games and in Call of Duty 1.",
+    "sides": {"le": ["le", "l"], "ri": ["ri", "r"]},
+    "later_games": {
+      "clavicle": ["clavicle"],
+      "shoulder": ["shoulder"],
+      "elbow": ["elbow"],
+      "wrist": ["wrist"],
+      "thumb": ["thumb"],
+      "index": ["index"],
+      "mid": ["mid", "middle"],
+      "ring": ["ring"],
+      "pinky": ["pinky"]
+    },
+    "first_games": {"clavicle": ["clavicle"], "shoulder": ["upperarm"], "elbow": ["forearm"], "wrist": ["hand"]}
+  },
+  "materials": {
+    "about": "models/fast_files/picture_row_name.py: the words a material's pictures go by.",
+    "colour": ["colorMap", "Diffuse_MapSampler"],
+    "normal": ["normalMap", "Normal_Map"],
+    "specular": ["specularMap", "Specular_Map"]
+  }
+}

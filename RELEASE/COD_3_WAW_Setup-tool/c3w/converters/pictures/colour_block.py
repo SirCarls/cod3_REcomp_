@@ -11,6 +11,8 @@ Colour = Tuple[int, int, int]
 
 
 class ColourBlock:
+    """Decodes one 8-byte colour block of a BC1, BC2 or BC3 picture the way the game does."""
+
     @staticmethod
     def colours(block: bytes, four_colours_always: bool) -> List[Colour]:
         """The block's 16 colours, top row first. four_colours_always is true for BC2 and BC3, whose colour blocks

@@ -9,6 +9,7 @@ CamoSystem::CamoSystem(TextureMaker* maker, std::filesystem::path folder, CamoSt
     : folder_(std::move(folder)), log_(log), wear_log_(log), store_(maker, folder_, std::move(log)) {}
 
 void CamoSystem::BeginFrame(const CamoSettings& settings, double seconds_since_last_frame) {
+  SettleGunsInHand();
   on_ = settings.on;
   strength_ = std::clamp(settings.strength, 0.0f, 1.0f);
   if (settings.choices_text != choices_text_) {
@@ -18,9 +19,19 @@ void CamoSystem::BeginFrame(const CamoSettings& settings, double seconds_since_l
   store_.BeginFrame(settings.store, seconds_since_last_frame);
 }
 
-bool CamoSystem::LayerFor(int player, std::string_view weapon, GunLayer* layer) {
+// A player who shows no gun for a while (a film, a ladder) keeps the last one.
+void CamoSystem::SettleGunsInHand() {
+  for (size_t player = 0; player < guns_in_hand_.size(); ++player) {
+    std::string& drawn = guns_of_this_picture_[player];
+    if (!drawn.empty()) guns_in_hand_[player] = drawn;
+    drawn.clear();
+  }
+}
+
+bool CamoSystem::LayerFor(int player, std::string_view weapon, CamoLayer* layer) {
   if (!layer || !IsPlayer(player) || weapon.empty() || weapon.size() > kLongestWeaponName) return false;
-  guns_in_hand_[size_t(player - 1)] = weapon;
+  std::string& in_hand = guns_of_this_picture_[size_t(player - 1)];
+  if (in_hand.empty() || weapon < in_hand) in_hand = weapon;
   // (a name the menu couldn't offer is not noted, but still wears the every-gun choice)
   if (seen_guns_.Note(weapon))
     log_("first-person gun seen: " + std::string(weapon) + " (the name its camo choice uses)");
@@ -29,13 +40,8 @@ bool CamoSystem::LayerFor(int player, std::string_view weapon, GunLayer* layer) 
   if (id.empty()) return false;
   const LiveCamo* camo = store_.Wear(id);
   if (!camo) return false;
-  layer->colour_texture = camo->ColourNow();
-  layer->mean = camo->mean;
-  layer->scale = camo->scale;
-  layer->offset_u = camo->motion.offset_u();
-  layer->offset_v = camo->motion.offset_v();
+  *layer = camo->LayerNow();
   layer->strength = strength_;
-  if (!layer->colour_texture) return false;
   wear_log_.Note(player, weapon, id);
   return true;
 }

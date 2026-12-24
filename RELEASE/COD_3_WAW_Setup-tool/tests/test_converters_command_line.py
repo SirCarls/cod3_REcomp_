@@ -47,6 +47,14 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(self.run_line("gloves", "remove", self.game, arms_id)[0], 0)
         self.assertEqual(self.run_line("gloves", "list", self.game)[1], "no gloves yet\n")
 
+    def test_all_at_once_and_again(self):
+        (self.files / "wall.png").write_bytes(TestPng.of_pixels(8, 8))
+        code, said, _ = self.run_line("all", "import", self.files, self.files / "wall.png", self.game)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said.splitlines()[-2:], [f"{self.files}: 1 pair of gloves", f"{self.files / 'wall.png'}: 1 camo"])
+        code, said, _ = self.run_line("all", "import", self.game)              # the list is kept
+        self.assertEqual((code, said.count("nothing new since last time")), (0, 2))
+
     def test_models_are_listed(self):
         code, said, _ = self.run_line("models", "list", self.files)
         self.assertEqual(code, 0)

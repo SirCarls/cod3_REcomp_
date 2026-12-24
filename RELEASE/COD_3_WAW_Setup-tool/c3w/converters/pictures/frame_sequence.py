@@ -7,6 +7,8 @@ from .picture import Picture
 
 
 class FrameSequence:
+    """The pictures of one source file: one of a still picture, several of a moving one."""
+
     def __init__(self, frames: List[Picture], frames_per_second: float = 0.0, note: str = "") -> None:
         self.frames = frames                          # in the order they are shown
         self.frames_per_second = frames_per_second    # 0 for a still picture

@@ -14,6 +14,7 @@ from .zone import Zone
 
 
 class JointList(NamedTuple):
+    """One of the six lists that a model's joints are written in."""
     what: str
     bytes_each: int
     multiple_of: int                  # the round address it starts on
@@ -21,6 +22,7 @@ class JointList(NamedTuple):
 
 
 class ModelJoints:
+    """Reads the joints of one model in a zone."""
     NAMES = JointList("joints' names", 2, 2, False)
     PARENTS = JointList("joints' parents", 1, 1, True)
     TURNS = JointList("joints' turns", 8, 2, True)
@@ -46,19 +48,29 @@ class ModelJoints:
     def parts(self) -> List[SharedPart]:
         return list(self._lists.values())
 
-    def skeleton(self) -> Skeleton:
-        names = [self._name(number) for number in self._open(self.NAMES).take(f"{self.count}H")]
+    def names(self) -> List[str]:
+        return [self._name(number) for number in self._open(self.NAMES).take(f"{self.count}H")]
+
+    def skeleton(self, allow_zero_origin: bool = False) -> Skeleton:
+        names = self.names()
         parents = [Bone.NO_PARENT] * self._roots
         if self.count > self._roots:
             steps_back = self._open(self.PARENTS).take(f"{self.count - self._roots}B")
             parents += [number - back for number, back in enumerate(steps_back, self._roots)]
         at_rest = self._open(self.AT_REST)
         bones = []
-        for name, parent in zip(names, parents):
+        self.zeroed_joints: List[int] = []
+        for index, (name, parent) in enumerate(zip(names, parents)):
             *turn, x, y, z, twice = at_rest.take(self.ONE_AT_REST)
-            if not (math.isclose(twice, self.TWICE, abs_tol=0.1)
-                    and math.isclose(sum(part * part for part in turn), 1.0, abs_tol=0.02)):
+            if not math.isclose(twice, self.TWICE, abs_tol=0.1):
                 raise ConversionError(f"joint {name} is not turned like a joint")
+            if not math.isclose(sum(part * part for part in turn), 1.0, abs_tol=0.02):
+                if allow_zero_origin and not any(turn) and (x, y, z) == (0.0, 0.0, 0.0):
+                    # Unused tag joints in some tool-exported zones store a zero quaternion and origin with twice=2.0.
+                    turn = [0.0, 0.0, 0.0, 1.0]
+                    self.zeroed_joints.append(index)
+                else:
+                    raise ConversionError(f"joint {name} is not turned like a joint")
             bones.append(Bone(name, parent, (x, y, z), Rotation(*turn)))
         return Skeleton(bones)
 

@@ -22,10 +22,11 @@ What it checks:
      A missing name is an ERROR, and the message says whether the project has the file.
   2. Every release file is the project's current file. If not, it is STALE (a warning): the copy was made before a
      later change. A new project file that a release file names is an ERROR under 1.
-  3. Downloads. Every download in the setup tool is pinned: an https URL to one version, with its SHA-256 next to
-     it. The only exceptions are those checked another way (PINNED_ANOTHER_WAY). An unpinned download is an ERROR.
-  4. Portable tools. Every portable tool the setup tool downloads for one platform has its twin for the other, or
-     a reason in ONE_PLATFORM (a warning otherwise).
+  3. Downloads. Every download is in the setup tool's one list, data/dependencies.json, pinned: one version, https
+     addresses on sites the list gives a reason for, and a SHA-256 (a git source: its full commit id). An address with
+     a moving name ("latest", a branch) and a download named in the code instead of the list are ERRORs as well.
+  4. Both platforms. Every program the list has for Linux or for Windows has a file for the other one too, or a
+     reason in ONE_PLATFORM (a warning otherwise).
   5. SDK patches. Every patch number is used only once (an ERROR otherwise).
   7. Nothing private in the text (owner 2026-11-27 11:13). These are ERRORs:
      - a graphics card's model name (the owner's hardware is never published);
@@ -46,6 +47,7 @@ import argparse
 import ast
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import sys
@@ -123,19 +125,17 @@ OUTSIDE_VARIABLES: dict[str, str] = {
     "_bro_f2_sdk": "the ReXGlue SDK checkout (fetched)",
     "_fh_imgui": "Dear ImGui from the ReXGlue SDK's thirdparty/ (fetched)",
 }
-# Downloads checked another way than a SHA-256 next to the URL.
-PINNED_ANOTHER_WAY: dict[str, str] = {
-    "static.rust-lang.org/rustup/": "rustup's own installer, over https from the Rust project",
-    "releases.ubuntu.com": "Ubuntu's WSL image: checked against Ubuntu's published SHA256SUMS",
-}
-# Portable tools that exist for one platform only, with the reason.
+# Programs in data/dependencies.json for only one of the two platforms, with the reason.
 ONE_PLATFORM: dict[str, str] = {
-    "innoextract-win": "Linux uses the system's innoextract package",
-    "llvm-linux": "the compiler of the Linux versions; every Windows program is made with llvm-mingw",
-    "bro-glslang-win": "the shader compiler on Windows; Linux uses the system's glslc or glslang package",
-    "7zr-win": "Windows only: unpacks 7-Zip's installer",
-    "git-win": "Linux uses the system's git",
+    "innoextract": "Linux uses the system's innoextract package",
+    "llvm": "the compiler of the Linux versions; every Windows program is made with llvm-mingw",
+    "glslang": "the shader compiler on Windows; Linux uses the system's glslc or glslang package",
+    "git": "Linux uses the system's git",
+    "python": "Linux uses the system's Python",
+    "ubuntu": "the Linux system inside Windows' WSL 2",
     "appimagetool": "makes the Linux AppImage",
+    "x64-zt": "a ripper its makers build for Windows only",
+    "atian-cod-tools": "a ripper of which only the Windows release is listed",
 }
 
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".inl", ".inc", ".m", ".mm"}
@@ -145,7 +145,6 @@ CMAKE_PATH = re.compile(
 # What a start script runs (programs and scripts; the files it writes, like logs, are not checked).
 SCRIPT_PATH = re.compile(r"[A-Za-z0-9_.%~$-]*[\\/][A-Za-z0-9_./\\-]+\.(?:py|bat|cmd|sh|ps1|exe)\b")
 DOWNLOAD_URL = re.compile(r"https://[^\s\"']+?\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|exe|msi|AppImage|whl|wsl)\b")
-SHA256 = re.compile(r"\b[0-9a-f]{64}\b")
 INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 CONDITION = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)")
 
@@ -482,35 +481,93 @@ def check_stale(report: Report, tree: Tree, project: Tree) -> None:
 
 # ---- 3. and 4. the setup tool's downloads ---------------------------------------------------------------------
 
-def check_downloads(report: Report, tree: Tree) -> int:
-    count = 0
-    keys: set[str] = set()
-    for rel in tree.rel:
-        if not (rel.endswith(".py") and "/c3w/" in "/" + rel):
-            continue
-        raw = read_text(tree.path(rel))
-        keys.update(re.findall(r'^\s*"([a-z0-9]+(?:-[a-z0-9]+)*-(?:linux|win))"\s*:', raw, re.M))
-        text = re.sub(r'"\s*\n\s*"', "", raw)  # "https://.../" "file.zip" split over two lines is one string
-        for m in DOWNLOAD_URL.finditer(text):
-            url = m.group(0)
-            count += 1
-            line = text.count("\n", 0, m.start()) + 1
-            if any(k in url for k in PINNED_ANOTHER_WAY):
+class DownloadListCheck:
+    """Checks the setup tool's list of downloads, and that its code names no download of its own."""
+
+    LIST = "COD_3_WAW_Setup-tool/data/dependencies.json"
+    MOVING_NAME = re.compile(r"(?<!/pool)/(?:[\w.]+-)?(?:latest|master|main|continuous|nightly|HEAD)(?:/|\.|$)")
+
+    def __init__(self, report: Report, tree: Tree) -> None:
+        self.report = report
+        self.tree = tree
+        self.count = 0
+
+    def run(self) -> int:
+        """How many files and sources were checked."""
+        self._code_names_no_download()
+        if not self.tree.has(self.LIST):
+            if any("/c3w/" in "/" + rel and rel.endswith("/dependency_table.py") for rel in self.tree.rel):
+                self._error("it is missing, and the setup tool can't download anything without it")
+            return self.count
+        try:
+            data = json.loads(read_text(self.tree.path(self.LIST)))
+            for name, program in data["programs"].items():
+                self._program(name, program, data["sites"])
+            for name, source in [*data["sources"].items(), *data["sdk_parts"].items()]:
+                self._source(name, source, data["sites"])
+        except (ValueError, KeyError, TypeError, AttributeError) as problem:
+            self._error(f"it can't be read ({problem!r})")
+        return self.count
+
+    def _error(self, text: str) -> None:
+        self.report.errors.append(f"{self.LIST}: {text}")
+
+    def _program(self, name: str, program: dict, sites: dict) -> None:
+        if not re.search(r"\d", program["version"]):
+            self._error(f'{name} is at "{program["version"]}", which is no version')
+        for system, file in program["files"].items():
+            self.count += 1
+            what = f"{name} for {system}"
+            if not re.fullmatch(r"[0-9a-f]{64}", file["sha256"]) or not file["size"] > 0:
+                self._error(f"{what} has no SHA-256 and size")
+            for address in file.get("places", program["places"]):
+                self._address(what, address, sites)
+                if not re.search(r"\{\w+\}|\d", address.replace("{name}", file["name"])):
+                    self._error(f"{what}: {address} names no version")
+        if "current_release" in program:   # its file does change: c3w/ripper_downloads.py asks the user then
+            self._site(name, program["current_release"], sites)
+            if not program.get("maker"):
+                self._error(f"{name} has a current_release and doesn't say who its maker is")
+        systems = {system.split()[0] for system in program["files"]}
+        for here, other in (("linux", "windows"), ("windows", "linux")):
+            if name != "rust" and here in systems and other not in systems and name not in ONE_PLATFORM:
+                self.report.warnings.append(f"setup tool: {name} is there for {here} and not for {other} (add it, or a "
+                                            "reason in ONE_PLATFORM)")
+
+    def _source(self, name: str, source: dict, sites: dict) -> None:
+        self.count += 1
+        if not re.fullmatch(r"[0-9a-f]{40}", source["commit"]):
+            self._error(f'{name} is at "{source["commit"]}", which is no full commit id')
+        if not source["places"]:
+            self._error(f"{name} has no place to come from")
+        for address in source["places"]:
+            self._address(name, address, sites)
+        for archive in source.get("archives", ()):
+            if not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]) or not archive["size"] > 0:
+                self._error(f"{name}: a release archive has no SHA-256 and size")
+            self._address(name, archive["address"], sites)
+
+    def _address(self, what: str, address: str, sites: dict) -> None:
+        self._site(what, address, sites)
+        if self.MOVING_NAME.search(address):
+            self._error(f"{what}: {address} can change under the same name")
+
+    def _site(self, what: str, address: str, sites: dict) -> None:
+        site = re.match(r"https://([^/@:]+)/", address)
+        if not site:
+            self._error(f"{what}: {address} is no plain https address")
+        elif site.group(1) not in sites:
+            self._error(f"{what}: the list doesn't say who runs {site.group(1)} and why it is trusted")
+
+    def _code_names_no_download(self) -> None:
+        for rel in self.tree.rel:
+            if not (rel.endswith(".py") and "/c3w/" in "/" + rel):
                 continue
-            # Its own entry only: from the end of the one before it to the end of this one (or 400 characters).
-            close = text.find(")", m.end())
-            after = text[m.end(): min(close if close >= 0 else len(text), m.end() + 400)]
-            before = text[max(text.rfind(")", 0, m.start()) + 1, m.start() - 300): m.start()]
-            if not (SHA256.search(after) or SHA256.search(before)):
-                report.errors.append(f"{rel}:{line}: downloads {url} with no SHA-256 next to it")
-            elif not re.search(r"\d", url):
-                report.errors.append(f"{rel}:{line}: {url} names no version")
-    for key in sorted(keys):
-        base, plat = key.rsplit("-", 1)
-        twin = base + ("-win" if plat == "linux" else "-linux")
-        if twin not in keys and key not in ONE_PLATFORM:
-            report.warnings.append(f"setup tool: {key} has no {twin} (add it, or a reason in ONE_PLATFORM)")
-    return count
+            text = re.sub(r'"\s*\n\s*"', "", read_text(self.tree.path(rel)))   # an address split over two lines
+            for match in DOWNLOAD_URL.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                self.report.errors.append(f"{rel}:{line}: names the download {match.group(0)} itself; it belongs in "
+                                          f"{self.LIST}")
 
 
 # ---- 5. SDK patches -------------------------------------------------------------------------------------------
@@ -634,7 +691,7 @@ def check(tree: Tree, project: Tree | None) -> Report:
         "CMake paths": check_cmake(report, tree, project),
         "setup tool imports": check_python(report, tree, project),
         "start-script paths": check_scripts(report, tree, project),
-        "downloads": check_downloads(report, tree),
+        "downloads": DownloadListCheck(report, tree).run(),
         "SDK patches": check_patches(report, tree),
         "release files": check_contents(report, tree),
         "text files for private words": check_text(report, tree),

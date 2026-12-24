@@ -42,6 +42,8 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
+#include "guest_addr.h"  // (same folder: this file is also built into the game modules)
+
 namespace {
 
 // The module's name as the XEX files import it, which is also its guest_path in the manifests.
@@ -133,7 +135,7 @@ uint32_t ThunkAddress(const char* thunk) {
 
 uint32_t GuestWord(const uint8_t* base, uint32_t address) {
   uint32_t word;
-  std::memcpy(&word, base + address, sizeof(word));
+  std::memcpy(&word, codclassic::guest::At(base, address), sizeof(word));
   return __builtin_bswap32(word);
 }
 
@@ -179,8 +181,15 @@ void CallSharedImport(const char* thunk, int ordinal, std::atomic<PPCFunc*>& tar
     if (recorded >= 0 && recorded != ordinal)
       REXLOG_WARN("codclassic: {} is ordinal {} in the table but {} in its import record", thunk, ordinal,
                   recorded);
+    // The first import called loads x360shared.xdl, and LoadUserModule runs the module's entry point on this
+    // thread's context, which leaves the caller's argument registers changed. Run r3 (2026-12-08): the program's
+    // first import is ordinal 1, whose r6 is the cvar callback (0x8207F8C8); it arrived as 0x40101910, and the
+    // module called that at the first profile read ("Call to invalid or unregistered function at 0x40101910",
+    // run r4's watch: the word held it from the first frame). So the registers are put back before the call.
+    const PPCContext arguments = ctx;
     target.store(ordinal >= 0 ? ResolveSharedImport(ordinal) : nullptr, std::memory_order_release);
     resolved.store(true, std::memory_order_release);
+    ctx = arguments;
   }
   if (PPCFunc* function = target.load(std::memory_order_acquire)) {
     function(ctx, base);

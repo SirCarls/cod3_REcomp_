@@ -140,11 +140,24 @@ void QueueConsoleCommand(PPCContext& ctx, uint8_t* base, const std::string& comm
 // scripts can't put it back. A value the dvar's own range refuses (65-80 on the console) is set directly.
 void ApplyFov(uint8_t* base) {
   const double fov = REXCVAR_GET(cod4_fov);
-  if (fov <= 0.0) return;
   uint32_t dvar;
   std::memcpy(&dvar, base + kCgFovDvar, sizeof(dvar));
   dvar = __builtin_bswap32(dvar);
   if (dvar < 0x10000) return;  // not registered yet
+  // [f2-function] 2026-12-08 fovoff: while not held, the game's own value (its raw bits) is followed; when the hold
+  // ends (the row turned off), it goes back into the dvar once, so the game's FOV returns at once, not at the next
+  // start. A map load that registers cg_fov again starts from the game's value anyway.
+  static uint32_t game_bits = __builtin_bswap32(0x42820000u);  // 65.0f, cg_fov's default, until the game's is seen
+  static bool held = false;
+  if (!std::isfinite(fov) || fov <= 0.0) {  // (the settings take a typed "nan" or "inf" as a number)
+    if (held && game_bits != 0)
+      std::memcpy(base + dvar + kDvarCurrent, &game_bits, sizeof(game_bits));
+    else if (!held)
+      std::memcpy(&game_bits, base + dvar + kDvarCurrent, sizeof(game_bits));
+    held = false;
+    return;
+  }
+  held = true;
   const float value = static_cast<float>(std::min(fov, 160.0));
   uint32_t bits;
   std::memcpy(&bits, &value, sizeof(bits));

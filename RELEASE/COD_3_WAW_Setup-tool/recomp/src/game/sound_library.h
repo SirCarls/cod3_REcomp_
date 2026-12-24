@@ -15,6 +15,7 @@
 
 namespace cod3::sounds {
 
+// One of the sound library's fixed number of voices, read from the game's memory.
 class Voice {
  public:
   enum class State : uint8_t {
@@ -75,6 +76,7 @@ class Voice {
   uint32_t number_, voice_, fmod_voice_;
 };
 
+// One sound the game wants to be heard, read from the sound library's memory.
 class Sound {
  public:
   enum class State : uint8_t { kNone, kNew, kAskedFor, kReady, kPlaying, kPaused };

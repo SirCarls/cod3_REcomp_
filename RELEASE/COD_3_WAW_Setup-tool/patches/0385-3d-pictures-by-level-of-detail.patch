@@ -1,0 +1,101 @@
+Vulkan: 3D pictures are read at the level of detail of their gradients, not with the gradients. [nglvk-oop] 2026-12-22
+
+Violet guns and people in Black Ops (blue and green checkers on the Windows 11 laptop), on NVIDIA cards with Vulkan only.
+Root cause, measured on an NVIDIA card in zombie_theater: the game's light comes from a 3D picture, read with the console's
+computed level of detail. The Vulkan shader translator passed the gradients to the card (OpImageSampleExplicitLod with
+Grad). For 3D pictures that read gives wrong texels in up to three of the four pixels of a 2 x 2 block when the four don't
+run it in step, as can happen in the loop that every translated shader is. Vulkan allows that, so it is a fault of the
+driver; a test program without any game shows it too. The same place read at a level of detail is always right.
+Fix: the translator works out the level of detail that the gradients stand for, by the formula of the Vulkan
+specification, and reads at that level. For a picture without smaller levels nothing else can differ; with smaller levels
+only the card's own rounding of the level can.
+Not covered: cube pictures still use gradients. The test program finds the same fault there when the four pixels look at
+unrelated places; no wrong one was seen in a game. Direct3D 12 was right and is unchanged.
+Proof: P/dev/agents/nglvk-oop/BO1-COLORS.md.
+
+diff --git a/include/rex/graphics/pipeline/shader/spirv_translator.h b/include/rex/graphics/pipeline/shader/spirv_translator.h
+--- a/include/rex/graphics/pipeline/shader/spirv_translator.h
++++ b/include/rex/graphics/pipeline/shader/spirv_translator.h
+@@ -698,6 +698,9 @@
+                      spv::Id& result_signed_out, spv::Id lerp_factor = spv::NoResult,
+                      spv::Id lerp_first_unsigned = spv::NoResult,
+                      spv::Id lerp_first_signed = spv::NoResult);
++  // The level of detail that gradients of normalized coordinates stand for in a
++  // 3D image.
++  spv::Id GetLodOf3DGradients(spv::Id image_3d, spv::Id gradient_h, spv::Id gradient_v);
+   // `texture_parameters` need to be set up except for `sampler`, which will be
+   // set internally.
+   spv::Id QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -2234,13 +2234,29 @@
+     spv::Id sign_result;
+     {
+       spv::Id image = i ? image_signed : image_unsigned;
++      spv::Builder::TextureParameters sign_parameters = texture_parameters;
++      spv::ImageOperandsMask sign_operands_mask = image_operands_mask;
++      if (texture_parameters.gradX != spv::NoResult &&
++          builder_->getTypeDimensionality(builder_->getTypeId(image)) == spv::Dim3D) {
++        // A 3D image is read at the level of detail its gradients stand for, not
++        // with the gradients themselves. On NVIDIA cards the read with gradients
++        // gives wrong texels in up to three pixels of a 2x2 block, seen on the
++        // Vulkan driver of two generations of them, desktop and laptop (violet guns
++        // and people in Black Ops), while the same place read in other ways is
++        // right.
++        sign_parameters.lod = GetLodOf3DGradients(image, texture_parameters.gradX,
++                                                  texture_parameters.gradY);
++        sign_parameters.gradX = spv::NoResult;
++        sign_parameters.gradY = spv::NoResult;
++        sign_operands_mask = spv::ImageOperandsLodMask;
++      }
+       // OpSampledImage must be in the same block as where its result is used.
+-      texture_parameters.sampler = builder_->createBinOp(
++      sign_parameters.sampler = builder_->createBinOp(
+           spv::OpSampledImage, builder_->makeSampledImageType(builder_->getTypeId(image)), image,
+           sampler);
+       sign_result =
+           builder_->createTextureCall(spv::NoPrecision, type_float4_, false, false, false, false,
+-                                      false, texture_parameters, image_operands_mask);
++                                      false, sign_parameters, sign_operands_mask);
+       if (lerp_factor != spv::NoResult) {
+         spv::Id lerp_first = i ? lerp_first_signed : lerp_first_unsigned;
+         if (lerp_first != spv::NoResult) {
+@@ -2262,6 +2278,37 @@
+   }
+ }
+ 
++spv::Id SpirvShaderTranslator::GetLodOf3DGradients(spv::Id image_3d, spv::Id gradient_h,
++                                                   spv::Id gradient_v) {
++  // As the Vulkan specification defines it ("Scale Factor Operation" and
++  // "Level-of-Detail Operation"): log2 of the longer one of the two steps to the
++  // next pixels, in texels of the largest level.
++  spv::Builder::TextureParameters size_parameters = {};
++  size_parameters.sampler = image_3d;
++  size_parameters.lod = const_int_0_;
++  spv::Id size = builder_->createUnaryOp(
++      spv::OpConvertSToF, type_float3_,
++      builder_->createTextureQueryCall(spv::OpImageQuerySizeLod, size_parameters, false));
++  auto get_squared_length = [&](spv::Id gradient) {
++    spv::Id step = builder_->createBinOp(spv::OpFMul, type_float3_, gradient, size);
++    return builder_->createBinOp(spv::OpDot, type_float_, step, step);
++  };
++  spv::Id longer_squared = builder_->createBinBuiltinCall(
++      type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax, get_squared_length(gradient_h),
++      get_squared_length(gradient_v));
++  // log2 needs a number above 0, also for a place that doesn't change (or a
++  // gradient that isn't a number): 2^-32 is far on the magnifying side.
++  longer_squared =
++      builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax,
++                                     longer_squared, builder_->makeFloatConstant(0x1p-32f));
++  // Half, because the length is squared.
++  return builder_->createBinOp(
++      spv::OpFMul, type_float_,
++      builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450Log2,
++                                       longer_squared),
++      builder_->makeFloatConstant(0.5f));
++}
++
+ spv::Id SpirvShaderTranslator::QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,
+                                                spv::Id image_unsigned, spv::Id image_signed,
+                                                spv::Id sampler, spv::Id is_all_signed) {

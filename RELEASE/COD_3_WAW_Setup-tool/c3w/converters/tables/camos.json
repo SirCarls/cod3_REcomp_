@@ -1,0 +1,11 @@
+{
+  "about": [
+    "What camos/camo_builder.py uses when a camo's own files don't say how it moves. A camo's settings file always wins.",
+    "usual_glow: how far each of the glow's two layers slides, in picture widths and heights a second, as in 5and5's",
+    "animated camos for Black Ops, the mod that such pictures (\"packapunch_mov_scroll\") are made for. Its material has had",
+    "these speeds since 19 July 2021 (docs/SOURCES.md). In the game, cod3_camo_crawl scales every movement.",
+    "usual_frames_per_second: for a flip book. A pick, not a measured value."
+  ],
+  "usual_glow": {"first": [0.02, 0.12], "second": [0.24, 0.06]},
+  "usual_frames_per_second": 15.0
+}

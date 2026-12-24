@@ -1,12 +1,10 @@
-"""Looks at a picture's colours, quickly: about how bright it is and how much its brightness varies.
+"""Looks at a picture's colours, quickly: about how bright it is. A specular map that is all black, for one, says that
+nothing shines, and needn't be kept.
 
-The camo pass in the game multiplies the gun by the camo's colour over its mean colour, so a camo whose colour map is
-black (or missing) would turn the gun black. The converter uses these numbers to catch that before the game does.
-They are taken from a small level, so they are close, not exact: the mean a camo file carries comes from
+The numbers are taken from a small level, so they are close, not exact: the mean a camo file carries comes from
 full_size_mean.py."""
 from __future__ import annotations
 
-import math
 from typing import List
 
 from . import pixel_format
@@ -16,30 +14,24 @@ from .picture import Picture
 
 
 class PictureColours:
+    """Looks at a picture's colours, quickly: about how bright it is."""
     # The numbers are taken on the first level this small, so a big picture costs no more time than a small one.
     LEVEL_SIDE = 256
     # A picture without such a level is sampled at about this many evenly spaced pixels.
     MOST_SAMPLES = 65536
-    # The game refuses a colour map whose mean is under this in every channel (camo_limits.h kDarkestMean).
+    # A picture is called black when its mean is under this in every channel: nobody can tell it from black.
     DARKEST_MEAN = 4.0 / 255.0
-    # A map whose brightness varies less than this (standard deviation) has no pattern to show.
-    FLATTEST_SPREAD = 2.0 / 255.0
 
     def __init__(self, picture: Picture) -> None:
         samples = self._samples(picture)
+        if picture.finish is not None:
+            samples = [picture.finish.shown(sample) for sample in samples]
         count = max(1, len(samples))
         self.mean = tuple(sum(sample[channel] for sample in samples) / (255.0 * count) for channel in range(3))
-        brightness = [(0.299 * red + 0.587 * green + 0.114 * blue) / 255.0 for red, green, blue in samples]
-        average = sum(brightness) / count
-        self.spread = math.sqrt(sum((value - average) ** 2 for value in brightness) / count)
 
     @property
     def is_black(self) -> bool:
         return max(self.mean) < self.DARKEST_MEAN
-
-    @property
-    def has_pattern(self) -> bool:
-        return not self.is_black and self.spread >= self.FLATTEST_SPREAD
 
     def _samples(self, picture: Picture) -> List[Colour]:
         sizes = picture.pixel_format.chain(picture.width, picture.height, len(picture.levels))

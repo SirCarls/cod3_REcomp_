@@ -14,6 +14,7 @@
 
 namespace split_screen {
 
+// Writes to the log where the renderer puts each view and which 2D draws cover much of one.
 class ViewLog {
  public:
   // game: what its log lines begin with.

@@ -818,6 +818,9 @@ void Brightness(uint64_t frame, float menu_blur) {
 // black in a concussion (The Mace 3300: 14 against the game's 25) where the game's is a grey smear. ngl_vk draws the
 // game's two passes now (ngl_vk_set_afterimage); cod3_debug_ngl_side_afterimage off: the old blend.
 void MotionBlur(uint64_t frame) {
+  // [forced-blur] 2026-12-23 (owner: "look for forced motion blur"): the player's Motion blur setting. It only skipped
+  // the emulated pass (post_effects.cpp), so with the native renderer the trail showed with the setting off.
+  if (!cod3::post_effects::MotionBlurOn()) return;
   const uint32_t* words = PostEffectThisFrame(4, frame);
   if (!words) return;
   float amount;
@@ -832,6 +835,12 @@ void MotionBlur(uint64_t frame) {
     std::memcpy(&inset, words + 2, sizeof inset);
     if (!std::isfinite(inset)) inset = 0.0f;
     inset = std::clamp(inset, 0.0f, 0.25f);
+#if defined(COD3_MP)
+    // [forced-blur] 2026-12-23: cod3mp draws both passes of this effect with plain corners in the view's own
+    // rectangle (0x82161758 calls 0x8215F000 twice and never the drawn-in quad, 0x8215F0D0): the inset it is given goes
+    // unused. So its afterimage doesn't stream outward, and in split screen never reads another view's picture.
+    if (REXCVAR_GET(cod3_fix_mp_afterimage_inset)) inset = 0.0f;
+#endif
     ngl_vk_set_afterimage_small(REXCVAR_GET(cod3_debug_ngl_side_afterimage_small) ? 1 : 0);  // [rexglue-native] 2026-11-11 rn48b
     ngl_vk_set_afterimage(amount, inset, TintKeepDepth());
     static int shown_after = 0;
@@ -1202,12 +1211,14 @@ void DepthOfField(uint8_t* base, uint64_t frame, bool pictures) {
   int view_blurs = 0;
   float view_rects[4][4], view_amounts[4], view_dims[4];
 #if defined(COD3_MP) && defined(NGL_VK_BLANKET_RECTS)
+  int view_players[4];
   if (shared_screen) {
     ViewBlur views[4];
     const int n = MenuBlurViewsThisFrame(frame, views);
     for (int i = 0; i < n; ++i) {
       std::memcpy(view_rects[view_blurs], views[i].rect, sizeof views[i].rect);
       view_amounts[view_blurs] = views[i].amount;
+      view_players[view_blurs] = views[i].player;
       view_dims[view_blurs] = REXCVAR_GET(cod3_debug_ngl_side_menu_blur_game)
                                   ? 1.0f - views[i].amount * (1.0f - kMenuBlurGain)
                                   : 1.0f;
@@ -1215,6 +1226,13 @@ void DepthOfField(uint8_t* base, uint64_t frame, bool pictures) {
     }
   }
 #endif
+  static cod3::MenuBlurWatch watch;
+  cod3::MenuBlurWatch::Players blurred{};
+  blurred[0] = asked > 0.0f;
+#if defined(COD3_MP) && defined(NGL_VK_BLANKET_RECTS)
+  for (int i = 0; i < view_blurs; ++i) blurred[view_players[i]] = true;
+#endif
+  watch.Frame(frame, blurred);
 #if defined(NGL_VK_DOF_BANDS)
   if (band_scale > 0.0f) {  // rn64a
     ngl_vk_set_depth_of_field_bands(near_depth, far_depth, keep_depth, blanket, band_scale, front_depth,
@@ -1353,23 +1371,20 @@ bool ViewportPart(uint8_t* base, uint32_t scene, float part[4]) {
   return true;
 }
 
-// [rexglue-native-split] q cut to part; false when nothing of it is inside. The corners as this file reads them: 0 top
-// left, 1 top right, 2 bottom left, 3 bottom right (AddQuad's two triangles). A turned quad partly inside stays whole.
+// [rexglue-native-split] q cut to part; false when nothing of it is inside. A turned quad partly inside stays whole.
+// [online-tests] 2026-12-22: in either order of its corners (UprightPicture). The panels' order was taken for a turned
+// quad's, so no menu or scoreboard panel was cut and the scoreboard's bar ran on into the next player's view.
 bool CutToPart(Quad& q, const float part[4]) {
   const float lo_x = std::min({q.x[0], q.x[1], q.x[2], q.x[3]}), hi_x = std::max({q.x[0], q.x[1], q.x[2], q.x[3]});
   const float lo_y = std::min({q.y[0], q.y[1], q.y[2], q.y[3]}), hi_y = std::max({q.y[0], q.y[1], q.y[2], q.y[3]});
   if (!(hi_x > part[0] && lo_x < part[2] && hi_y > part[1] && lo_y < part[3])) return false;
   if (lo_x >= part[0] && hi_x <= part[2] && lo_y >= part[1] && hi_y <= part[3]) return true;
-  const float w = q.x[1] - q.x[0], h = q.y[2] - q.y[0];
-  const bool upright = std::fabs(q.x[2] - q.x[0]) < 1e-3f && std::fabs(q.x[3] - q.x[1]) < 1e-3f &&
-                       std::fabs(q.y[1] - q.y[0]) < 1e-3f && std::fabs(q.y[3] - q.y[2]) < 1e-3f &&
-                       std::fabs(w) > 1e-3f && std::fabs(h) > 1e-3f;
+  const std::optional<cod3::split_screen::UprightPicture> upright = cod3::split_screen::UprightPicture::From(q.x, q.y);
   if (!upright) return true;
   const Quad in = q;
   for (int i = 0; i < 4; ++i) {
     const float x = std::clamp(in.x[i], part[0], part[2]), y = std::clamp(in.y[i], part[1], part[3]);
-    const float s = (x - in.x[0]) / w, t = (y - in.y[0]) / h;
-    const float k[4] = {(1.0f - s) * (1.0f - t), s * (1.0f - t), (1.0f - s) * t, s * t};
+    const std::array<float, 4> k = upright->SharesAt(x, y);
     q.x[i] = x;
     q.y[i] = y;
     q.u[i] = k[0] * in.u[0] + k[1] * in.u[1] + k[2] * in.u[2] + k[3] * in.u[3];
@@ -1488,6 +1503,77 @@ class MultiplayerRainWatch {
     said.fetch_add(1, std::memory_order_relaxed);
     REXLOG_WARN("cod3: ngl side: rain: this multiplayer map asks for rain (frame {}, switch {:08X}); the native side "
                 "has no multiplayer rain yet, so none is drawn", frame, g::ReadU32(base, kRainSwitch));
+  }
+};
+#endif
+
+#if defined(COD3_NGL_VK)
+// [forced-blur] 2026-12-23: the other screen trail, a concussion's echo (hit, fall, explosion). The game draws its last
+// screen picture back over the view each frame, so every frame carries the ones before it. It follows the player's
+// Motion blur setting: off, the quad is not drawn at all (without the last picture it would only dim the screen).
+class ScreenEchoOption {
+ public:
+  static bool LeavesOut(const Quad& q) { return DrawsTheLastScreen(q) && !cod3::post_effects::MotionBlurOn(); }
+
+ private:
+  static bool DrawsTheLastScreen(const Quad& q) {
+#if !defined(COD3_MP)
+    return q.texture == kScreenTextureA || q.texture == kScreenTextureB;
+#else
+    return SplitScreenEcho::IsEcho(q);
+#endif
+  }
+};
+
+// [forced-blur] 2026-12-23 (cod3_fix_screen_echo_rate): the screen echo for the time one frame lasts. The game draws its
+// last screen picture back once a frame, so how much of it stays and how far it moves are per frame: the ghosts lasted
+// three times as long at 20 fps as at 60, and were gone sooner above. The game's quad is the 60 fps one, as the motion
+// blur's numbers are (post_effects.cpp). For a frame worth r sixtieths of a second the last picture keeps k^r of itself
+// (k: the quad's alpha times its color, the game's share at 60), a picture that stands still settles at the brightness
+// it has in the game, and each corner takes its picture r times as far from the place it covers. The game's echo color
+// is a gray; another color would fade by its own channels and settle at their mean.
+class ScreenEchoRate {
+ public:
+  static Quad ForThisFrame(Quad q) {
+    if (!REXCVAR_GET(cod3_fix_screen_echo_rate)) return q;
+    const double sixtieths = Sixtieths();
+    for (int corner = 0; corner < 4; ++corner) {
+      q.color[corner] = ColorFor(q.color[corner], sixtieths);
+      q.u[corner] = Stretched(q.u[corner], q.x[corner] / kScreenWidth, sixtieths);
+      q.v[corner] = Stretched(q.v[corner], q.y[corner] / kQuadScreenHeight, sixtieths);
+    }
+    return q;
+  }
+
+ private:
+  static constexpr float kQuadScreenHeight = 480.0f;  // the game's 2D quads lie on a 640 x 480 screen
+
+  // This frame's time in sixtieths of a second, from the game's clock; 0.1 s at most, as the motion blur's.
+  static double Sixtieths() {
+    const double seconds = double(cod3::GameTime().Frame().real_ns) / 1e9;
+    return seconds > 0.0 ? 60.0 * std::min(seconds, 0.1) : 1.0;
+  }
+
+  // The corner's place in the last picture, `sixtieths` times as far from its own place on the screen.
+  static float Stretched(float picture, float place, double sixtieths) {
+    return static_cast<float>(place + sixtieths * (picture - place));
+  }
+
+  static double ColorShare(uint32_t color, int shift) { return ((color >> shift) & 0xFFu) / 255.0; }
+  static uint32_t Byte(double value) { return static_cast<uint32_t>(std::lround(std::clamp(value, 0.0, 1.0) * 255.0)); }
+
+  // The quad's color (alpha in the top byte): new = alpha x color x last + (1 - alpha) x this frame's own.
+  static uint32_t ColorFor(uint32_t color, double sixtieths) {
+    const double alpha = ColorShare(color, 24);
+    const double kept = alpha * (ColorShare(color, 0) + ColorShare(color, 8) + ColorShare(color, 16)) / 3.0;
+    if (!(alpha > 0.0 && kept > 0.0 && kept < 1.0)) return color;
+    const double settles = (1.0 - alpha) / (1.0 - kept);  // a still picture's brightness, against its own
+    const double new_alpha = 1.0 - settles * (1.0 - std::pow(kept, sixtieths));
+    uint32_t result = Byte(new_alpha) << 24;
+    for (const int shift : {0, 8, 16}) {
+      result |= Byte(std::pow(alpha * ColorShare(color, shift), sixtieths) / new_alpha) << shift;
+    }
+    return result;
   }
 };
 #endif

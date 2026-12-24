@@ -13,6 +13,8 @@ from .skeleton import Skeleton
 
 
 class Model:
+    """A 3D model of any Call of Duty in memory: what every reader makes and every converter starts from."""
+
     def __init__(self, name: str, skeleton: Skeleton, meshes: List[Mesh], materials: List[Material]) -> None:
         self.name = name
         self.skeleton = skeleton

@@ -1,10 +1,10 @@
 # ngl_vk module map: appendix (every function and state field by class)
 
-Made by a script from ngl_vk.c md5 8312a866 (14,443 lines). `name@line(lines)`; a leading `*` marks a
+Made by survey/ownership.py from ngl_vk.c md5 8312a866 (14,443 lines). `name@line(lines)`; a leading `*` marks a
 function in the public C interface (ngl_vk.h). "State" is what the class will own: members of the old `vk` block
 (zeroed at shutdown) and, after "kept:", the loose file-level variables (they survive shutdown: settings asked
 for before the renderer starts). "Reads" lists other classes whose state its functions touch today, i.e. the
-accessors it needs. Names in this file are the working names of that script: Msaa is MsaaTarget in the
+accessors it needs. Names in this file are the working names used by the survey scripts: Msaa is MsaaTarget in the
 map, SizedParts becomes the SizedResources interface, and Swapchain here also holds WindowPresenter.
 
 ## Foundation

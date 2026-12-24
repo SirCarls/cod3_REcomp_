@@ -39,6 +39,7 @@ class GifImage:
 
 
 class GifFile:
+    """Reads the structure of a .gif: its size, its colour tables, and its images with their timing."""
     MAGICS = (b"GIF87a", b"GIF89a")
     EXTENSION, IMAGE, END = 0x21, 0x2C, 0x3B
     CONTROL_EXTENSION = 0xF9

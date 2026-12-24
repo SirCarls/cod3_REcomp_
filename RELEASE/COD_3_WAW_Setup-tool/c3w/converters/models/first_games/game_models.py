@@ -24,6 +24,7 @@ from .usual_places import UsualPlaces
 
 
 class GameModels:
+    """Finds the models of the first games in the player's folders and puts their files together."""
     MODELS, BONES, SURFACES, MATERIALS, ANIMATIONS = "xmodel", "xmodelparts", "xmodelsurfs", "materials", "xanim"
     # Where a material's pictures are: the first game's materials are the pictures' own names.
     FIRST_GAME_PICTURES, SECOND_GAME_PICTURES = "skins", "images"

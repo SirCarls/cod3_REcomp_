@@ -64,10 +64,15 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import bro_windows, common, controller_db, deps, disc_hd, disc_programs, git_folder, sdk_builds, upscale
-from .common import IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Install, Log, Runner, SetupError, human, is_within
+from .common import (IS_LINUX, IS_WINDOWS, APPROVAL, Cancelled, Install, Log, NotApproved, Runner, SetupError, human,
+                     is_within)
 from .borrowed_sdk import BorrowedSdk, SdkParts   # [portable-1221] 2026-12-21 SDL3 and Dear ImGui, on Linux
+from . import pinned_sources   # [alt-downloads-1222] 2026-12-22 every place they can come from
 from .build_result import BuildResult
+from .dependency_table import DependencyTable
 from .start_check import START_CHECK   # [missing-deps] why a Linux game can't start
+from .pinned_capstone import PinnedCapstone
+from .pinned_download import PinnedDownloader
 from .project_paths import BuildCaches
 from .xiso import XisoImage
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 jobs, linker, compiler cache and link pool for this PC
@@ -79,25 +84,9 @@ OUTPUT_SUBDIR = "bro"          # <output>/bro: the game, its saves and its launc
 WORK_SUBDIR = "bro"            # <work>/bro: the recompiled C and the build (deleted at the end, like work/)
 MANIFEST = "bro.json"
 
-# xboxrecomp (https://github.com/sp00nznet/xboxrecomp, MIT) at the release the port was made and tested with. A
-# git commit names its content, so the fetch checks itself.
-XBOXRECOMP_URL = "https://github.com/sp00nznet/xboxrecomp.git"
-XBOXRECOMP_VERSION = "0.16.0"
-XBOXRECOMP_COMMIT = "f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b"
-# Capstone, the disassembler xboxrecomp's steps import, from PyPI: a pinned version, wheels only (nothing is
-# built or run to install it). [portable-1221] 2026-12-22 pip checks the wheel against these SHA-256 values, the ones
-# PyPI publishes for the version's wheels, and installs nothing else.
-CAPSTONE = "capstone==5.0.9"
-CAPSTONE_WHEELS: Dict[str, str] = {
-    "win_amd64": "732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0",
-    "manylinux_2_17_x86_64": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e",
-    "manylinux_2_17_aarch64": "41772ad0c71aa5d3e97d541e802593c2e71fb94ac7e20d4202f97ce2a3eb8ed5",
-    "musllinux_1_2_x86_64": "cfec34e6e01472fe60850c87c5bea9918c274fa2a605b510e6489bf87c0c9960",
-    "musllinux_1_2_aarch64": "69064219c814ad64af35469a7c4ddd19b730cacb96a1a796435ccde0e1567d05",
-    "macosx_10_9_universal2": "58a874d9a6cb15122135b1385a782e5b54c8a4d9396161b6498465046d2e0442",
-    "macosx_10_9_x86_64": "8c4a1d7134d7d5290e5d77066500385f2c7a4bf66835ccbfde5180042d508b3c",
-    "macosx_11_0_arm64": "fc269c5082e17d7f9f265cd6980e2fdc6ab572df913951d76db0357e06b8001d",
-}
+# xboxrecomp (https://github.com/sp00nznet/xboxrecomp, MIT) at the release the port was made and tested with.
+XBOXRECOMP_VERSION: str = DependencyTable.of_this_tool().data["sources"]["xboxrecomp"]["version"]
+XBOXRECOMP_COMMIT = pinned_sources.XBOXRECOMP.commit
 
 # The discs the port builds from, by the MD5 of their default.xbe ([acct2-ocr] 2026-11-12, the owner 18:07: "we need
 # to make sure the setup tool has the MD5s of the discs that can be used"). Each disc's own default.xbe is
@@ -629,12 +618,12 @@ def ensure_tools(runner: Runner, log: Log, allow_install: bool, found: Optional[
 def xboxrecomp_install(lay: Layout) -> Install:
     return Install("xboxrecomp", f"xboxrecomp {XBOXRECOMP_VERSION} (MIT; the recompiler for original Xbox "
                    f"programs), its source at commit {XBOXRECOMP_COMMIT[:12]}", str(lay.xboxrecomp_cache),
-                   "about 10 MB", "github.com")
+                   "about 10 MB", pinned_sources.XBOXRECOMP.sites_text())
 
 
 def capstone_install(lay: Layout) -> Install:
-    return Install("bro-capstone", f"Capstone {CAPSTONE.split('==')[1]} (the disassembler xboxrecomp uses), in a "
-                   "Python environment of its own", str(lay.python_env), "about 10 MB", "pypi.org")
+    return Install("bro-capstone", f"Capstone {PinnedCapstone().version} (the disassembler xboxrecomp uses), in a "
+                   "Python environment of its own", str(lay.python_env), "about 10 MB", PinnedCapstone().sites_text())
 
 
 def downloads(lay: Layout, t: Tools, runner: Runner, allow_install: bool, windows: bool = False) -> List[Install]:
@@ -681,7 +670,8 @@ def ensure_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> Path:
         runner.run([git, "init", "-q", src])
     with git_folder.InUse(src / ".git"):
         git_folder.remove_locks_left_behind(src / ".git", log)
-        runner.run([git, *NO_CRLF, "-C", src, "fetch", "--depth", "1", XBOXRECOMP_URL, XBOXRECOMP_COMMIT])
+        pinned_sources.SourceFetcher(lay.tools, git, runner, log, settings=NO_CRLF).fetch(
+            pinned_sources.XBOXRECOMP, src)
         runner.run([git, *NO_CRLF, "-C", src, "checkout", "-q", "--force", "--detach", XBOXRECOMP_COMMIT])
     if _git_head(git, src, runner) != XBOXRECOMP_COMMIT:
         raise SetupError(f"xboxrecomp in {src} isn't at commit {XBOXRECOMP_COMMIT[:12]} after the download.")
@@ -710,9 +700,22 @@ def prepare_xboxrecomp(lay: Layout, git: Path, runner: Runner, log: Log) -> None
     common.write_json(lay.source_stamp, source_key(lay))   # [waw-decomp] 2026-11-16
 
 
-def capstone_requirements() -> str:
-    """pip's list of what to install: Capstone alone, at its version, as one of the known wheels."""
-    return " \\\n    ".join([CAPSTONE, *(f"--hash=sha256:{sha}" for sha in CAPSTONE_WHEELS.values())]) + "\n"
+def capstone_source(lay: Layout, runner: Runner, log: Log) -> List[str]:
+    """Where pip takes Capstone from: the wheel for this system, downloaded here from whichever of its places has it.
+    pip looks for it itself (PyPI, or the package server the user has set up) when no wheel is known for this system
+    or none of the places answered."""
+    wheel = PinnedCapstone().wheel()
+    if not wheel:
+        return []
+    folder = lay.tools / "downloads"
+    try:
+        PinnedDownloader(log, runner.cancel).fetch(wheel, folder, capstone_install(lay))
+    except NotApproved:
+        raise
+    except SetupError as problem:
+        log.warn(f"{problem}\nLetting pip look for it.")
+        return []
+    return ["--no-index", "--find-links", str(folder)]
 
 
 def ensure_python(lay: Layout, runner: Runner, log: Log) -> Path:
@@ -724,9 +727,9 @@ def ensure_python(lay: Layout, runner: Runner, log: Log) -> Path:
     if not py.is_file():
         runner.run([bro_windows.console_python(), "-m", "venv", lay.python_env])
     wanted = lay.python_env / "capstone.txt"
-    wanted.write_bytes(capstone_requirements().encode())   # LF on both systems, Python 3.9 too
+    wanted.write_bytes(PinnedCapstone().requirement().encode())   # LF on both systems, Python 3.9 too
     runner.run([py, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--only-binary", ":all:",
-                "--require-hashes", "-r", wanted])
+                "--require-hashes", *capstone_source(lay, runner, log), "-r", wanted])
     if runner.capture([py, "-c", "import capstone"])[0] != 0:
         raise SetupError(f"Capstone was installed into {lay.python_env}, but Python can't load it.")
     return py

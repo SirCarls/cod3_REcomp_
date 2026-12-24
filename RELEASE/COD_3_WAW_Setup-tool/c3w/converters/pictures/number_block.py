@@ -8,6 +8,8 @@ from typing import List
 
 
 class NumberBlock:
+    """Decodes one 8-byte number block of a BC3 or BC5 picture the way the game does."""
+
     @staticmethod
     def numbers(block: bytes) -> List[int]:
         """The block's 16 numbers, top row first: each is one of its two end numbers or a step between them."""

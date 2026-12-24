@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <thread>
 
+#include <rex/logging.h>
+
 #include "game/game_time.h"
 
 namespace cod3 {
 
+// For tests: holds a thread up for a set time, as a busy PC would.
 class TestHold {
  public:
   // The thread to be held calls this again and again. 0 milliseconds: it is never held.
@@ -18,6 +21,7 @@ class TestHold {
     if (milliseconds <= 0 || now_ns - last_hold_ns_ < kBetweenHoldsNs) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
     last_hold_ns_ = GameTime().NowNanoseconds();
+    REXLOG_INFO("cod3: test: this thread was held for {} ms", (last_hold_ns_ - now_ns) / timing::kNanosecondsPerMs);
   }
 
  private:

@@ -53,6 +53,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -71,6 +72,9 @@
 #include <rex/ppc.h>
 #include <rex/ppc/func.h>
 
+#include "x360_native/guest_mem.h"
+#include "x360_native/layout/native_mesh_cache.h"
+
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #pragma STDC FP_CONTRACT OFF
@@ -84,6 +88,11 @@ REXCVAR_DEFINE_BOOL(cod3_native_addmesh, true, "cod3/Performance",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_native_addmesh_check_all, false, "cod3/Performance",
                     "Testing: every nglListAddMesh runs both ways and every byte it writes is compared")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(cod3_native_mesh_layout, true, "cod3/Performance",
+                    "Whole-screen: cache immutable CoD3 MESH v2 headers, LOD tables, and Submit surface stats in "
+                    "host byte order once per frame generation so AddMesh/Submit skip per-draw endian swaps "
+                    "(shared across all 1-4 split-screen views; off: read big-endian guest words each draw)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #endif
 
@@ -119,21 +128,10 @@ constexpr uint32_t kFlushFunction = 0x8212D0E8u;
 // Guest memory and the VMX operations, as the generated code does them
 // ---------------------------------------------------------------------------
 
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(REX_ARCH_ARM64))
-constexpr uint32_t kHighViewOffset = 0x1000;
-#else
-constexpr uint32_t kHighViewOffset = 0;
-#endif
-inline uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? kHighViewOffset : 0u); }
-inline uint32_t LdW(uint8_t* base, uint32_t a) {
-  uint32_t v;
-  std::memcpy(&v, Host(base, a), 4);
-  return __builtin_bswap32(v);
-}
-inline void StW(uint8_t* base, uint32_t a, uint32_t v) {
-  v = __builtin_bswap32(v);
-  std::memcpy(Host(base, a), &v, 4);
-}
+// Delegate host offset + big-endian boundary helpers to shared iw::gm (zero duplicate bswap / 0xE0000000 offset).
+inline uint8_t* Host(uint8_t* base, uint32_t a) { return iw::gm::Host(base, a); }
+inline uint32_t LdW(uint8_t* base, uint32_t a) { return iw::gm::LdU32(base, a); }
+inline void StW(uint8_t* base, uint32_t a, uint32_t v) { iw::gm::StU32(base, a, v); }
 // lfs and stfs. The console moves the bits: a signalling NaN stays one, which the PC's conversions would make quiet.
 inline double LoadedSingle(uint32_t bits) { return rex::ppc::StoredSingle::Load(bits); }
 inline double LdF(uint8_t* base, uint32_t a) { return LoadedSingle(LdW(base, a)); }
@@ -251,19 +249,32 @@ uint32_t SphereInside(PPCFPSCRRegister& fp, uint8_t* base, V centre, double radi
   return simde_mm_movemask_ps(simde_mm_castsi128_ps(v0)) != 0 ? 1u : 0u;
 }
 
-// 0x8214C708: the LOD to draw (or mesh itself).
-uint32_t PickLod(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t flags, uint32_t params, V centre) {
+// 0x8214C708: the LOD to draw (or mesh itself). Uses host-endian cached LOD entries when available.
+uint32_t PickLod(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t flags, uint32_t params, V centre,
+                 iw::layout::ngl::NativeMeshEntry* cached = nullptr, iw::layout::ngl::NativeMeshCache* cache = nullptr,
+                 bool is_hit = false) {
+  const bool lods_already_loaded =
+      (cached != nullptr) && ((cached->flags & iw::layout::ngl::NativeMeshEntry::kFlagLodsLoaded) != 0u);
+  const bool have_lods = (cached != nullptr) && cached->EnsureLods(base);
   if (flags & 0x80) {
     const uint32_t forced = LdW(base, params + 12);
     if (forced == 0) return mesh;
-    const uint32_t count = LdW(base, mesh + 20);
-    const uint32_t lods = LdW(base, mesh + 24);
+    const uint32_t count = cached ? cached->lod_count : LdW(base, mesh + 20);
+    const uint32_t lods = cached ? cached->lod_table : LdW(base, mesh + 24);
+    if (cached && cache && is_hit) cache->NoteSwapsAvoided(2u);
+    if (have_lods && forced - 1u != count) {
+      const uint32_t idx = (forced - 1u > count) ? (count - 1u) : (forced - 1u);
+      if (cache && lods_already_loaded) cache->NoteSwapsAvoided(1u);
+      const uint32_t pick = cached->lod_mesh[idx];
+      return pick ? pick : mesh;
+    }
     const uint32_t pick = (forced - 1 > count) ? LdW(base, lods + (count << 3) - 8)
                                                 : LdW(base, lods + (forced << 3) - 8);
     return pick ? pick : mesh;
   }
   const V v13 = COD3_SPLAT(centre, 0xFF);
-  int32_t k = int32_t(LdW(base, mesh + 20)) - 1;
+  int32_t k = int32_t(cached ? cached->lod_count : LdW(base, mesh + 20)) - 1;
+  if (cached && cache && is_hit) cache->NoteSwapsAvoided(1u);
   const V v12 = COD3_SPLAT(centre, 0xAA), v11 = COD3_SPLAT(centre, 0x55);
   const uint32_t view = LdW(base, kA.scene) + 368;
   const V v10 = LoadV(base, view), v9 = LoadV(base, view + 48);
@@ -273,9 +284,23 @@ uint32_t PickLod(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t fl
   v0 = Madd(v12, v8, v0);
   v0 = Madd(v11, v7, v0);
   if (k < 0) return mesh;
-  const uint32_t lods = LdW(base, mesh + 24);
   fp.disableFlushModeUnconditional();
   const double depth = LoadedSingle(Elem(v0, 2));
+  if (have_lods) {
+    if (cache && is_hit) cache->NoteSwapsAvoided(1u);  // lod_table pointer read avoided
+    for (; k >= 0; --k) {
+      fp.disableFlushMode();
+      const double d = LoadedSingle(cached->lod_dist_bits[k]);
+      if (cache && lods_already_loaded) cache->NoteSwapsAvoided(1u);
+      if (!(std::isnan(depth) || std::isnan(d)) && depth > d) {
+        const uint32_t pick = cached->lod_mesh[k];
+        if (cache && lods_already_loaded) cache->NoteSwapsAvoided(1u);
+        return pick ? pick : mesh;
+      }
+    }
+    return mesh;
+  }
+  const uint32_t lods = cached ? cached->lod_table : LdW(base, mesh + 24);
   for (uint32_t at = lods + (uint32_t(k) << 3) + 4;; at -= 8) {
     fp.disableFlushMode();
     const double d = LdF(base, at);
@@ -297,14 +322,27 @@ enum class Result { kNode };
 // 0x8212D0E8 (the game's function, still translated: its own item), called where the code calls it.
 template <typename Flush>
 Result AddMesh(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t matrix, uint32_t params,
-               uint32_t material, uint32_t* node_out, Flush flush) {
+               uint32_t material, uint32_t* node_out, Flush flush,
+               iw::layout::ngl::NativeMeshCache* mesh_cache = nullptr, uint64_t cache_gen = 0) {
   *node_out = 0;
-  if (mesh == 0 || LdW(base, mesh + 8) == 0) return Result::kNode;
+  if (mesh == 0) return Result::kNode;
+  iw::layout::ngl::NativeMeshEntry* cached = nullptr;
+  bool is_hit = false;
+  if (mesh_cache != nullptr && cache_gen != 0u) {
+    const uint64_t hits_before = mesh_cache->stats().hits;
+    cached = mesh_cache->LookupOrLoad(base, mesh, cache_gen);
+    is_hit = (mesh_cache->stats().hits != hits_before);
+    if (is_hit) {
+      mesh_cache->NoteSwapsAvoided(1u);  // surface_count
+    }
+  }
+  const uint32_t surface_count = cached ? cached->surface_count : LdW(base, mesh + 8);
+  if (surface_count == 0) return Result::kNode;
   const uint32_t scene = LdW(base, kA.scene);
   if (*Host(base, scene + 1032) != 0) flush(scene);  // (0x8212D0E8 tests the byte itself first)
   const uint32_t flags = params ? LdW(base, params) : 0;
   fp.disableFlushMode();
-  double radius = LdF(base, mesh + 44);
+  double radius = LoadedSingle(cached ? cached->radius_bits : LdW(base, mesh + 44));
   // The shipped code copies the default scale's bits (mov, no lfs/stfs conversion); BoundsScale's is an stfs.
   uint32_t scale_bits = LdW(base, kA.default_scale);
   if (flags & 2) {
@@ -313,9 +351,15 @@ Result AddMesh(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t matr
     matrix = kA.scaled;
     radius = rex::ppc::ScalarSingle::Multiply(radius, LoadedSingle(scale_bits));
   }
-  // The bounding sphere's centre: mesh+32 through the matrix.
+  // The bounding sphere's centre: mesh+32 through the matrix (zero shuffle on cache hit).
   const V m0 = LoadV(base, matrix);
-  V v0 = LoadV(base, mesh + 32);
+  V v0;
+  if (cached != nullptr) {
+    v0 = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(cached->sphere_vec_ppc));
+    if (mesh_cache && is_hit) mesh_cache->NoteSwapsAvoided(5u);  // radius + 4-lane vector byte-swap shuffle
+  } else {
+    v0 = LoadV(base, mesh + 32);
+  }
   V v13 = COD3_SPLAT(v0, 0xFF);
   const V m3 = LoadV(base, matrix + 48);
   const V v12 = COD3_SPLAT(v0, 0xAA), v11 = COD3_SPLAT(v0, 0x55);
@@ -329,7 +373,9 @@ Result AddMesh(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t matr
   if (!(flags & 0x40) && SphereInside(fp, base, centre, radius, LdW(base, kA.scene) + 656) == 0) {
     return Result::kNode;
   }
-  if (LdW(base, mesh + 20) != 0) mesh = PickLod(fp, base, mesh, flags, params, centre);
+  const uint32_t lod_count = cached ? cached->lod_count : LdW(base, mesh + 20);
+  if (cached && mesh_cache && is_hit) mesh_cache->NoteSwapsAvoided(1u);
+  if (lod_count != 0) mesh = PickLod(fp, base, mesh, flags, params, centre, cached, mesh_cache, is_hit);
 
   const uint32_t node = (LdW(base, kA.top) + 63) & ~63u;
   StW(base, kA.top, node + kNodeBytes);
@@ -432,26 +478,59 @@ Result AddMesh(PPCFPSCRRegister& fp, uint8_t* base, uint32_t mesh, uint32_t matr
 // ---------------------------------------------------------------------------
 
 template <typename CallVirtual>
-void Submit(uint8_t* base, uint32_t caller_r1, uint32_t r3, uint32_t node, CallVirtual call) {
+void Submit(uint8_t* base, uint32_t caller_r1, uint32_t r3, uint32_t node, CallVirtual call,
+            iw::layout::ngl::NativeMeshCache* mesh_cache = nullptr, uint64_t cache_gen = 0) {
   StW(base, caller_r1 + 20, r3);
   const uint32_t mesh = LdW(base, node + 128);
   uint32_t sum = LdW(base, kA.stats + 116);
-  uint32_t surfaces = LdW(base, mesh + 12) + 4;
-  uint32_t left = LdW(base, mesh + 8);
-  do {
-    const uint32_t surface = LdW(base, surfaces);
-    surfaces += 8;
-    if (surface != 0) {
-      const uint32_t p = LdW(base, surface + 52);
-      const uint32_t object = LdW(base, p + 4);
-      call(LdW(base, LdW(base, object) + 12), object, node, surface, p);
-      sum += LdW(base, surface + 72);
+  iw::layout::ngl::NativeMeshEntry* cached = nullptr;
+  bool is_hit = false;
+  bool surfaces_already_loaded = false;
+  bool have_surfaces = false;
+  if (mesh_cache != nullptr && cache_gen != 0u) {
+    const uint64_t hits_before = mesh_cache->stats().hits;
+    cached = mesh_cache->LookupOrLoad(base, mesh, cache_gen);
+    is_hit = (mesh_cache->stats().hits != hits_before);
+    if (cached != nullptr) {
+      surfaces_already_loaded =
+          (cached->flags & iw::layout::ngl::NativeMeshEntry::kFlagSurfacesLoaded) != 0u;
+      have_surfaces = cached->EnsureSurfaces(base);
     }
-  } while (--left != 0);
+  }
+  uint32_t left = cached ? cached->surface_count : LdW(base, mesh + 8);
+  if (have_surfaces) {
+    if (mesh_cache && is_hit) mesh_cache->NoteSwapsAvoided(2u);  // surface_count + surface_table
+    for (uint32_t i = 0; i < left; ++i) {
+      const uint32_t surface = cached->surf_guest[i];
+      if (mesh_cache && surfaces_already_loaded) mesh_cache->NoteSwapsAvoided(1u);
+      if (surface != 0) {
+        // surface + 52 (material_ref) stays live: sub_8214C490 writes it post-load.
+        const uint32_t p = LdW(base, surface + 52);
+        const uint32_t object = LdW(base, p + 4);
+        call(LdW(base, LdW(base, object) + 12), object, node, surface, p);
+        sum += cached->surf_stat72[i];
+        if (mesh_cache && surfaces_already_loaded) mesh_cache->NoteSwapsAvoided(1u);
+      }
+    }
+  } else {
+    uint32_t surfaces = (cached ? cached->surface_table : LdW(base, mesh + 12)) + 4;
+    do {
+      const uint32_t surface = LdW(base, surfaces);
+      surfaces += 8;
+      if (surface != 0) {
+        const uint32_t p = LdW(base, surface + 52);
+        const uint32_t object = LdW(base, p + 4);
+        call(LdW(base, LdW(base, object) + 12), object, node, surface, p);
+        sum += LdW(base, surface + 72);
+      }
+    } while (--left != 0);
+  }
   StW(base, kA.stats + 116, sum);
-  StW(base, kA.stats + 112, LdW(base, mesh + 28) + LdW(base, kA.stats + 112));
+  const uint32_t stat28 = cached ? cached->stat28 : LdW(base, mesh + 28);
+  StW(base, kA.stats + 112, stat28 + LdW(base, kA.stats + 112));
   const uint32_t frame = LdW(base, kA.frame);
-  const uint32_t linked = LdW(base, mesh + 48);
+  const uint32_t linked = cached ? cached->chunk : LdW(base, mesh + 48);
+  if (cached && mesh_cache && is_hit) mesh_cache->NoteSwapsAvoided(2u);  // stat28 + chunk
   StW(base, mesh + 52, frame);
   if (linked != 0) StW(base, linked + 4, LdW(base, kA.frame));
 }
@@ -485,8 +564,25 @@ std::atomic<uint64_t> g_native{0}, g_culled{0}, g_guest{0}, g_checked{0}, g_pass
 // order, and the fences below keep the compiler from moving the plain guest loads across the epoch loads.
 // A check that fails that test is not compared (counted in g_skipped, logged with its frame numbers).
 std::atomic<uint64_t> g_reset_epoch{0};  // 0: no reset seen yet (nothing compared before the first)
+std::atomic<uint64_t> g_cache_epoch{1};  // bumped every render-job reset and level load (O(1) cache invalidation)
 std::atomic<uint64_t> g_skipped{0}, g_submit_compared{0};  // submit checks: not compared / compared
+std::atomic<uint64_t> g_mesh_cache_hits{0}, g_mesh_cache_misses{0}, g_mesh_swaps_avoided{0};
 constexpr uint64_t kSkipLogs = 32;  // the first skipped checks each get a line; Report() gives the total
+
+iw::layout::ngl::NativeMeshCache& ThreadMeshCache() {
+  thread_local std::unique_ptr<iw::layout::ngl::NativeMeshCache> cache;
+  if (!cache) cache = std::make_unique<iw::layout::ngl::NativeMeshCache>();
+  return *cache;
+}
+
+void PublishMeshCacheDelta(const iw::layout::ngl::NativeMeshCache::Stats& before,
+                           const iw::layout::ngl::NativeMeshCache::Stats& after) {
+  if (after.hits != before.hits) g_mesh_cache_hits.fetch_add(after.hits - before.hits, std::memory_order_relaxed);
+  if (after.misses != before.misses)
+    g_mesh_cache_misses.fetch_add(after.misses - before.misses, std::memory_order_relaxed);
+  if (after.swaps_avoided != before.swaps_avoided)
+    g_mesh_swaps_avoided.fetch_add(after.swaps_avoided - before.swaps_avoided, std::memory_order_relaxed);
+}
 
 bool Checking() {
   const uint64_t n = g_calls.fetch_add(1, std::memory_order_relaxed);
@@ -516,10 +612,12 @@ void CallFromFrame(PPCContext& ctx, uint8_t* base, uint32_t frame, uint32_t lr, 
 void Report() {
   REXLOG_INFO("cod3: native nglListAddMesh so far: {} nodes, {} not drawn, {} scene flushes (the game's 0x8212D0E8), "
               "{} compared, {}; {} submits native; submit checks: {} compared, {} not compared (a render job's counter "
-              "reset in their window), {} resets seen",
+              "reset in their window), {} resets seen; mesh layout cache ({}): {} hits, {} misses, {} swaps avoided",
               g_native.load(), g_culled.load(), g_guest.load(), g_checked.load(),
               g_off.load() ? "one differed (native off since)" : "all the same", g_submits.load(),
-              g_submit_compared.load(), g_skipped.load(), g_reset_epoch.load() >> 32);
+              g_submit_compared.load(), g_skipped.load(), g_reset_epoch.load() >> 32,
+              REXCVAR_GET(cod3_native_mesh_layout) ? "on" : "off", g_mesh_cache_hits.load(), g_mesh_cache_misses.load(),
+              g_mesh_swaps_avoided.load());
 }
 void ReportCommand(std::string_view) { Report(); }
 
@@ -710,6 +808,7 @@ void SelfTestOnce(PPCContext& ctx, uint8_t* base) {
 
 // [native1201] 2026-12-01 the self-test's entry, for the level load (after WaitForWorker; game thread).
 extern "C" void cod3_addmesh_self_test(PPCContext& ctx, uint8_t* base) {
+  cod3_addmesh::g_cache_epoch.fetch_add(1, std::memory_order_release);  // new level starts with clean mesh cache
   if (REXCVAR_GET(cod3_native_addmesh)) cod3_addmesh::SelfTestOnce(ctx, base);
 }
 
@@ -736,12 +835,20 @@ REX_HOOK_RAW(sub_8214CD00) {
   const uint32_t region = (LdW(base, kA.top) + 63) & ~63u;  // where the node goes
   if (check) before.Take(base, region);
   uint32_t node = 0;
-  AddMesh(ctx.fpscr, base, mesh, matrix, params, material, &node, [&](uint32_t scene) {
-    // 0x8212D0E8 [0x82146150], the scene's pending flush, in AddMesh's frame as the code calls it.
-    ctx.r3.u64 = scene;
-    CallFromFrame(ctx, base, kAddMeshFrame, kLrFlush, kFlushFunction);
-    g_guest.fetch_add(1, std::memory_order_relaxed);
-  });
+  const bool use_cache = REXCVAR_GET(cod3_native_mesh_layout);
+  iw::layout::ngl::NativeMeshCache* cache = use_cache ? &ThreadMeshCache() : nullptr;
+  const auto cache_before = cache ? cache->stats() : iw::layout::ngl::NativeMeshCache::Stats{};
+  const uint64_t cache_gen = use_cache ? g_cache_epoch.load(std::memory_order_acquire) : 0u;
+  AddMesh(
+      ctx.fpscr, base, mesh, matrix, params, material, &node,
+      [&](uint32_t scene) {
+        // 0x8212D0E8 [0x82146150], the scene's pending flush, in AddMesh's frame as the code calls it.
+        ctx.r3.u64 = scene;
+        CallFromFrame(ctx, base, kAddMeshFrame, kLrFlush, kFlushFunction);
+        g_guest.fetch_add(1, std::memory_order_relaxed);
+      },
+      cache, cache_gen);
+  if (cache) PublishMeshCacheDelta(cache_before, cache->stats());
   if (check) {
     native.Take(base, region);
     before.Put(base, region);
@@ -824,13 +931,21 @@ REX_HOOK_RAW(sub_8214C2B8) {
     }
     return;
   }
-  Submit(base, caller_r1, r3, node, [&](uint32_t fn, uint32_t object, uint32_t n, uint32_t surface, uint32_t p) {
-    ctx.r3.u64 = object;
-    ctx.r4.u64 = n;
-    ctx.r5.u64 = surface;
-    ctx.r6.u64 = p;
-    CallFromFrame(ctx, base, kSubmitFrame, kLrVirtual, fn);
-  });
+  const bool use_cache = REXCVAR_GET(cod3_native_mesh_layout);
+  iw::layout::ngl::NativeMeshCache* cache = use_cache ? &ThreadMeshCache() : nullptr;
+  const auto cache_before = cache ? cache->stats() : iw::layout::ngl::NativeMeshCache::Stats{};
+  const uint64_t cache_gen = use_cache ? g_cache_epoch.load(std::memory_order_acquire) : 0u;
+  Submit(
+      base, caller_r1, r3, node,
+      [&](uint32_t fn, uint32_t object, uint32_t n, uint32_t surface, uint32_t p) {
+        ctx.r3.u64 = object;
+        ctx.r4.u64 = n;
+        ctx.r5.u64 = surface;
+        ctx.r6.u64 = p;
+        CallFromFrame(ctx, base, kSubmitFrame, kLrVirtual, fn);
+      },
+      cache, cache_gen);
+  if (cache) PublishMeshCacheDelta(cache_before, cache->stats());
   ctx.r3.u64 = node;  // (r3 as the code leaves it: its last mr r3,r27)
   g_submits.fetch_add(1, std::memory_order_relaxed);
 }
@@ -851,6 +966,7 @@ REX_HOOK_RAW(sub_82131408) {
   const uint64_t resets = (g_reset_epoch.load(std::memory_order_relaxed) >> 32) + 1;
   std::atomic_thread_fence(std::memory_order_seq_cst);
   g_reset_epoch.store(resets << 32 | LdW(base, kA.frame), std::memory_order_release);
+  g_cache_epoch.fetch_add(1, std::memory_order_release);
   // [native1201] 2026-12-07 AM-R4: the totals once a minute by the real clock (log only), so a run's log has the
   // submit checks' compared / not compared counts. cod3_native_addmesh_report from autoexec never reaches the cvar
   // commands (no report line in any R2/R3 run). One clock read a render job; only the job worker comes here.

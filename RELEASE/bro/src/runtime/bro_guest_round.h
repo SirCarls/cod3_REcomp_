@@ -123,6 +123,10 @@ static inline double bgr_fmul(double a, double b)
 
     if (!bgr_x87_directed(cw))
         return RECOMP_FP_PC(p);
+    /* [fast] both significands in 26 bits (the low 27 of 52 zero: every value precision 24 or a float left on the
+     * stack): the product has at most 52 bits, exact in a double, so no error term (Dekker's split is the slow part) */
+    if (((bgr_bits(a) | bgr_bits(b)) & 0x7FFFFFFull) == 0)
+        return bgr_round_directed(p, 0.0, cw);
     return bgr_round_directed(p, bgr_product_error(a, b, p), cw);
 }
 
@@ -165,8 +169,14 @@ static inline float bgr_fst32(double v)
 {
     const unsigned rc = (g_fp_control_word >> 10) & 3u;
 
-    if (rc == 3u && bro_guest_rounding)
+    if (rc == 3u && bro_guest_rounding) {
+        const uint64_t u = bgr_bits(v);
+        const unsigned e = (unsigned)(u >> 52) & 0x7FFu;
+
+        if (e >= 1023u - 126u && e <= 1023u + 127u)     /* [fast] a normal float after the cut: cut the significand */
+            return (float)bgr_double(u & ~((1ull << 29) - 1u));
         return rz_float(rz_from_double_bits(v, 0));
+    }
     return (float)v;                    /* nearest (and down/up, which the game never stores under) */
 }
 
@@ -178,37 +188,122 @@ static inline unsigned bgr_sse_flags(void)
     return ((g_mxcsr & 0x8000u) ? RZ_FTZ : 0u) | ((g_mxcsr & 0x40u) ? RZ_DAZ : 0u);
 }
 
-static inline float bgr_ss_add(float a, float b)
+/* [fast] 2026-12-08 (coordinator: uncapped 452 -> 330 fps on Linux, 315 -> 164 under Wine with the rz_* forms): the
+ * common case in doubles. With both inputs normal floats (or zero) and the result a normal float, chop = the double
+ * nearest the true result (p) cut to 24 bits, one float unit nearer zero when p sits on the float grid and the true
+ * result lies nearer zero (the same rule as bgr_round_directed's precision 24; the float grid is part of the double
+ * grid, so p can't be on the far side of a float point). The sign of the true result minus p comes from TwoSum (add),
+ * is 0 (a float product is exact in a double), or from Dekker's exact remainder (divide, square root). Anything else
+ * (a denormal in or out, which FTZ/DAZ decide, an exact zero sum, infinity, NaN, past float's range) takes the rz_*
+ * bit-exact path as before. */
+static inline int bgr_ss_normal_in(float f)     /* zero or a normal float: not a denormal, infinity or NaN */
 {
-    return bgr_sse_chop() ? rz_float(rz_add_bits(rz_bits(a), rz_bits(b), bgr_sse_flags())) : a + b;
+    const uint32_t e = rz_bits(f) & 0x7F800000u;
+
+    return e != 0x7F800000u && (e != 0 || (rz_bits(f) & 0x7FFFFFFFu) == 0);
 }
-static inline float bgr_ss_sub(float a, float b)
+/* p cut to a float, or 0 with *ok = 0 when the result isn't safely a normal float (|p| in [2^-125, 2^128)) */
+static inline float bgr_ss_cut(double p, double t_minus_p, int *ok)
 {
-    return bgr_sse_chop() ? rz_float(rz_sub_bits(rz_bits(a), rz_bits(b), bgr_sse_flags())) : a - b;
+    uint64_t u = bgr_bits(p), cut;
+    const unsigned e = (unsigned)(u >> 52) & 0x7FFu;
+
+    if (e < 1023u - 125u || e > 1023u + 127u) {
+        *ok = 0;
+        return 0.0f;
+    }
+    cut = u & ~((1ull << 29) - 1u);
+    if (cut == u && t_minus_p != 0.0 && ((t_minus_p < 0.0) != (p < 0.0)))
+        cut -= 1ull << 29;
+    *ok = 1;
+    return (float)bgr_double(cut);
 }
-static inline float bgr_ss_mul(float a, float b)
+static inline float bgr_ss_add_chop(float a, float b)
 {
-    return bgr_sse_chop() ? rz_float(rz_mul_bits(rz_bits(a), rz_bits(b), bgr_sse_flags())) : a * b;
+    if (bgr_ss_normal_in(a) && bgr_ss_normal_in(b)) {
+        const double x = a, y = b, p = x + y, bb = p - x, err = (x - (p - bb)) + (y - bb);
+        int ok;
+        const float r = bgr_ss_cut(p, err, &ok);
+
+        if (ok)
+            return r;
+    }
+    return rz_float(rz_add_bits(rz_bits(a), rz_bits(b), bgr_sse_flags()));
 }
-static inline float bgr_ss_div(float a, float b)
+static inline float bgr_ss_sub_chop(float a, float b)
 {
-    return bgr_sse_chop() ? rz_float(rz_div_bits(rz_bits(a), rz_bits(b), bgr_sse_flags())) : a / b;
+    if (bgr_ss_normal_in(a) && bgr_ss_normal_in(b)) {
+        const double x = a, y = -(double)b, p = x + y, bb = p - x, err = (x - (p - bb)) + (y - bb);
+        int ok;
+        const float r = bgr_ss_cut(p, err, &ok);
+
+        if (ok)
+            return r;
+    }
+    return rz_float(rz_sub_bits(rz_bits(a), rz_bits(b), bgr_sse_flags()));    /* its own NaN rules, as before */
 }
-static inline float bgr_ss_sqrt(float a)
+static inline float bgr_ss_mul_chop(float a, float b)
 {
-    return bgr_sse_chop() ? rz_float(rz_sqrt_bits(rz_bits(a), bgr_sse_flags())) : sqrtf(a);
+    if (bgr_ss_normal_in(a) && bgr_ss_normal_in(b)) {
+        const double p = (double)a * (double)b;     /* exact: 24 x 24 bits */
+        int ok;
+        const float r = bgr_ss_cut(p, 0.0, &ok);
+
+        if (ok)
+            return r;
+        if (p == 0.0)
+            return (float)p;                        /* a zero factor: the zero with the product's sign */
+    }
+    return rz_float(rz_mul_bits(rz_bits(a), rz_bits(b), bgr_sse_flags()));
 }
+static inline float bgr_ss_div_chop(float a, float b)
+{
+    if (bgr_ss_normal_in(a) && bgr_ss_normal_in(b) && b != 0.0f) {
+        const double x = a, y = b, q = x / y, qy = q * y;
+        const double r = (x - qy) - bgr_product_error(q, y, qy);   /* x - q*y, its sign exact */
+        int ok;
+        const float f = bgr_ss_cut(q, y < 0.0 ? -r : r, &ok);
+
+        if (ok)
+            return f;
+        if (q == 0.0)
+            return (float)q;                        /* 0 / b: the zero with the quotient's sign */
+    }
+    return rz_float(rz_div_bits(rz_bits(a), rz_bits(b), bgr_sse_flags()));
+}
+static inline float bgr_ss_sqrt_chop(float a)
+{
+    if (bgr_ss_normal_in(a) && a > 0.0f) {
+        const double x = a, s = sqrt(x), ss = s * s;
+        int ok;
+        const float f = bgr_ss_cut(s, (x - ss) - bgr_product_error(s, s, ss), &ok);
+
+        if (ok)
+            return f;
+    }
+    return rz_float(rz_sqrt_bits(rz_bits(a), bgr_sse_flags()));
+}
+
+static inline float bgr_ss_add(float a, float b) { return bgr_sse_chop() ? bgr_ss_add_chop(a, b) : a + b; }
+static inline float bgr_ss_sub(float a, float b) { return bgr_sse_chop() ? bgr_ss_sub_chop(a, b) : a - b; }
+static inline float bgr_ss_mul(float a, float b) { return bgr_sse_chop() ? bgr_ss_mul_chop(a, b) : a * b; }
+static inline float bgr_ss_div(float a, float b) { return bgr_sse_chop() ? bgr_ss_div_chop(a, b) : a / b; }
+static inline float bgr_ss_sqrt(float a) { return bgr_sse_chop() ? bgr_ss_sqrt_chop(a) : sqrtf(a); }
 /* cvtsi2ss: a 32-bit integer is exact in a double; above 2^24 it rounds to float by MXCSR */
 static inline float bgr_cvtsi2ss(int32_t i)
 {
-    return bgr_sse_chop() ? rz_float(rz_from_double_bits((double)i, 0)) : (float)i;
+    if (!bgr_sse_chop())
+        return (float)i;
+    if (i > -(1 << 24) && i < (1 << 24))
+        return (float)i;                            /* [fast] exact */
+    return (float)bgr_double(bgr_bits((double)i) & ~((1ull << 29) - 1u));    /* |i| >= 2^24: cut to 24 bits */
 }
 
 #define BGR_PACKED(name, scalar, plain)                                    \
     static inline RecompXmm name(RecompXmm a, RecompXmm b) {               \
         if (!bgr_sse_chop()) return plain(a, b);                           \
         { RecompXmm r; int i;                                              \
-          for (i = 0; i < 4; ++i) r.f[i] = scalar(a.f[i], b.f[i]);         \
+          for (i = 0; i < 4; ++i) r.f[i] = scalar##_chop(a.f[i], b.f[i]);  \
           return r; }                                                      \
     }
 BGR_PACKED(bgr_ps_add, bgr_ss_add, XMM_ADD)

@@ -5,6 +5,7 @@ from ...errors import ConversionError
 
 
 class GifLzwDecoder:
+    """Unpacks the pixels of one image of a .gif."""
     LONGEST_CODE_BITS = 12
 
     def decode(self, packed: bytes, pixel_bits: int, pixel_count: int) -> bytes:

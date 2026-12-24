@@ -25,6 +25,12 @@
  *   BRO_FULLSCREEN=1            the window fills the screen (display.fullscreen)
  *   BRO_MONITOR=<name or number>  the display the window opens on: its name as SDL gives it, or its number counting
  *                               from 1 (display.monitor; empty or 0: the system's choice) (window_display)
+ *                               ([waw-decomp/bro1] 2026-12-07 "auto" is the system's choice too: CoD3's first choice)
+ *   BRO_REFRESH=<Hz>            ([waw-decomp/bro1] 2026-12-07) full screen at the desktop's size and the refresh rate
+ *                               nearest this (exclusive); "desktop" or unset: the desktop's own mode, borderless, as
+ *                               before (display.refresh) (choose_fullscreen_mode)
+ *   BRO_ASPECT=<shape>          ([waw-decomp/bro1] 2026-12-07) the world's shape with display.widescreen: auto, render,
+ *                               4:3, 16:10, 16:9, 21:9, 32:9, or 4:3 to 48:9 (display.aspect; bro_view.c)
  *   BRO_VSYNC=0                 frames shown as they come (mailbox) instead of in step with the display
  *                               (display.vsync)
  *   BRO_MOUSE_LOOK=0            the mouse isn't captured for looking around (bro_pad.c)
@@ -32,35 +38,81 @@
  *   BRO_SHOW_FPS=1              the frame-rate counter over the picture and in the title (display.show_fps,
  *                               ngl_fps_counter.c)
  *   BRO_VK_PLACEHOLDERS=1       draw quads whose texture has no pixels yet as faint boxes
+ *   BRO_SHADOWS=off             no sun shadow pass (display.shadows) [waw-decomp/bro1] 2026-12-07
+ *   BRO_CROSSHAIR=<text>        the port's own crosshair (crosshair.player1) [waw-decomp/bro1] 2026-12-07
  *   BRO_VK_DUMP=<frame>[,<frame>...]  save what Vulkan drew at those frames (counting from 1) ...
  *   BRO_VK_DUMP_PATH=<file.ppm>       ... to this file; a %lu in the name becomes the frame's number */
+/*   BRO_DUMP_SYNC=1             those files written in the frame, as before, [waw-decomp/bro1] 2026-12-07
+ *                               not on the screenshots' writer thread */            /* [waw-decomp/bro1] 2026-12-07 */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "recomp_types.h"
 #include "xbox_memory_layout.h"     /* XBOX_PTR: guest memory */
 #include "ngl_texture.h"
 #include "ngl_quad.h"
+#include "../runtime/bro_mouse_look.h"   /* [waw-decomp/bro1] 2026-12-07 BRO_NO_GRAB */
 #include "ngl_texture_load.h"
 #include "ngl_mesh.h"
 #include "ngl_quad_batch.h"
 #include "ngl_scene.h"
 #include "ngl_fps_counter.h"
+#include <xplat/game_title.h>   /* [pkg-1215] 2026-12-15 the window title, shared by every game */
 #include "ngl_movie.h"              /* [acct2-bro] 2026-11-14: a film's picture held until its time */
 #include "bro_screenshot.h"          /* [waw-decomp/bro1] 2026-11-25 screenshots */
+#include "bro_path.h"                /* UTF-8 paths [waw-decomp/bro1] 2026-12-07 */
 #if defined(BRO_HAVE_F2)
 #include "bro_f2.h"                  /* [f2-menus] the F2 settings window */
+#include "bro_xhair.h"               /* [waw-decomp/bro1] 2026-12-07 the port's own crosshair */
 #endif
 #include "bro_settings.h"
 #include "bro_view.h"                /* [waw-decomp/bro1] bro_view_width_factor */
+#include "bro_game_cvars.h"          /* [waw-decomp/bro1] 2026-12-01 bro_game_command: cg_widescreen for Hor+ */
 #include "ngl_present.h"
 #include "bro_menu_mouse.h"            /* [waw-decomp/bro1] 2026-11-25 the mouse in the menus */
+#include "bro_debug.h"                 /* [waw-decomp/bro1] 2026-12-07 the stall watchdog's notes (BRO_STALL_LABEL) */
+
+/* [waw-decomp/bro1] 2026-12-07 BRO_NO_GRAB (runtime/bro_mouse_look.h): the test runs never grab the owner's pointer */
+static SDL_AtomicInt kept_look;
+
+int bro_no_grab(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *v = getenv("BRO_NO_GRAB");
+        on = v && v[0] && v[0] != '0';
+        if (on)
+            fprintf(stderr, "[no grab] BRO_NO_GRAB: the pointer is never grabbed, confined or warped (test runs)\n");
+    }
+    return on;
+}
+
+void bro_set_mouse_look(SDL_Window *window, bool on)
+{
+    if (bro_no_grab())
+        SDL_SetAtomicInt(&kept_look, on ? 1 : 0);
+    else if (window)
+        SDL_SetWindowRelativeMouseMode(window, on);
+}
+
+bool bro_mouse_look(SDL_Window *window)
+{
+    if (bro_no_grab())
+        return window && SDL_GetAtomicInt(&kept_look) != 0;
+    return window && SDL_GetWindowRelativeMouseMode(window);
+}
+
 
 #if defined(BRO_HAVE_SDL3)
 #include <SDL3/SDL.h>
+#include <xplat/window_icon.h>   /* [portable-1221] 2026-12-21 the disc picture as the window icon (Linux) */
+#include <xplat/graphics_start_failure.h>   /* [missing-deps] 2026-12-23 a message instead of a black window */
+#include "../runtime/bro_log.h"
 #endif
 
 /* [acct2-bro] 2026-11-29 the sub-process host (xplat/subhost; the header ngl_vk/include/subhost_child.h, whose code
@@ -89,7 +141,22 @@ static void check_quit(void)
 
     if (!SDL_WasInit(SDL_INIT_EVENTS))
         return;
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "check_quit: SDL_PumpEvents (SDL's events, its audio's)");      /* [waw-decomp/bro1] 2026-12-07 */
     SDL_PumpEvents();
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "check_quit: the event queue (F2, the mouse)");                 /* [waw-decomp/bro1] 2026-12-07 */
+    {   /* [waw-decomp/bro1] 2026-12-01 MOUSE-HZ.md M2: how full SDL's queue (65,535) gets between pumps; logged at
+         * each new high from 1,024 on, and once when it is full (events dropped from then on) */
+        static int most_queued = 1023;
+        int queued = SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        if (queued > most_queued) {
+            most_queued = queued;
+            fprintf(stderr, "[ngl] SDL queue: %d events waiting at a pump (the most so far%s)\n", queued,
+                    queued >= 65535 ? "; full: SDL drops new events" : "");
+        }
+    }
     if (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0) {
         fprintf(stderr, "[ngl] asked to quit (the window was closed, or SIGINT or SIGTERM): ending\n");
         fflush(NULL);
@@ -108,6 +175,8 @@ static void check_quit(void)
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_WINDOW_FIRST - 1);
     SDL_FlushEvents(SDL_EVENT_WINDOW_LAST + 1, SDL_EVENT_LAST);
 #endif
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "present: ngl_present_frame (the window, the drawing)");        /* [waw-decomp/bro1] 2026-12-07 */
 }
 
 #ifdef BRO_HAVE_VULKAN
@@ -154,6 +223,7 @@ static unsigned section_count, textured_sections;
 static unsigned long skinned_draws, unskinned_draws;    /* draws of skinned sections, with and without their bones */
 static float skin_corners[65536 * NGL_CORNER_FLOATS];   /* one skinned draw's corners */
 static float foam_corners[65536 * NGL_CORNER_FLOATS];   /* an ocean draw's foam's corners */
+static float dyn_corners[2u * 65536u * NGL_CORNER_FLOATS];  /* [waw-decomp/bro1] 2026-12-08 B3: a cdWorld draw's dynamic-light passes */
 static unsigned long section_results[NGL_SECTION_RESULTS];
 static struct ngl_vk_mesh_draw mesh_draws[MAX_MESH_DRAWS];
 static float effect_corners[EFFECT_QUADS * 4 * NGL_CORNER_FLOATS];   /* one effect draw's corners */
@@ -170,6 +240,9 @@ static struct {
 } effect_groups[EFFECT_GROUPS];
 static unsigned effect_group_count;
 static int describing_effects;
+/* [waw-decomp/bro1] 2026-12-07 an F2 test "shot" frame: saved (BRO_VK_DUMP_PATH) without the per-draw description that
+ * BRO_VK_DUMP frames print (thousands of log lines a frame: on a busy disk the tours stalled 20-126 s a shot) */
+static int f2_dump_only;
 static unsigned long described_frame;     /* the frame being described */
 /* [acct2-bro] 2026-11-28 bro1128 F1: nglTexture -> ngl_vk's number, an open hash (it was a list searched from the
  * start at every look-up: up to 2048 compares for each section without a texture, each frame) */
@@ -223,11 +296,23 @@ static uint32_t texture_identity(uint32_t texture)
     return MEM32(texture + 0x54u) ^ (MEM32(texture + 0x10u) << 16) ^ MEM32(texture + 0x14u);
 }
 
+/* [bro1-native1] 2026-12-15 what this frame made so far (ngl_present.h) */
+static struct ngl_present_made made_now;
+
+static int64_t host_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000ll + t.tv_nsec;
+}
+
 /* ngl_vk's number for a texture the game loaded, made the first time; 0 if it has no pixels. */
 static uint32_t vk_texture_for(uint32_t texture)
 {
     const struct ngl_loaded_texture *loaded;
     uint32_t slot = vk_texture_slot(texture), vk;
+    int64_t began;
 
     if (vk_textures[slot].texture == texture) {
         if (vk_textures[slot].ident == texture_identity(texture))
@@ -241,11 +326,14 @@ static uint32_t vk_texture_for(uint32_t texture)
     loaded = ngl_texture_loaded(texture);
     if (!loaded)
         return 0;
+    began = host_ns();
     vk = vk_texture_count == MAX_VK_TEXTURES ? 0
        : loaded->level_count > 1
            ? ngl_vk_texture_levels((const void *const *)loaded->levels, loaded->level_count, loaded->width,
                                    loaded->height)
            : ngl_vk_texture(loaded->pixels, loaded->width, loaded->height);
+    made_now.textures++;
+    made_now.texture_ns += host_ns() - began;
     if (!vk) {      /* [acct2-bro] 2026-11-28 bro1128 F1: refused (the LRU's place, see above) */
         uint32_t made = 0, room = 0;
         /* a pool's refusal when the pools hold a quarter or more; else this texture's own (its size, the GPU's
@@ -329,6 +417,7 @@ static int vk_mesh_for(uint32_t section)
     uint32_t data = ngl_mesh_section_data(section), slot = (section >> 4) * 2654435761u & (SECTION_SLOTS - 1);
     uint32_t shape = section_shape(section);
     struct ngl_section_triangles t;
+    int64_t began;
     int older = 0;                  /* [acct2-bro] 2026-11-28 bro1128 F1: an entry at these addresses, another shape */
 
     while (sections[slot].section && (sections[slot].section != section || sections[slot].data != data ||
@@ -362,10 +451,14 @@ static int vk_mesh_for(uint32_t section)
     sections[slot].section = section;
     sections[slot].data = data;
     sections[slot].shape = shape;
+    began = host_ns();
     sections[slot].result = ngl_mesh_section_triangles(section, &t);
     section_results[sections[slot].result]++;
-    if (sections[slot].result == NGL_SECTION_OK) {
+    if (sections[slot].result == NGL_SECTION_OK)
         sections[slot].vk = ngl_vk_mesh(t.corners, t.corner_count, t.indices, t.index_count);
+    made_now.sections++;
+    made_now.section_ns += host_ns() - began;
+    if (sections[slot].result == NGL_SECTION_OK) {
         if (!sections[slot].vk) {   /* [acct2-bro] 2026-11-28 bro1128 F1: refused; made again after the forget */
             uint32_t corners = 0, room = 0;
 
@@ -531,6 +624,11 @@ static int scene_rank(uint32_t scene)
         if (ranked_scenes[i] == scene)
             return (int)i;
     return -1;
+}
+
+int ngl_present_scene_rank(uint32_t scene)
+{
+    return scene_rank(scene);
 }
 
 /* A scene's class this frame (frame_meshes sets the table first); a scene with no meshes by its rank, else the world's
@@ -839,6 +937,8 @@ static void pull_toward_eye(float view_projection[16], float steps, float pull)
 static uint32_t target_w = SCREEN_WIDTH, target_h = SCREEN_HEIGHT;    /* the target's size (ngl_present_frame) */
 static unsigned long pcuv_slopes;   /* ShaderPCUV draws given their slope (frame_meshes) */
 static int widescreen(void);
+static float shown_screen_width;    /* [waw-decomp/bro1] 2026-12-01 defined below (640, 853, or 480 x the aspect) */
+static struct bro_hud_place frame_place;    /* [waw-decomp/bro1] 2026-12-01 Hor+: this frame's 2D placement */
 
 static int decal_slope_scaled(void)
 {
@@ -849,9 +949,43 @@ static int decal_slope_scaled(void)
     return on;
 }
 
+/* [waw-decomp/bro1] 2026-12-07 add23: display.shadows (BRO_SHADOWS), the shadow quality. "original" (the default):
+ * the sun's shadow as before (frame_meshes: R_RenderTestShadow's soldiers cast it on [waw-decomp/bro1] 2026-12-07
+ * the world). "off": frame_meshes hands ngl_vk no casters, no shadowed draws and no [waw-decomp/bro1] 2026-12-07
+ * shadow map (ngl_vk_set_sun_shadow(NULL, ...)), so ngl_vk draws no shadow pass and the [waw-decomp/bro1] 2026-12-07
+ * world is lit as with no shadow. Decided here, on the host: the game still makes its [waw-decomp/bro1] 2026-12-07
+ * shadow scene each frame (r_testshadow is left alone); those meshes were never drawn [waw-decomp/bro1] 2026-12-07
+ * on screen. Read again at the next frame after ngl_present_shadows_reload (the F2 [waw-decomp/bro1] 2026-12-07
+ * window). [waw-decomp/bro1] 2026-12-07 */
+static int shadows_setting = -1;    /* [waw-decomp/bro1] 2026-12-07 -1: not read yet, 0: original, 1: off */
+void ngl_present_shadows_reload(void)                                               /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    shadows_setting = -1;                                                           /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+static int shadows_off(void)                                                        /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    if (shadows_setting < 0) {                                                      /* [waw-decomp/bro1] 2026-12-07 */
+        const char *text = bro_setting_text("display.shadows", "BRO_SHADOWS");      /* [waw-decomp/bro1] 2026-12-07 */
+        char word[16];                                                              /* [waw-decomp/bro1] 2026-12-07 */
+        size_t i;                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+        for (i = 0; text && text[i] && i + 1 < sizeof word; i++)                    /* [waw-decomp/bro1] 2026-12-07 */
+            word[i] = text[i] >= 'A' && text[i] <= 'Z'                              /* [waw-decomp/bro1] 2026-12-07 */
+                      ? (char)(text[i] - 'A' + 'a') : text[i];                      /* [waw-decomp/bro1] 2026-12-07 */
+        word[i] = '\0';                                                             /* [waw-decomp/bro1] 2026-12-07 */
+        shadows_setting = !strcmp(word, "off") || !strcmp(word, "0") ||             /* [waw-decomp/bro1] 2026-12-07 */
+                          !strcmp(word, "false");                                   /* [waw-decomp/bro1] 2026-12-07 */
+        if (text && !shadows_setting && strcmp(word, "original"))                   /* [waw-decomp/bro1] 2026-12-07 */
+            fprintf(stderr, "[present] display.shadows = \"%s\" isn't "             /* [waw-decomp/bro1] 2026-12-07 */
+                    "original or off; original is used\n", text);                   /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[present] the sun's shadow: %s\n", shadows_setting         /* [waw-decomp/bro1] 2026-12-07 */
+                ? "off (display.shadows): no shadow pass" : "original");            /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    return shadows_setting;                                                         /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
 static float decal_pixel_scale(void)
 {
-    const float screen_w = widescreen() ? SCREEN_WIDTH * (4.0f / 3.0f) : (float)SCREEN_WIDTH;
+    /* [waw-decomp/bro1] 2026-12-01 the frame's own screen width (Hor+: 480 x the picture's aspect) */
+    const float screen_w = shown_screen_width > 0.0f ? shown_screen_width : (float)SCREEN_WIDTH;
     const float across = (float)target_w / screen_w, down = (float)target_h / (float)SCREEN_HEIGHT;
     const float s = across < down ? across : down;
 
@@ -1023,7 +1157,9 @@ static unsigned frame_meshes(void)
                     : classed_as[j] == SCENE_FRONT ? " (in front)" : " (far)");
     }
 
-    int projected = casters > 0 && ngl_mesh_projector(light_view_projection);
+    /* [waw-decomp/bro1] 2026-12-07 add23: shadows off: no projector, so nothing casts or takes the shadow */
+    int projected = !shadows_off() && casters > 0 &&                                /* [waw-decomp/bro1] 2026-12-07 */
+                    ngl_mesh_projector(light_view_projection);                      /* [waw-decomp/bro1] 2026-12-07 */
 
     for (unsigned i = 0; i < count && n < MAX_MESH_DRAWS; i++) {
         unsigned section_total, order[MAX_ORDERED];
@@ -1097,8 +1233,52 @@ static unsigned frame_meshes(void)
 #if defined(NGL_VK_FINAL_ALPHA_CUT)
             mesh_draws[n].final_cut = 0;            /* F3 */
 #endif
+#if defined(NGL_VK_DRAW_CUT)
+            {   /* [waw-decomp/bro1] 2026-12-01 the class's own alpha test, as its game draw sets it, rounded to 8
+                 * bits as the NV2A's combiner output is (proof/PROOF-draw-cut.md) */
+                float cut_ref = 0.0f;
+                unsigned cut_func = 0;
+                int cut_final = 0;
+                static unsigned long cut_draws, cut_four_lights;
+
+                mesh_draws[n].cut_func = NGL_VK_CUT_NONE;
+                mesh_draws[n].cut_flags = 0;
+                mesh_draws[n].cut_ref = 0.0f;
+#if !defined(NGL_VK_CUT_FINAL)
+                mesh_draws[n].alpha_test_func = NGL_VK_CUT_NONE;
+                mesh_draws[n].alpha_test_flags = 0;
+                mesh_draws[n].alpha_test_ref = 0.0f;
+#endif
+                if (ngl_mesh_section_cut(section, &cut_ref, &cut_func, &cut_final)) {
+#if defined(NGL_VK_CUT_FINAL)  /* the first draft: one test, on the final alpha with FINAL */
+                    mesh_draws[n].cut_func = (uint8_t)cut_func;
+                    mesh_draws[n].cut_ref = cut_ref;
+                    mesh_draws[n].cut_flags = (uint8_t)(NGL_VK_CUT_ROUND_8BIT |
+                        (cut_final ? NGL_VK_CUT_FINAL | NGL_VK_CUT_ANY_MODE : 0u));
+#else                           /* the kill on the texture's alpha, or the fixed-function test on the final alpha */
+                    if (cut_final) {
+                        mesh_draws[n].alpha_test_func = (uint8_t)cut_func;
+                        mesh_draws[n].alpha_test_ref = cut_ref;
+                        mesh_draws[n].alpha_test_flags = (uint8_t)NGL_VK_CUT_ROUND_8BIT;
+                    } else {
+                        mesh_draws[n].cut_func = (uint8_t)cut_func;
+                        mesh_draws[n].cut_ref = cut_ref;
+                        mesh_draws[n].cut_flags = (uint8_t)NGL_VK_CUT_ROUND_8BIT;
+                    }
+#endif
+                    cut_draws++;
+                    cut_four_lights += list[i].extra_light_count >= 3;  /* the old carrier would have lost it */
+                    if (cut_draws == 1 || cut_draws % 200000 == 0)
+                        fprintf(stderr, "[cut] %lu draws with their class's own alpha test, %lu with four lights (the "
+                                "old fourth-light carrier would have dropped those)\n", cut_draws, cut_four_lights);
+                }
+            }
+#endif
             if (ngl_mesh_section_bone_count(section)) {
                 uint32_t corners = ngl_mesh_skinned_corners(&list[i], section, skin_corners, 65536);
+
+                if (corners)        /* [waw-decomp/bro1] 2026-12-07 B2 */
+                    corners = ngl_mesh_uv_anim_corners(&list[i], section, skin_corners, corners, 65536);
 
                 mesh_draws[n].corners = corners ? frame_corners(skin_corners, corners) : 0;
                 if (mesh_draws[n].corners)
@@ -1115,6 +1295,8 @@ static unsigned frame_meshes(void)
                                                65536);
                 corners = ocean >= 0 ? (uint32_t)ocean
                                      : ngl_mesh_drifted_corners(section, skin_corners, 65536);   /* a sky's */
+                if (ocean < 0)      /* [waw-decomp/bro1] 2026-12-07 B2 */
+                    corners = ngl_mesh_uv_anim_corners(&list[i], section, skin_corners, corners, 65536);
                 mesh_draws[n].corners = corners ? frame_corners(skin_corners, corners) : 0;
                 if (ocean >= 0 && !mesh_draws[n].corners)
                     continue;       /* the ocean without its waves would be drawn at the node's own height */
@@ -1211,6 +1393,55 @@ static unsigned frame_meshes(void)
                 note_order(n, list[i].scene, 0, 0.0f);     /* [acct2-bro] bro1128 F2: cdOcean's opaque-list node */
                 n++;
             }
+/* [waw-decomp/bro1] 2026-12-08 B3 needs both stages clamped (cdWorld_Draw sets ADDRESSU/V/W 3, CLAMP, on all four):
+ * outside a light's disc the coordinates leave 0..1 and a repeated texture would put the disc's middle back. r6's
+ * ngl_vk clamps the base texture only (NGL_VK_ADDRESS_CLAMP); the second (set 1) waits for the renderer owners'
+ * NGL_VK_ADDRESS_BLEND_CLAMP. Until then nothing is drawn (no pass drawn half right). */
+#if defined(NGL_VK_PAIR_SUM) && defined(NGL_VK_DRAW_CUT) && !defined(NGL_VK_CUT_FINAL) && defined(NGL_VK_DRAW_ADDRESS) && \
+    defined(NGL_VK_ADDRESS_BLEND_CLAMP)
+            {   /* [waw-decomp/bro1] 2026-12-08 B3: cdWorld_Draw's dynamic-light passes after its base pass (ngl_mesh
+                 * ngl_mesh_dynlight_passes): "dynamiclight" in both stages, the two lights' discs summed (pair_sum:
+                 * t0 x w0 + t1 x w1, its alpha too), added by that alpha (SRC_ALPHA, ONE), alpha test GREATER 0,
+                 * unlit, no fog, the base pass's depth (LEQUAL, same corners and matrices) */
+                uint32_t per = 0, base_at = foam ? n - 2u : n - 1u;
+                const int passes = ngl_mesh_dynlight_passes(&list[i], section, dyn_corners, 2u * 65536u, &per);
+                const uint32_t dyn_texture = passes ? vk_texture_for(ngl_mesh_dynlight_texture()) : 0;
+                static unsigned long dyn_draws;
+
+                for (int p = 0; p < passes && dyn_texture && n < MAX_MESH_DRAWS; p++) {
+                    const uint32_t at = frame_corners(&dyn_corners[(size_t)p * per * NGL_CORNER_FLOATS], per);
+
+                    if (!at)
+                        break;
+                    mesh_draws[n] = mesh_draws[base_at];
+                    mesh_draws[n].texture = mesh_draws[n].blend_texture = dyn_texture;
+                    mesh_draws[n].lightmap = 0;
+                    mesh_draws[n].env_texture = mesh_draws[n].env_mask = 0;
+                    mesh_draws[n].blend_by_alpha = mesh_draws[n].blend_light = 0;
+                    mesh_draws[n].corner_alpha = 0;
+                    mesh_draws[n].shading = NGL_VK_SHADE_UNLIT;
+                    mesh_draws[n].alpha = NGL_VK_ALPHA_BLEND;
+                    mesh_draws[n].blend = NGL_VK_BLEND_ADD;
+                    mesh_draws[n].pair_sum = 1;
+                    mesh_draws[n].corners = at;
+                    mesh_draws[n].address = NGL_VK_ADDRESS_TAG |
+                        NGL_VK_ADDRESS_CLAMP << NGL_VK_ADDRESS_AT_TEXTURE |
+                        NGL_VK_ADDRESS_CLAMP << NGL_VK_ADDRESS_AT_BLEND_TEXTURE;
+                    mesh_draws[n].fog[0] = mesh_draws[n].fog[1] = mesh_draws[n].fog[2] = 0.0f;   /* no fog */
+                    mesh_draws[n].cut_func = NGL_VK_CUT_NONE;
+                    mesh_draws[n].cut_flags = 0;
+                    mesh_draws[n].alpha_test_func = NGL_VK_CUT_GREATER;     /* cdWorld_Draw: GREATER, ref 0 */
+                    mesh_draws[n].alpha_test_ref = 0.0f;
+                    mesh_draws[n].alpha_test_flags = (uint8_t)NGL_VK_CUT_ROUND_8BIT;
+                    mesh_draws[n].shadow_caster = mesh_draws[n].sun_shadowed = 0;
+                    note_order(n, list[i].scene, 0, 0.0f);     /* in cdWorld's own node, after its base pass */
+                    n++;
+                    if (++dyn_draws <= 4 || dyn_draws % 5000 == 0)
+                        fprintf(stderr, "[dynlight] pass %d of %d, %u corners, texture %u; %lu passes drawn\n", p + 1,
+                                passes, per, dyn_texture, dyn_draws);
+                }
+            }
+#endif
         }
     }
     if (describing_effects) {
@@ -1332,6 +1563,9 @@ static uint32_t kept_map_vk;            /* its ngl_vk texture; 0: no map is kept
 static unsigned long kept_map_locks;    /* ngl_texture_lock_count() when it was kept */
 static int frame_has_meshes;            /* this frame draws the world (set by ngl_present_frame) */
 
+/* [waw-decomp/bro1] 2026-12-01 Hor+ (hor_plus_frame): the game's quad each six corners came from, NULL for none */
+static const struct ngl_quad *quad_source[MAX_VERTICES / 6u];
+
 /* This frame's vertices: the locked picture over the whole screen (when there is one: picture_texture not 0), then
  * each quad. */
 static unsigned frame_vertices(uint32_t picture_texture, int placeholders, unsigned *drawn, unsigned *placeheld)
@@ -1377,8 +1611,12 @@ static unsigned frame_vertices(uint32_t picture_texture, int placeholders, unsig
     }
     at = picture_texture ? add_quad(0, screen_x, screen_y, corner_u, corner_v, opaque, 1.0f, 0) : 0;
 quads_after_background:
+    for (i = 0; i < at / 6u; i++)
+        quad_source[i] = NULL;          /* [waw-decomp/bro1] 2026-12-01 the background: no game quad */
     for (i = 0; i < count && at + 6 <= MAX_VERTICES; i++) {
         const struct ngl_quad *q = &quads[i];
+
+        quad_source[at / 6u] = q;       /* [waw-decomp/bro1] 2026-12-01 Hor+: which quad these corners are */
 
         uint32_t vk_texture = q->texture && q->texture != picture_texture ? vk_texture_for(q->texture) : 0;
         /* a picture RE_RegisterShader named that no texture has (yet): the original drew ngl's white texture */
@@ -1666,43 +1904,64 @@ static void game_glow(int meshes)
     ngl_vk_set_glow(spread, 2.0f * glow_alpha(blur), passes, glow_alpha(add), 0.0f, NULL);
 }
 
+/* A saved frame (BRO_VK_DUMP, the F2 test's "shot"): the target and the [waw-decomp/bro1] 2026-12-07
+ * game's picture as they were at the frame, and where it goes. save_target [waw-decomp/bro1] 2026-12-07
+ * wrote the file in the frame (a 1280 x 960 PPM, 3 bytes a call): the frame [waw-decomp/bro1] 2026-12-07
+ * and every one behind it waited. Now the frame copies what it needs and [waw-decomp/bro1] 2026-12-07
+ * hands it to the screenshots' writer thread (bro_writer_submit); a full [waw-decomp/bro1] 2026-12-07
+ * queue drops it (logged). BRO_DUMP_SYNC=1: written in the frame, as before. */     /* [waw-decomp/bro1] 2026-12-07 */
+struct dump {                                                                        /* [waw-decomp/bro1] 2026-12-07 */
+    unsigned long frame;                                                             /* [waw-decomp/bro1] 2026-12-07 */
+    char path[1024];                                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    const uint8_t *pixels;              /* the target, RGBA, width x height [waw-decomp/bro1] 2026-12-07 */
+    const uint8_t *picture;             /* the game's, BGRA, pitch apart; or NULL [waw-decomp/bro1] 2026-12-07 */
+    uint32_t width, height, picture_width, picture_height, pitch;                    /* [waw-decomp/bro1] 2026-12-07 */
+    uint8_t ramp[3][256];                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    int ramped;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+};                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
 /* Save the target as a picture (RGBA in, RGB out), and say how far it is from the game's picture it was drawn from
  * when the two are the same size (then each target pixel is one picture pixel). */
-static void save_target(unsigned long frame, const char *path, const uint8_t *picture, uint32_t picture_width,
-                        uint32_t picture_height, uint32_t pitch)
+static void write_target(const struct dump *d)                                       /* [waw-decomp/bro1] 2026-12-07 */
 {
-    uint32_t width, height, i;
+    const uint32_t width = d->width, height = d->height;                             /* [waw-decomp/bro1] 2026-12-07 */
+    const uint32_t picture_width = d->picture_width;                                 /* [waw-decomp/bro1] 2026-12-07 */
+    const uint32_t picture_height = d->picture_height;                               /* [waw-decomp/bro1] 2026-12-07 */
+    const uint32_t pitch = d->pitch;                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    const uint8_t *pixels = d->pixels, *picture = d->picture;                        /* [waw-decomp/bro1] 2026-12-07 */
+    const unsigned long frame = d->frame;                                            /* [waw-decomp/bro1] 2026-12-07 */
+    const char *path = d->path, *why;                                                /* [waw-decomp/bro1] 2026-12-07 */
+    uint32_t i;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
     unsigned long difference = 0, largest = 0;
     uint32_t left = UINT32_MAX, top = UINT32_MAX, right = 0, bottom = 0;   /* where they differ */
-    const uint8_t *pixels = ngl_vk_target_pixels(&width, &height);
     unsigned long lit = 0;
     unsigned long alpha_zero = 0, alpha_full = 0;  /* [acct2-ocr] 2026-11-13: the target's alpha (the glow's mask) */
     double alpha_sum = 0.0, masked_sum = 0.0;
-    FILE *out;
-    uint8_t ramp[3][256];
-    const int ramped = game_gamma_ramp(ramp);
+    char head[48];                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    const int head_bytes = snprintf(head, sizeof head, "P6\n%u %u\n255\n", width,    /* [waw-decomp/bro1] 2026-12-07 */
+                                    height);                                         /* [waw-decomp/bro1] 2026-12-07 */
+    const size_t bytes = (size_t)head_bytes + (size_t)width * height * 3u;           /* [waw-decomp/bro1] 2026-12-07 */
+    uint8_t *file = (uint8_t *)malloc(bytes), *out;                                  /* [waw-decomp/bro1] 2026-12-07 */
 
-    if (!pixels)
-        return;
-    out = fopen(path, "wb");
-    if (!out) {
-        fprintf(stderr, "[ngl] Vulkan: can't write %s\n", path);
+    if (!file) {                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[ngl] Vulkan: can't write %s (no memory)\n", path);         /* [waw-decomp/bro1] 2026-12-07 */
         return;
     }
-    fprintf(out, "P6\n%u %u\n255\n", width, height);
+    memcpy(file, head, (size_t)head_bytes);                                          /* [waw-decomp/bro1] 2026-12-07 */
+    out = file + head_bytes;            /* the PPM made in memory, written below [waw-decomp/bro1] 2026-12-07 */
     for (i = 0; i < width * height; i++) {
         lit += (pixels[i * 4] | pixels[i * 4 + 1] | pixels[i * 4 + 2]) != 0;
         alpha_zero += pixels[i * 4 + 3] == 0;
         alpha_full += pixels[i * 4 + 3] == 255;
         alpha_sum += pixels[i * 4 + 3];
         masked_sum += (double)pixels[i * 4 + 3] * (pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2]) / 3.0;
-        if (picture_width == width && picture_height == height) {
+        if (picture && picture_width == width && picture_height == height) {         /* [waw-decomp/bro1] 2026-12-07 */
             const uint8_t *source = picture + (size_t)(i / width) * pitch + (size_t)(i % width) * 4;
             int c;
 
             for (c = 0; c < 3; c++) {      /* target red, green, blue; picture blue, green, red */
-                int d = (int)pixels[i * 4 + c] - (int)source[2 - c];
-                unsigned long size = (unsigned long)(d < 0 ? -d : d);
+                int diff = (int)pixels[i * 4 + c] - (int)source[2 - c];              /* [waw-decomp/bro1] 2026-12-07 */
+                unsigned long size = (unsigned long)(diff < 0 ? -diff : diff);       /* [waw-decomp/bro1] 2026-12-07 */
 
                 difference += size;
                 if (size > largest)
@@ -1717,26 +1976,108 @@ static void save_target(unsigned long frame, const char *path, const uint8_t *pi
                 }
             }
         }
-        if (ramped) {               /* as the game's ramp shows it */
-            const uint8_t shown[3] = {ramp[0][pixels[i * 4]], ramp[1][pixels[i * 4 + 1]], ramp[2][pixels[i * 4 + 2]]};
-
-            fwrite(shown, 1, 3, out);
+        if (d->ramped) {            /* as the game's ramp shows it [waw-decomp/bro1] 2026-12-07 */
+            out[i * 3] = d->ramp[0][pixels[i * 4]];                                  /* [waw-decomp/bro1] 2026-12-07 */
+            out[i * 3 + 1] = d->ramp[1][pixels[i * 4 + 1]];                          /* [waw-decomp/bro1] 2026-12-07 */
+            out[i * 3 + 2] = d->ramp[2][pixels[i * 4 + 2]];                          /* [waw-decomp/bro1] 2026-12-07 */
         } else {
-            fwrite(pixels + (size_t)i * 4, 1, 3, out);
+            memcpy(out + (size_t)i * 3, pixels + (size_t)i * 4, 3);                  /* [waw-decomp/bro1] 2026-12-07 */
         }
     }
-    fclose(out);
+    why = bro_writer_write_file(path, file, bytes, 0);                               /* [waw-decomp/bro1] 2026-12-07 */
+    free(file);                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    if (why) {                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[ngl] Vulkan: can't write %s (%s)\n", path, why);           /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
     fprintf(stderr, "[ngl] Vulkan: frame %lu saved to %s, %ux%u (%lu pixels not black)\n", frame, path, width, height,
             lit);
     if (width && height)        /* [acct2-ocr] 2026-11-13: what the glow (audit #2) would take as its mask */
         fprintf(stderr, "[ngl] Vulkan: frame %lu alpha: %lu of %lu pixels 0, %lu 255, mean %.1f; color x alpha mean "
                 "%.1f (of 255)\n", frame, alpha_zero, (unsigned long)width * height, alpha_full,
                 alpha_sum / ((double)width * height), masked_sum / (255.0 * width * height));
-    if (picture_width == width && picture_height == height)
+    if (picture && picture_width == width && picture_height == height)               /* [waw-decomp/bro1] 2026-12-07 */
         fprintf(stderr, "[ngl] Vulkan: frame %lu differs from the game's picture by %.3f on average, %lu at most "
                 "(of 255)\n", frame, (double)difference / ((double)width * height * 3), largest);
     if (largest)
         fprintf(stderr, "[ngl] Vulkan: frame %lu differs within (%u,%u)-(%u,%u)\n", frame, left, top, right, bottom);
+}                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+/* a bro_writer_job: the dump and its copies are one block [waw-decomp/bro1] 2026-12-07 */
+static void dump_run(void *job, int discard)                                         /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    if (!discard)                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+        write_target((const struct dump *)job);                                      /* [waw-decomp/bro1] 2026-12-07 */
+    free(job);                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+static void save_target(unsigned long frame, const char *path,                       /* [waw-decomp/bro1] 2026-12-07 */
+                        const uint8_t *picture, uint32_t picture_width,              /* [waw-decomp/bro1] 2026-12-07 */
+                        uint32_t picture_height, uint32_t pitch)                     /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    static int sync = -1;                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    static unsigned long dropped;                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    struct dump here, *d;                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    size_t target_bytes, picture_bytes = 0;                                          /* [waw-decomp/bro1] 2026-12-07 */
+    int queued;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+    memset(&here, 0, sizeof here);                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    here.pixels = ngl_vk_target_pixels(&here.width, &here.height);                   /* [waw-decomp/bro1] 2026-12-07 */
+    if (!here.pixels)                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    here.frame = frame;                                                              /* [waw-decomp/bro1] 2026-12-07 */
+    snprintf(here.path, sizeof here.path, "%s", path);                               /* [waw-decomp/bro1] 2026-12-07 */
+    here.ramped = game_gamma_ramp(here.ramp);                                        /* [waw-decomp/bro1] 2026-12-07 */
+    /* the picture only when it is compared: the same size [waw-decomp/bro1] 2026-12-07 */
+    if (picture && here.height && picture_width == here.width                        /* [waw-decomp/bro1] 2026-12-07 */
+        && picture_height == here.height) {                                          /* [waw-decomp/bro1] 2026-12-07 */
+        here.picture = picture;                                                      /* [waw-decomp/bro1] 2026-12-07 */
+        here.picture_width = picture_width;                                          /* [waw-decomp/bro1] 2026-12-07 */
+        here.picture_height = picture_height;                                        /* [waw-decomp/bro1] 2026-12-07 */
+        here.pitch = pitch;                                                          /* [waw-decomp/bro1] 2026-12-07 */
+        picture_bytes = (size_t)(picture_height - 1) * pitch                         /* [waw-decomp/bro1] 2026-12-07 */
+                        + (size_t)picture_width * 4;                                 /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    if (sync < 0) {                                                                  /* [waw-decomp/bro1] 2026-12-07 */
+        const char *v = getenv("BRO_DUMP_SYNC");                                     /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        sync = v && v[0] == '1';                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        if (sync)                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+            fprintf(stderr, "[ngl] BRO_DUMP_SYNC=1: frames saved in the frame\n");   /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    if (sync || bro_writer_room() <= 0) {                                            /* [waw-decomp/bro1] 2026-12-07 */
+        if (sync) {                                                                  /* [waw-decomp/bro1] 2026-12-07 */
+            write_target(&here);                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        } else if (dropped++ < 8 || dropped % 100 == 0) {                            /* [waw-decomp/bro1] 2026-12-07 */
+            fprintf(stderr, "[ngl] Vulkan: frame %lu: the writer's queue is "        /* [waw-decomp/bro1] 2026-12-07 */
+                    "full; %s left out (%lu so far; BRO_DUMP_SYNC=1 waits "          /* [waw-decomp/bro1] 2026-12-07 */
+                    "instead)\n", frame, path, dropped);                             /* [waw-decomp/bro1] 2026-12-07 */
+        }                                                                            /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    /* one block: the dump, the target's pixels, the picture's rows (the game [waw-decomp/bro1] 2026-12-07
+     * rewrites both after this frame) */                                            /* [waw-decomp/bro1] 2026-12-07 */
+    target_bytes = (size_t)here.width * here.height * 4u;                            /* [waw-decomp/bro1] 2026-12-07 */
+    if (!(d = (struct dump *)malloc(sizeof *d + target_bytes + picture_bytes))) {    /* [waw-decomp/bro1] 2026-12-07 */
+        write_target(&here);            /* no memory for the copies: in the frame [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    *d = here;                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+    memcpy(d + 1, here.pixels, target_bytes);                                        /* [waw-decomp/bro1] 2026-12-07 */
+    d->pixels = (const uint8_t *)(d + 1);                                            /* [waw-decomp/bro1] 2026-12-07 */
+    if (picture_bytes) {                                                             /* [waw-decomp/bro1] 2026-12-07 */
+        memcpy((uint8_t *)(d + 1) + target_bytes, picture, picture_bytes);           /* [waw-decomp/bro1] 2026-12-07 */
+        d->picture = (const uint8_t *)(d + 1) + target_bytes;                        /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    queued = bro_writer_submit(dump_run, d);                                         /* [waw-decomp/bro1] 2026-12-07 */
+    if (queued < 0) {                   /* no writer thread: in the frame [waw-decomp/bro1] 2026-12-07 */
+        dump_run(d, 0);                                                              /* [waw-decomp/bro1] 2026-12-07 */
+    } else if (!queued) {                                                            /* [waw-decomp/bro1] 2026-12-07 */
+        free(d);                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        if (dropped++ < 8 || dropped % 100 == 0)                                     /* [waw-decomp/bro1] 2026-12-07 */
+            fprintf(stderr, "[ngl] Vulkan: frame %lu: the writer's queue is "        /* [waw-decomp/bro1] 2026-12-07 */
+                    "full; %s left out (%lu so far)\n", frame, path, dropped);       /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
 }
 
 /* Whether frame is one of the comma-separated numbers in list. */
@@ -1762,8 +2103,253 @@ static int resize_follows_window = -1;  /* [waw-decomp/bro1] 1: the target follo
 static uint32_t resize_width, resize_height;    /* [waw-decomp/bro1] a window size not yet applied, 0 for none */
 static float shown_screen_width = 640.0f;       /* [waw-decomp/bro1] the last frame's screen width (640 or 853) */
 
+/* [waw-decomp/bro1] 2026-12-01 glyphkit (ngl_font.c): how the game's 2D units land on the target, as this file draws
+ * the quads: the screen (shown_screen_width x 480; the world's x's are the game's times 4/3 with display.widescreen)
+ * scaled to fit the target and centered. *sx / *sy: target pixels a game unit across / down; *ox / *oy: where the
+ * game's (0, 0) lands. Last frame's values (the target's size can change between frames). */
+void ngl_present_pixels_per_unit(float *sx, float *sy, float *ox, float *oy)
+{
+    const float sw = shown_screen_width > 0.0f ? shown_screen_width : (float)SCREEN_WIDTH;
+    const float across = (float)target_w / sw, down = (float)target_h / (float)SCREEN_HEIGHT;
+    float s = across < down ? across : down;
+
+    if (!(s > 0.0f) || !isfinite(s))
+        s = 1.0f;
+    if (frame_place.active) {       /* [waw-decomp/bro1] 2026-12-01 Hor+: the middle group's place (hor_plus_frame) */
+        if (sx)
+            *sx = s * frame_place.layout_stretch * frame_place.scale;
+        if (sy)
+            *sy = s * frame_place.scale;
+        if (ox)
+            *ox = ((float)target_w - sw * s) * 0.5f + frame_place.group_x[BRO_HUD_CENTER] * s;
+        if (oy)
+            *oy = ((float)target_h - (float)SCREEN_HEIGHT * s) * 0.5f + frame_place.top * s;
+        return;
+    }
+    if (sx)
+        *sx = s * sw / (float)SCREEN_WIDTH;
+    if (sy)
+        *sy = s;
+    if (ox)
+        *ox = ((float)target_w - sw * s) * 0.5f;
+    if (oy)
+        *oy = ((float)target_h - (float)SCREEN_HEIGHT * s) * 0.5f;
+}
+/* [waw-decomp/bro1] 2026-12-07 add23: the port's own crosshair (crosshair.player1, BRO_CROSSHAIR: the shared
+ * f2::xhair crosshair, bro_xhair.cpp). The game's hip-fire crosshair is drawn by [waw-decomp/bro1] 2026-12-07
+ * CG_DrawWeaponReticle (0x00285260) as textured quads: its centre picture (the weapon's [waw-decomp/bro1] 2026-12-07
+ * +0x4bc, "center_dot") and two spread ticks (+0x4c0, "side_small_arc"; [waw-decomp/bro1] 2026-12-07
+ * ngl_texture_load.c, RE_RegisterShader). While the player's own crosshair is on, [waw-decomp/bro1] 2026-12-07
+ * ngl_quad_add hands each textured quad here first, and those pieces are kept out of [waw-decomp/bro1] 2026-12-07
+ * the frame and noted: where they were, their color and fade, how far the ticks stand [waw-decomp/bro1] 2026-12-07
+ * off. So the port's crosshair shows exactly when the game would show its own (not in [waw-decomp/bro1] 2026-12-07
+ * menus or films, not while aiming down the sights once the game has faded its own out, [waw-decomp/bro1] 2026-12-07
+ * nor with the game's crosshair switched off: game.crosshair, 0x008DCE69, which the [waw-decomp/bro1] 2026-12-07
+ * game checks before drawing), in its place and with its color. xhair_draw then adds [waw-decomp/bro1] 2026-12-07
+ * the crosshair as untextured quads (ngl_quad_add_host, as ngl_font.c's key caps), each [waw-decomp/bro1] 2026-12-07
+ * a run of equal pixels from f2::xhair's own rasterizer, sized for this frame's target [waw-decomp/bro1] 2026-12-07
+ * (any size, any frame rate). Off (the default): nothing here runs past [waw-decomp/bro1] 2026-12-07
+ * bro_xhair_replaces_game, and the game's crosshair is drawn as before. Without the F2 [waw-decomp/bro1] 2026-12-07
+ * window (no BRO_HAVE_F2) there is no own crosshair. [waw-decomp/bro1] 2026-12-07 */
+#if defined(BRO_HAVE_F2)                                                            /* [waw-decomp/bro1] 2026-12-07 */
+#define XHAIR_CENTER        "center_dot"        /* [waw-decomp/bro1] 2026-12-07 the game's centre picture */
+#define XHAIR_SIDE          "side_small_arc"    /* [waw-decomp/bro1] 2026-12-07 the game's spread ticks */
+#define XHAIR_MOST_RUNS     2048u               /* [waw-decomp/bro1] 2026-12-07 quads the crosshair at most */
+static struct {                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+    unsigned centers, sides;        /* [waw-decomp/bro1] 2026-12-07 the game's pieces kept out since the last frame */
+    float center_x, center_y;       /* [waw-decomp/bro1] 2026-12-07 the centre picture's middle (game units) */
+    float side_x[2][4], side_y[2][4];   /* [waw-decomp/bro1] 2026-12-07 the first two ticks' corners (game units) */
+    uint32_t color;                 /* [waw-decomp/bro1] 2026-12-07 the game's color (D3DCOLOR) */
+    float z;                        /* [waw-decomp/bro1] 2026-12-07 its depth, for the port's quads */
+    uint32_t blend, blend_arg;                                                      /* [waw-decomp/bro1] 2026-12-07 */
+} xhair_seen;                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+int ngl_present_crosshair_quad(const struct ngl_quad *q)                            /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    int center, i;                                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    if (!q->texture || !bro_xhair_replaces_game())                                  /* [waw-decomp/bro1] 2026-12-07 */
+        return 0;                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    center = ngl_texture_quad_named(q->texture, XHAIR_CENTER);                      /* [waw-decomp/bro1] 2026-12-07 */
+    if (!center && !ngl_texture_quad_named(q->texture, XHAIR_SIDE))                 /* [waw-decomp/bro1] 2026-12-07 */
+        return 0;                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    if (!xhair_seen.centers && !xhair_seen.sides) {                                 /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.color = q->color[0];                                             /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.z = q->z;                                                        /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.blend = q->blend;                                                /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.blend_arg = q->blend_arg;                                        /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    if (center) {                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+        if (!xhair_seen.centers) {                                                  /* [waw-decomp/bro1] 2026-12-07 */
+            xhair_seen.center_x = (q->x[0] + q->x[1] + q->x[2] + q->x[3]) * 0.25f;  /* [waw-decomp/bro1] 2026-12-07 */
+            xhair_seen.center_y = (q->y[0] + q->y[1] + q->y[2] + q->y[3]) * 0.25f;  /* [waw-decomp/bro1] 2026-12-07 */
+            xhair_seen.color = q->color[0];                                         /* [waw-decomp/bro1] 2026-12-07 */
+        }                                                                           /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.centers++;                                                       /* [waw-decomp/bro1] 2026-12-07 */
+    } else {                                                                        /* [waw-decomp/bro1] 2026-12-07 */
+        for (i = 0; i < 4 && xhair_seen.sides < 2; i++) {                           /* [waw-decomp/bro1] 2026-12-07 */
+            xhair_seen.side_x[xhair_seen.sides][i] = q->x[i];                       /* [waw-decomp/bro1] 2026-12-07 */
+            xhair_seen.side_y[xhair_seen.sides][i] = q->y[i];                       /* [waw-decomp/bro1] 2026-12-07 */
+        }                                                                           /* [waw-decomp/bro1] 2026-12-07 */
+        xhair_seen.sides++;                                                         /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    return 1;                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+/* [waw-decomp/bro1] 2026-12-07 The crosshair for this frame, before frame_vertices takes the quads. */
+static void xhair_draw(void)                                                        /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    static struct bro_xhair_run runs[XHAIR_MOST_RUNS];                              /* [waw-decomp/bro1] 2026-12-07 */
+    static int logged;                                                              /* [waw-decomp/bro1] 2026-12-07 */
+    struct bro_xhair_view view;                                                     /* [waw-decomp/bro1] 2026-12-07 */
+    struct ngl_quad q;                                                              /* [waw-decomp/bro1] 2026-12-07 */
+    float sx, sy, ox, oy, mx, my, s, nearest = -1.0f;                               /* [waw-decomp/bro1] 2026-12-07 */
+    const float sw = shown_screen_width > 0.0f ? shown_screen_width                 /* [waw-decomp/bro1] 2026-12-07 */
+                                               : (float)SCREEN_WIDTH;               /* [waw-decomp/bro1] 2026-12-07 */
+    const float across = (float)target_w / sw;                                      /* [waw-decomp/bro1] 2026-12-07 */
+    const float down = (float)target_h / (float)SCREEN_HEIGHT;                      /* [waw-decomp/bro1] 2026-12-07 */
+    unsigned count, i, sides = xhair_seen.sides < 2 ? xhair_seen.sides : 2;         /* [waw-decomp/bro1] 2026-12-07 */
+    int c;                                                                          /* [waw-decomp/bro1] 2026-12-07 */
+    bro_xhair_frame();              /* [waw-decomp/bro1] 2026-12-07 the storage bound the first time, then any change */
+    if (!xhair_seen.centers && !xhair_seen.sides)                                   /* [waw-decomp/bro1] 2026-12-07 */
+        return;                     /* [waw-decomp/bro1] 2026-12-07 the game drew no crosshair: nor does the port */
+    ngl_present_pixels_per_unit(&sx, &sy, &ox, &oy);                                /* [waw-decomp/bro1] 2026-12-07 */
+    s = across < down ? across : down;  /* [waw-decomp/bro1] 2026-12-07 target pixels a screen unit */
+    if (!(s > 0.0f) || !isfinite(s) || !(sx > 0.0f) || !(sy > 0.0f))                /* [waw-decomp/bro1] 2026-12-07 */
+        goto done;                                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    if (xhair_seen.centers) {                                                       /* [waw-decomp/bro1] 2026-12-07 */
+        mx = xhair_seen.center_x;                                                   /* [waw-decomp/bro1] 2026-12-07 */
+        my = xhair_seen.center_y;                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    } else {                        /* [waw-decomp/bro1] 2026-12-07 no centre picture: between the ticks */
+        mx = my = 0.0f;                                                             /* [waw-decomp/bro1] 2026-12-07 */
+        for (i = 0; i < sides; i++)                                                 /* [waw-decomp/bro1] 2026-12-07 */
+            for (c = 0; c < 4; c++) {                                               /* [waw-decomp/bro1] 2026-12-07 */
+                mx += xhair_seen.side_x[i][c] / (4.0f * (float)sides);              /* [waw-decomp/bro1] 2026-12-07 */
+                my += xhair_seen.side_y[i][c] / (4.0f * (float)sides);              /* [waw-decomp/bro1] 2026-12-07 */
+            }                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    memset(&view, 0, sizeof view);                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    view.cx = floorf(ox + mx * sx); /* [waw-decomp/bro1] 2026-12-07 target pixels */
+    view.cy = floorf(oy + my * sy);                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    view.height = (float)SCREEN_HEIGHT * s;                                         /* [waw-decomp/bro1] 2026-12-07 */
+    view.width = sw * s;                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    view.rgba[0] = (float)(xhair_seen.color >> 16 & 0xFFu) / 255.0f;                /* [waw-decomp/bro1] 2026-12-07 */
+    view.rgba[1] = (float)(xhair_seen.color >> 8 & 0xFFu) / 255.0f;                 /* [waw-decomp/bro1] 2026-12-07 */
+    view.rgba[2] = (float)(xhair_seen.color & 0xFFu) / 255.0f;                      /* [waw-decomp/bro1] 2026-12-07 */
+    view.rgba[3] = (float)(xhair_seen.color >> 24) / 255.0f;    /* [waw-decomp/bro1] 2026-12-07 the game's fade */
+    for (i = 0; i < sides; i++)     /* [waw-decomp/bro1] 2026-12-07 the spread: the nearest tick corner, screen units */
+        for (c = 0; c < 4; c++) {                                                   /* [waw-decomp/bro1] 2026-12-07 */
+            const float dx = ox + xhair_seen.side_x[i][c] * sx - view.cx;           /* [waw-decomp/bro1] 2026-12-07 */
+            const float dy = oy + xhair_seen.side_y[i][c] * sy - view.cy;           /* [waw-decomp/bro1] 2026-12-07 */
+            const float d = sqrtf(dx * dx + dy * dy) / s;                           /* [waw-decomp/bro1] 2026-12-07 */
+            if (nearest < 0.0f || d < nearest)                                      /* [waw-decomp/bro1] 2026-12-07 */
+                nearest = d;                                                        /* [waw-decomp/bro1] 2026-12-07 */
+        }                                                                           /* [waw-decomp/bro1] 2026-12-07 */
+    view.spread = nearest > 0.0f ? nearest : 0.0f;                                  /* [waw-decomp/bro1] 2026-12-07 */
+    count = bro_xhair_runs(&view, runs, XHAIR_MOST_RUNS);                           /* [waw-decomp/bro1] 2026-12-07 */
+    if (logged < 3 && count) {                                                      /* [waw-decomp/bro1] 2026-12-07 */
+        logged++;                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[present] own crosshair: %u quads at %.0f,%.0f, %.0f "     /* [waw-decomp/bro1] 2026-12-07 */
+                "lines; the game's %u pieces kept out (spread %.1f)\n", count,      /* [waw-decomp/bro1] 2026-12-07 */
+                view.cx, view.cy, view.height, xhair_seen.centers + xhair_seen.sides, /* [waw-decomp/bro1] 2026-12-07 */
+                view.spread);                                                       /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    for (i = 0; i < count; i++) {                                                   /* [waw-decomp/bro1] 2026-12-07 */
+        const float x0 = ((float)runs[i].x - ox) / sx;                              /* [waw-decomp/bro1] 2026-12-07 */
+        const float y0 = ((float)runs[i].y - oy) / sy;                              /* [waw-decomp/bro1] 2026-12-07 */
+        const float x1 = ((float)(runs[i].x + runs[i].w) - ox) / sx;                /* [waw-decomp/bro1] 2026-12-07 */
+        const float y1 = ((float)(runs[i].y + runs[i].h) - oy) / sy;                /* [waw-decomp/bro1] 2026-12-07 */
+        memset(&q, 0, sizeof q);                                                    /* [waw-decomp/bro1] 2026-12-07 */
+        q.x[0] = x0;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.y[0] = y0;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.x[1] = x1;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.y[1] = y0;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.x[2] = x0;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.y[2] = y1;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.x[3] = x1;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        q.y[3] = y1;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        for (c = 0; c < 4; c++)                                                     /* [waw-decomp/bro1] 2026-12-07 */
+            q.color[c] = runs[i].argb;                                              /* [waw-decomp/bro1] 2026-12-07 */
+        q.z = xhair_seen.z;                                                         /* [waw-decomp/bro1] 2026-12-07 */
+        q.blend = xhair_seen.blend;                                                 /* [waw-decomp/bro1] 2026-12-07 */
+        q.blend_arg = xhair_seen.blend_arg;                                         /* [waw-decomp/bro1] 2026-12-07 */
+        ngl_quad_add_host(&q);      /* [waw-decomp/bro1] 2026-12-07 untextured, after the game's quads at its depth */
+    }                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+done:                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+    memset(&xhair_seen, 0, sizeof xhair_seen);                                      /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+#else                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+int ngl_present_crosshair_quad(const struct ngl_quad *q)                            /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    (void)q;                                                                        /* [waw-decomp/bro1] 2026-12-07 */
+    return 0;                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+#endif                                                                              /* [waw-decomp/bro1] 2026-12-07 */
+
 #if defined(BRO_HAVE_SDL3)
 static SDL_Window *window;
+
+/* [waw-decomp/bro1] 2026-12-01 the Vulkan start's watchdog (a Wine start hung after "Vulkan loader", 1 run in 22,
+ * native1's wn1oa-n_omaha_beach_0): each step of ngl_vk_init BRO can see is logged with its time since the start, and
+ * while a step lasts over 5 s a thread says which one, every 5 s, so a hang names its step. Steps: 1 from
+ * ngl_vk_init to the window's surface (the loader's instance: vkCreateInstance), 2 the surface (make_window_surface),
+ * 3 after it (the GPU, the device, the drawing setup and the swapchain), 0 done. BRO_VK_START_WATCHDOG=0: off (no
+ * thread, no lines). Only log lines: nothing waits on it. */
+#if defined(BRO_HAVE_SDL3)
+static SDL_AtomicInt vk_start_step;
+static Uint64 vk_start_ns;
+static const char *const vk_start_names[] = {
+    "done", "making the Vulkan instance (vkCreateInstance, the loader and its layers)",
+    "making the window's surface (vkCreateWin32SurfaceKHR / SDL_Vulkan_CreateSurface)",
+    "after the surface: the GPU, the device, the drawing setup and the swapchain",
+};
+
+static void vk_start_mark(int step)
+{
+    if (!vk_start_ns)
+        return;
+    SDL_SetAtomicInt(&vk_start_step, step);
+    fprintf(stderr, "[ngl] Vulkan start: %s at %.0f ms\n", step ? vk_start_names[step] : "ngl_vk_init returned",
+            (double)(SDL_GetTicksNS() - vk_start_ns) / 1e6);
+}
+
+static int SDLCALL vk_start_watchdog(void *unused)
+{
+    int last = -1;
+    Uint64 since = SDL_GetTicksNS();
+
+    (void)unused;
+    for (;;) {
+        const int step = SDL_GetAtomicInt(&vk_start_step);
+        const Uint64 now = SDL_GetTicksNS();
+
+        if (!step)
+            return 0;
+        if (step != last) {
+            last = step;
+            since = now;
+        } else if (now - since >= 5000000000ull) {
+            fprintf(stderr, "[ngl] watchdog: the Vulkan start is still %s, %.1f s in that step (%.1f s since "
+                    "ngl_vk_init)\n", vk_start_names[step], (double)(now - since) / 1e9,
+                    (double)(now - vk_start_ns) / 1e9);
+            fflush(stderr);
+            since = now;
+        }
+        SDL_Delay(250);
+    }
+}
+
+static void vk_start_begin(void)
+{
+    const char *setting = getenv("BRO_VK_START_WATCHDOG");
+    SDL_Thread *thread;
+
+    if (setting && setting[0] == '0')
+        return;
+    vk_start_ns = SDL_GetTicksNS();
+    vk_start_mark(1);
+    thread = SDL_CreateThread(vk_start_watchdog, "bro_vk_watchdog", NULL);
+    if (thread)
+        SDL_DetachThread(thread);
+}
+#endif
 
 #if defined(_WIN32)
 /* The SDK builds SDL3 for Windows without its Vulkan part (rexglue-sdk/thirdparty/CMakeLists.txt turns SDL_VULKAN off
@@ -1776,12 +2362,17 @@ static int make_window_surface(void *instance, void *surface, void *user)
 {
     VkWin32SurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
 
+    int failed;
+
     info.hinstance = GetModuleHandleW(NULL);
     info.hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window *)user),
                                              SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
     if (!info.hwnd)
         return -1;
-    return vkCreateWin32SurfaceKHR((VkInstance)instance, &info, NULL, (VkSurfaceKHR *)surface) == VK_SUCCESS ? 0 : -1;
+    vk_start_mark(2);                   /* [waw-decomp/bro1] 2026-12-01 the start's watchdog */
+    failed = vkCreateWin32SurfaceKHR((VkInstance)instance, &info, NULL, (VkSurfaceKHR *)surface) != VK_SUCCESS;
+    vk_start_mark(3);
+    return failed ? -1 : 0;
 }
 
 static const char *const *window_instance_extensions(Uint32 *count)
@@ -1794,7 +2385,12 @@ static const char *const *window_instance_extensions(Uint32 *count)
 
 static int make_window_surface(void *instance, void *surface, void *user)
 {
-    return SDL_Vulkan_CreateSurface((SDL_Window *)user, (VkInstance)instance, NULL, (VkSurfaceKHR *)surface) ? 0 : -1;
+    int made;
+
+    vk_start_mark(2);                   /* [waw-decomp/bro1] 2026-12-01 the start's watchdog */
+    made = SDL_Vulkan_CreateSurface((SDL_Window *)user, (VkInstance)instance, NULL, (VkSurfaceKHR *)surface);
+    vk_start_mark(3);
+    return made ? 0 : -1;
 }
 
 static const char *const *window_instance_extensions(Uint32 *count)
@@ -2028,7 +2624,8 @@ static SDL_DisplayID window_display(int fullscreen)
         fprintf(stderr, "%s%d \"%s\" %dx%d%s%s", i ? "; " : "[ngl] displays: ", i + 1, name ? name : "", bounds.w,
                 bounds.h, ids[i] == SDL_GetPrimaryDisplay() ? " (primary)" : "", i + 1 == count ? "\n" : "");
     }
-    if (setting && setting[0] && strcmp(setting, "0") != 0) {
+    if (setting && setting[0] && strcmp(setting, "0") != 0 &&                        /* [waw-decomp/bro1] 2026-12-07 */
+        SDL_strcasecmp(setting, "auto") != 0) {     /* [waw-decomp/bro1] 2026-12-07 "auto": the system's choice */
         char *end = NULL;
         long n = strtol(setting, &end, 10);
 
@@ -2060,6 +2657,67 @@ static SDL_DisplayID window_display(int fullscreen)
     SDL_free(ids);
     return found;
 }
+
+/* [waw-decomp/bro1] 2026-12-07 display.refresh (BRO_REFRESH, "desktop"): the refresh rate full screen runs at,
+ * as CoD3's "Refresh rate (fullscreen)" row has it. "desktop" (or unset, empty, 0): the desktop's own mode, borderless,
+ * as before (no mode is set, so SDL_SetWindowFullscreen keeps the desktop's mode). A number in Hz: of the display's
+ * full-screen modes (SDL_GetFullscreenDisplayModes) at the desktop's own size and pixel density, the one whose refresh
+ * rate is nearest, set as the window's full-screen mode (SDL_SetWindowFullscreenMode, which copies it: exclusive full
+ * screen at the next SDL_SetWindowFullscreen and each one after it, F2's Display mode too). The size stays the
+ * desktop's, so the target (window_pixels) is the same size either way. Done once when the window is made, on the
+ * display it is made on (display.monitor); a display with no such mode stays borderless. SDL's video part only (no
+ * Vulkan), so the same on Windows. SDL's list is one allocation, freed here; nothing is made per frame. */
+static void choose_fullscreen_mode(SDL_Window *w)                                    /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    const char *setting = bro_setting_text("display.refresh", "BRO_REFRESH");        /* [waw-decomp/bro1] 2026-12-07 */
+    const SDL_DisplayMode *desktop, *best = NULL;                                    /* [waw-decomp/bro1] 2026-12-07 */
+    SDL_DisplayMode **modes = NULL;                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    SDL_DisplayID display;                                                           /* [waw-decomp/bro1] 2026-12-07 */
+    char rates[256];                                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    size_t used = 0;                                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    char *end = NULL;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    double hz, off, best_off = 0.0;                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    int count = 0, i;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+
+    if (!setting || !setting[0] || !SDL_strcasecmp(setting, "desktop") ||            /* [waw-decomp/bro1] 2026-12-07 */
+        !strcmp(setting, "0"))                                                       /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    hz = strtod(setting, &end);                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    if (end == setting || *end != '\0' || !(hz >= 1.0 && hz <= 1000.0)) {            /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[ngl] display.refresh \"%s\" is not \"desktop\" or "        /* [waw-decomp/bro1] 2026-12-07 */
+                "1 to 1000 Hz: the desktop's own (borderless)\n", setting);          /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    display = SDL_GetDisplayForWindow(w);                                            /* [waw-decomp/bro1] 2026-12-07 */
+    desktop = display ? SDL_GetDesktopDisplayMode(display) : NULL;                   /* [waw-decomp/bro1] 2026-12-07 */
+    if (desktop)                                                                     /* [waw-decomp/bro1] 2026-12-07 */
+        modes = SDL_GetFullscreenDisplayModes(display, &count);                      /* [waw-decomp/bro1] 2026-12-07 */
+    rates[0] = '\0';                                                                 /* [waw-decomp/bro1] 2026-12-07 */
+    for (i = 0; modes && i < count; ++i) {                                           /* [waw-decomp/bro1] 2026-12-07 */
+        const SDL_DisplayMode *m = modes[i];                                         /* [waw-decomp/bro1] 2026-12-07 */
+
+        if (m->w != desktop->w || m->h != desktop->h ||                              /* [waw-decomp/bro1] 2026-12-07 */
+            m->pixel_density != desktop->pixel_density)                              /* [waw-decomp/bro1] 2026-12-07 */
+            continue;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+        if (used + 16 < sizeof rates)                                                /* [waw-decomp/bro1] 2026-12-07 */
+            used += (size_t)snprintf(rates + used, sizeof rates - used, "%s%.2f",    /* [waw-decomp/bro1] 2026-12-07 */
+                                     used ? " " : "", (double)m->refresh_rate);      /* [waw-decomp/bro1] 2026-12-07 */
+        off = fabs((double)m->refresh_rate - hz);                                    /* [waw-decomp/bro1] 2026-12-07 */
+        if (!best || off < best_off) {                                               /* [waw-decomp/bro1] 2026-12-07 */
+            best = m;                                                                /* [waw-decomp/bro1] 2026-12-07 */
+            best_off = off;                                                          /* [waw-decomp/bro1] 2026-12-07 */
+        }                                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    if (best && SDL_SetWindowFullscreenMode(w, best))                                /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[ngl] full screen at %dx%d %.2f Hz, exclusive "             /* [waw-decomp/bro1] 2026-12-07 */
+                "(display.refresh %s; at that size the display has %s Hz)\n",        /* [waw-decomp/bro1] 2026-12-07 */
+                best->w, best->h, (double)best->refresh_rate, setting, rates);       /* [waw-decomp/bro1] 2026-12-07 */
+    else                                                                             /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[ngl] display.refresh %s: no full-screen mode at the "      /* [waw-decomp/bro1] 2026-12-07 */
+                "desktop's size (%s): the desktop's own (borderless)\n", setting,    /* [waw-decomp/bro1] 2026-12-07 */
+                best ? SDL_GetError() : "none listed");                              /* [waw-decomp/bro1] 2026-12-07 */
+    SDL_free(modes);                                                                 /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
 
 /* A window for ngl_vk to show the frames in, when SDL3 has a display (display.window off, BRO_WINDOW=0: none).
  * display.start_in_background (BRO_START_IN_BACKGROUND: test runs on a PC someone is using) opens it the way CoD3's
@@ -2097,7 +2755,8 @@ static int open_window(void)
     display = window_display(fullscreen && !background);
     props = SDL_CreateProperties();
     if (props) {
-        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Call of Duty 2: Big Red One");
+        /* [pkg-1215] 2026-12-15 just the game's title, for bro and bromp alike (xplat/game_title.h) */
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, xplat_game_title("bro"));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 2 * SCREEN_WIDTH);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 2 * SCREEN_HEIGHT);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (Sint64)flags);
@@ -2115,6 +2774,9 @@ static int open_window(void)
         window = NULL;
         return 0;
     }
+    xplat_set_window_icon(window);
+    /* [waw-decomp/bro1] 2026-12-07 display.refresh: the full-screen mode, before any SDL_SetWindowFullscreen */
+    choose_fullscreen_mode(window);                                                   /* [waw-decomp/bro1] 2026-12-07 */
     if (background) {
         SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
         if (SDL_getenv("XDG_ACTIVATION_TOKEN"))
@@ -2243,11 +2905,12 @@ static void mouse_look_hold(void)
         return;
 #endif
     want = (flags & SDL_WINDOW_INPUT_FOCUS) && !(flags & SDL_WINDOW_MINIMIZED) && !bro_menu_mouse_pointing();
-    if (SDL_GetWindowRelativeMouseMode(window) == want) {
+    if (bro_mouse_look(window) == want) {
         failed_want = -1;
         return;
     }
-    if (!SDL_SetWindowRelativeMouseMode(window, want)) {
+    bro_set_mouse_look(window, want);   /* [waw-decomp/bro1] BRO_NO_GRAB: only noted in a test run */
+    if (bro_mouse_look(window) != want) {
         if (failed_want != (int)want)
             fprintf(stderr, "[mouse look] couldn't %s the pointer yet (%s): trying again each frame\n",
                     want ? "hold" : "let go of", SDL_GetError());
@@ -2343,7 +3006,11 @@ static int window_pixels(uint32_t *width, uint32_t *height)
     if (!window)
         return 0;
     if (wants_fullscreen()) {
-        const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window));
+        /* [waw-decomp/bro1] 2026-12-07 display.refresh's exclusive mode, else the desktop's (borderless) */
+        const SDL_DisplayMode *mode = SDL_GetWindowFullscreenMode(window);           /* [waw-decomp/bro1] 2026-12-07 */
+
+        if (!mode)                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+            mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window));       /* [waw-decomp/bro1] 2026-12-07 */
 
         if (mode && mode->w > 0 && mode->h > 0) {
             float density = mode->pixel_density > 0.0f ? mode->pixel_density : 1.0f;
@@ -2395,6 +3062,13 @@ int ngl_present_pointer_to_menu(float *x, float *y)
     gy = ty + (th - gh) / 2.0f;
     *x = (mx - gx) / gw * 640.0f;
     *y = (my - gy) / gh * 480.0f;
+    if (frame_place.active && frame_place.scale > 0.0f) {
+        /* [waw-decomp/bro1] 2026-12-01 Hor+: back through the middle group's place (hor_plus_frame), where a menu
+         * over the world is */
+        *x = ((mx - gx) / gw * shown_screen_width - frame_place.group_x[BRO_HUD_CENTER]) /
+             (frame_place.layout_stretch * frame_place.scale);
+        *y = ((my - gy) / gh * 480.0f - frame_place.top) / frame_place.scale;
+    }
     return *x >= 0.0f && *x < 640.0f && *y >= 0.0f && *y < 480.0f;
 }
 #else
@@ -2425,18 +3099,24 @@ int ngl_present_pointer_to_menu(float *x, float *y)     /* [waw-decomp/bro1] no 
 #define WIDESCREEN_STRETCH  (4.0f / 3.0f)       /* 16:9 over 4:3 */
 #define NGL_WIDESCREEN      0x00902899u
 
+/* [waw-decomp/bro1] 2026-12-01 that path is now display.widescreen_anamorphic (BRO_WIDESCREEN_ANAMORPHIC, false) with
+ * display.widescreen; display.widescreen alone (true) is Hor+ at the picture's own shape (bro_view.c,
+ * proof/PROOF-widescreen.md). widescreen() is the anamorphic path only. */
 static int widescreen(void)
 {
     static int on = -1;
 
     if (on < 0) {
-        on = bro_setting_bool("display.widescreen", "BRO_WIDESCREEN", 0);
+        on = bro_widescreen_mode() == BRO_WIDESCREEN_ANAMORPHIC;
         if (on)
-            fprintf(stderr, "[ngl] widescreen: the game's own 16:9 mode (display.widescreen)\n");
+            fprintf(stderr, "[ngl] widescreen: the game's own 16:9 mode (display.widescreen_anamorphic)\n");
     }
     return on;
 }
 
+/* [waw-decomp/bro1] 2026-12-01 Hor+ starts as the original's 4:3 (the picture isn't known yet: the window comes with
+ * the first frame); the first world frame puts cg_widescreen right for the picture it is drawn into
+ * (hor_plus_layout), and the world's aspect is set per view (bro_ngl_set_aspect), not from this byte. */
 uint32_t bro_ngl_select_video_mode(void)
 {
     MEM8(NGL_WIDESCREEN) = widescreen() ? 1u : 0u;
@@ -2446,7 +3126,14 @@ uint32_t bro_ngl_select_video_mode(void)
 /* [waw-decomp/bro1] the largest 4:3 (16:9 with display.widescreen) that fits w x h */
 static void fit_4_3(uint32_t w, uint32_t h, uint32_t *width, uint32_t *height)
 {
-    const uint32_t across = widescreen() ? 16u : 4u, down = widescreen() ? 9u : 3u;
+    uint32_t across = widescreen() ? 16u : 4u, down = widescreen() ? 9u : 3u;
+
+    /* [waw-decomp/bro1] 2026-12-01 Hor+: the whole of a picture 4:3 or wider, at its own shape (wider, never cropped);
+     * a narrower one keeps the largest 4:3 in it, as before */
+    if (bro_widescreen_mode() == BRO_WIDESCREEN_HOR_PLUS && (uint64_t)w * 3u >= (uint64_t)h * 4u && h) {
+        across = w;
+        down = h;
+    }
 
     if ((uint64_t)w * down >= (uint64_t)h * across) {
         *height = h;
@@ -2486,6 +3173,41 @@ static void target_size(int windowed, uint32_t *width, uint32_t *height)
  * every number kept of them here (the sections, the texture table, the effects' quad mesh, the loading screen's map,
  * the frame-rate counter's texture); what the next frame needs is made again from the game's memory, whose decoded
  * textures stay (ngl_texture_load.c). Between frames, on the drawing thread (ngl_vk_forget waits for the GPU). */
+/* [bro1-native1] 2026-12-15 Textures the game loads are copied to the GPU while a loading screen or menu shows,
+ * instead of all in the first frame that draws the world: with its sections that frame took 0.1 to 0.35 s (runs mpdw2,
+ * mpde, mpdg, held). PRELOAD_NS of a frame at most, and never more than half of ngl_vk's textures, so the pools' forget
+ * (pools_check) never comes from here. What isn't reached is made when it is first drawn, as before.
+ * BRO_PRELOAD_TEXTURES=0: off. */
+#define PRELOAD_NS 8000000ll
+static unsigned long preloaded;             /* the next of the game's loads to look at (ngl_texture_load_number) */
+static unsigned long loads_at_world;        /* the loads when the world was last drawn: later ones are for the next level */
+
+static void preload_textures(void)
+{
+    static int on = -1;
+    uint32_t made = 0, room = 0;
+    int64_t began;
+
+    if (on < 0) {
+        const char *setting = getenv("BRO_PRELOAD_TEXTURES");
+
+        on = !(setting && setting[0] == '0');
+    }
+    if (!on || preloaded >= ngl_texture_loads())
+        return;
+    began = host_ns();
+    while (preloaded < ngl_texture_loads() && host_ns() - began < PRELOAD_NS) {
+        const uint32_t texture = ngl_texture_load_number(preloaded);
+
+        ngl_vk_room(&made, &room, NULL, NULL);
+        if (made >= room / 2u || vk_texture_count >= MAX_VK_TEXTURES / 2u)
+            return;
+        preloaded++;
+        if (texture)
+            vk_texture_for(texture);
+    }
+}
+
 static void forget_everything(const char *why)
 {
     uint32_t made = 0, room = 0, corners = 0, corner_room = 0;
@@ -2496,6 +3218,7 @@ static void forget_everything(const char *why)
             "%lu sections; %lu sections made again)\n", why, pool_frames, made, room, corners, corner_room,
             vk_texture_count, section_count, texture_refusals, mesh_refusals, section_refusals, sections_made_again);
     ngl_vk_forget();
+    preloaded = loads_at_world;     /* [bro1-native1] the new level's textures loaded before its name was known */
     memset(sections, 0, sizeof sections);
     section_count = textured_sections = 0;
     memset(vk_textures, 0, sizeof vk_textures);
@@ -2566,6 +3289,282 @@ static void pools_check(void)
     pool_refused = 0;
 }
 
+/* [waw-decomp/bro1] 2026-12-01 true widescreen, Hor+ (display.widescreen; bro_view.c, proof/PROOF-widescreen.md).
+ * A world frame is drawn into a screen of the picture's own shape, 480 x its aspect units across (so ngl_vk's fit of
+ * that screen to the target is the whole target: the meshes' viewport too, which the world's aspect, set at
+ * nglSetAspect, fills edge to edge). The game's 2D is still made in its 640 x 480 screen, in the layout cg_widescreen
+ * picks (its 16:9 one: x times 4/3); each quad is put in place by bro_widescreen_hud_place (the safe area and the
+ * groups, from this frame's picture and the settings):
+ *  - a quad across the whole screen (within EDGE_SLACK of both sides, after fill_edges): untextured or see-through
+ *    ones (fades, flashes, cinematic bars, damage) reach the picture's sides, and its top and bottom where they reach
+ *    the game's; an opaque picture across the screen whose sides are black (a scope, binoculars, the tank sight:
+ *    dark_sided_picture) is drawn at its own 4:3 shape in the middle, the picture's height, with black beside it;
+ *  - every other quad goes with its group: left, middle or right third of the layout. A screen item (a prompt with its
+ *    words, buttons and icon: ngl_screen_item.c) goes by the item's middle, so it never splits; quads of no item by
+ *    their run's (one texture, one line, next to each other). With one place for all three groups (the default safe
+ *    area on a picture 16:9 or wider) nothing is grouped.
+ * The frame's placement is kept for the pointer (ngl_present_pointer_to_menu) and the glyphs' pixel grid
+ * (ngl_present_pixels_per_unit). Frames without the world (menus, loading screens, films) stay the game's 4:3 in the
+ * middle, as before. */
+#define CG_WIDESCREEN_NOW   0x00948F64u     /* cg_widescreen as the client game reads it (HudManager_Update) */
+#define OPAQUE_ALPHA        0xF0u           /* opaque enough for black beside a full-screen picture */
+#define RUN_GAP             1.5f            /* glyphs this many of their heights apart are one run */
+
+static struct ngl_vk_vertex placed[MAX_VERTICES];
+static unsigned char quad_group[MAX_VERTICES / 6u];
+
+/* cg_widescreen kept at the layout the settings want for this picture (Hor+ only; the game switches the HUD itself),
+ * through the game's own command buffer; asked again every 300 world frames while the game hasn't taken it. */
+static void hor_plus_layout(void)
+{
+    static int asked = -1;
+    static unsigned long frames_since;
+    const int wanted = bro_widescreen_wanted_layout(), now = MEM32(CG_WIDESCREEN_NOW) != 0;
+
+    if (wanted < 0 || wanted == now) {
+        asked = -1;
+        return;
+    }
+    if (asked == wanted && ++frames_since < 300u)
+        return;
+    bro_game_command(wanted ? "set cg_widescreen 1" : "set cg_widescreen 0");
+    fprintf(stderr, "[hud] the game's %s layout for this picture (%ux%u): cg_widescreen %d\n", wanted ? "16:9" : "4:3",
+            target_w, target_h, wanted);
+    asked = wanted;
+    frames_since = 0;
+}
+
+static void quad_box(const struct ngl_vk_vertex *v, float *lo_x, float *hi_x, float *lo_y, float *hi_y)
+{
+    *lo_x = *hi_x = v[0].x;
+    *lo_y = *hi_y = v[0].y;
+    for (int i = 1; i < 6; i++) {
+        *lo_x = fminf(*lo_x, v[i].x);
+        *hi_x = fmaxf(*hi_x, v[i].x);
+        *lo_y = fminf(*lo_y, v[i].y);
+        *hi_y = fmaxf(*hi_y, v[i].y);
+    }
+}
+
+static int across_screen(float lo_x, float hi_x)
+{
+    return lo_x <= EDGE_SLACK && hi_x >= SCREEN_WIDTH - EDGE_SLACK;
+}
+
+/* A picture across the screen whose own left and right columns (at its texture coordinates) are opaque and dark, as a
+ * scope's, the binoculars' or the tank sight's are: black beside it continues it. A flash or a tint (light or
+ * see-through at its sides) is not one, and is taken to the picture's edges instead. */
+#define DARK_LEVEL      0x20u
+static int dark_sided_picture(const struct ngl_quad *q)
+{
+    const struct ngl_loaded_texture *t = q && q->texture ? ngl_texture_loaded(q->texture) : NULL;
+    unsigned long dark = 0, seen = 0;
+    float u_lo, u_hi, v_lo, v_hi;
+    int c;
+
+    if (!t || !t->pixels || !t->width || !t->height)
+        return 0;
+    for (c = 0; c < 4; c++)
+        if ((q->color[c] >> 24) < OPAQUE_ALPHA)
+            return 0;
+    u_lo = fminf(fminf(q->u[0], q->u[1]), fminf(q->u[2], q->u[3]));
+    u_hi = fmaxf(fmaxf(q->u[0], q->u[1]), fmaxf(q->u[2], q->u[3]));
+    v_lo = fminf(fminf(q->v[0], q->v[1]), fminf(q->v[2], q->v[3]));
+    v_hi = fmaxf(fmaxf(q->v[0], q->v[1]), fmaxf(q->v[2], q->v[3]));
+    for (int side = 0; side < 2; side++) {
+        const float u = side ? u_hi : u_lo;
+        long x = (long)(u * (float)t->width) - side;
+        const long top = (long)(v_lo * (float)t->height), bottom = (long)(v_hi * (float)t->height);
+
+        x = x < 0 ? 0 : x >= (long)t->width ? (long)t->width - 1 : x;
+        for (long y = top < 0 ? 0 : top; y < bottom && y < (long)t->height; y++) {
+            const uint8_t *px = t->pixels + ((size_t)y * t->width + (size_t)x) * 4u;   /* blue, green, red, alpha */
+
+            seen++;
+            dark += px[3] >= OPAQUE_ALPHA && px[0] <= DARK_LEVEL && px[1] <= DARK_LEVEL && px[2] <= DARK_LEVEL;
+        }
+    }
+    return seen && dark * 10u >= seen * 9u;     /* nine tenths of both sides */
+}
+
+/* The group of what lies from lo_x to hi_x: the third of the game's screen its middle is in. */
+static unsigned char group_at(float lo_x, float hi_x)
+{
+    const float middle = (lo_x + hi_x) * 0.5f;
+
+    return middle < SCREEN_WIDTH / 3.0f ? BRO_HUD_LEFT :
+           middle > SCREEN_WIDTH * 2.0f / 3.0f ? BRO_HUD_RIGHT : BRO_HUD_CENTER;
+}
+
+/* How far each screen item reaches across (ngl_screen_item.h), found by its number. */
+struct item_reach {
+    uint32_t item;                      /* 0: free */
+    float lo_x, hi_x;
+};
+#define ITEM_PLACES     (2u * MAX_VERTICES / 6u)    /* twice the quads, so a free place is always near */
+static struct item_reach item_reaches[ITEM_PLACES];
+
+static struct item_reach *reach_of(uint32_t item)
+{
+    unsigned at = item % ITEM_PLACES;
+
+    while (item_reaches[at].item && item_reaches[at].item != item)
+        at = (at + 1u) % ITEM_PLACES;
+    return &item_reaches[at];
+}
+
+static uint32_t item_of(unsigned quad)
+{
+    return quad_source[quad] ? quad_source[quad]->item : 0;
+}
+
+/* Each quad's group (only when the groups land apart): an item's by the whole item's middle, so a prompt keeps its
+ * words, buttons and icon together; a quad of no item by its own run's (quads of one texture next to each other). */
+static void group_quads(unsigned quads)
+{
+    unsigned first = 0, q;
+
+    memset(item_reaches, 0, sizeof item_reaches);
+    for (q = 0; q < quads; q++) {
+        const uint32_t item = item_of(q);
+        float lo_x, hi_x, lo_y, hi_y;
+        struct item_reach *reach;
+
+        if (!item)
+            continue;
+        quad_box(&vertices[q * 6u], &lo_x, &hi_x, &lo_y, &hi_y);
+        reach = reach_of(item);
+        if (!reach->item) {
+            reach->item = item;
+            reach->lo_x = lo_x;
+            reach->hi_x = hi_x;
+        } else {
+            reach->lo_x = fminf(reach->lo_x, lo_x);
+            reach->hi_x = fmaxf(reach->hi_x, hi_x);
+        }
+    }
+    while (first < quads) {
+        float lo_y, hi_y, run_lo, run_hi;
+        unsigned last = first;
+        unsigned char group;
+
+        if (item_of(first)) {
+            const struct item_reach *reach = reach_of(item_of(first));
+
+            quad_group[first++] = group_at(reach->lo_x, reach->hi_x);
+            continue;
+        }
+        quad_box(&vertices[first * 6u], &run_lo, &run_hi, &lo_y, &hi_y);
+        while (last + 1u < quads && !item_of(last + 1u) &&
+               vertices[(last + 1u) * 6u].texture == vertices[first * 6u].texture && vertices[first * 6u].texture) {
+            float n_lo_y, n_hi_y, n_lo_x, n_hi_x;
+            const float height = hi_y - lo_y;
+
+            quad_box(&vertices[(last + 1u) * 6u], &n_lo_x, &n_hi_x, &n_lo_y, &n_hi_y);
+            if (across_screen(n_lo_x, n_hi_x) || n_hi_y < lo_y || n_lo_y > hi_y ||
+                n_lo_x > run_hi + RUN_GAP * height || n_hi_x < run_lo - RUN_GAP * height)
+                break;
+            run_lo = fminf(run_lo, n_lo_x);
+            run_hi = fmaxf(run_hi, n_hi_x);
+            last++;
+        }
+        group = group_at(run_lo, run_hi);
+        for (q = first; q <= last; q++)
+            quad_group[q] = group;
+        first = last + 1u;
+    }
+}
+
+static unsigned add_matte(unsigned at, float x0, float x1)
+{
+    static const int corners[6] = { 0, 1, 2, 2, 1, 3 };
+
+    if (!(x1 - x0 > 0.01f) || at + 6u > MAX_VERTICES)
+        return at;
+    for (int i = 0; i < 6; i++) {
+        struct ngl_vk_vertex *out = &placed[at + (unsigned)i];
+        const int c = corners[i];
+
+        memset(out, 0, sizeof *out);
+        out->x = c & 1 ? x1 : x0;
+        out->y = c & 2 ? (float)SCREEN_HEIGHT : 0.0f;
+        out->color = 0xFF000000u;
+    }
+    return at + 6u;
+}
+
+/* The frame's vertices (count, in the game's 640 x 480) put in place; returns the new count and *screen_width. */
+static unsigned hor_plus_frame(unsigned count, float *screen_width)
+{
+    struct bro_hud_place *p = &frame_place;
+    const unsigned quads = count / 6u;
+    unsigned at = 0, q;
+    static unsigned long overlays;
+
+    bro_widescreen_hud_place(MEM32(CG_WIDESCREEN_NOW) != 0, p);
+    if (!p->active)
+        return count;
+    if (p->grouped)
+        group_quads(quads);
+    for (q = 0; q < quads; q++) {
+        const struct ngl_vk_vertex *in = &vertices[q * 6u];
+        float lo_x, hi_x, lo_y, hi_y;
+        int i;
+
+        if (at + 18u > MAX_VERTICES)
+            break;
+        quad_box(in, &lo_x, &hi_x, &lo_y, &hi_y);
+        if (across_screen(lo_x, hi_x)) {
+            const int picture = in[0].textured > 0.5f && in[0].textured < NGL_VK_QUAD_ADD - 0.5f &&
+                                hi_y - lo_y >= SCREEN_HEIGHT - 2.0f * EDGE_SLACK && dark_sided_picture(quad_source[q]);
+            const float half = p->screen_width * 0.5f;
+
+            if (picture) {                          /* at its own shape in the middle, matte beside it */
+                if (overlays++ % 600 == 0)
+                    fprintf(stderr, "[hud] full-screen picture %lu kept at 4:3 in the middle, black beside it\n",
+                            overlays);
+                for (i = 0; i < 6; i++) {
+                    placed[at + (unsigned)i] = in[i];
+                    placed[at + (unsigned)i].x = half + (in[i].x - SCREEN_WIDTH * 0.5f);
+                }
+                at += 6u;
+                at = add_matte(at, 0.0f, half - SCREEN_WIDTH * 0.5f);
+                at = add_matte(at, half + SCREEN_WIDTH * 0.5f, p->screen_width);
+                continue;
+            }
+            for (i = 0; i < 6; i++) {               /* to the picture's sides (and its top and bottom) */
+                const float y = in[i].y;
+
+                placed[at + (unsigned)i] = in[i];
+                placed[at + (unsigned)i].x = in[i].x * p->screen_width / (float)SCREEN_WIDTH;
+                placed[at + (unsigned)i].y = y <= EDGE_SLACK ? y : y >= SCREEN_HEIGHT - EDGE_SLACK ? y :
+                                             p->top + y * p->scale;
+            }
+            at += 6u;
+            continue;
+        }
+        {
+            const float x0 = p->group_x[p->grouped ? quad_group[q] : BRO_HUD_CENTER];
+            const float k = p->layout_stretch * p->scale;
+
+            for (i = 0; i < 6; i++) {
+                placed[at + (unsigned)i] = in[i];
+                placed[at + (unsigned)i].x = x0 + in[i].x * k;
+                placed[at + (unsigned)i].y = p->top + in[i].y * p->scale;
+            }
+            at += 6u;
+        }
+    }
+    memcpy(vertices, placed, (size_t)at * sizeof *vertices);
+    *screen_width = p->screen_width;
+    return at;
+}
+
+void ngl_present_last_made(struct ngl_present_made *made)
+{
+    *made = made_now;
+}
+
 void ngl_present_frame(void)
 {
     static int state;               /* 0: not started, 1: drawing, -1: off */
@@ -2579,7 +3578,11 @@ void ngl_present_frame(void)
     int shot;                       /* [waw-decomp/bro1] this frame is read back for a screenshot */
     float screen_width;             /* [waw-decomp/bro1] 640, or 853 for the world's frames with display.widescreen */
 
+    const int64_t began = host_ns();
+    int64_t events_ns, window_ns = 0;
+
     check_quit();
+    events_ns = host_ns() - began;
     if (state == 0) {
         const char *setting = getenv("BRO_VK");
 
@@ -2598,11 +3601,21 @@ void ngl_present_frame(void)
             fprintf(stderr, "[ngl] Vulkan: the meshes' corners and indices stay in host memory "
                     "(BRO_VK_GEOMETRY_ON_GPU=0)\n");
         }
+#if defined(BRO_HAVE_SDL3)
+        vk_start_begin();               /* [waw-decomp/bro1] 2026-12-01 the start's watchdog */
+#endif
         if (ngl_vk_init(target_width, target_height)) {
+#if defined(BRO_HAVE_SDL3)
+            vk_start_mark(0);
+            xplat_stop_for_no_graphics("bro", window, bro_log_stop);
+#endif
             fprintf(stderr, "[ngl] Vulkan didn't start; frames are not drawn\n");
             state = -1;
             return;
         }
+#if defined(BRO_HAVE_SDL3)
+        vk_start_mark(0);
+#endif
         target_w = target_width;    /* [acct2-bro] 2026-11-28 bro1128 F4 */
         target_h = target_height;
         fprintf(stderr, "[ngl] Vulkan: drawing on %s, %ux%u, %s\n", ngl_vk_device_name(), target_width, target_height,
@@ -2611,13 +3624,21 @@ void ngl_present_frame(void)
         if (window)
             bro_f2_init(window);    /* [f2-menus] the F2 settings window, on ngl_vk's device */
 #endif
+        /* [bro1-native1] 2026-12-15 a frame's new textures are copied in together with its draws, as Call of Duty 3 and
+         * World at War do, instead of one submit and one wait for the GPU each (BRO_BATCH_TEXTURES=0: as before) */
+        setting = getenv("BRO_BATCH_TEXTURES");
+        if (!(setting && setting[0] == '0'))
+            fprintf(stderr, "[ngl] Vulkan: new textures are copied in %s\n",
+                    ngl_vk_set_batched_textures(1) ? "one at a time (no staging buffer)" : "with the next draw");
         setting = getenv("BRO_VK_PLACEHOLDERS");
         placeholders = setting && setting[0] == '1';
         state = 1;
     }
     if (state < 0)
         return;
+    window_ns = host_ns();
     pump_window();
+    window_ns = host_ns() - window_ns;
     /* [waw-decomp/bro1] 2026-11-24: the window changed size; the target follows it (ngl_vk_set_target_size, right
      * after pump_window saw it and before this frame draws). On failure ngl_vk keeps the old target. */
     if (state == 1 && resize_width) {
@@ -2634,7 +3655,13 @@ void ngl_present_frame(void)
         }
         resize_width = resize_height = 0;
     }
+    bro_widescreen_target(target_w, target_h);     /* [waw-decomp/bro1] 2026-12-01 Hor+: the world's aspect */
+    memset(&made_now, 0, sizeof made_now);
+    made_now.events_ns = events_ns;
+    made_now.window_ns = window_ns;
     pools_check();                  /* [acct2-bro] 2026-11-28 bro1128 F1: before anything of this frame is made */
+    if (!frame_has_meshes)          /* [bro1-native1] 2026-12-15 the last frame was a menu or a loading screen */
+        preload_textures();
     ngl_quad_batch_render_effects(ngl_scene_root());   /* the effects' quads, as NGL's scene rendering makes them */
 
     frames++;
@@ -2642,8 +3669,18 @@ void ngl_present_frame(void)
         fprintf(stderr, "[cache] frame %lu: %lu texture and %lu section entries found stale (%s)\n", frames,
                 stale_textures, stale_sections, cache_identity() ? "made again" : "only counted");
     dump_frame = getenv("BRO_VK_DUMP");
-    dump_path = getenv("BRO_VK_DUMP_PATH");
+    dump_path = bro_getenv_utf8("BRO_VK_DUMP_PATH");    /* UTF-8 on Windows too [waw-decomp/bro1] 2026-12-07 */
     describing_effects = dump_frame && dump_path && in_list(dump_frame, frames);
+#if defined(BRO_HAVE_F2)
+    {   /* [waw-decomp/bro1] 2026-12-01 the F2 test's "shot <name>" step: this frame saved too (BRO_VK_DUMP_PATH) */
+        char f2_shot[96];
+
+        if (dump_path && bro_f2_take_shot(f2_shot, sizeof f2_shot)) {
+            f2_dump_only = 1;
+            fprintf(stderr, "[ngl] F2 test shot \"%s\": frame %lu\n", f2_shot, frames);
+        }
+    }
+#endif
     described_frame = frames;
     if (ngl_texture_last_lock(&buffer, &width, &height, &pitch)) {
         const uint8_t *held;
@@ -2662,31 +3699,34 @@ void ngl_present_frame(void)
     /* a frame with 3D meshes is the game's world: the last picture the game wrote (a loading screen) isn't its
      * background any more */
     meshes = frame_meshes();
+    if (meshes)
+        loads_at_world = ngl_texture_loads();
     frame_has_meshes = meshes != 0;     /* [rexglue-native] 2026-11-11: for the loading screen's map (kept_map) */
+#if defined(BRO_HAVE_F2)                                                            /* [waw-decomp/bro1] 2026-12-07 */
+    xhair_draw();                   /* [waw-decomp/bro1] 2026-12-07 add23: the port's own crosshair */
+#endif                                                                              /* [waw-decomp/bro1] 2026-12-07 */
     count = frame_vertices(meshes ? 0 : picture_texture, placeholders, &drawn, &placeheld);
     screen_width = (float)SCREEN_WIDTH;
+    frame_place.active = 0;         /* [waw-decomp/bro1] 2026-12-01 Hor+ (hor_plus_frame) */
     if (widescreen() && meshes) {   /* [waw-decomp/bro1] the world's frames anamorphic, as on a 16:9 TV */
         for (unsigned i = 0; i < count; i++)
             vertices[i].x *= WIDESCREEN_STRETCH;
         screen_width *= WIDESCREEN_STRETCH;
+    } else if (meshes && bro_widescreen_mode() == BRO_WIDESCREEN_HOR_PLUS) {
+        hor_plus_layout();          /* [waw-decomp/bro1] 2026-12-01 the game's layout for this picture */
+        count = hor_plus_frame(count, &screen_width);
     }
     shown_screen_width = screen_width;  /* [waw-decomp/bro1] for ngl_present_pointer_to_menu */
     bro_menu_mouse_frame();
     count += ngl_fps_counter_vertices(vertices + count, MAX_VERTICES - count);
-#if defined(BRO_HAVE_SDL3)
-    if (window && ngl_fps_counter_on()) {
-        char title[128];
-
-        if (ngl_fps_counter_title(title, sizeof title))
-            SDL_SetWindowTitle(window, title);
-    }
-#endif
+    /* [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game"): the
+     * frame rate is no longer put in the window title; the counter's corner number above still shows it */
     /* [acct2-bro-game] In a frame with 3D meshes no quad samples the picture (frame_vertices was given none), so it
      * isn't copied up to the GPU (ngl_vk then takes one white pixel): 1.2 MB a frame less. And the target is copied
      * back to the host only for a frame saved for checks (BRO_VK_DUMP, save_target): the window gets its picture on
      * the GPU, so the copy back was 4.9 MB a frame (at 1280 x 960) for nothing. */
     shot = bro_screenshot_frame_wanted();   /* [waw-decomp/bro1] a screenshot of this frame (bro_screenshot.c) */
-    ngl_vk_set_readback(describing_effects || shot);
+    ngl_vk_set_readback(describing_effects || shot || f2_dump_only);
     window_gamma();                 /* [acct2-ocr] 2026-11-13: the game's brightness in the window */
     game_glow(meshes != 0);         /* [waw-decomp/bro1] 2026-11-23: the game's glow (acct2-ocr's glow1; BRO_GLOW=0) */
 #if defined(NGL_VK_DECAL_DEPTH_BIAS)
@@ -2710,8 +3750,13 @@ void ngl_present_frame(void)
                         (unsigned)count);
             count = 8192u * 6u;
         }
-        failed = ngl_vk_draw_quads(vertices, count, screen_width, (float)SCREEN_HEIGHT, meshes ? NULL : picture,
-                                   width, height, pitch);
+        {
+            const int64_t began = host_ns();
+
+            failed = ngl_vk_draw_quads(vertices, count, screen_width, (float)SCREEN_HEIGHT, meshes ? NULL : picture,
+                                       width, height, pitch);
+            made_now.vulkan_ns = host_ns() - began;
+        }
         if (failed && count) {      /* [acct2-bro] bro1128: its own count (failed_in_a_row is 0 when this works) */
             if (++bare_logged <= 8 || bare_logged % 600 == 0)
                 fprintf(stderr, "[ngl] Vulkan: frame %lu: its %u corners failed to draw; drawn without them (%u so "
@@ -2755,21 +3800,55 @@ void ngl_present_frame(void)
         report_effect_groups(frames);
         describe_quads(frames, picture_texture);
         save_target(frames, path, picture, width, height, pitch);
+    } else if (f2_dump_only) {      /* [waw-decomp/bro1] 2026-12-07 the picture alone */
+        char path[1024];
+
+        if (strstr(dump_path, "%lu"))
+            snprintf(path, sizeof path, dump_path, frames);
+        else
+            snprintf(path, sizeof path, "%s", dump_path);
+        save_target(frames, path, picture, width, height, pitch);
     }
+    f2_dump_only = 0;
 }
 
 #else
+
+void ngl_present_last_made(struct ngl_present_made *made)
+{
+    memset(made, 0, sizeof *made);
+}
 
 void ngl_present_frame(void)
 {
     check_quit();
 }
+void ngl_present_shadows_reload(void)   /* [waw-decomp/bro1] 2026-12-07 add23: no Vulkan: no shadow to switch */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+int ngl_present_crosshair_quad(const struct ngl_quad *q)    /* [waw-decomp/bro1] 2026-12-07 add23: the game's */
+{                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    (void)q;                                                                        /* [waw-decomp/bro1] 2026-12-07 */
+    return 0;                                                                       /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                   /* [waw-decomp/bro1] 2026-12-07 */
 
 int ngl_present_pointer_to_menu(float *x, float *y)     /* [waw-decomp/bro1] no Vulkan: no pointer */
 {
     (void)x;
     (void)y;
     return 0;
+}
+
+void ngl_present_pixels_per_unit(float *sx, float *sy, float *ox, float *oy)  /* [waw-decomp/bro1] 2026-12-01 */
+{
+    if (sx)
+        *sx = 1.0f;                 /* no target: the game's own 640 x 480 */
+    if (sy)
+        *sy = 1.0f;
+    if (ox)
+        *ox = 0.0f;
+    if (oy)
+        *oy = 0.0f;
 }
 
 #endif

@@ -1426,6 +1426,26 @@ bool ApplyModelLight(const GameModelLight& light, ngl_vk_mesh_draw& d) {
   return true;
 }
 
+// [split-sky] 2026-12-22: a draw whose corners already carry its whole light, as the game's old simple classes are lit
+// (cdSimple: mounted guns, parts of vehicles, props; cdSimpleUVAnim: tank treads; cdPropeller). It hands the renderer
+// no lights of its own. Every model is first given its lights (ApplyModelLight), these too; ngl_vk keeps a draw's
+// first light in the same four numbers of its slot as a cdSimple draw's fog color, and the light wins. So near a shot
+// the gun was mixed with the light's place instead of the fog color: one solid color, or black, for that moment.
+class CornerLitDraw {
+ public:
+  explicit CornerLitDraw(ngl_vk_mesh_draw& draw) : draw_(draw) {}
+
+  void TakeBackOwnLights() {
+    draw_.irradiance_rows = 0;
+    draw_.extra_light_count = 0;
+    draw_.point_light_count = 0;
+    draw_.light_saturate = 0;
+  }
+
+ private:
+  ngl_vk_mesh_draw& draw_;
+};
+
 bool GameLightFor(uint8_t* base, uint32_t object, uint64_t frame, ngl_vk_mesh_draw& d, bool* by_place,
                   bool* own_none, uint64_t* kept_frame = nullptr, GameModelLight* taken = nullptr) {
   GameModelLight light;

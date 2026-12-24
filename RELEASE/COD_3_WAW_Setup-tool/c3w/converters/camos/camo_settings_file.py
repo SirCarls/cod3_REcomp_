@@ -12,6 +12,10 @@ Its name is "<camo>.camo.txt" (for one camo) or "camo.txt" (for every camo in th
     frames_per_second = 12
     # How often the pattern repeats across the gun's texture.
     scale = 2
+    # For a camo with a glow (a picture named like the camo, ending in "_scroll"): the glow is laid over itself, and
+    # each of the two copies slides at a speed of its own.
+    glow_crawl_1 = 0.02 0.12
+    glow_crawl_2 = 0.24 0.06
 
 Lines starting with # are notes. A setting that isn't understood is reported and left out."""
 from __future__ import annotations
@@ -21,6 +25,7 @@ from typing import List, Optional, Tuple
 
 
 class CamoSettingsFile:
+    """Reads the text file a player can put beside a camo's pictures to say how it moves."""
     FOLDER_FILE_NAME = "camo.txt"
     ENDING = ".camo.txt"
     LARGEST_BYTES = 64 * 1024
@@ -32,6 +37,8 @@ class CamoSettingsFile:
         self.frame_count: Optional[int] = None
         self.frames_per_second: Optional[float] = None
         self.scale: Optional[float] = None
+        self.glow_crawl_1: Optional[Tuple[float, float]] = None
+        self.glow_crawl_2: Optional[Tuple[float, float]] = None
         self.problems: List[str] = []
         for line in text.splitlines():
             self._read_line(line.strip())
@@ -59,9 +66,9 @@ class CamoSettingsFile:
                 raise ValueError
             if key == "name":
                 self.name = value[:96]
-            elif key == "crawl":
+            elif key in ("crawl", "glow_crawl_1", "glow_crawl_2"):
                 right, down = value.replace(",", " ").split()
-                self.crawl = (float(right), float(down))
+                setattr(self, key, (float(right), float(down)))
             elif key == "frames":
                 across, down = re.fullmatch(r"(\d+)\s*[xX]\s*(\d+)", value).groups()
                 self.grid = (int(across), int(down))

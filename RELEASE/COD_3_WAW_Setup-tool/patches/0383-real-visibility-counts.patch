@@ -1,0 +1,1721 @@
+The games' visibility tests get the graphics card's real counts (light flares, the sun). [nglvk-oop] 2026-12-22
+
+A Direct3D visibility test on the console is two reports of one running sample count, at two addresses: the begin
+report at slot + 0x20, the end report at slot + 0. The game's library subtracts them (World at War 0x8236D748 asks for a
+report, 0x82364248 begins and ends, 0x823644D0 reads; the same in Call of Duty 3, 4 and Black Ops).
+The kit took the two addresses for one test only if they were equal. They never are, so the first test's end switched the
+card's tests off for the session, and every test of every game was answered with 1000 samples.
+- SampleCounter (new, shared by Vulkan and Direct3D 12) keeps the running count: one host query after the other while a
+  test is open, each report gets the sum at its place. Tests inside each other and submissions that end in the middle
+  of a test work.
+- The engine's own draws (render target copies) aren't counted.
+- Vulkan: exact counts (the queries ran without the "precise" flag). A query starts and stops outside render passes, and
+  its result is read after the submission's fence, so the card never waits for a query itself.
+- A query is not used again before its result was read.
+- A report is written as soon as the card is done with it, in the middle of the next frame's commands too. Call of Duty 2
+  stands still in every frame until the test from two frames before is answered (0x823668F8 asks 0x820A9AE0 again and
+  again), and lost up to a seventh of its frame rate when the answers came with the next submission only. For the same
+  reason the idle graphics thread sleeps 1 ms instead of 5 while a report is on its way.
+Takes the place of the unlanded "queries end outside the render pass" patch.
+Not covered: what the picture's last step (gamma) draws while a test stays open over the end of a frame is counted.
+
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index f22b7c2..e8abb83 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -192,7 +192,9 @@ class CommandProcessor {
+   virtual void PrepareForWait();
+   // Called over and over while waiting for the guest to write more commands
+   // (results of work already sent to the host GPU can be delivered here).
+-  virtual void PollWhileWaiting() {}
++  // Returns whether the host GPU still works on something that the guest may be
++  // waiting for.
++  virtual bool PollWhileWaiting() { return false; }
+   virtual void ReturnFromWait();
+ 
+   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 4964d87..34e729b 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -34,6 +34,7 @@
+ #include <rex/graphics/pipeline/shader/dxbc.h>
+ #include <rex/graphics/pipeline/shader/dxbc_translator.h>
+ #include <rex/graphics/registers.h>
++#include <rex/graphics/sample_counter.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/system/kernel_state.h>
+@@ -67,6 +68,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+     return deferred_command_list_;
+   }
+ 
++  // Null if the host can't count samples.
++  SampleCounter* sample_counter() const { return sample_counter_.get(); }
+   uint64_t GetCurrentSubmission() const { return submission_current_; }
+   uint64_t GetCompletedSubmission() const { return submission_completed_; }
+ 
+@@ -212,7 +215,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+ 
+   void OnPrimaryBufferEnd() override;
+   void PrepareForWait() override;
+-  void PollWhileWaiting() override;
++  bool PollWhileWaiting() override;
+ 
+   bool CanReadBackResolvesNow() const override { return true; }
+   void ReadBackResolvesNow(const ResolveFetch* fetches, size_t count,
+@@ -429,19 +432,6 @@ class D3D12CommandProcessor : public CommandProcessor {
+     return (uint64_t(first_base_address_dwords) << 32) | uint64_t(total_size);
+   }
+ 
+-  bool InitializeOcclusionQueryResources();
+-  void ShutdownOcclusionQueryResources();
+-  bool BeginGuestOcclusionQuery(uint32_t sample_count_address);
+-  bool EndGuestOcclusionQuery(uint32_t sample_count_address,
+-                              xenos::xe_gpu_depth_sample_counts* sample_counts);
+-  bool AcquireOcclusionQueryIndex(uint32_t& host_index_out);
+-  void DisableHostOcclusionQueries();
+-  uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
+-  void WriteGuestOcclusionResult(xenos::xe_gpu_depth_sample_counts* sample_counts,
+-                                 uint64_t samples);
+-  // Writes the results of ended queries whose submission has completed;
+-  // with `wait`, submits and waits for all of them first.
+-  void ProcessPendingOcclusionQueries(bool wait);
+   void InvalidateAllVertexBufferResidency();
+   void InvalidateVertexBufferResidency(uint32_t vfetch_index);
+   void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
+@@ -678,25 +668,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   std::unordered_map<uint64_t, ReadbackBuffer> readback_buffers_;
+   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
+ 
+-  static constexpr uint32_t kMaxOcclusionQueries = 8192;
+-  Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
+-  Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
+-  uint64_t* occlusion_query_readback_mapping_ = nullptr;
+-  uint32_t occlusion_query_cursor_ = 0;
+-  bool occlusion_query_resources_available_ = false;
+-  struct ActiveOcclusionQuery {
+-    uint32_t sample_count_address = 0;
+-    uint32_t host_index = UINT32_MAX;
+-    bool valid = false;
+-  } active_occlusion_query_;
+-  // Ended queries waiting for their submission to complete on the host GPU
+-  // (see the Vulkan command processor).
+-  struct PendingOcclusionQuery {
+-    uint32_t sample_count_address;
+-    uint32_t host_index;
+-    uint64_t submission;
+-  };
+-  std::deque<PendingOcclusionQuery> pending_occlusion_queries_;
++  // For the guest's visibility tests; null without host queries for it.
++  std::unique_ptr<SampleCounter> sample_counter_;
+   struct VertexBufferState {
+     uint32_t address = UINT32_MAX;
+     uint32_t size = UINT32_MAX;
+diff --git a/include/rex/graphics/d3d12/sample_queries.h b/include/rex/graphics/d3d12/sample_queries.h
+new file mode 100644
+index 0000000..0d18d30
+--- /dev/null
++++ b/include/rex/graphics/d3d12/sample_queries.h
+@@ -0,0 +1,46 @@
++/**
++ * @file        rex/graphics/d3d12/sample_queries.h
++ *
++ * @brief       The Direct3D 12 occlusion queries that SampleCounter counts with.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <cstdint>
++#include <memory>
++
++#include <rex/graphics/sample_counter.h>
++#include <rex/ui/d3d12/d3d12_api.h>
++
++namespace rex::graphics::d3d12 {
++
++class D3D12CommandProcessor;
++
++// SampleCounter's host queries for Direct3D 12: a query heap, and a buffer
++// that the graphics card copies every result to.
++class D3D12SampleQueries final : public HostSampleQueries {
++ public:
++  // Null if the heap or the buffer can't be made.
++  static std::unique_ptr<D3D12SampleQueries> Create(D3D12CommandProcessor& command_processor);
++
++  uint32_t count() const override { return kCount; }
++  void Start(uint32_t query) override;
++  void Stop(uint32_t query) override;
++  uint64_t Read(uint32_t query) override { return results_[query]; }
++
++ private:
++  static constexpr uint32_t kCount = 8192;
++
++  explicit D3D12SampleQueries(D3D12CommandProcessor& command_processor)
++      : command_processor_(command_processor) {}
++  bool CreateHeapAndBuffer();
++
++  D3D12CommandProcessor& command_processor_;
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> result_buffer_;
++  const uint64_t* results_ = nullptr;  // `result_buffer_`, mapped for its whole life
++};
++
++}  // namespace rex::graphics::d3d12
+diff --git a/include/rex/graphics/sample_counter.h b/include/rex/graphics/sample_counter.h
+new file mode 100644
+index 0000000..92366cf
+--- /dev/null
++++ b/include/rex/graphics/sample_counter.h
+@@ -0,0 +1,132 @@
++/**
++ * @file        rex/graphics/sample_counter.h
++ *
++ * @brief       The console's running count of drawn samples, which the games'
++ *              visibility tests (light flares, the sun) are made of.
++ *
++ * The console counts the samples that pass the depth test all the time. The
++ * EVENT_WRITE_ZPD packet writes the count so far to memory: a report. A
++ * Direct3D visibility test is two reports at two addresses, one from its
++ * begin and one from its end. The game's Direct3D library subtracts the first
++ * from the second once the second has arrived.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <vector>
++
++#include <rex/memory.h>
++
++namespace rex::graphics {
++
++// The host graphics card's sample queries, numbered from 0. Each graphics API
++// has its own class for them.
++class HostSampleQueries {
++ public:
++  virtual ~HostSampleQueries() = default;
++
++  virtual uint32_t count() const = 0;
++
++  // Record the commands that make a query count into the open submission. Only
++  // one query counts at a time.
++  virtual void Start(uint32_t query) = 0;
++  virtual void Stop(uint32_t query) = 0;
++
++  // The samples a query has counted. Its submission must have completed.
++  virtual uint64_t Read(uint32_t query) = 0;
++};
++
++// Rebuilds the console's running count from host queries, which can only count
++// from one point to another within a submission. While the game has a test
++// open, one query follows the other: a new one starts at every report and in
++// every new submission. Their counts are added up in order as the submissions
++// complete, and each report gets the sum at its place in that order. Nothing
++// is counted while no test is open, as nobody can see the difference.
++class SampleCounter {
++ public:
++  // `host_samples_per_sample` is how many samples the host draws for one of
++  // the console's (more than one with a higher drawing resolution).
++  SampleCounter(memory::Memory& memory, std::unique_ptr<HostSampleQueries> queries,
++                uint32_t host_samples_per_sample);
++
++  // The game asks for a report at this physical address. A submission must be
++  // open.
++  void RequestReport(uint32_t address);
++
++  // What happens to the submissions that the commands go to.
++  void SubmissionStarted(uint64_t submission);
++  void SubmissionEnding();
++  void SubmissionsCompleted(uint64_t last_completed);
++
++  // The submission that the newest ended test needs, 0 if every ended test has
++  // its reports.
++  uint64_t awaited_submission() const {
++    return last_ended_test_submission_ > last_completed_submission_ ? last_ended_test_submission_
++                                                                    : 0;
++  }
++
++  // Whether to ask the host GPU now how far it is, in the middle of a
++  // submission. A game may stand still until a report from an earlier frame has
++  // arrived (Call of Duty 2 does, in every frame), so it can't wait for the next
++  // submission to begin. True at most every kTimeBetweenLooks, and only while a
++  // report is on its way.
++  bool IsTimeToLook();
++
++  // While it lives, what is drawn is the engine's own work, such as copying
++  // render targets, and not counted. `counter` may be null.
++  class UncountedDraws {
++   public:
++    explicit UncountedDraws(SampleCounter* counter);
++    ~UncountedDraws();
++    UncountedDraws(const UncountedDraws&) = delete;
++    UncountedDraws& operator=(const UncountedDraws&) = delete;
++
++   private:
++    SampleCounter* interrupted_counter_;  // null if it wasn't counting
++  };
++
++ private:
++  // Something to do once a submission has completed.
++  struct Step {
++    enum class Kind { kAddQuery, kWriteReport };
++    Kind kind;
++    uint32_t query_or_address;
++    uint64_t submission;
++  };
++
++  // Asking takes about a microsecond, a frame several thousand.
++  static constexpr std::chrono::microseconds kTimeBetweenLooks{250};
++
++  void StartCounting();
++  void StopCounting();
++  // Keeps `open_tests_` up to date. Returns whether a test ends with this
++  // report.
++  bool FollowTests(uint32_t address);
++  bool IsMarkedUnfinished(uint32_t address) const;
++  void WriteReport(uint32_t address) const;
++
++  memory::Memory& memory_;
++  std::unique_ptr<HostSampleQueries> queries_;
++  uint32_t host_samples_per_sample_;
++
++  std::vector<uint32_t> open_tests_;  // the addresses of their begin reports
++  bool counting_ = false;             // `next_query_` is counting now
++  uint32_t next_query_ = 0;
++  uint32_t queries_in_use_ = 0;  // started and not read yet
++  bool out_of_queries_logged_ = false;
++
++  std::deque<Step> steps_;
++  uint64_t host_samples_ = 0;  // of all queries read so far
++  uint64_t current_submission_ = 0;
++  uint64_t last_completed_submission_ = 0;
++  uint64_t last_ended_test_submission_ = 0;
++  std::chrono::steady_clock::time_point last_look_;
++};
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 74455c8..879feab 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -30,6 +30,7 @@
+ #include <rex/graphics/command_processor.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+ #include <rex/graphics/registers.h>
++#include <rex/graphics/sample_counter.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/vulkan/deferred_command_buffer.h>
+ #include <rex/graphics/vulkan/graphics_system.h>
+@@ -196,6 +197,8 @@ class VulkanCommandProcessor : public CommandProcessor {
+   }
+ 
+   bool submission_open() const { return submission_open_; }
++  // Null if the host can't count samples.
++  SampleCounter* sample_counter() const { return sample_counter_.get(); }
+   uint64_t GetCurrentSubmission() const {
+     return submission_completed_ + uint64_t(submissions_in_flight_fences_.size()) + 1;
+   }
+@@ -302,7 +305,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void OnGammaRampPWLValueWritten() override;
+   void OnPrimaryBufferEnd() override;
+   void PrepareForWait() override;
+-  void PollWhileWaiting() override;
++  bool PollWhileWaiting() override;
+ 
+   bool CanReadBackResolvesNow() const override { return true; }
+   void ReadBackResolvesNow(const ResolveFetch* fetches, size_t count,
+@@ -525,8 +528,6 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void SplitPendingBarrier();
+ 
+   void DestroyScratchBuffer();
+-  bool InitializeOcclusionQueryResources();
+-  void ShutdownOcclusionQueryResources();
+   // The graphics card's time for each command buffer (vulkan_gpu_time),
+   // added to stats::Counter::kHostGpuMicros when it completes.
+   void InitializeGpuTime();
+@@ -534,15 +535,6 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void ReadGpuTimes();
+   bool AllocateGpuSectionQuery(uint32_t& query_out);
+   void ReadGpuSectionTimes();
+-  bool BeginGuestOcclusionQuery(uint32_t sample_count_address);
+-  bool EndGuestOcclusionQuery(uint32_t sample_count_address);
+-  bool AcquireOcclusionQueryIndex(uint32_t& host_index_out);
+-  void DisableHostOcclusionQueries();
+-  uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
+-  void WriteGuestOcclusionResult(uint32_t sample_count_address, uint64_t samples);
+-  // Writes the results of ended queries whose submission has completed;
+-  // with `wait`, submits and waits for all of them first.
+-  void ProcessPendingOcclusionQueries(bool wait);
+   void InvalidateAllVertexBufferResidency();
+   void InvalidateVertexBufferResidency(uint32_t vfetch_index);
+   void InvalidateVertexBufferResidencyRange(uint32_t first_vfetch, uint32_t last_vfetch);
+@@ -975,8 +967,8 @@ class VulkanCommandProcessor : public CommandProcessor {
+   uint64_t scratch_buffer_last_usage_submission_ = 0;
+   bool scratch_buffer_used_ = false;
+ 
+-  static constexpr uint32_t kMaxOcclusionQueries = 8192;
+-  VkQueryPool occlusion_query_pool_ = VK_NULL_HANDLE;
++  // For the guest's visibility tests; null without host queries for it.
++  std::unique_ptr<SampleCounter> sample_counter_;
+   // Two timestamps (start, end) for each slot; a slot is the submission
+   // number modulo kGpuTimeSlots, free again once read.
+   static constexpr uint32_t kGpuTimeSlots = 64;
+@@ -1010,28 +1002,6 @@ class VulkanCommandProcessor : public CommandProcessor {
+   GpuSectionSubmission gpu_section_current_;
+   std::deque<GpuSectionSubmission> gpu_section_submitted_;
+   std::vector<uint64_t> gpu_section_stamps_;  // reused by ReadGpuSectionTimes
+-  VkBuffer occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
+-  VkDeviceMemory occlusion_query_readback_memory_ = VK_NULL_HANDLE;
+-  uint32_t occlusion_query_readback_memory_type_ = UINT32_MAX;
+-  VkDeviceSize occlusion_query_readback_memory_size_ = 0;
+-  uint8_t* occlusion_query_readback_mapping_ = nullptr;
+-  uint32_t occlusion_query_cursor_ = 0;
+-  bool occlusion_query_resources_available_ = false;
+-  struct ActiveOcclusionQuery {
+-    uint32_t sample_count_address = 0;
+-    uint32_t host_index = UINT32_MAX;
+-    bool valid = false;
+-  } active_occlusion_query_;
+-  // Ended queries waiting for their submission to complete on the host GPU.
+-  // The guest polls the sample count memory until the GPU has written it, as
+-  // on the console, so the results are written when they're ready instead of
+-  // stalling the GPU emulation at every query.
+-  struct PendingOcclusionQuery {
+-    uint32_t sample_count_address;
+-    uint32_t host_index;
+-    uint64_t submission;
+-  };
+-  std::deque<PendingOcclusionQuery> pending_occlusion_queries_;
+   struct VertexBufferState {
+     uint32_t address = UINT32_MAX;
+     uint32_t size = UINT32_MAX;
+diff --git a/include/rex/graphics/vulkan/sample_queries.h b/include/rex/graphics/vulkan/sample_queries.h
+new file mode 100644
+index 0000000..af3d6ce
+--- /dev/null
++++ b/include/rex/graphics/vulkan/sample_queries.h
+@@ -0,0 +1,45 @@
++/**
++ * @file        rex/graphics/vulkan/sample_queries.h
++ *
++ * @brief       The Vulkan occlusion queries that SampleCounter counts with.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#pragma once
++
++#include <cstdint>
++#include <memory>
++
++#include <rex/graphics/sample_counter.h>
++#include <rex/ui/vulkan/api.h>
++
++namespace rex::graphics::vulkan {
++
++class VulkanCommandProcessor;
++
++// SampleCounter's host queries for Vulkan: one query pool, read directly once
++// a submission has completed.
++class VulkanSampleQueries final : public HostSampleQueries {
++ public:
++  // Null if the graphics card has no exact occlusion queries, or the pool
++  // can't be made.
++  static std::unique_ptr<VulkanSampleQueries> Create(VulkanCommandProcessor& command_processor);
++  ~VulkanSampleQueries() override;
++
++  uint32_t count() const override { return kCount; }
++  void Start(uint32_t query) override;
++  void Stop(uint32_t query) override;
++  uint64_t Read(uint32_t query) override;
++
++ private:
++  static constexpr uint32_t kCount = 8192;
++
++  VulkanSampleQueries(VulkanCommandProcessor& command_processor, VkQueryPool pool)
++      : command_processor_(command_processor), pool_(pool) {}
++
++  VulkanCommandProcessor& command_processor_;
++  VkQueryPool pool_;
++};
++
++}  // namespace rex::graphics::vulkan
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index a8b49e6..072aa8c 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -24,6 +24,7 @@ set(REXGPU_XENOS_SOURCES
+     packet_disassembler.cpp
+     primitive_processor.cpp
+     pipeline/render_target/cache.cpp
++    sample_counter.cpp
+     shared_memory.cpp
+     pipeline/texture/cache.cpp
+     pipeline/texture/capture.cpp
+@@ -55,6 +56,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
+     vulkan/render_target_cache_native.cpp  # [rexglue-native] SDK 0302
+     vulkan/render_target_cache_native_scaled.cpp  # [rexglue-native] SDK 0308
+     vulkan/render_target_cache_native_sized.cpp  # [rexglue-native] SDK 0310
++    vulkan/sample_queries.cpp
+     vulkan/shader.cpp
+     vulkan/shared_memory.cpp
+     vulkan/texture_cache.cpp
+@@ -87,6 +89,7 @@ if(REXGLUE_USE_D3D12)
+         d3d12/command_processor.cpp
+         d3d12/primitive_processor.cpp
+         d3d12/render_target_cache.cpp
++        d3d12/sample_queries.cpp
+         d3d12/shader.cpp
+         d3d12/shared_memory.cpp
+         d3d12/texture_cache.cpp
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 9eb13ae..4d16983 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -408,16 +408,20 @@ void CommandProcessor::WorkerThreadMain() {
+       PrepareForWait();
+       const uint32_t spin_limit = GetIdleSpinLimit();
+       uint32_t loop_count = 0;
++      bool awaiting_host_gpu = false;
+       do {
+         // If we spin around too much, revert to a "low-power" state.
+         if (loop_count >= spin_limit) {
+-          const int wait_time_ms = 5;
++          // New commands end this sleep at once, but the host GPU finishing
++          // its work doesn't, so with the guest waiting for that, look again
++          // soon.
++          const int wait_time_ms = awaiting_host_gpu ? 1 : 5;
+           rex::thread::Wait(write_ptr_index_event_.get(), true,
+                             std::chrono::milliseconds(wait_time_ms));
+         }
+ 
+         rex::thread::MaybeYield();
+-        PollWhileWaiting();
++        awaiting_host_gpu = PollWhileWaiting();
+         ProcessResolveFetches();
+         loop_count++;
+         write_ptr_index = write_ptr_index_.load();
+@@ -1915,7 +1919,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+         rex::thread::SyncMemory();
+         ReturnFromWait();
+         // The memory may be written by a guest thread that is waiting for a
+-        // resolve to be copied back.
++        // visibility test, or for a resolve to be copied back.
++        PollWhileWaiting();
+         ProcessResolveFetches();
+ 
+         if (!worker_running_) {
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 1a2dd24..374fe6e 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -23,6 +23,7 @@
+ #include <rex/graphics/gpu_progress.h>
+ #include <rex/graphics/gpu_stats.h>
+ #include <rex/graphics/d3d12/graphics_system.h>
++#include <rex/graphics/d3d12/sample_queries.h>
+ #include <rex/graphics/d3d12/shader.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/registers.h>
+@@ -155,70 +156,15 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
+ 
+ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                uint32_t packet, uint32_t count) {
+-  // gpu_skip_drawing: nothing is drawn, so the queries get the fixed sample count.
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+-      census::SkipDrawing()) {
++  // gpu_skip_drawing: nothing is drawn, so the tests get the made-up count.
++  if (!REXCVAR_GET(occlusion_query_enable) || !sample_counter_ || census::SkipDrawing() ||
++      !BeginSubmission(true)) {
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+-
+-  const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
+   assert_true(count == 1);
+-  uint32_t initiator = reader->ReadAndSwap<uint32_t>();
++  const uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+   WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+-
+-  uint32_t sample_count_addr = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+-  auto* sample_counts =
+-      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
+-  if (!sample_counts) {
+-    DisableHostOcclusionQueries();
+-    return true;
+-  }
+-
+-  auto write_fallback_result = [sample_counts, kQueryFinished]() -> bool {
+-    auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
+-    if (fake_sample_count < 0) {
+-      return true;
+-    }
+-    bool is_end_via_z_pass =
+-        sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
+-    bool is_end_via_z_fail =
+-        sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+-    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+-    if (is_end_via_z_pass || is_end_via_z_fail) {
+-      sample_counts->ZPass_A = fake_sample_count;
+-      sample_counts->Total_A = fake_sample_count;
+-    }
+-    return true;
+-  };
+-
+-  bool is_end_via_z_pass =
+-      sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
+-  bool is_end_via_z_fail =
+-      sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+-  bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+-
+-  if (!is_end) {
+-    if (active_occlusion_query_.valid &&
+-        active_occlusion_query_.sample_count_address != sample_count_addr) {
+-      DisableHostOcclusionQueries();
+-      return write_fallback_result();
+-    }
+-    if (!BeginGuestOcclusionQuery(sample_count_addr)) {
+-      return write_fallback_result();
+-    }
+-    return true;
+-  }
+-
+-  if (!active_occlusion_query_.valid ||
+-      active_occlusion_query_.sample_count_address != sample_count_addr) {
+-    DisableHostOcclusionQueries();
+-    return write_fallback_result();
+-  }
+-
+-  if (!EndGuestOcclusionQuery(sample_count_addr, sample_counts)) {
+-    return write_fallback_result();
+-  }
+-
++  sample_counter_->RequestReport(register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
+   return true;
+ }
+ 
+@@ -1588,7 +1534,11 @@ bool D3D12CommandProcessor::SetupContext() {
+                                             uint32_t(SystemBindlessView::kGammaRampPWLSRV)));
+   }
+ 
+-  occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
++  if (std::unique_ptr<D3D12SampleQueries> sample_queries = D3D12SampleQueries::Create(*this)) {
++    sample_counter_ = std::make_unique<SampleCounter>(
++        *memory_, std::move(sample_queries),
++        texture_cache_->draw_resolution_scale_x() * texture_cache_->draw_resolution_scale_y());
++  }
+ 
+   // Just not to expose uninitialized memory.
+   std::memset(&system_constants_, 0, sizeof(system_constants_));
+@@ -1640,7 +1590,7 @@ void D3D12CommandProcessor::WriteEdramBindlessDescriptors() {
+ void D3D12CommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
+-  ShutdownOcclusionQueryResources();
++  sample_counter_.reset();
+ 
+   ui::d3d12::util::ReleaseAndNull(readback_buffer_);
+   readback_buffer_size_ = 0;
+@@ -2298,6 +2248,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   ID3D12Device* device = GetD3D12Provider().GetDevice();
+   const RegisterFile& regs = *register_file_;
+ 
++  // The guest may stand still until a visibility test from an earlier frame has
++  // its reports.
++  if (sample_counter_ && sample_counter_->IsTimeToLook()) {
++    CheckSubmissionFence(0);
++  }
++
+   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EdramMode::kCopy) {
+     // Special copy handling.
+@@ -3245,7 +3201,9 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
+     return;
+   }
+ 
+-  ProcessPendingOcclusionQueries(false);
++  if (sample_counter_) {
++    sample_counter_->SubmissionsCompleted(submission_completed_);
++  }
+ 
+   // Reclaim command allocators.
+   while (command_allocator_submitted_first_) {
+@@ -3425,6 +3383,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+     primitive_processor_->BeginSubmission();
+ 
+     texture_cache_->BeginSubmission(submission_current_);
++
++    if (sample_counter_) {
++      sample_counter_->SubmissionStarted(submission_current_);
++    }
+   }
+ 
+   if (is_opening_frame) {
+@@ -3500,10 +3462,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+   if (submission_open_) {
+     assert_false(scratch_buffer_used_);
+ 
+-    if (active_occlusion_query_.valid && occlusion_query_heap_) {
+-      deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+-                                         active_occlusion_query_.host_index);
+-      active_occlusion_query_ = {};
++    if (sample_counter_) {
++      sample_counter_->SubmissionEnding();
+     }
+ 
+     pipeline_cache_->EndSubmission();
+@@ -5020,221 +4980,22 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
+   return readback_buffer_;
+ }
+ 
+-bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
+-  active_occlusion_query_ = {};
+-  occlusion_query_cursor_ = 0;
+-  occlusion_query_resources_available_ = false;
+-  occlusion_query_heap_.Reset();
+-  occlusion_query_readback_.Reset();
+-  occlusion_query_readback_mapping_ = nullptr;
+-
+-  ID3D12Device* device = GetD3D12Provider().GetDevice();
+-  if (!device) {
+-    return false;
+-  }
+-
+-  D3D12_QUERY_HEAP_DESC heap_desc;
+-  heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+-  heap_desc.Count = kMaxOcclusionQueries;
+-  heap_desc.NodeMask = 0;
+-  if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&occlusion_query_heap_)))) {
+-    REXGPU_WARN(
+-        "D3D12CommandProcessor: Failed to create occlusion query heap, using fake sample counts");
+-    return false;
+-  }
+-
+-  D3D12_RESOURCE_DESC buffer_desc;
+-  ui::d3d12::util::FillBufferResourceDesc(buffer_desc, sizeof(uint64_t) * kMaxOcclusionQueries,
+-                                          D3D12_RESOURCE_FLAG_NONE);
+-  if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
+-                                             GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
+-                                             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+-                                             IID_PPV_ARGS(&occlusion_query_readback_)))) {
+-    REXGPU_WARN(
+-        "D3D12CommandProcessor: Failed to allocate occlusion query readback buffer, using fake "
+-        "sample counts");
+-    occlusion_query_heap_.Reset();
+-    return false;
+-  }
+-
+-  D3D12_RANGE read_range = {0, sizeof(uint64_t) * kMaxOcclusionQueries};
+-  void* mapping = nullptr;
+-  if (FAILED(occlusion_query_readback_->Map(0, &read_range, &mapping))) {
+-    REXGPU_WARN(
+-        "D3D12CommandProcessor: Failed to map occlusion query readback buffer, using fake sample "
+-        "counts");
+-    occlusion_query_readback_.Reset();
+-    occlusion_query_heap_.Reset();
+-    return false;
+-  }
+-
+-  occlusion_query_readback_mapping_ = reinterpret_cast<uint64_t*>(mapping);
+-  occlusion_query_resources_available_ = true;
+-  return true;
+-}
+-
+-void D3D12CommandProcessor::ShutdownOcclusionQueryResources() {
+-  DisableHostOcclusionQueries();
+-  pending_occlusion_queries_.clear();  // only left if the device was lost
+-
+-  if (occlusion_query_readback_ && occlusion_query_readback_mapping_) {
+-    occlusion_query_readback_->Unmap(0, nullptr);
+-  }
+-  occlusion_query_readback_mapping_ = nullptr;
+-  occlusion_query_readback_.Reset();
+-  occlusion_query_heap_.Reset();
+-}
+-
+-bool D3D12CommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out) {
+-  if (occlusion_query_cursor_ >= kMaxOcclusionQueries) {
+-    occlusion_query_cursor_ = 0;
+-  }
+-  host_index_out = occlusion_query_cursor_++;
+-  return true;
+-}
+-
+-void D3D12CommandProcessor::DisableHostOcclusionQueries() {
+-  ProcessPendingOcclusionQueries(true);
+-  if (active_occlusion_query_.valid && occlusion_query_heap_) {
+-    uint32_t host_index = active_occlusion_query_.host_index;
+-    // Clear before EndSubmission to prevent the EndSubmission safety net from issuing a second
+-    // EndQuery for the same index.
+-    active_occlusion_query_ = {};
+-    if (BeginSubmission(true)) {
+-      deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+-                                         host_index);
+-      EndSubmission(false);
+-    }
+-  } else {
+-    active_occlusion_query_ = {};
+-  }
+-  occlusion_query_cursor_ = 0;
+-  occlusion_query_resources_available_ = false;
+-}
+-
+-bool D3D12CommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_address) {
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
+-    return false;
+-  }
+-  if (active_occlusion_query_.valid) {
+-    REXGPU_WARN(
+-        "D3D12CommandProcessor: Occlusion query begin issued while another query is active");
+-    DisableHostOcclusionQueries();
+-    return false;
+-  }
+-
+-  uint32_t host_index = 0;
+-  if (!AcquireOcclusionQueryIndex(host_index)) {
+-    return false;
+-  }
+-  if (!BeginSubmission(true)) {
+-    return false;
+-  }
+-
+-  deferred_command_list_.D3DBeginQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+-                                       host_index);
+-  active_occlusion_query_.sample_count_address = sample_count_address;
+-  active_occlusion_query_.host_index = host_index;
+-  active_occlusion_query_.valid = true;
+-  return true;
+-}
+-
+-bool D3D12CommandProcessor::EndGuestOcclusionQuery(
+-    uint32_t sample_count_address, xenos::xe_gpu_depth_sample_counts* sample_counts) {
+-  (void)sample_counts;
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+-      !active_occlusion_query_.valid || !occlusion_query_heap_ || !occlusion_query_readback_) {
+-    return false;
+-  }
+-
+-  uint32_t host_index = active_occlusion_query_.host_index;
+-  active_occlusion_query_ = {};
+-
+-  if (!BeginSubmission(true)) {
+-    return false;
+-  }
+-
+-  deferred_command_list_.D3DEndQuery(occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+-                                     host_index);
+-  deferred_command_list_.D3DResolveQueryData(
+-      occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, host_index, 1,
+-      occlusion_query_readback_.Get(), sizeof(uint64_t) * host_index);
+-
+-  // The result is written to guest memory once this submission completes
+-  // (ProcessPendingOcclusionQueries) instead of stalling here at every query.
+-  pending_occlusion_queries_.push_back(
+-      PendingOcclusionQuery{sample_count_address, host_index, submission_current_});
+-  return true;
+-}
+-
+-void D3D12CommandProcessor::ProcessPendingOcclusionQueries(bool wait) {
+-  if (pending_occlusion_queries_.empty()) {
+-    return;
+-  }
+-  if (wait) {
+-    // Submits the open submission if a pending query is in it, then waits.
+-    // (The fence check itself delivers the results it can.)
+-    CheckSubmissionFence(pending_occlusion_queries_.back().submission);
+-  }
+-  if (!occlusion_query_readback_mapping_) {
+-    return;
+-  }
+-  while (!pending_occlusion_queries_.empty() &&
+-         pending_occlusion_queries_.front().submission <= submission_completed_) {
+-    const PendingOcclusionQuery& query = pending_occlusion_queries_.front();
+-    WriteGuestOcclusionResult(
+-        memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
+-            query.sample_count_address),
+-        NormalizeOcclusionSamples(occlusion_query_readback_mapping_[query.host_index]));
+-    stats::Add(stats::Counter::kOcclusionQueries);
+-    pending_occlusion_queries_.pop_front();
+-    progress::Signal();  // the game may be waiting for the result
+-  }
+-}
+-
+ void D3D12CommandProcessor::PrepareForWait() {
+-  // Out of guest commands: the guest may be polling for a query result, so
+-  // send the queries' commands to the host GPU now.
+-  if (!pending_occlusion_queries_.empty() && submission_open_ &&
+-      pending_occlusion_queries_.back().submission >= submission_current_) {
++  // Out of guest commands: the guest may be polling for the reports of a
++  // visibility test, so send what they need to the host GPU now.
++  if (submission_open_ && sample_counter_ &&
++      sample_counter_->awaited_submission() >= submission_current_) {
+     EndSubmission(false);
+   }
+   CommandProcessor::PrepareForWait();
+ }
+ 
+-void D3D12CommandProcessor::PollWhileWaiting() {
+-  if (!pending_occlusion_queries_.empty()) {
+-    CheckSubmissionFence(0);  // non-blocking; delivers finished results
+-  }
+-}
+-
+-uint64_t D3D12CommandProcessor::NormalizeOcclusionSamples(uint64_t samples) const {
+-  if (samples == 0 || !texture_cache_) {
+-    return samples;
+-  }
+-  uint64_t scale_x = texture_cache_->draw_resolution_scale_x();
+-  uint64_t scale_y = texture_cache_->draw_resolution_scale_y();
+-  uint64_t scale = scale_x * scale_y;
+-  if (scale <= 1) {
+-    return samples;
+-  }
+-  return (samples + (scale >> 1)) / scale;
+-}
+-
+-void D3D12CommandProcessor::WriteGuestOcclusionResult(
+-    xenos::xe_gpu_depth_sample_counts* sample_counts, uint64_t samples) {
+-  if (!sample_counts) {
+-    return;
++bool D3D12CommandProcessor::PollWhileWaiting() {
++  if (!sample_counter_ || !sample_counter_->awaited_submission()) {
++    return false;
+   }
+-  uint32_t clamped = samples > uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(samples);
+-  sample_counts->Total_A = clamped;
+-  sample_counts->Total_B = 0;
+-  sample_counts->ZPass_A = clamped;
+-  sample_counts->ZPass_B = 0;
+-  sample_counts->ZFail_A = 0;
+-  sample_counts->ZFail_B = 0;
+-  sample_counts->StencilFail_A = 0;
+-  sample_counts->StencilFail_B = 0;
++  CheckSubmissionFence(0);  // non-blocking; writes the reports that are ready
++  return sample_counter_->awaited_submission() != 0;
+ }
+ 
+ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
+diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
+index df345c2..7cf55f7 100644
+--- a/src/graphics/d3d12/render_target_cache.cpp
++++ b/src/graphics/d3d12/render_target_cache.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -3807,6 +3808,18 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+   }
+   assert_true(GetPath() == Path::kHostRenderTargets);
+ 
++  // This runs for every draw, mostly with nothing to copy or clear.
++  bool any_transfer_or_clear = render_target_resolve_clear_values && resolve_clear_rectangle;
++  if (render_target_transfers) {
++    for (uint32_t i = 0; i < render_target_count && !any_transfer_or_clear; ++i) {
++      any_transfer_or_clear = !render_target_transfers[i].empty();
++    }
++  }
++  std::optional<SampleCounter::UncountedDraws> uncounted_draws;
++  if (any_transfer_or_clear) {
++    uncounted_draws.emplace(command_processor_.sample_counter());
++  }
++
+   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+   uint64_t current_submission = command_processor_.GetCurrentSubmission();
+diff --git a/src/graphics/d3d12/sample_queries.cpp b/src/graphics/d3d12/sample_queries.cpp
+new file mode 100644
+index 0000000..43bf939
+--- /dev/null
++++ b/src/graphics/d3d12/sample_queries.cpp
+@@ -0,0 +1,68 @@
++/**
++ * @file        graphics/d3d12/sample_queries.cpp
++ *
++ * @brief       The Direct3D 12 occlusion queries that SampleCounter counts with.
++ *              See rex/graphics/d3d12/sample_queries.h.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include <rex/graphics/d3d12/sample_queries.h>
++
++#include <rex/graphics/d3d12/command_processor.h>
++#include <rex/logging.h>
++#include <rex/ui/d3d12/d3d12_util.h>
++
++namespace rex::graphics::d3d12 {
++
++std::unique_ptr<D3D12SampleQueries> D3D12SampleQueries::Create(
++    D3D12CommandProcessor& command_processor) {
++  std::unique_ptr<D3D12SampleQueries> queries(new D3D12SampleQueries(command_processor));
++  if (!queries->CreateHeapAndBuffer()) {
++    REXGPU_WARN("Direct3D 12: no occlusion queries, visibility tests get a made-up count");
++    return nullptr;
++  }
++  return queries;
++}
++
++bool D3D12SampleQueries::CreateHeapAndBuffer() {
++  const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++  ID3D12Device* const device = provider.GetDevice();
++
++  D3D12_QUERY_HEAP_DESC heap_desc = {};
++  heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
++  heap_desc.Count = kCount;
++  if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap_)))) {
++    return false;
++  }
++
++  D3D12_RESOURCE_DESC buffer_desc;
++  ui::d3d12::util::FillBufferResourceDesc(buffer_desc, sizeof(uint64_t) * kCount,
++                                          D3D12_RESOURCE_FLAG_NONE);
++  if (FAILED(device->CreateCommittedResource(
++          &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
++          &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&result_buffer_)))) {
++    return false;
++  }
++
++  void* mapping = nullptr;
++  if (FAILED(result_buffer_->Map(0, nullptr, &mapping))) {
++    return false;
++  }
++  results_ = static_cast<const uint64_t*>(mapping);
++  return true;
++}
++
++void D3D12SampleQueries::Start(uint32_t query) {
++  command_processor_.GetDeferredCommandList().D3DBeginQuery(heap_.Get(),
++                                                            D3D12_QUERY_TYPE_OCCLUSION, query);
++}
++
++void D3D12SampleQueries::Stop(uint32_t query) {
++  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++  command_list.D3DEndQuery(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, query);
++  command_list.D3DResolveQueryData(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, query, 1,
++                                   result_buffer_.Get(), sizeof(uint64_t) * query);
++}
++
++}  // namespace rex::graphics::d3d12
+diff --git a/src/graphics/sample_counter.cpp b/src/graphics/sample_counter.cpp
+new file mode 100644
+index 0000000..f79878e
+--- /dev/null
++++ b/src/graphics/sample_counter.cpp
+@@ -0,0 +1,178 @@
++/**
++ * @file        graphics/sample_counter.cpp
++ *
++ * @brief       The console's running count of drawn samples. See
++ *              rex/graphics/sample_counter.h.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include <rex/graphics/sample_counter.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <utility>
++
++#include <rex/graphics/gpu_progress.h>
++#include <rex/graphics/gpu_stats.h>
++#include <rex/graphics/xenos.h>
++#include <rex/logging.h>
++#include <rex/types.h>
++
++namespace rex::graphics {
++
++namespace {
++
++// The console's Direct3D library keeps both reports of a test together, the
++// one from the begin this far behind the one from the end.
++constexpr uint32_t kBeginReportOffset = sizeof(xenos::xe_gpu_depth_sample_counts);
++
++}  // namespace
++
++SampleCounter::SampleCounter(memory::Memory& memory, std::unique_ptr<HostSampleQueries> queries,
++                             uint32_t host_samples_per_sample)
++    : memory_(memory),
++      queries_(std::move(queries)),
++      host_samples_per_sample_(std::max(host_samples_per_sample, uint32_t(1))) {}
++
++void SampleCounter::RequestReport(uint32_t address) {
++  const bool test_ends = FollowTests(address);
++  StopCounting();
++  steps_.push_back({Step::Kind::kWriteReport, address, current_submission_});
++  if (test_ends) {
++    last_ended_test_submission_ = current_submission_;
++    stats::Add(stats::Counter::kOcclusionQueries);
++  }
++  if (!open_tests_.empty()) {
++    StartCounting();
++  }
++}
++
++void SampleCounter::SubmissionStarted(uint64_t submission) {
++  current_submission_ = submission;
++  if (!open_tests_.empty()) {
++    StartCounting();
++  }
++}
++
++void SampleCounter::SubmissionEnding() { StopCounting(); }
++
++void SampleCounter::SubmissionsCompleted(uint64_t last_completed) {
++  last_completed_submission_ = last_completed;
++  bool any_report = false;
++  while (!steps_.empty() && steps_.front().submission <= last_completed) {
++    const Step step = steps_.front();
++    steps_.pop_front();
++    switch (step.kind) {
++      case Step::Kind::kAddQuery:
++        host_samples_ += queries_->Read(step.query_or_address);
++        --queries_in_use_;
++        break;
++      case Step::Kind::kWriteReport:
++        WriteReport(step.query_or_address);
++        any_report = true;
++        break;
++    }
++  }
++  if (any_report) {
++    progress::Signal();  // the game may be waiting for it
++  }
++}
++
++bool SampleCounter::IsTimeToLook() {
++  if (steps_.empty() || steps_.front().submission >= current_submission_) {
++    return false;  // nothing awaited, or not sent to the host GPU yet
++  }
++  const auto now = std::chrono::steady_clock::now();
++  if (now - last_look_ < kTimeBetweenLooks) {
++    return false;
++  }
++  last_look_ = now;
++  return true;
++}
++
++void SampleCounter::StartCounting() {
++  if (counting_) {
++    return;
++  }
++  if (queries_in_use_ >= queries_->count()) {
++    if (!out_of_queries_logged_) {
++      out_of_queries_logged_ = true;
++      REXGPU_WARN("SampleCounter: all {} host queries wait for the graphics card, not counting",
++                  queries_->count());
++    }
++    return;
++  }
++  queries_->Start(next_query_);
++  ++queries_in_use_;
++  counting_ = true;
++}
++
++void SampleCounter::StopCounting() {
++  if (!counting_) {
++    return;
++  }
++  counting_ = false;
++  queries_->Stop(next_query_);
++  steps_.push_back({Step::Kind::kAddQuery, next_query_, current_submission_});
++  next_query_ = (next_query_ + 1) % queries_->count();
++}
++
++bool SampleCounter::FollowTests(uint32_t address) {
++  const uint32_t begin_report = address + kBeginReportOffset;
++  const auto begun = std::find(open_tests_.begin(), open_tests_.end(), begin_report);
++  if (begun != open_tests_.end()) {
++    open_tests_.erase(begun);
++    return true;
++  }
++  if (IsMarkedUnfinished(address)) {
++    return true;
++  }
++  if (std::find(open_tests_.begin(), open_tests_.end(), address) == open_tests_.end()) {
++    open_tests_.push_back(address);
++  }
++  return false;
++}
++
++bool SampleCounter::IsMarkedUnfinished(uint32_t address) const {
++  // Direct3D writes this mark into the end report before asking for it, to see
++  // when it has arrived. Its bytes are the other way round than in the counts.
++  const uint32_t kUnfinished = rex::byte_swap(uint32_t(0xFFFFFEED));
++  const auto* report = memory_.TranslatePhysical<const xenos::xe_gpu_depth_sample_counts*>(address);
++  // Older versions of the library mark the A halves of all counts instead.
++  return report->ZPass_A == kUnfinished || report->ZPass_B == kUnfinished ||
++         report->ZFail_A == kUnfinished || report->ZFail_B == kUnfinished;
++}
++
++void SampleCounter::WriteReport(uint32_t address) const {
++  const uint32_t samples = uint32_t(host_samples_ / host_samples_per_sample_);
++  // The console's GPU counts in two halves, A and B, which Direct3D adds up.
++  // Half of the sum in each can never look like the "unfinished" mark.
++  const le<uint32_t> halves[] = {samples / 2, samples - samples / 2};
++  auto* report = memory_.TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address);
++  // Direct3D takes the report for finished once any mark in it is gone, so the
++  // pair that it adds up comes first, and both halves in one write.
++  std::memcpy(&report->ZPass_A, halves, sizeof(halves));
++  std::atomic_thread_fence(std::memory_order_release);
++  std::memcpy(&report->Total_A, halves, sizeof(halves));
++  report->ZFail_A = 0;
++  report->ZFail_B = 0;
++  report->StencilFail_A = 0;
++  report->StencilFail_B = 0;
++}
++
++SampleCounter::UncountedDraws::UncountedDraws(SampleCounter* counter)
++    : interrupted_counter_(counter && counter->counting_ ? counter : nullptr) {
++  if (interrupted_counter_) {
++    interrupted_counter_->StopCounting();
++  }
++}
++
++SampleCounter::UncountedDraws::~UncountedDraws() {
++  if (interrupted_counter_) {
++    interrupted_counter_->StartCounting();
++  }
++}
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index fe2bf48..9788c69 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -42,6 +42,7 @@
+ #include <rex/graphics/gpu_stats.h>
+ #include <rex/graphics/vulkan/pipeline_cache.h>
+ #include <rex/graphics/vulkan/render_target_cache.h>
++#include <rex/graphics/vulkan/sample_queries.h>
+ #include <rex/graphics/vulkan/shader.h>
+ #include <rex/graphics/vulkan/shared_memory.h>
+ #include <rex/graphics/xenos.h>
+@@ -735,69 +736,15 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
+ 
+ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                 uint32_t packet, uint32_t count) {
+-  // gpu_skip_drawing: nothing is drawn, so the queries get the fixed sample count.
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+-      census::SkipDrawing()) {
++  // gpu_skip_drawing: nothing is drawn, so the tests get the made-up count.
++  if (!REXCVAR_GET(occlusion_query_enable) || !sample_counter_ || census::SkipDrawing() ||
++      !BeginSubmission(true)) {
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+-
+-  const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
+   assert_true(count == 1);
+-  uint32_t initiator = reader->ReadAndSwap<uint32_t>();
++  const uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+   WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+-
+-  uint32_t sample_count_addr = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+-  auto* sample_counts =
+-      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
+-  if (!sample_counts) {
+-    DisableHostOcclusionQueries();
+-    return true;
+-  }
+-
+-  auto write_fallback_result = [sample_counts]() -> bool {
+-    auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
+-    if (fake_sample_count < 0) {
+-      return true;
+-    }
+-    bool is_end_via_z_pass =
+-        sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
+-    bool is_end_via_z_fail =
+-        sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+-    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+-    if (is_end_via_z_pass || is_end_via_z_fail) {
+-      sample_counts->ZPass_A = fake_sample_count;
+-      sample_counts->Total_A = fake_sample_count;
+-    }
+-    return true;
+-  };
+-
+-  bool is_end_via_z_pass =
+-      sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
+-  bool is_end_via_z_fail =
+-      sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+-  bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+-
+-  if (!is_end) {
+-    if (active_occlusion_query_.valid &&
+-        active_occlusion_query_.sample_count_address != sample_count_addr) {
+-      DisableHostOcclusionQueries();
+-      return write_fallback_result();
+-    }
+-    if (!BeginGuestOcclusionQuery(sample_count_addr)) {
+-      return write_fallback_result();
+-    }
+-    return true;
+-  }
+-
+-  if (!active_occlusion_query_.valid ||
+-      active_occlusion_query_.sample_count_address != sample_count_addr) {
+-    DisableHostOcclusionQueries();
+-    return write_fallback_result();
+-  }
+-
+-  if (!EndGuestOcclusionQuery(sample_count_addr)) {
+-    return write_fallback_result();
+-  }
++  sample_counter_->RequestReport(register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
+   return true;
+ }
+ 
+@@ -1998,7 +1945,11 @@ bool VulkanCommandProcessor::SetupContext() {
+     REXGPU_WARN("Failed to create Vulkan resolve-downscale pipeline layout");
+   }
+ 
+-  occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
++  if (std::unique_ptr<VulkanSampleQueries> sample_queries = VulkanSampleQueries::Create(*this)) {
++    sample_counter_ = std::make_unique<SampleCounter>(
++        *memory_, std::move(sample_queries),
++        texture_cache_->draw_resolution_scale_x() * texture_cache_->draw_resolution_scale_y());
++  }
+ 
+   InitializeGpuTime();
+ 
+@@ -2018,7 +1969,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+   // above returns early).
+   ShutdownAsyncSubmit();
+   InvalidateAllVertexBufferResidency();
+-  ShutdownOcclusionQueryResources();
++  sample_counter_.reset();
+   ShutdownGpuTime();
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+@@ -3982,6 +3933,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     return false;
+   };
+ 
++  // The guest may stand still until a visibility test from an earlier frame has
++  // its reports.
++  if (sample_counter_ && sample_counter_->IsTimeToLook()) {
++    CheckSubmissionFenceAndDeviceLoss(0);
++  }
++
+   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EdramMode::kCopy) {
+     // Special copy handling.
+@@ -5855,268 +5812,34 @@ void VulkanCommandProcessor::ReadGpuTimes() {
+   ReadGpuSectionTimes();
+ }
+ 
+-bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
+-  active_occlusion_query_ = {};
+-  occlusion_query_cursor_ = 0;
+-  occlusion_query_resources_available_ = false;
+-  occlusion_query_pool_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_memory_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_memory_type_ = UINT32_MAX;
+-  occlusion_query_readback_memory_size_ = 0;
+-  occlusion_query_readback_mapping_ = nullptr;
+-
+-  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+-  VkDevice device = vulkan_device->device();
+-
+-  VkQueryPoolCreateInfo pool_info = {};
+-  pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+-  pool_info.queryType = VK_QUERY_TYPE_OCCLUSION;
+-  pool_info.queryCount = kMaxOcclusionQueries;
+-  if (dfn.vkCreateQueryPool(device, &pool_info, nullptr, &occlusion_query_pool_) != VK_SUCCESS) {
+-    REXGPU_WARN(
+-        "VulkanCommandProcessor: Failed to create occlusion query pool, using fake sample counts");
+-    return false;
+-  }
+-
+-  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+-          vulkan_device, sizeof(uint64_t) * kMaxOcclusionQueries, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+-          ui::vulkan::util::MemoryPurpose::kReadback, occlusion_query_readback_buffer_,
+-          occlusion_query_readback_memory_, &occlusion_query_readback_memory_type_,
+-          &occlusion_query_readback_memory_size_)) {
+-    REXGPU_WARN(
+-        "VulkanCommandProcessor: Failed to create occlusion query readback buffer, using fake "
+-        "sample counts");
+-    ShutdownOcclusionQueryResources();
+-    return false;
+-  }
+-
+-  if (dfn.vkMapMemory(device, occlusion_query_readback_memory_, 0, VK_WHOLE_SIZE, 0,
+-                      reinterpret_cast<void**>(&occlusion_query_readback_mapping_)) != VK_SUCCESS) {
+-    REXGPU_WARN(
+-        "VulkanCommandProcessor: Failed to map occlusion query readback buffer, using fake sample "
+-        "counts");
+-    ShutdownOcclusionQueryResources();
+-    return false;
+-  }
+-
+-  occlusion_query_resources_available_ = true;
+-  return true;
+-}
+-
+-void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
+-  DisableHostOcclusionQueries();
+-  pending_occlusion_queries_.clear();  // only left if the device was lost
+-
+-  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+-  VkDevice device = vulkan_device->device();
+-
+-  if (occlusion_query_readback_mapping_ && occlusion_query_readback_memory_ != VK_NULL_HANDLE) {
+-    dfn.vkUnmapMemory(device, occlusion_query_readback_memory_);
+-  }
+-  occlusion_query_readback_mapping_ = nullptr;
+-  if (occlusion_query_readback_buffer_ != VK_NULL_HANDLE) {
+-    dfn.vkDestroyBuffer(device, occlusion_query_readback_buffer_, nullptr);
+-  }
+-  if (occlusion_query_readback_memory_ != VK_NULL_HANDLE) {
+-    dfn.vkFreeMemory(device, occlusion_query_readback_memory_, nullptr);
+-  }
+-  if (occlusion_query_pool_ != VK_NULL_HANDLE) {
+-    dfn.vkDestroyQueryPool(device, occlusion_query_pool_, nullptr);
+-  }
+-
+-  occlusion_query_pool_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_memory_ = VK_NULL_HANDLE;
+-  occlusion_query_readback_memory_type_ = UINT32_MAX;
+-  occlusion_query_readback_memory_size_ = 0;
+-}
+-
+-bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out) {
+-  if (occlusion_query_cursor_ >= kMaxOcclusionQueries) {
+-    occlusion_query_cursor_ = 0;
+-  }
+-  host_index_out = occlusion_query_cursor_++;
+-  return true;
+-}
+-
+-void VulkanCommandProcessor::DisableHostOcclusionQueries() {
+-  ProcessPendingOcclusionQueries(true);
+-  if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+-    if (BeginSubmission(true)) {
+-      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
+-                                             active_occlusion_query_.host_index);
+-      EndSubmission(false);
+-    }
+-  }
+-  active_occlusion_query_ = {};
+-  occlusion_query_cursor_ = 0;
+-  occlusion_query_resources_available_ = false;
+-}
+-
+-bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_address) {
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+-      occlusion_query_pool_ == VK_NULL_HANDLE || occlusion_query_readback_mapping_ == nullptr) {
+-    return false;
+-  }
+-  if (active_occlusion_query_.valid) {
+-    REXGPU_WARN(
+-        "VulkanCommandProcessor: Occlusion query begin issued while another query is active");
+-    DisableHostOcclusionQueries();
+-    return false;
+-  }
+-
+-  uint32_t host_index = 0;
+-  if (!AcquireOcclusionQueryIndex(host_index)) {
+-    return false;
+-  }
+-  if (!BeginSubmission(true)) {
+-    return false;
+-  }
+-
+-  EndRenderPass();
+-
+-  DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+-  command_buffer.CmdVkResetQueryPool(occlusion_query_pool_, host_index, 1);
+-  command_buffer.CmdVkBeginQuery(occlusion_query_pool_, host_index, 0);
+-  active_occlusion_query_.sample_count_address = sample_count_address;
+-  active_occlusion_query_.host_index = host_index;
+-  active_occlusion_query_.valid = true;
+-  return true;
+-}
+-
+-bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_address) {
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+-      !active_occlusion_query_.valid || occlusion_query_pool_ == VK_NULL_HANDLE ||
+-      occlusion_query_readback_mapping_ == nullptr) {
+-    return false;
+-  }
+-
+-  uint32_t host_index = active_occlusion_query_.host_index;
+-  active_occlusion_query_ = {};
+-
+-  if (!BeginSubmission(true)) {
+-    return false;
+-  }
+-
+-  EndRenderPass();
+-
+-  DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+-  command_buffer.CmdVkEndQuery(occlusion_query_pool_, host_index);
+-  command_buffer.CmdVkCopyQueryPoolResults(occlusion_query_pool_, host_index, 1,
+-                                           occlusion_query_readback_buffer_,
+-                                           sizeof(uint64_t) * host_index, sizeof(uint64_t),
+-                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+-
+-  // The result is written to guest memory once this submission completes
+-  // (ProcessPendingOcclusionQueries). Waiting for it here emptied the host
+-  // GPU's queue at every query: one full stall per light flare per frame.
+-  pending_occlusion_queries_.push_back(
+-      PendingOcclusionQuery{sample_count_address, host_index, GetCurrentSubmission()});
+-  return true;
+-}
+-
+-void VulkanCommandProcessor::ProcessPendingOcclusionQueries(bool wait) {
+-  if (pending_occlusion_queries_.empty()) {
+-    return;
+-  }
+-  if (wait) {
+-    // Submits the open submission if a pending query is in it, then waits.
+-    // (The fence check itself delivers the results it can.)
+-    CheckSubmissionFenceAndDeviceLoss(pending_occlusion_queries_.back().submission);
+-  }
+-  if (pending_occlusion_queries_.empty() ||
+-      pending_occlusion_queries_.front().submission > submission_completed_ ||
+-      occlusion_query_readback_mapping_ == nullptr) {
+-    return;
+-  }
+-
+-  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+-  if (!(vulkan_device->memory_types().host_coherent &
+-        (uint32_t(1) << occlusion_query_readback_memory_type_))) {
+-    VkMappedMemoryRange memory_range = {};
+-    memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+-    memory_range.memory = occlusion_query_readback_memory_;
+-    memory_range.offset = 0;
+-    memory_range.size =
+-        std::min(rex::round_up(VkDeviceSize(sizeof(uint64_t) * kMaxOcclusionQueries),
+-                               vulkan_device->properties().nonCoherentAtomSize),
+-                 occlusion_query_readback_memory_size_);
+-    vulkan_device->functions().vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1,
+-                                                              &memory_range);
+-  }
+-
+-  const uint64_t* results = reinterpret_cast<const uint64_t*>(occlusion_query_readback_mapping_);
+-  while (!pending_occlusion_queries_.empty() &&
+-         pending_occlusion_queries_.front().submission <= submission_completed_) {
+-    const PendingOcclusionQuery& query = pending_occlusion_queries_.front();
+-    WriteGuestOcclusionResult(query.sample_count_address,
+-                              NormalizeOcclusionSamples(results[query.host_index]));
+-    stats::Add(stats::Counter::kOcclusionQueries);
+-    pending_occlusion_queries_.pop_front();
+-  }
+-}
+-
+ void VulkanCommandProcessor::PrepareForWait() {
+-  // Out of guest commands: the guest may be polling for a query result, so
+-  // send the queries' commands to the host GPU now.
+-  if (!pending_occlusion_queries_.empty() && submission_open_ &&
+-      pending_occlusion_queries_.back().submission >= GetCurrentSubmission()) {
++  // Out of guest commands: the guest may be polling for the reports of a
++  // visibility test, so send what they need to the host GPU now.
++  const uint64_t awaited_submission = sample_counter_ ? sample_counter_->awaited_submission() : 0;
++  if (submission_open_ && awaited_submission >= GetCurrentSubmission()) {
+     EndSubmission(false);
+   }
+   // [rexglue-native] SDK 0305: with vulkan_async_submit, also have them in
+   // the queue before waiting, as without it.
+-  if (async_submit_ && !pending_occlusion_queries_.empty()) {
++  if (async_submit_ && awaited_submission) {
+     stats::ScopedMicros submit_time(stats::Counter::kSubmitMicros);
+-    AwaitAsyncSubmission(pending_occlusion_queries_.back().submission);
++    AwaitAsyncSubmission(awaited_submission);
+   }
+   CommandProcessor::PrepareForWait();
+ }
+ 
+-void VulkanCommandProcessor::PollWhileWaiting() {
++bool VulkanCommandProcessor::PollWhileWaiting() {
+   // [rexglue-native] SDK 0305-r3: out of guest commands - the last swap's
+   // presenter tail, once the submit thread has submitted its commands.
+   if (async_submit_) {
+     RunAsyncSubmitPresenterTailIfReady();
+   }
+-  if (!pending_occlusion_queries_.empty()) {
+-    // Non-blocking: updates submission_completed_, then writes what's done.
+-    CheckSubmissionFenceAndDeviceLoss(0);
+-  }
+-}
+-
+-uint64_t VulkanCommandProcessor::NormalizeOcclusionSamples(uint64_t samples) const {
+-  if (samples == 0 || !texture_cache_) {
+-    return samples;
+-  }
+-  uint64_t scale_x = texture_cache_->draw_resolution_scale_x();
+-  uint64_t scale_y = texture_cache_->draw_resolution_scale_y();
+-  uint64_t scale = scale_x * scale_y;
+-  if (scale <= 1) {
+-    return samples;
+-  }
+-  return (samples + (scale >> 1)) / scale;
+-}
+-
+-void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_address,
+-                                                       uint64_t samples) {
+-  auto* sample_counts =
+-      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_address);
+-  if (!sample_counts) {
+-    return;
++  if (!sample_counter_ || !sample_counter_->awaited_submission()) {
++    return false;
+   }
+-  uint32_t clamped = samples > uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(samples);
+-  sample_counts->Total_A = clamped;
+-  sample_counts->Total_B = 0;
+-  sample_counts->ZPass_A = clamped;
+-  sample_counts->ZPass_B = 0;
+-  sample_counts->ZFail_A = 0;
+-  sample_counts->ZFail_B = 0;
+-  sample_counts->StencilFail_A = 0;
+-  sample_counts->StencilFail_B = 0;
+-  progress::Signal();  // the game may be waiting for the result
++  // Non-blocking: updates submission_completed_, then writes the reports.
++  CheckSubmissionFenceAndDeviceLoss(0);
++  return sample_counter_->awaited_submission() != 0;
+ }
+ 
+ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
+@@ -6237,7 +5960,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+ 
+   shared_memory_->CompletedSubmissionUpdated();
+ 
+-  ProcessPendingOcclusionQueries(false);
++  if (sample_counter_) {
++    sample_counter_->SubmissionsCompleted(submission_completed_);
++  }
+ 
+   primitive_processor_->CompletedSubmissionUpdated();
+ 
+@@ -6379,6 +6104,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     primitive_processor_->BeginSubmission();
+ 
+     texture_cache_->BeginSubmission(GetCurrentSubmission());
++
++    if (sample_counter_) {
++      sample_counter_->SubmissionStarted(GetCurrentSubmission());
++    }
+   }
+ 
+   if (is_opening_frame) {
+@@ -6521,10 +6250,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   if (submission_open_) {
+     assert_false(scratch_buffer_used_);
+ 
+-    if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+-      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
+-                                             active_occlusion_query_.host_index);
+-      active_occlusion_query_ = {};
++    if (sample_counter_) {
++      sample_counter_->SubmissionEnding();
+     }
+ 
+     EndRenderPass();
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index abcfd8d..2575c0d 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -4817,6 +4817,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+   if (any_transfer_or_clear) {
+     transfer_section.emplace(command_processor_, VulkanCommandProcessor::GpuSection::kTransfers);
+   }
++  std::optional<SampleCounter::UncountedDraws> uncounted_draws;
++  if (any_transfer_or_clear) {
++    uncounted_draws.emplace(command_processor_.sample_counter());
++  }
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   uint64_t current_submission = command_processor_.GetCurrentSubmission();
+diff --git a/src/graphics/vulkan/sample_queries.cpp b/src/graphics/vulkan/sample_queries.cpp
+new file mode 100644
+index 0000000..c935c01
+--- /dev/null
++++ b/src/graphics/vulkan/sample_queries.cpp
+@@ -0,0 +1,69 @@
++/**
++ * @file        graphics/vulkan/sample_queries.cpp
++ *
++ * @brief       The Vulkan occlusion queries that SampleCounter counts with. See
++ *              rex/graphics/vulkan/sample_queries.h.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++#include <rex/graphics/vulkan/sample_queries.h>
++
++#include <rex/graphics/vulkan/command_processor.h>
++#include <rex/logging.h>
++
++namespace rex::graphics::vulkan {
++
++std::unique_ptr<VulkanSampleQueries> VulkanSampleQueries::Create(
++    VulkanCommandProcessor& command_processor) {
++  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor.GetVulkanDevice();
++  if (!vulkan_device->properties().occlusionQueryPrecise) {
++    REXGPU_WARN("Vulkan: no exact occlusion queries, visibility tests get a made-up count");
++    return nullptr;
++  }
++  VkQueryPoolCreateInfo pool_info = {};
++  pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++  pool_info.queryType = VK_QUERY_TYPE_OCCLUSION;
++  pool_info.queryCount = kCount;
++  VkQueryPool pool = VK_NULL_HANDLE;
++  if (vulkan_device->functions().vkCreateQueryPool(vulkan_device->device(), &pool_info, nullptr,
++                                                   &pool) != VK_SUCCESS) {
++    REXGPU_WARN("Vulkan: no occlusion query pool, visibility tests get a made-up count");
++    return nullptr;
++  }
++  return std::unique_ptr<VulkanSampleQueries>(new VulkanSampleQueries(command_processor, pool));
++}
++
++VulkanSampleQueries::~VulkanSampleQueries() {
++  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  vulkan_device->functions().vkDestroyQueryPool(vulkan_device->device(), pool_, nullptr);
++}
++
++void VulkanSampleQueries::Start(uint32_t query) {
++  // A query that starts between render passes can span any number of them, but
++  // must also stop between two.
++  command_processor_.EndRenderPass();
++  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
++  command_buffer.CmdVkResetQueryPool(pool_, query, 1);
++  // Without "precise", any count other than 0 only means "something was seen".
++  command_buffer.CmdVkBeginQuery(pool_, query, VK_QUERY_CONTROL_PRECISE_BIT);
++}
++
++void VulkanSampleQueries::Stop(uint32_t query) {
++  command_processor_.EndRenderPass();
++  command_processor_.deferred_command_buffer().CmdVkEndQuery(pool_, query);
++}
++
++uint64_t VulkanSampleQueries::Read(uint32_t query) {
++  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  uint64_t samples = 0;
++  if (vulkan_device->functions().vkGetQueryPoolResults(vulkan_device->device(), pool_, query, 1,
++                                                       sizeof(samples), &samples, sizeof(samples),
++                                                       VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
++    REXGPU_WARN("Vulkan: occlusion query {} has no result", query);
++    return 0;
++  }
++  return samples;
++}
++
++}  // namespace rex::graphics::vulkan

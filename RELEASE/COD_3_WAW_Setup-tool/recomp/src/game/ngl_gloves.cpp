@@ -80,18 +80,20 @@ class WornDraw {
     ngl_vk_mesh_draw draw{};
     draw.mesh = surface.mesh;
     draw.corners = surface.corners;
-    draw.texture = surface.colour;
-    draw.tint = surface.colour ? kWhite : kPlainGrey;
+    draw.texture = surface.picture.colour;
+    draw.tint = draw.texture ? kWhite : kPlainGrey;
     draw.shading = NGL_VK_SHADE_LIGHT;
     draw.alpha = AlphaOf(surface.look);
     draw.cull = CullOf(surface);
 #if defined(NGL_VK_BLENDED_CULL)
     draw.blended_cull = draw.alpha == NGL_VK_ALPHA_BLEND && draw.cull != NGL_VK_CULL_NONE;
 #endif
-    if (surface.colour) {   // (the renderer takes bumps and shine only over a colour picture)
+    if (draw.texture) {   // (the renderer takes bumps and shine only over a colour picture)
       draw.normal_map = surface.normal;
       draw.specular_map = surface.shine;
     }
+    // Painted with its own picture, the surface looks the same, and the glow behind the picture shows.
+    if (surface.picture.glow) ngl_camo::PutOn(surface.picture, &draw);
     PutWhereTheGameIs(&draw);
     LightAsTheGameDoes(&draw);
     return draw;

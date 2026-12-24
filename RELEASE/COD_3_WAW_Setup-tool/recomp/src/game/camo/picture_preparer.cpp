@@ -37,15 +37,17 @@ std::vector<uint8_t> PicturePreparer::Halve(const std::vector<uint8_t>& rgba, ui
   return half;
 }
 
-MeanColour PicturePreparer::MeanOf(const StoredMap& map) {
-  if (map.levels.empty()) return {};
-  const std::vector<uint8_t> rgba = BlockDecoder::ToRgba(map.format, map.levels[0], map.width, map.height);
-  uint64_t sums[3] = {};
-  for (size_t at = 0; at + 3 < rgba.size(); at += 4)
-    for (int channel = 0; channel < 3; ++channel) sums[channel] += rgba[at + channel];
-  const double pixels = double(rgba.size() / 4) * 255.0;
-  if (pixels <= 0) return {};
-  return {float(double(sums[0]) / pixels), float(double(sums[1]) / pixels), float(double(sums[2]) / pixels)};
+// Levels still to be made are packed by BlockEncoder, whose BC1 blocks can't hold see-through pixels.
+bool PicturePreparer::CanStayBlocks(const StoredMap& map) const {
+  if (!LevelMath::IsBlocks(map.format) || !rules_.block_support.Takes(map.format)) return false;
+  const uint32_t stored = uint32_t(map.levels.size());
+  if (map.format != PixelFormat::Bc1 || stored == LevelMath::FullChainLength(map.width, map.height)) return true;
+  const std::vector<uint8_t> smallest =
+      BlockDecoder::ToRgba(map.format, map.levels[stored - 1], LevelMath::SideOfLevel(map.width, stored - 1),
+                           LevelMath::SideOfLevel(map.height, stored - 1));
+  for (size_t at = 3; at < smallest.size(); at += 4)
+    if (smallest[at] != 255) return false;
+  return true;
 }
 
 // The first stored level no larger than the limit, or the level count when even the smallest is too large.
@@ -68,9 +70,9 @@ void PicturePreparer::AddLevel(GpuPicture* picture, const std::vector<uint8_t>& 
 GpuPicture PicturePreparer::Prepare(const StoredMap& map) const {
   GpuPicture picture;
   picture.kind = map.kind, picture.frame = map.frame;
-  picture.blocks = LevelMath::IsBlocks(map.format) && rules_.block_support.Takes(map.format);
-  picture.format = picture.blocks ? map.format : PixelFormat::Rgba8;
   if (map.levels.empty()) return picture;
+  picture.blocks = CanStayBlocks(map);
+  picture.format = picture.blocks ? map.format : PixelFormat::Rgba8;
 
   const uint32_t stored = uint32_t(map.levels.size());
   const uint32_t first = FirstLevelThatFits(map);

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 11295-11512 of the one-file version): settings of the post effects (tint, film, motion blur, afterimage). */
+/* Part of ngl_vk.cpp (included there, in order; lines 11295-11512 of the one-file version): settings of the post effects (tint, film, motion blur, afterimage). */
 
 /* The tint's push constants with nothing to do: no amount, brightness 1, power 1. */
 static void reset_tint(void)
@@ -142,21 +142,27 @@ void ngl_vk_set_film(const float first[4], const float gray[3], float scale, con
     t[23] = moved_share;
 }
 
+/* post_history holds the last frame (nothing in the first one, or when the last one kept none) */
+static bool last_frame_is_kept(void)
+{
+    return vk.history_frame && vk.history_frame == renderer.commands.frames_submitted();
+}
+
 /* [rexglue-native] 2026-11-11 rn47n: the last finished frame for this frame's quads (NGL_VK_LAST_FRAME), and this
  * frame's kept for the next (draw: after the quads, record_history_copy, as the motion blur keeps it) */
 int ngl_vk_keep_last_frame(void)
 {
-    if (!vk.device || !vk.post_history_set)
+    if (!renderer.gpu.device() || !vk.post_history_set)
         return 0;
     vk.keep_frame = 1;
-    return vk.history_frame && vk.history_frame == vk.frames_done;
+    return last_frame_is_kept();
 }
 
 /* [rexglue-native] 2026-11-11 rn47i: this frame's quads, or the first of them, under the afterimage and post effect
  * 7 (draw: under) */
 void ngl_vk_set_quads_under_effects(uint32_t vertex_count)
 {
-    vk.under_count = vertex_count;
+    renderer.quads.put_under_effects(vertex_count);
 }
 
 /* [rexglue-native] 2026-11-11 rn47g: post effect 4 as the game draws it (draw: after; tint.frag main) */

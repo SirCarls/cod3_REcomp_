@@ -48,6 +48,11 @@
  * indices ngl_vk copied to the GPU's own memory (MB a frame, and how many times a full staging buffer was copied and
  * waited for at once); both from ngl_vk, over the same last second as the other numbers.
  *
+ * With the log on, a frame over 100 ms outside its wait also gets a line of its own (at most 200 a run), with the
+ * thread's own processor time beside each part: about the same means the work itself is slow; far less means the
+ * thread stood waiting (a disc read, the driver, or a PC busy with other things).
+ *   [slow] 25.3 s: frame 266 ms: game 2 (cpu 2), drawing 250 (cpu 40), rest 0
+ *
  * The view's settings (display.fov, bro_view.c) are put in once a frame here, at the frame's end, before the next
  * frame's view is made.
  *
@@ -59,14 +64,22 @@
  * moving materials read. The game advances it once a frame (0x0023BDFB) through nglAdvanceShaderTime (0x00045640)
  * by its frame time (0x008DDAA0), so it follows game time, not the frame count, as on the Xbox. That function is a
  * stand-in too, and until run 115 it did nothing, so the time stayed 0 and nothing moved (run 114). */
+#include <math.h>               /* [waw-decomp/bro1] 2026-12-01 BRO_JITTER_LOG */
+#include <stdatomic.h>              /* [waw-decomp/bro1] 2026-12-08 f2live (f2-function bro-liveapply) */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
+#include "bro_native_data.h"
 #include "kernel.h"             /* the guest kernel's waits; on Windows also Windows' own Sleep */
 #include "recomp_types.h"
 #include "ngl_vk.h"             /* the GPU wait and the staging, for the log line */
+#if defined(BRO_MP)
+#include "bro_mp_trace.h"
+#include "bro_xnet.h"
+#endif
 #include "bro_settings.h"
 #include "bro_view.h"
 #include "bro_game_cvars.h"         /* [f2-menus] */
@@ -76,8 +89,11 @@
 #include "ngl_quad.h"
 #include "ngl_mesh.h"
 #include "ngl_quad_batch.h"
+#include "bro_debug.h"          /* [waw-decomp/bro1] 2026-12-07 the stall watchdog's notes */
 #include "ngl_movie.h"
 #include "ngl_log.h"              /* [waw-decomp/bro1] bro_server_step_restore */
+#include "bro_viewstate.h"        /* [waw-decomp/bro1] 2026-12-01 P9: the mode and the frame count live here */
+#include "xbox_memory_layout.h"   /* [waw-decomp/bro1] 2026-12-01 BRO_HEAP_TEST (xbox_HeapAlloc) */
 
 /* The game's code and data (the campaign program). */
 #define NGL_VBLANK_CALLBACK  0x000643E0u    /* the callback nglInit registers for every vblank */
@@ -115,6 +131,46 @@ static int64_t limit_ns;        /* the port's frame limit: the shortest frame (0
 static int64_t next_start;      /* the soonest the next frame may start under the limit */
 static int fade_realtime = -1;  /* [waw-decomp/coord2] fade step from real time: on unless BRO_FADE_REALTIME=0 */
 static int64_t frame_ends[2];   /* [waw-decomp/coord2] host times the last two frames ended, older first */
+/* [waw-decomp/bro1] 2026-12-01 a test only (PROOF-jitter.md): BRO_CAP_TEST=<fps A>:<fps B>:<period ms> switches the
+ * frame limit between A and B every period (0: no limit), so a run sees the frame rate change as a player's does */
+static struct {
+    int fps[2], current;
+    int64_t period_ns;
+} cap_test = { { 0, 0 }, -1, 0 };
+
+/* [waw-decomp/bro1] 2026-12-01 P9 (bro_viewstate.h): BRO_VIEWSTATE_CHECK=1 turns the per-view state checks on */
+int bro_viewstate_mode = -1;
+unsigned long bro_viewstate_frame;
+static struct bro_viewstate_slot *viewstate_slots;     /* every slot touched, for the summary at exit */
+
+void bro_viewstate_list(struct bro_viewstate_slot *s)
+{
+    s->listed = 1;
+    s->next = viewstate_slots;
+    viewstate_slots = s;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 P9 cross-frame: at exit, each slot's three counts since the start */
+static void viewstate_summary(void)
+{
+    fprintf(stderr, "[viewstate] summary after %lu frames:\n", bro_viewstate_frame);
+    for (const struct bro_viewstate_slot *s = viewstate_slots; s; s = s->next)
+        fprintf(stderr, "[viewstate] summary %s: wrong view %lu, wrong frame %lu, wrong thread %lu\n", s->name,
+                s->total[BRO_MISMATCH_VIEW], s->total[BRO_MISMATCH_FRAME], s->total[BRO_MISMATCH_THREAD]);
+}
+
+int bro_viewstate_read_mode(void)
+{
+    const char *value = getenv("BRO_VIEWSTATE_CHECK");
+
+    bro_viewstate_mode = value && value[0] == '1';
+    if (bro_viewstate_mode) {
+        fprintf(stderr, "[viewstate] on (BRO_VIEWSTATE_CHECK=1): per-view, per-frame and per-thread slots checked; "
+                "one line per slot at most every %lu frames, a summary at exit\n", BRO_VIEWSTATE_EVERY);
+        atexit(viewstate_summary);
+    }
+    return bro_viewstate_mode;
+}
 
 /* The frame's parts (see the top of the file), added up until they are shown. */
 static struct {
@@ -127,12 +183,44 @@ static struct {
     uint32_t level_time;        /* the game's level time when the numbers started adding up */
 } parts;
 
+/* [bro1-native1] 2026-12-15 the thread's processor time at the last frame's end and around the drawing (the log) */
+#define SLOW_FRAME_NS        100000000ll
+#define SLOW_FRAME_LINES     200u
+static struct {
+    int64_t frame_end, draw_start, draw_end;
+    unsigned lines;
+} cpu;
+
 static int64_t now_ns(void)
 {
     struct timespec t;
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * (int64_t)NS_PER_SECOND + t.tv_nsec;
+}
+
+/* This thread's processor time, in ns (0 without the log, so a game without it makes no extra call). */
+static int64_t cpu_ns(void)
+{
+    if (!parts.log_every)
+        return 0;
+#if defined(_WIN32)
+    {
+        FILETIME made, gone, kernel, user;
+
+        if (!GetThreadTimes(GetCurrentThread(), &made, &gone, &kernel, &user))
+            return 0;
+        return (((int64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+                ((int64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 100;
+    }
+#else
+    {
+        struct timespec t;
+
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return (int64_t)t.tv_sec * (int64_t)NS_PER_SECOND + t.tv_nsec;
+    }
+#endif
 }
 
 /* The vblank number at host time t, and the host time vblank n comes (rounded up). */
@@ -179,7 +267,19 @@ static void wait_precisely_until(int64_t t)
         ;
 }
 
-/* The frame limit, read once: display.max_fps (BRO_MAX_FPS), or BRO_FRAME_PACING=0 for no limit. */
+/* [waw-decomp/bro1] 2026-12-08 f2live (from f2-function's bro-liveapply): display.max_fps or display.fps_log changed in
+ * the F2 window. Any thread may ask; ngl_frame_clock_end_frame reads both again on the game's thread, from the defaults
+ * (the game's own interval, no limit), and the next frame's start is not held to the old limit. */
+static atomic_int reload_wanted;
+
+void ngl_frame_clock_reload(void);
+void ngl_frame_clock_reload(void)
+{
+    atomic_store(&reload_wanted, 1);
+}
+
+/* The frame limit, read at the start and again on ngl_frame_clock_reload: display.max_fps (BRO_MAX_FPS), or
+ * BRO_FRAME_PACING=0 for no limit. */
 static void read_frame_limit(void)
 {
     const char *old_switch = getenv("BRO_FRAME_PACING");
@@ -201,6 +301,20 @@ static void read_frame_limit(void)
     } else if (old_switch && old_switch[0] == '0') {
         pacing = 0;
         fprintf(stderr, "[fps] frame limit: none (BRO_FRAME_PACING=0)\n");
+    }
+    {   /* [waw-decomp/bro1] 2026-12-01 BRO_CAP_TEST (see cap_test) */
+        const char *test = getenv("BRO_CAP_TEST");
+        int a, b;
+        long long period;
+
+        if (test && sscanf(test, "%d:%d:%lld", &a, &b, &period) == 3 && period > 0) {
+            cap_test.fps[0] = a < 0 ? 0 : a > MAX_FPS_LIMIT ? MAX_FPS_LIMIT : a;
+            cap_test.fps[1] = b < 0 ? 0 : b > MAX_FPS_LIMIT ? MAX_FPS_LIMIT : b;
+            cap_test.period_ns = (int64_t)period * 1000000ll;
+            pacing = 0;
+            fprintf(stderr, "[fps] cap test: the limit switches between %d and %d frames a second (0: none) every "
+                    "%lld ms (BRO_CAP_TEST)\n", cap_test.fps[0], cap_test.fps[1], period);
+        }
     }
     fps_log = bro_setting_number("display.fps_log", "BRO_FPS_LOG", 0.0);
     parts.log_every = fps_log > 0.0 ? (int64_t)(fps_log * (double)NS_PER_SECOND) : 0;
@@ -224,6 +338,25 @@ static void count_frame(int64_t draw_start, int64_t draw_end, int64_t wait_end, 
     parts.wait += wait_end - draw_end + held;
     if (frame > parts.worst)
         parts.worst = frame;
+    if (parts.log_every && frame - (wait_end - draw_end + held) > SLOW_FRAME_NS && cpu.lines < SLOW_FRAME_LINES) {
+        struct ngl_present_made made;
+
+        cpu.lines++;
+        ngl_present_last_made(&made);
+        fprintf(stderr, "[slow] %.1f s: frame %.0f ms: game %.0f (cpu %.0f), drawing %.0f (cpu %.0f), rest %.0f; made "
+                "%u textures (%.1f ms), %u sections (%.1f), Vulkan %.1f, events %.1f, window %.1f, title %.1f\n",
+                (double)(frame_end - clock_start) / (double)NS_PER_SECOND, (double)frame / NS_PER_MS,
+                (double)(draw_start - parts.frame_end) / NS_PER_MS,
+                (double)(cpu.draw_start - cpu.frame_end) / NS_PER_MS,
+                (double)(draw_end - draw_start - held) / NS_PER_MS,
+                (double)(cpu.draw_end - cpu.draw_start) / NS_PER_MS, (double)(frame_end - wait_end) / NS_PER_MS,
+                made.textures, (double)made.texture_ns / NS_PER_MS, made.sections,
+                (double)made.section_ns / NS_PER_MS, (double)made.vulkan_ns / NS_PER_MS,
+                (double)made.events_ns / NS_PER_MS, (double)made.window_ns / NS_PER_MS, (double)made.title_ns / NS_PER_MS);
+    }
+#if !defined(BRO_MP)
+    bro_native_data_check((double)(frame_end - clock_start) / (double)NS_PER_SECOND);
+#endif
     parts.frames++;
     parts.frame_end = frame_end;
     seconds = (double)(frame_end - parts.since) / (double)NS_PER_SECOND;
@@ -358,6 +491,67 @@ int64_t ngl_frame_clock_limit_ns(void)
 
 void ngl_frame_clock_begin_frame(void)
 {
+    {   /* [waw-decomp/bro1] 2026-12-01 a test only: BRO_STALL_TEST=<ms>:<length ms>[,...] stalls one frame for that long
+         * at that many ms after the first frame (a hitch: a load, a pagefault storm, a busy PC) */
+        static int parsed;
+        static long long at[8], len[8], start;
+        static int count, next;
+        struct timespec now_ts;
+        long long now;
+
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        now = now_ts.tv_sec * 1000ll + now_ts.tv_nsec / 1000000;
+        if (!parsed) {
+            const char *s = getenv("BRO_STALL_TEST");
+
+            parsed = 1;
+            start = now;
+            while (s && *s && count < 8) {
+                long long a2, l2;
+                int used = 0;
+
+                if (sscanf(s, "%lld:%lld%n", &a2, &l2, &used) != 2)
+                    break;
+                at[count] = a2;
+                len[count++] = l2;
+                s += used;
+                if (*s == ',')
+                    s++;
+            }
+        }
+        if (next < count && now - start >= at[next]) {
+            struct timespec d = { (time_t)(len[next] / 1000), (long)(len[next] % 1000) * 1000000l };
+
+            fprintf(stderr, "[stall] test: this frame stalls %lld ms (at %lld ms)\n", len[next], now - start);
+#if defined(_WIN32)
+            (void)d;
+            Sleep((DWORD)len[next]);                /* the same stall on Windows (line 207's own way) */
+#else
+            nanosleep(&d, NULL);
+#endif
+            next++;
+        }
+    }
+    {   /* [waw-decomp/bro1] 2026-12-01 32-bit audit C1, a test only (BRO_HEAP_TEST=1): at the first frame, ask the
+         * guest heap for 0xFFFFFFF0 bytes, a guest's negative size, as a game could; the Xbox's allocators return NULL.
+         * Without the heap-bounds patch the request wraps the heap's top check and the runtime clears gigabytes. */
+        static int heap_tested;
+
+        if (!heap_tested) {
+            const char *t = getenv("BRO_HEAP_TEST");
+
+            heap_tested = 1;
+            if (t && t[0] == '1') {
+                uint32_t got;
+
+                fprintf(stderr, "[heap] test: asking the guest heap for 0xFFFFFFF0 bytes\n");
+                fflush(stderr);
+                got = xbox_HeapAlloc(0xFFFFFFF0u, 16);
+                fprintf(stderr, "[heap] test: got 0x%08X (%s)\n", got, got ? "WRONG: a block for a negative size" :
+                        "refused, as the Xbox does");
+            }
+        }
+    }
     uint64_t tsc = xbox_ReadTimeStampCounter();
 
     MEM32(NGL_FRAME_VBLANK) = MEM32(NGL_VBLANK_COUNT);
@@ -392,9 +586,316 @@ static void update_fade_step(int64_t frame_end)
     frame_ends[1] = frame_end;
 }
 
+/* ---- [waw-decomp/bro1] 2026-12-01 display.smooth_pacing (BRO_SMOOTH_PACING, on; PROOF-jitter.md J5) ----
+ * Before: the picture went to the screen as soon as the frame's work ended (ngl_present_frame), and only then did the
+ * limit (or the game's interval) wait; the game stepped by Com_Frame's start-to-start time. So a frame was on screen
+ * for its step plus the change in work time from the frame before: uneven at a steady limit, more so when the limit
+ * or the load changes. Now each frame in play gets a planned show time when it starts (Com_ModifyMsec, the frame's
+ * own time sample): no sooner than the last plan plus the limit's interval (or the game's interval when the port
+ * doesn't pace; none uncapped), and no sooner than its start plus the work it is expected to take plus 0.5 ms. The
+ * game steps by this plan less the last one (in whole ms of the plan's own clock, so the sums stay exact), the picture
+ * waits for the plan before it is presented, and the limit's wait after it is left out (the plan keeps the limit). A
+ * frame that comes in late is caught up by the next one's step (its start is later, so its plan is). The expected
+ * work follows the frames' work (start to ready to present): up by half of a longer one, down by 1/16 of a shorter
+ * one, so one slow frame lifts it at once and it comes back slowly. Out of play (menus, films, a pause, a fixed time
+ * or a time scale) nothing changes. BRO_SMOOTH_PACING=0 (display.smooth_pacing false): as before. The game's clock
+ * (the time stamp counter, Sys_Milliseconds) is used for the plan; the host's monotonic clock for the waits. */
+static int smooth_pacing = -1;
+static struct {
+    int active, have;               /* this frame is planned; a plan before it */
+    double plan, last, start;       /* ms, the game's clock */
+    double expected;                /* the work expected, ms */
+} pace = { 0, 0, 0.0, 0.0, 0.0, 2.0 };
+
+int ngl_frame_clock_smooth_step(double start_ms, int in_play, int32_t *msec, double *plan_ms)
+{
+    double floor_ms = 0.0, plan;
+
+    if (smooth_pacing < 0) {
+        smooth_pacing = bro_setting_bool("display.smooth_pacing", "BRO_SMOOTH_PACING", 1);
+        fprintf(stderr, "[fps] smooth pacing %s (display.smooth_pacing / BRO_SMOOTH_PACING=%d)\n",
+                smooth_pacing ? "on: each frame shown at its planned time, the game stepped by the plans" :
+                "off: shown when ready, the game stepped start to start, as before", smooth_pacing);
+    }
+    pace.active = 0;
+    if (!smooth_pacing || !in_play || !(start_ms > 0.0)) {
+        pace.have = 0;
+        return 0;
+    }
+    if (limit_ns)
+        floor_ms = (double)limit_ns / NS_PER_MS;
+    else if (pacing) {
+        uint32_t interval = MEM32(NGL_FRAME_INTERVAL);
+
+        floor_ms = (interval > MAX_INTERVAL ? MAX_INTERVAL : interval) * 1000.0 / (double)VBLANKS_PER_SECOND;
+    }
+    plan = start_ms + pace.expected + 0.5;
+    if (pace.have && pace.last + floor_ms > plan)
+        plan = pace.last + floor_ms;
+    if (pace.have)
+        *msec = (int32_t)(floor(plan) - floor(pace.last));
+    pace.last = pace.plan = plan;
+    pace.start = start_ms;
+    pace.have = pace.active = 1;
+    *plan_ms = plan;
+    return 1;
+}
+
+/* At the frame's end, before the picture: the work's length into the expectation, then the wait for the plan. */
+static int smooth_present_wait(void)
+{
+    double now_ms, work;
+
+    if (!pace.active)
+        return 0;
+    now_ms = bro_sys_now_ms();
+    work = now_ms - pace.start;
+    if (work > pace.expected)
+        pace.expected += (work - pace.expected) / 2.0;
+    else
+        pace.expected -= (pace.expected - work) / 16.0;
+    if (pace.expected > 100.0)
+        pace.expected = 100.0;
+    if (pace.plan > now_ms && pace.plan - now_ms < 200.0)
+        wait_precisely_until(now_ns() + (int64_t)((pace.plan - now_ms) * NS_PER_MS));
+    return 1;
+}
+
+/* ---- [waw-decomp/bro1] 2026-12-01 BRO_JITTER_LOG=1 (PROOF-jitter.md): how evenly the view moves on screen ----
+ * Each presented frame: the host time just after ngl_present_frame, the view's origin (cg's refdef.vieworg
+ * 0x00972BB0, set by CG_CalcViewValues 0x002880A0 from the predicted player state and moved on by jitter F2), its
+ * yaw (cg.refdefViewAngles 0x00972BF4), the client's time (cl.serverTime 0x009606B0, the player's clock), the level
+ * time and how long after the frame's time sample it was presented. Once a second a "[jitter]" line: the origin's
+ * RMS and largest distance from a constant-velocity line fitted over each 250 ms of steady motion (units, and ms of
+ * motion at that speed), the frame-to-frame speed ratio |v_i / v_i-1 - 1| (p50, p99, max; speeds over present
+ * time), the same for the yaw (degrees, deg/s), the present intervals, the sample-to-present delay, and the client
+ * time less the level time. BRO_JITTER_LOG=2: also a "[jitter] f" line a frame (ms, x y z, yaw, client time, level
+ * time, sample to present ms, the game's step ms). Also each frame's |present interval - game step| (p99, the
+ * share over 2 and over 4 ms): what smooth pacing evens out. The thresholds: moving over 20 units/s, turning
+ * over 5 deg/s. */
+#define JIT_VIEWORG          0x00972BB0u
+#define JIT_YAW              0x00972BF4u
+#define JIT_CLIENT_TIME      0x009606B0u
+#define JIT_MAX              4096
+#define JIT_CHUNK_MS         250.0
+#define JIT_MOVING           20.0           /* units a second */
+#define JIT_TURNING          5.0            /* degrees a second */
+
+static int jitter_log = -1;
+static struct jit_frame {
+    double t, yaw, delay;           /* ms (host), degrees (unwrapped), ms */
+    double step;                    /* the time the game stepped this frame, ms (exact) */
+    double o[3];
+    int32_t client_time, level;
+} jit[JIT_MAX];
+static int jit_count;
+static int64_t jit_since, jit_start;
+static double jit_yaw_last, jit_yaw_unwrapped;
+
+static int jit_compare(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+static double jit_pct(double *v, int n, double q)
+{
+    if (n <= 0)
+        return 0.0;
+    qsort(v, (size_t)n, sizeof *v, jit_compare);
+    return v[(int)(q * (n - 1) + 0.5)];
+}
+
+/* A constant-velocity line fitted (least squares, by present time) to frames [from, to) of one quantity (dims 3: the
+ * origin, 1: the yaw); each frame's distance from it added to the sums; the line's speed returned. */
+static double jit_fit(int from, int to, int dims, double *sum_sq, double *most, int *count)
+{
+    double mt = 0.0, mean[3] = { 0 }, sxx = 0.0, slope[3] = { 0 }, speed = 0.0;
+    const int n = to - from;
+
+    for (int i = from; i < to; i++) {
+        mt += jit[i].t / n;
+        for (int d = 0; d < dims; d++)
+            mean[d] += (dims == 1 ? jit[i].yaw : jit[i].o[d]) / n;
+    }
+    for (int i = from; i < to; i++) {
+        sxx += (jit[i].t - mt) * (jit[i].t - mt);
+        for (int d = 0; d < dims; d++)
+            slope[d] += (jit[i].t - mt) * ((dims == 1 ? jit[i].yaw : jit[i].o[d]) - mean[d]);
+    }
+    if (!(sxx > 0.0))
+        return 0.0;
+    for (int d = 0; d < dims; d++) {
+        slope[d] /= sxx;
+        speed += slope[d] * slope[d];
+    }
+    for (int i = from; i < to; i++) {
+        double e = 0.0;
+
+        for (int d = 0; d < dims; d++) {
+            const double r = (dims == 1 ? jit[i].yaw : jit[i].o[d]) - (mean[d] + slope[d] * (jit[i].t - mt));
+
+            e += r * r;
+        }
+        *sum_sq += e;
+        if (sqrt(e) > *most)
+            *most = sqrt(e);
+        (*count)++;
+    }
+    return sqrt(speed) * 1000.0;    /* per second */
+}
+
+/* Speed of the origin (dims 3) or the yaw (1) from frame i - 1 to i, per second of present time. */
+static double jit_speed(int i, int dims)
+{
+    const double dt = jit[i].t - jit[i - 1].t;
+    double d2 = 0.0;
+
+    if (!(dt > 0.0))
+        return 0.0;
+    if (dims == 1)
+        return fabs(jit[i].yaw - jit[i - 1].yaw) / dt * 1000.0;
+    for (int d = 0; d < 3; d++)
+        d2 += (jit[i].o[d] - jit[i - 1].o[d]) * (jit[i].o[d] - jit[i - 1].o[d]);
+    return sqrt(d2) / dt * 1000.0;
+}
+
+/* One quantity's line of numbers: the chunks' fits over steady motion, then the frame-to-frame ratios. */
+static void jit_measure(int dims, double threshold, double out[8], int *frames)
+{
+    static double ratios[JIT_MAX];
+    double sum_sq = 0.0, most = 0.0, speed_sum = 0.0;
+    int count = 0, chunks = 0, n = 0;
+
+    for (int from = 0; from < jit_count;) {
+        int to = from + 1, steady = 1;
+
+        while (to < jit_count && jit[to].t - jit[from].t < JIT_CHUNK_MS)
+            to++;
+        for (int i = from + 1; i < to; i++)
+            steady &= jit_speed(i, dims) > threshold;
+        if (steady && to - from >= 4) {
+            speed_sum += jit_fit(from, to, dims, &sum_sq, &most, &count);
+            chunks++;
+        }
+        from = to;
+    }
+    for (int i = 2; i < jit_count; i++) {
+        const double before = jit_speed(i - 1, dims);
+
+        if (before > threshold)
+            ratios[n++] = fabs(jit_speed(i, dims) / before - 1.0);
+    }
+    *frames = count;
+    out[0] = count ? sqrt(sum_sq / count) : 0.0;
+    out[1] = most;
+    out[2] = chunks && speed_sum > 0.0 ? out[0] / (speed_sum / chunks) * 1000.0 : 0.0;    /* ms of motion */
+    out[3] = chunks && speed_sum > 0.0 ? out[1] / (speed_sum / chunks) * 1000.0 : 0.0;
+    out[4] = jit_pct(ratios, n, 0.5);
+    out[5] = jit_pct(ratios, n, 0.99);
+    out[6] = n ? ratios[n - 1] : 0.0;   /* sorted by jit_pct */
+    out[7] = n;
+}
+
+static void jitter_report(void)
+{
+    static double spare[JIT_MAX];
+    double move[8], turn[8], dt_p50, dt_p99, dt_max = 0.0, delay_p50, delay_p99, miss_p99;
+    int moving, turning, n = 0, over2 = 0, over4 = 0;
+
+    jit_measure(3, JIT_MOVING, move, &moving);
+    jit_measure(1, JIT_TURNING, turn, &turning);
+    for (int i = 1; i < jit_count; i++) {
+        spare[n] = jit[i].t - jit[i - 1].t;
+        if (spare[n] > dt_max)
+            dt_max = spare[n];
+        n++;
+    }
+    dt_p50 = jit_pct(spare, n, 0.5);
+    dt_p99 = jit_pct(spare, n, 0.99);
+    n = 0;
+    for (int i = 0; i < jit_count; i++)
+        if (jit[i].delay > 0.0 && jit[i].delay < 1000.0)
+            spare[n++] = jit[i].delay;
+    delay_p50 = jit_pct(spare, n, 0.5);
+    delay_p99 = jit_pct(spare, n, 0.99);
+    n = 0;
+    for (int i = 1; i < jit_count; i++)     /* the screen's interval against the game's step (smooth pacing's aim) */
+        if (jit[i].step > 0.0 && jit[i].step < 1000.0) {
+            spare[n] = fabs((jit[i].t - jit[i - 1].t) - jit[i].step);
+            over2 += spare[n] > 2.0;
+            over4 += spare[n] > 4.0;
+            n++;
+        }
+    miss_p99 = jit_pct(spare, n, 0.99);
+    fprintf(stderr, "[jitter] %.0f s: %d frames; move %d: off the line rms %.3f max %.3f units (%.2f / %.2f ms of "
+            "motion), speed ratio p50 %.3f p99 %.3f max %.3f; turn %d: off the line rms %.4f max %.4f deg (%.2f / "
+            "%.2f ms), rate ratio p50 %.3f p99 %.3f max %.3f; presented every p50 %.2f p99 %.2f max %.2f ms; sample "
+            "to present p50 %.2f p99 %.2f ms; |interval - step| p99 %.2f ms, over 2 ms %.1f %%, over 4 ms %.1f %%; "
+            "client time - level %d ms\n",
+            (double)(jit_since - jit_start) / (double)NS_PER_SECOND, jit_count, moving, move[0], move[1], move[2],
+            move[3], move[4], move[5], move[6], turning, turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6],
+            dt_p50, dt_p99, dt_max, delay_p50, delay_p99, miss_p99, n ? 100.0 * over2 / n : 0.0,
+            n ? 100.0 * over4 / n : 0.0,
+            jit_count ? jit[jit_count - 1].client_time - jit[jit_count - 1].level : 0);
+}
+
+static void jitter_frame(int64_t presented)
+{
+    struct jit_frame *f;
+    double yaw, sample;
+
+    if (jitter_log < 0) {
+        const char *v = getenv("BRO_JITTER_LOG");
+
+        jitter_log = v && *v ? atoi(v) : 0;
+        if (jitter_log)
+            fprintf(stderr, "[jitter] on (BRO_JITTER_LOG=%d): the view's evenness once a second\n", jitter_log);
+    }
+    if (jitter_log <= 0)
+        return;
+    if (!jit_start)
+        jit_start = jit_since = presented;
+    if (presented - jit_since >= (int64_t)NS_PER_SECOND) {
+        jitter_report();
+        jit_count = 0;
+        jit_since = presented;
+    }
+    if (jit_count >= JIT_MAX)
+        return;
+    f = &jit[jit_count++];
+    f->t = (double)(presented - jit_start) / NS_PER_MS;
+    for (int d = 0; d < 3; d++)
+        f->o[d] = MEMF(JIT_VIEWORG + 4u * (uint32_t)d);
+    yaw = MEMF(JIT_YAW);
+    if (jit_count > 1 || jit_yaw_unwrapped != 0.0) {    /* unwrapped: the turn since the last frame, -180..180 */
+        double step = fmod(yaw - jit_yaw_last, 360.0);
+
+        if (step > 180.0)
+            step -= 360.0;
+        else if (step < -180.0)
+            step += 360.0;
+        jit_yaw_unwrapped += step;
+    } else {
+        jit_yaw_unwrapped = yaw;
+    }
+    jit_yaw_last = yaw;
+    f->yaw = jit_yaw_unwrapped;
+    f->client_time = (int32_t)MEM32(JIT_CLIENT_TIME);
+    f->level = (int32_t)MEM32(GAME_LEVEL_TIME);
+    sample = bro_server_step_frame_sample_ms();
+    f->delay = sample > 0.0 ? bro_sys_now_ms() - sample : -1.0;
+    f->step = bro_server_step_frame_step_ms();
+    if (jitter_log >= 2)
+        fprintf(stderr, "[jitter] f %.3f %.3f %.3f %.3f %.4f %d %d %.3f %.3f\n", f->t, f->o[0], f->o[1], f->o[2],
+                f->yaw, f->client_time, f->level, f->delay, f->step);
+}
+
 void ngl_frame_clock_end_frame(void)
 {
     int64_t now = now_ns(), drawn, waited, show_at, held = 0;
+    int paced_before;                   /* [waw-decomp/bro1] 2026-12-01 smooth pacing waited before the picture */
     uint32_t interval = MEM32(NGL_FRAME_INTERVAL);
     uint64_t vblank, due;
 
@@ -404,6 +905,8 @@ void ngl_frame_clock_end_frame(void)
      * (restore first). bro_server_step.c restores again before the next update in any case. */
     static int restore_after = -1;
 
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "frame end: before the picture (a film, smooth pacing)");       /* [waw-decomp/bro1] 2026-12-07 */
     if (restore_after < 0)
         restore_after = getenv("BRO_RESTORE_AFTER_DRAW") ? atoi(getenv("BRO_RESTORE_AFTER_DRAW")) != 0 : 1;
     if (!restore_after)
@@ -411,7 +914,13 @@ void ngl_frame_clock_end_frame(void)
     if (!clock_start) {
         read_frame_limit();
         clock_start = now;
+    } else if (atomic_exchange(&reload_wanted, 0)) {   /* [waw-decomp/bro1] 2026-12-08 f2live */
+        pacing = 1;
+        limit_ns = 0;
+        next_start = 0;
+        read_frame_limit();
     }
+    cpu.draw_start = cpu_ns();
     if (interval > MAX_INTERVAL)
         interval = MAX_INTERVAL;
     /* [acct2-bro] 2026-11-14: a full-screen film's decoded picture goes on the screen at its own time (ngl_movie.c,
@@ -433,7 +942,13 @@ void ngl_frame_clock_end_frame(void)
             ngl_movie_show_now();
         }
     }
+    if (bro_viewstate_on())
+        ngl_mesh_viewstate_check();     /* [waw-decomp/bro1] 2026-12-01 P9: added draws against their scenes now */
+    paced_before = smooth_present_wait();   /* [waw-decomp/bro1] 2026-12-01 smooth pacing: shown at its plan */
     ngl_present_frame();
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "frame end: after the picture (end-of-frame lists)");           /* [waw-decomp/bro1] 2026-12-07 */
+    jitter_frame(now_ns());             /* [waw-decomp/bro1] 2026-12-01 BRO_JITTER_LOG */
     ngl_movie_frame_drawn(now_ns());    /* [acct2-bro] 2026-11-14: for the film's evenness numbers */
     ngl_quad_end_frame();
     ngl_mesh_end_frame();
@@ -441,10 +956,27 @@ void ngl_frame_clock_end_frame(void)
     if (restore_after)
         bro_server_step_restore();      /* [waw-decomp/bro1] 2026-11-30 after the picture (see above) */
     drawn = now_ns();
+    cpu.draw_end = cpu_ns();
 
+    if (cap_test.period_ns) {           /* [waw-decomp/bro1] 2026-12-01 BRO_CAP_TEST: this period's limit */
+        const int fps = cap_test.fps[((drawn - clock_start) / cap_test.period_ns) % 2];
+
+        if (fps != cap_test.current) {
+            cap_test.current = fps;
+            limit_ns = fps ? (int64_t)NS_PER_SECOND / fps : 0;
+            fprintf(stderr, "[fps] cap test: %d frames a second from now (%.1f s)\n", fps,
+                    (double)(drawn - clock_start) / (double)NS_PER_SECOND);
+        }
+    }
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "frame wait (the game's interval or the frame limit)");         /* [waw-decomp/bro1] 2026-12-07 */
     vblank = vblank_at(now);
     due = flip_vblank + interval;
-    if (pacing && vblank < due) {
+    if (paced_before) {
+        /* [waw-decomp/bro1] 2026-12-01 smooth pacing: the plan held the limit (or the interval) before the picture */
+        vblank = vblank_at(now_ns());
+        next_start = now_ns() + limit_ns;
+    } else if (pacing && vblank < due) {
         wait_until(time_of_vblank(due));
         vblank = vblank_at(now_ns());
         if (vblank < due)
@@ -458,6 +990,8 @@ void ngl_frame_clock_end_frame(void)
         vblank = vblank_at(waited);
     }
     waited = now_ns();
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "frame end: read completions, vblank callbacks");               /* [waw-decomp/bro1] 2026-12-07 */
     run_read_completions();
     trace_movie();
     ngl_movie_frame_end(waited);
@@ -472,29 +1006,191 @@ void ngl_frame_clock_end_frame(void)
     run_game_function(NGL_FRAME_DONE);
     flip_vblank = vblank;
     bro_view_apply();
+#if defined(BRO_MP)
+    bro_xnet_frame();           /* [bro1-native1] 2026-12-15 the network layer's own traffic, by elapsed time */
+    bro_mp_trace_frame();
+#endif
     bro_game_cvars_frame();     /* [f2-menus] the F2 window's changes to the game's cvars go in at the frame's end */
     update_fade_step(waited);   /* [waw-decomp/coord2] */
     count_frame(now, drawn, waited, now_ns(), held);
+    bro_viewstate_frame++;      /* [waw-decomp/bro1] 2026-12-01 P9: the next frame's tags */
+    bro_stall_frame_done();                                                         /* [waw-decomp/bro1] 2026-12-07 */
+    BRO_STALL_LABEL(BRO_STALL_MAIN,                                                 /* [waw-decomp/bro1] 2026-12-07 */
+                    "the game frame (the game's own code, the level's load)");      /* [waw-decomp/bro1] 2026-12-07 */
+    if (bro_viewstate_mode > 0 && bro_viewstate_frame % 18000ul == 0)
+        viewstate_summary();    /* [waw-decomp/bro1] 2026-12-01 also every 18000 frames (a run killed at its end) */
+    cpu.frame_end = cpu_ns();
 }
 
 /* nglAdvanceShaderTime (0x00045640): time += seconds, the vector's four words kept at 0x00901EA0, and then, as the
  * original's call to nglSetSceneTime does, the current scene's time set to the new time. */
+/* [waw-decomp/bro1] 2026-12-01 32-bit audit C5 (frame-rate audit B): the sum was kept in the game's float, so each
+ * frame's step was rounded to the float's spacing at the running total: at 2^14 s (4.55 h) the spacing is 2 ms and a
+ * 1 ms step (1000 fps) rounds to 2 ms (twice the speed); at 2^15 s (9.1 h) it rounds to 0 and the sky and water stop;
+ * at 144 fps the same at 36.4 h, at 60 fps at 72.8 h. Now the sum is a double (exact to well under a microsecond for
+ * centuries); the game's float gets the double's value each frame (rounded once, never accumulated), and the port's
+ * own readers take the double. A value the game wrote itself (a new level's reset) is taken over. */
+static double shader_seconds;
+static uint32_t shader_written;     /* the float's bits this file wrote last */
+
+double ngl_frame_clock_shader_seconds(void)
+{
+    if (MEM32(NGL_SHADER_TIME) != shader_written) {     /* the game set it (e.g. 0 at a level's start) */
+        union { uint32_t bits; float value; } now = { MEM32(NGL_SHADER_TIME) };
+
+        shader_seconds = now.value;
+        shader_written = now.bits;
+    }
+    return shader_seconds;
+}
+
+/* BRO_ONE_RENDER_TIME (bro_server_step.c; PROOF-onetime.md). Before, the shader time [waw-decomp/bro1] 2026-12-07
+ * was a sum of each drawn frame's seconds: "now" per drawn frame, while the world is [waw-decomp/bro1] 2026-12-07
+ * drawn at the render time (one update behind), and G_FloatOnWater (0x0024E690) read [waw-decomp/bro1] 2026-12-07
+ * the float inside the update, i.e. the previous drawn frame's value: a floater was [waw-decomp/bro1] 2026-12-07
+ * posed on waves 1 frame old (50/33/17 ms at 20/30/60 fps) and drawn there. Now, while [waw-decomp/bro1] 2026-12-07
+ * a render time is handed over each frame, the shader time is a line of it: anchor_s + [waw-decomp/bro1] 2026-12-07
+ * (R - anchor_ms) / 1000, anchored where the sum stood when the render time came [waw-decomp/bro1] 2026-12-07
+ * (entering play, after a pause or a level's new clock, or a value the game wrote [waw-decomp/bro1] 2026-12-07
+ * itself). During each update the float holds that line at the update's own end time [waw-decomp/bro1] 2026-12-07
+ * (push / pop), so a floater's poses are the waves' of their updates, and drawn between [waw-decomp/bro1] 2026-12-07
+ * them at R (bro_server_step.c) it meets the waves drawn at R. Off (no render time): [waw-decomp/bro1] 2026-12-07
+ * the sum as before. [waw-decomp/bro1] 2026-12-07 */
+static struct {  /* [waw-decomp/bro1] 2026-12-07 */
+    int valid, anchored;  /* [waw-decomp/bro1] 2026-12-07 */
+    uint32_t frame;                 /* FRAME_COUNT the render time is for [waw-decomp/bro1] 2026-12-07 */
+    /* this frame's render time; the last one the line took [waw-decomp/bro1] 2026-12-07 */
+    double render_ms, last_ms;  /* [waw-decomp/bro1] 2026-12-07 */
+    double anchor_s, anchor_ms;     /* the line: shader seconds at game ms [waw-decomp/bro1] 2026-12-07 */
+} one;  /* [waw-decomp/bro1] 2026-12-07 */
+static struct {  /* [waw-decomp/bro1] 2026-12-07 */
+    int active;  /* [waw-decomp/bro1] 2026-12-07 */
+    uint32_t saved_bits, saved_written, pushed_bits;  /* [waw-decomp/bro1] 2026-12-07 */
+    double saved_seconds;  /* [waw-decomp/bro1] 2026-12-07 */
+} push;  /* [waw-decomp/bro1] 2026-12-07 */
+/* +1 a Com_Frame (bro_server_step.c FRAME_COUNT) [waw-decomp/bro1] 2026-12-07 */
+#define ONE_FRAME_COUNT      0x008DDA98u  /* [waw-decomp/bro1] 2026-12-07 */
+/* the render time back by more: a new level clock [waw-decomp/bro1] 2026-12-07 */
+#define ONE_NEW_CLOCK_MS     100.0  /* [waw-decomp/bro1] 2026-12-07 */
+void ngl_frame_clock_set_render_ms(double render_ms, int valid)  /* [waw-decomp/bro1] 2026-12-07 */
+{  /* [waw-decomp/bro1] 2026-12-07 */
+    one.valid = valid && isfinite(render_ms);  /* [waw-decomp/bro1] 2026-12-07 */
+    one.render_ms = render_ms;  /* [waw-decomp/bro1] 2026-12-07 */
+    one.frame = MEM32(ONE_FRAME_COUNT);  /* [waw-decomp/bro1] 2026-12-07 */
+}  /* [waw-decomp/bro1] 2026-12-07 */
+/* The update's own time on the line into the float, 1; 0 (nothing done) before the line is [waw-decomp/bro1] 2026-12-07
+ * anchored. [waw-decomp/bro1] 2026-12-07 */
+int ngl_frame_clock_shader_time_push(double game_ms)  /* [waw-decomp/bro1] 2026-12-07 */
+{  /* [waw-decomp/bro1] 2026-12-07 */
+    union { uint32_t bits; float value; } t;  /* [waw-decomp/bro1] 2026-12-07 */
+    if (push.active || !one.anchored || !isfinite(game_ms))  /* [waw-decomp/bro1] 2026-12-07 */
+        return 0;  /* [waw-decomp/bro1] 2026-12-07 */
+    /* the game wrote it: re-anchor at the next draw [waw-decomp/bro1] 2026-12-07 */
+    if (MEM32(NGL_SHADER_TIME) != shader_written) {  /* [waw-decomp/bro1] 2026-12-07 */
+        one.anchored = 0;  /* [waw-decomp/bro1] 2026-12-07 */
+        return 0;  /* [waw-decomp/bro1] 2026-12-07 */
+    }  /* [waw-decomp/bro1] 2026-12-07 */
+    push.saved_bits = MEM32(NGL_SHADER_TIME);  /* [waw-decomp/bro1] 2026-12-07 */
+    push.saved_written = shader_written;  /* [waw-decomp/bro1] 2026-12-07 */
+    push.saved_seconds = shader_seconds;  /* [waw-decomp/bro1] 2026-12-07 */
+    t.value = (float)(one.anchor_s + (game_ms - one.anchor_ms) / 1000.0);  /* [waw-decomp/bro1] 2026-12-07 */
+    push.pushed_bits = t.bits;  /* [waw-decomp/bro1] 2026-12-07 */
+    MEM32(NGL_SHADER_TIME) = t.bits;  /* [waw-decomp/bro1] 2026-12-07 */
+    /* ours: ngl_frame_clock_shader_seconds keeps the drawn value [waw-decomp/bro1] 2026-12-07 */
+    shader_written = t.bits;  /* [waw-decomp/bro1] 2026-12-07 */
+    push.active = 1;  /* [waw-decomp/bro1] 2026-12-07 */
+    return 1;  /* [waw-decomp/bro1] 2026-12-07 */
+}  /* [waw-decomp/bro1] 2026-12-07 */
+void ngl_frame_clock_shader_time_pop(void)  /* [waw-decomp/bro1] 2026-12-07 */
+{  /* [waw-decomp/bro1] 2026-12-07 */
+    if (!push.active)  /* [waw-decomp/bro1] 2026-12-07 */
+        return;  /* [waw-decomp/bro1] 2026-12-07 */
+    push.active = 0;  /* [waw-decomp/bro1] 2026-12-07 */
+    if (MEM32(NGL_SHADER_TIME) == push.pushed_bits) {  /* [waw-decomp/bro1] 2026-12-07 */
+        MEM32(NGL_SHADER_TIME) = push.saved_bits;  /* [waw-decomp/bro1] 2026-12-07 */
+        shader_written = push.saved_written;  /* [waw-decomp/bro1] 2026-12-07 */
+        shader_seconds = push.saved_seconds;  /* [waw-decomp/bro1] 2026-12-07 */
+    } else {  /* [waw-decomp/bro1] 2026-12-07 */
+        /* the game set it in the update (a level's start): taken over [waw-decomp/bro1] 2026-12-07 */
+        one.anchored = 0;  /* [waw-decomp/bro1] 2026-12-07 */
+    }  /* [waw-decomp/bro1] 2026-12-07 */
+}  /* [waw-decomp/bro1] 2026-12-07 */
 void ngl_frame_clock_advance_shader_time(uint32_t vector, uint32_t seconds_bits)
 {
     static unsigned calls;
     union { uint32_t bits; float value; } time, seconds;
     uint32_t scene = MEM32(NGL_CUR_SCENE);
     int i;
+    int by_render = 0;  /* [waw-decomp/bro1] 2026-12-07 BRO_ONE_RENDER_TIME: from the render time */
 
-    time.bits = MEM32(NGL_SHADER_TIME);
     seconds.bits = seconds_bits;
-    time.value += seconds.value;
+    /* never in an update (RE_BeginFrame 0x0023BDFB is the one caller) [waw-decomp/bro1] 2026-12-07 */
+    ngl_frame_clock_shader_time_pop();  /* [waw-decomp/bro1] 2026-12-07 */
+    if (one.valid && one.frame == MEM32(ONE_FRAME_COUNT)) {  /* [waw-decomp/bro1] 2026-12-07 */
+        /* the game set it [waw-decomp/bro1] 2026-12-07 */
+        const int foreign = MEM32(NGL_SHADER_TIME) != shader_written;  /* [waw-decomp/bro1] 2026-12-07 */
+        const double now = ngl_frame_clock_shader_seconds();  /* [waw-decomp/bro1] 2026-12-07 */
+        double r = one.render_ms;  /* [waw-decomp/bro1] 2026-12-07 */
+        if (one.anchored && !foreign && r < one.last_ms) {  /* [waw-decomp/bro1] 2026-12-07 */
+            if (one.last_ms - r > ONE_NEW_CLOCK_MS)  /* [waw-decomp/bro1] 2026-12-07 */
+                one.anchored = 0;   /* a new level clock [waw-decomp/bro1] 2026-12-07 */
+            else  /* [waw-decomp/bro1] 2026-12-07 */
+                r = one.last_ms;    /* never back [waw-decomp/bro1] 2026-12-07 */
+        }  /* [waw-decomp/bro1] 2026-12-07 */
+        if (!one.anchored || foreign) {  /* [waw-decomp/bro1] 2026-12-07 */
+            /* this frame steps as before, then the line [waw-decomp/bro1] 2026-12-07 */
+            one.anchor_s = now + (double)seconds.value;  /* [waw-decomp/bro1] 2026-12-07 */
+            one.anchor_ms = r;  /* [waw-decomp/bro1] 2026-12-07 */
+            one.anchored = 1;  /* [waw-decomp/bro1] 2026-12-07 */
+        }  /* [waw-decomp/bro1] 2026-12-07 */
+        one.last_ms = r;  /* [waw-decomp/bro1] 2026-12-07 */
+        by_render = 1;  /* [waw-decomp/bro1] 2026-12-07 */
+        shader_seconds = one.anchor_s + (r - one.anchor_ms) / 1000.0;  /* [waw-decomp/bro1] 2026-12-07 */
+        time.value = (float)shader_seconds;  /* [waw-decomp/bro1] 2026-12-07 */
+    } else {  /* [waw-decomp/bro1] 2026-12-07 */
+        /* no render time this frame: the sum, re-anchored when it comes back [waw-decomp/bro1] 2026-12-07 */
+        one.anchored = 0;  /* [waw-decomp/bro1] 2026-12-07 */
+    }  /* [waw-decomp/bro1] 2026-12-07 */
+    if (!by_render)     /* [waw-decomp/bro1] 2026-12-07 the sum, as before: the block below */
+    {   /* tests: BRO_SHADER_TIME_START=<s> starts the clock there (a long session without the wait);
+         * BRO_SHADER_TIME_DOUBLE=0 sums in the float as before (the A/B) */
+        static int start_done, as_float = -1;
+
+        if (as_float < 0) {
+            const char *v = getenv("BRO_SHADER_TIME_DOUBLE");
+
+            as_float = v && v[0] == '0';
+        }
+        if (!start_done) {
+            const char *v = getenv("BRO_SHADER_TIME_START");
+
+            start_done = 1;
+            if (v && *v) {
+                union { uint32_t bits; float value; } start = { 0 };
+
+                start.value = (float)atof(v);
+                MEM32(NGL_SHADER_TIME) = start.bits;
+                fprintf(stderr, "[ngl] shader time starts at %g s (BRO_SHADER_TIME_START)\n", start.value);
+            }
+        }
+        if (as_float) {
+            time.bits = MEM32(NGL_SHADER_TIME);
+            time.value += seconds.value;
+            shader_seconds = time.value;
+        } else {
+            shader_seconds = ngl_frame_clock_shader_seconds() + (double)seconds.value;
+            time.value = (float)shader_seconds;
+        }
+    }
+    shader_written = time.bits;
     MEM32(NGL_SHADER_TIME) = time.bits;
     if (vector)
         for (i = 0; i < 4; i++)
             MEM32(NGL_SHADER_VECTOR + 4 * i) = MEM32(vector + 4 * i);
     if (scene)
         MEM32(scene + SCENE_TIME) = time.bits;
-    if (calls++ % 900 == 0 && calls < 4 * 900)
-        fprintf(stderr, "[ngl] shader time %g s (frame time %g s)\n", time.value, seconds.value);
+    bro_server_step_note_shader(shader_seconds);    /* [waw-decomp/bro1] 2026-12-07 BRO_TIME_GAP_LOG */
+    if (calls++ % 900 == 0)          /* [waw-decomp/bro1] 12-01: every 900 frames throughout (C5 tests) */
+        fprintf(stderr, "[ngl] shader time %.6f s (the game's float %.6f; frame time %g s)\n", shader_seconds,
+                (double)time.value, seconds.value);
 }

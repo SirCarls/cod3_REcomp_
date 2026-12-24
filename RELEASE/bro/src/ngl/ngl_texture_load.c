@@ -42,6 +42,7 @@
 #include "recomp_types.h"
 #include "xbox_memory_layout.h"     /* xbox_HeapAlloc, XBOX_PTR: guest memory */
 #include "bro_settings.h"         /* [waw-decomp/bro1] display.hd_textures */
+#include "bro_path.h"             /* UTF-8 folders and files (Windows took ANSI) [waw-decomp/bro1] 2026-12-07 */
 #include "ngl_texture_load.h"
 
 #if defined(BRO_HAVE_SDL3)
@@ -50,9 +51,7 @@
 #if defined(BRO_HAVE_SDL3) && SDL_VERSION_ATLEAST(3, 4, 0)
 #define HD_TEXTURES_READ_PNG 1
 #endif
-#if defined(_WIN32)
-#include <windows.h>
-#else
+#if !defined(_WIN32)                                                                 /* [waw-decomp/bro1] 2026-12-07 */
 #include <dirent.h>
 #endif
 
@@ -398,7 +397,10 @@ static void decode_smaller_levels(struct ngl_loaded_texture *t, const uint8_t *p
  * folders separated by ';'. A texture found in two takes the first folder's picture (a pack listed first wins). */
 #define HD_MAX_FOLDERS 16u
 
-static struct hd_file { uint64_t name, file; unsigned folder; } *hd_files;      /* file 0: <namekey>.png */
+/* [waw-decomp/bro1] 2026-12-01 each entry keeps the exact name the scan found (rule 45): the path was rebuilt as
+ * "%016llx.png", so "...ABCD.PNG" was listed but didn't open on Linux while Windows (no case) loaded it */
+#define HD_NAME_BYTES 40
+static struct hd_file { uint64_t name, file; unsigned folder; char entry[HD_NAME_BYTES]; } *hd_files;  /* file 0: no _ */
 static unsigned hd_count;
 static const char *hd_folder;           /* the first folder (set while any is in use) */
 static char hd_folder_list[HD_MAX_FOLDERS][1024];
@@ -426,6 +428,8 @@ static int hex16(const char *s, uint64_t *out)
             v = v << 4 | (uint64_t)(c - '0');
         else if (c >= 'a' && c <= 'f')
             v = v << 4 | (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')         /* [waw-decomp/bro1] 2026-12-01 upper case hex too */
+            v = v << 4 | (uint64_t)(c - 'A' + 10);
         else
             return 0;
     }
@@ -456,9 +460,19 @@ static void hd_add(const char *entry)
     else
         return;
     f.folder = hd_adding;
+    snprintf(f.entry, sizeof f.entry, "%s", entry);   /* [waw-decomp/bro1] 2026-12-01 the name as found */
     hd_files[hd_count++] = f;
 }
 
+#if defined(_WIN32) && defined(HD_TEXTURES_READ_PNG)                                 /* [waw-decomp/bro1] 2026-12-07 */
+/* bro_find_each_utf8's callback [waw-decomp/bro1] 2026-12-07 */
+static void hd_add_found(const char *entry, void *unused)                            /* [waw-decomp/bro1] 2026-12-07 */
+{                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    (void)unused;                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+    hd_add(entry);                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+}                                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+#endif                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+                                                                                     /* [waw-decomp/bro1] 2026-12-07 */
 static void hd_list(void)
 {
     hd_listed = 1;
@@ -491,17 +505,10 @@ static void hd_list(void)
                 hd_adding = hd_folder_count;
                 {
 #if defined(_WIN32)
-                    char pattern[1100];
-                    WIN32_FIND_DATAA found;
-                    HANDLE h;
-
-                    snprintf(pattern, sizeof pattern, "%s\\*.png", hd_folder_list[hd_folder_count]);
-                    if ((h = FindFirstFileA(pattern, &found)) != INVALID_HANDLE_VALUE) {
-                        do
-                            hd_add(found.cFileName);
-                        while (FindNextFileA(h, &found));
-                        FindClose(h);
-                    }
+                    /* the folder is UTF-8 (bro.toml, or the variable read [waw-decomp/bro1] 2026-12-07
+                     * as UTF-8): FindFirstFileA took ANSI */                        /* [waw-decomp/bro1] 2026-12-07 */
+                    bro_find_each_utf8(hd_folder_list[hd_folder_count], "*.png",     /* [waw-decomp/bro1] 2026-12-07 */
+                                       hd_add_found, NULL);                          /* [waw-decomp/bro1] 2026-12-07 */
 #else
                     DIR *dir = opendir(hd_folder_list[hd_folder_count]);
                     struct dirent *entry;
@@ -526,13 +533,18 @@ static void hd_list(void)
 }
 
 /* [waw-decomp/bro1] the first folder (in load order) that has it, + 1; 0: none */
+static const char *hd_found_entry;      /* [waw-decomp/bro1] 2026-12-01 the exact name of hd_has's choice */
+
 static unsigned hd_has(uint64_t name, uint64_t file)
 {
     unsigned i, best = 0;
 
+    hd_found_entry = NULL;
     for (i = 0; i < hd_count; i++)
-        if (hd_files[i].name == name && hd_files[i].file == file && (!best || hd_files[i].folder + 1 < best))
+        if (hd_files[i].name == name && hd_files[i].file == file && (!best || hd_files[i].folder + 1 < best)) {
             best = hd_files[i].folder + 1;
+            hd_found_entry = hd_files[i].entry;
+        }
     return best;
 }
 
@@ -615,7 +627,12 @@ static int hd_replace(struct ngl_loaded_texture *t, const uint8_t key[NAME_BYTES
         uint8_t *pixels;
         size_t i;
 
-        if (with_file)
+        /* [waw-decomp/bro1] 2026-12-01 the file the scan found, by its exact name (BRO_HD_EXACT_NAME=0: rebuilt in
+         * lower case, as before) */
+        if (hd_found_entry && !(getenv("BRO_HD_EXACT_NAME") && getenv("BRO_HD_EXACT_NAME")[0] == '0'))
+            snprintf(path, sizeof path, "%s/%s", hd_folder_list[(with_file ? with_file : without_file) - 1],
+                     hd_found_entry);
+        else if (with_file)
             snprintf(path, sizeof path, "%s/%016llx_%016llx.png", hd_folder_list[with_file - 1],
                      (unsigned long long)n, (unsigned long long)file_key);
         else
@@ -684,11 +701,12 @@ static void dump_file(const char *folder, const uint8_t *name, const uint8_t *dd
     }
     plain[i] = '\0';
     snprintf(path, sizeof path, "%s/%s__%016llx.dds", folder, plain, (unsigned long long)file_key);
-    if ((out = fopen(path, "rb")) != NULL) {
+    /* a UTF-8 folder (Windows' fopen took ANSI) [waw-decomp/bro1] 2026-12-07 */
+    if ((out = bro_fopen_utf8(path, "rb")) != NULL) {                                /* [waw-decomp/bro1] 2026-12-07 */
         fclose(out);
         return;
     }
-    if ((out = fopen(path, "wb")) != NULL) {
+    if ((out = bro_fopen_utf8(path, "wb")) != NULL) {                                /* [waw-decomp/bro1] 2026-12-07 */
         fwrite(dds, 1, size, out);
         fclose(out);
     }
@@ -697,7 +715,7 @@ static void dump_file(const char *folder, const uint8_t *name, const uint8_t *dd
 static void dump(unsigned n, const struct ngl_loaded_texture *t, const uint8_t *name, int format,
                  const uint8_t *dds, uint32_t size, uint64_t file_key)  /* [waw-decomp/bro1] dds, size, file_key */
 {
-    const char *folder = getenv("BRO_TEX_DUMP_DIR");
+    const char *folder = bro_getenv_utf8("BRO_TEX_DUMP_DIR");   /* UTF-8 [waw-decomp/bro1] 2026-12-07 */
     char path[1024], printable[NAME_BYTES + 1];
     FILE *out;
     uint32_t i;
@@ -712,7 +730,7 @@ static void dump(unsigned n, const struct ngl_loaded_texture *t, const uint8_t *
     if (!folder || !t->pixels)
         return;
     snprintf(path, sizeof path, "%s/%u.ppm", folder, n);
-    out = fopen(path, "wb");
+    out = bro_fopen_utf8(path, "wb");                                                /* [waw-decomp/bro1] 2026-12-07 */
     if (!out)
         return;
     fprintf(out, "P6\n%u %u\n255\n", t->width, t->height);
@@ -795,6 +813,28 @@ static uint32_t load_list(const uint8_t key[NAME_BYTES], uint32_t data, uint32_t
     return t->texture;
 }
 
+/* [bro1-native1] 2026-12-15 the loads in order, for ngl_present.c to copy them to the GPU under the loading screen */
+#define LOADS_KEPT            8192ul        /* a power of two; a level loads a few hundred */
+static uint32_t loads[LOADS_KEPT];
+static unsigned long load_count;
+
+static uint32_t note_load(const struct ngl_loaded_texture *t)
+{
+    if (t->pixels)
+        loads[load_count++ & (LOADS_KEPT - 1u)] = t->texture;
+    return t->texture;
+}
+
+unsigned long ngl_texture_loads(void)
+{
+    return load_count;
+}
+
+uint32_t ngl_texture_load_number(unsigned long n)
+{
+    return n < load_count && load_count - n <= LOADS_KEPT ? loads[n & (LOADS_KEPT - 1u)] : 0;
+}
+
 uint32_t ngl_texture_load(uint32_t name, uint32_t type, uint32_t data, uint32_t size)
 {
     static int reported;
@@ -825,7 +865,7 @@ uint32_t ngl_texture_load(uint32_t name, uint32_t type, uint32_t data, uint32_t 
             }
             MEM32(textures[i].texture) += 1;
             MEM32(textures[i].texture + TEXTURE_USE) |= 1;
-            return textures[i].texture;
+            return note_load(&textures[i]);
         }
     }
     if (type == TYPE_ANIMATED_LIST)
@@ -875,7 +915,7 @@ uint32_t ngl_texture_load(uint32_t name, uint32_t type, uint32_t data, uint32_t 
     if (t->pixels)                                                          /* [waw-decomp/bro1] */
         hd_replace(t, key, file_hashes[texture_count - 1], format);         /* [waw-decomp/bro1] */
     dump(texture_count, t, key, format, dds, size, file_hashes[texture_count - 1]);   /* [waw-decomp/bro1] */
-    return texture;
+    return note_load(t);
 }
 
 /* A list's frame, once a texture of that name is loaded. */
@@ -1013,6 +1053,19 @@ int ngl_texture_named(uint32_t texture, const char *name)
             return !strncmp((const char *)XBOX_PTR(texture + TEXTURE_NAME + NAME_HASH_BYTES), name,
                             NAME_BYTES - NAME_HASH_BYTES);
     return 0;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 glyphkit G6: ngl_texture_named's comparison without the table search, for the quads
+ * (ngl_quad.c asks once a textured quad); the guest ranges are ngl_present.c's scene_readable. */
+int ngl_texture_quad_named(uint32_t texture, const char *name)
+{
+    const uint32_t end = texture + TEXTURE_NAME + NAME_BYTES;
+
+    if (!texture || !name || (texture & 3u) || end < texture ||
+        !((texture >= 0x10000u && end <= 0x04000000u) || (texture >= 0x80000000u && end <= 0x84000000u)))
+        return 0;
+    return !strncmp((const char *)XBOX_PTR(texture + TEXTURE_NAME + NAME_HASH_BYTES), name,
+                    NAME_BYTES - NAME_HASH_BYTES);
 }
 
 uint32_t ngl_texture_find(uint32_t name)

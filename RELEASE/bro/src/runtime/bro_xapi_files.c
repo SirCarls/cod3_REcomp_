@@ -12,9 +12,9 @@
  *  - Results: each function returns, sets the guest's last error (the same TLS word the game's GetLastError
  *    0x001E7C84 reads) and fills the caller's structures as the lifted XAPI code does over the port's kernel; where
  *    that kernel differed from the console the choice is written at the place (the design note lists them).
- *  - Asynchronous I/O: every request completes before the call returns, as the port's kernel does. RECOMP_ASYNC_IO
- *    keeps its contract (an overlapped read on a handle opened with FILE_FLAG_OVERLAPPED answers ERROR_IO_PENDING,
- *    the OVERLAPPED already final). ReadFileEx / WriteFileEx completions go into the kernel's own per-thread APC queue
+ *  - Asynchronous I/O: every request completes before the call returns, as the port's kernel does. An
+ *    overlapped read on a handle opened with FILE_FLAG_OVERLAPPED answers ERROR_IO_PENDING as on the console, the
+ *    OVERLAPPED already final (RECOMP_ASYNC_IO=0: TRUE at once, as the port's kernel). ReadFileEx / WriteFileEx completions go into the kernel's own per-thread APC queue
  *    (xbox_QueueIoApc, the one-function export the WS1 kernel patch adds), so they run at the game's next alertable
  *    wait or at frame end (xbox_RunDeferredIoApcs) exactly as before, through the same NtUserIoApcDispatcher.
  *  - Handles: 0x46xxxxxx tokens (tag, 12-bit generation, 12-bit slot). Every entry that takes a handle passes any
@@ -231,7 +231,12 @@ static int native_on(void)
     return s == 1;
 }
 
-/* RECOMP_ASYNC_IO, as kernel_bridge.c reads it: set at all means on. */
+/* The console's answer for a read on a handle opened with FILE_FLAG_OVERLAPPED: FALSE with ERROR_IO_PENDING. On
+ * unless RECOMP_ASYNC_IO=0.
+ * [waw-decomp/bro1-native1] 2026-12-15: it was off unless RECOMP_ASYNC_IO was set (as kernel_bridge.c has it), and no
+ * saved profile could be loaded: the save reader (0x000D1F90, one 512-byte piece a frame) takes a read that answers
+ * TRUE as the end of the file, so it stopped after 1,024 of 16,384 bytes, the signature failed and the menu said
+ * "Profile appears to be damaged". Save_OpenFile 0x000D18E0 is the only opener with that flag outside Xbox Live. */
 static int async_contract_on(void)
 {
     static atomic_int state;
@@ -239,7 +244,7 @@ static int async_contract_on(void)
 
     if (!s) {
         char value[16];
-        s = xplat_getenv("RECOMP_ASYNC_IO", value, sizeof value) == 0 ? 1 : 2;
+        s = (xplat_getenv("RECOMP_ASYNC_IO", value, sizeof value) == 0 && strcmp(value, "0") == 0) ? 2 : 1;
         atomic_store(&state, s);
     }
     return s == 1;
@@ -800,7 +805,7 @@ static uint32_t file_size(struct native_handle *h, uint64_t *size)
     return status;
 }
 
-/* The status an overlapped request answers: under RECOMP_ASYNC_IO, a request on a handle opened with
+/* The status an overlapped request answers: unless RECOMP_ASYNC_IO=0, a request on a handle opened with
  * FILE_FLAG_OVERLAPPED answers STATUS_PENDING even though it is done (kernel_bridge.c's bridge_NtReadFile), so code
  * written for the console takes its "in flight" branch; the OVERLAPPED already holds the result. */
 static uint32_t answer(const struct native_handle *h, uint32_t status)
@@ -970,7 +975,7 @@ void bro_xapi_create_file_a(void)
  *  - *read = 0 first (when given).
  *  - With an OVERLAPPED: the request at its Offset/OffsetHigh, its event set; Internal/InternalHigh get the status
  *    and the count. A success that isn't pending: TRUE, *read = InternalHigh. ReadFile at the end
- *    (STATUS_END_OF_FILE): *read = 0, FALSE, ERROR_HANDLE_EOF. Pending (RECOMP_ASYNC_IO) or an error: FALSE with its
+ *    (STATUS_END_OF_FILE): *read = 0, FALSE, ERROR_HANDLE_EOF. Pending (async_contract_on) or an error: FALSE with its
  *    error (ERROR_IO_PENDING). WriteFile counts a warning status as success.
  *  - Without: at the file pointer. Success: TRUE, *read = the count. ReadFile at the end: TRUE with 0 (the console's
  *    synchronous end-of-file). A warning still stores the count; any failure: FALSE with its error. */

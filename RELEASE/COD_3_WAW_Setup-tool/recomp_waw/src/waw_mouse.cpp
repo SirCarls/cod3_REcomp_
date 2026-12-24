@@ -52,6 +52,10 @@ REXCVAR_DEFINE_BOOL(waw_mouse_resample, true, "waw",
 
 REXCVAR_DECLARE(bool, mnk_mode);
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the 8 kHz proof's log (MouseAudit below; console or toml only, no F2 row)
+REXCVAR_DEFINE_BOOL(waw_debug_mouse_audit, false, "waw",
+                    "Debug: log the mouse counts added, taken and handed to the game once a second (no F2 row)");
+
 namespace {
 
 // clientActive_t (CL_GetMouseMovement's r3): the two slots of counts and the one being filled. The usercmd's frame
@@ -72,6 +76,48 @@ inputkit::mouse::MotionQueue g_motion;
 
 int64_t NowNs() { return Clock::now().time_since_epoch().count(); }
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the mouse's counts in and out, for the 8 kHz proof (console or toml only, no
+// F2 row): added (each event, after f2_accel, into the queue), taken (what the queue gave each read), written (whole
+// counts handed to the game, the test mouse's included) and the carry; once a second while anything moves. Sum in,
+// sum out: added = taken + what the queue still holds, taken = written + carry.
+namespace {
+struct MouseAudit {
+  std::mutex lock;
+  double added_x = 0.0, added_y = 0.0, taken_x = 0.0, taken_y = 0.0, carry_x = 0.0, carry_y = 0.0;
+  int64_t written_x = 0, written_y = 0, events = 0, reads = 0, last_log_ns = 0, logged_events = -1;
+};
+MouseAudit g_audit;
+void AuditAdd(float dx, float dy) {
+  if (!REXCVAR_GET(waw_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.added_x += dx;
+  g_audit.added_y += dy;
+  ++g_audit.events;
+}
+void AuditTake(float fx, float fy, float carry_x, float carry_y) {
+  if (!REXCVAR_GET(waw_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.taken_x += fx;
+  g_audit.taken_y += fy;
+  g_audit.carry_x = carry_x;
+  g_audit.carry_y = carry_y;
+  ++g_audit.reads;
+}
+void AuditWritten(int32_t dx, int32_t dy, int64_t now_ns) {
+  if (!REXCVAR_GET(waw_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  MouseAudit& a = g_audit;
+  a.written_x += dx;
+  a.written_y += dy;
+  if (now_ns - a.last_log_ns < 1000000000 || a.events == a.logged_events) return;
+  a.last_log_ns = now_ns;
+  a.logged_events = a.events;
+  REXLOG_INFO("waw: mouse audit: added {:.3f},{:.3f} ({} events) taken {:.3f},{:.3f} written {},{} carry "
+              "{:.3f},{:.3f} reads {}", a.added_x, a.added_y, a.events, a.taken_x, a.taken_y, a.written_x,
+              a.written_y, a.carry_x, a.carry_y, a.reads);
+}
+}  // namespace
+
 void AddMotion(float dx, float dy) {
   // [f2-menus] 2026-11-11 03:20 mouse acceleration and the sensitivity randomizer inside the game (f2_accel,
   // f2_sens_random; both off by default, and then this changes nothing): each mouse event's counts with the time
@@ -83,6 +129,7 @@ void AddMotion(float dx, float dy) {
     last_ns = now;
     f2::accel::Apply(&dx, &dy, ms);
   }
+  AuditAdd(dx, dy);  // [waw-decomp] 2026-12-08 mouse8k m1
   g_motion.Add(dx, dy, NowNs(), REXCVAR_GET(waw_mouse_resample));
 }
 
@@ -195,6 +242,13 @@ void ApplyInputDefaults() {
     if (rex::cvar::GetFlagInfo(d.flag) && rex::cvar::GetFlagSource(d.flag) == rex::cvar::Source::kDefault)
       rex::cvar::SetFlagByName(d.flag, d.value);
   }
+  // [menus-native] 2026-12-08 portnohz: waw_mouse_resample is always on (F2 has no row for it): a settings
+  // file that saved it off (an older F2 had the row) loads as on.
+  if (rex::cvar::GetFlagInfo("waw_mouse_resample") &&
+      std::string(rex::cvar::GetFlagByName("waw_mouse_resample")) != "true") {
+    rex::cvar::SetFlagByName("waw_mouse_resample", "true");
+    REXLOG_INFO("waw: waw_mouse_resample was off (saved by an older version); on, as always now");
+  }
   REXLOG_INFO("waw: keyboard pad {}, mouse look {} (mnk_mouse {}), fire {}, aim {}, START {}",
               rex::cvar::GetFlagByName("mnk_mode"), REXCVAR_GET(waw_mouse_look) ? "on" : "off",
               rex::cvar::GetFlagByName("mnk_mouse"), rex::cvar::GetFlagByName("keybind_right_trigger"),
@@ -245,12 +299,14 @@ REX_HOOK_RAW(sub_822C9068) {
     static float carry_x = 0.0f, carry_y = 0.0f;  // the game's thread only
     float fx = 0.0f, fy = 0.0f;
     g_motion.Take(NowNs(), &fx, &fy);
+    const float taken_x = fx, taken_y = fy;  // [waw-decomp] 2026-12-08 mouse8k m1
     fx += carry_x;
     fy += carry_y;
     dx = static_cast<int32_t>(std::trunc(fx));
     dy = static_cast<int32_t>(std::trunc(fy));
     carry_x = fx - float(dx);
     carry_y = fy - float(dy);
+    AuditTake(taken_x, taken_y, carry_x, carry_y);
   }
   const DebugCounts debug = ReadDebugCounts();
   if (debug.on) {
@@ -279,6 +335,7 @@ REX_HOOK_RAW(sub_822C9068) {
     const uint32_t slot = (LoadBe32(base, cl + kMouseIndex) & 1u) * 4u;
     StoreBe32(base, cl + kMouseDx + slot, LoadBe32(base, cl + kMouseDx + slot) + uint32_t(dx));
     StoreBe32(base, cl + kMouseDy + slot, LoadBe32(base, cl + kMouseDy + slot) + uint32_t(dy));
+    AuditWritten(dx, dy, NowNs());  // [waw-decomp] 2026-12-08 mouse8k m1
   }
 
   // [f2-menus] 04:00 the test mouse: the counts handed to the game each second (the same at any frame rate).

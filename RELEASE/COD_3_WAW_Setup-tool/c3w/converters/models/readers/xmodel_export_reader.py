@@ -53,6 +53,8 @@ class XmodelExportLines:
 
 
 class XmodelExportReader:
+    """Reads an .xmodel_export file, the text form of a model that the mod tools write."""
+
     @staticmethod
     def can_read(data: bytes) -> bool:
         start = data[:4096].upper()
@@ -77,7 +79,8 @@ class XmodelExportReader:
             materials.append(Material("no material"))
         return Model(name, skeleton, meshes, materials)
 
-    def _count(self, words: List[str], most: int) -> int:
+    @staticmethod
+    def _count(words: List[str], most: int) -> int:
         count = int(words[0])
         if not 0 <= count <= most:
             raise ConversionError(f"{count} of something a model has at most {most} of")
@@ -115,7 +118,7 @@ class XmodelExportReader:
         normal and place on the picture, so one place in the model can be several corners."""
         faces = []
         for _ in range(self._count(lines.take("NUMFACES"), SafetyLimits.MOST_MODEL_CORNERS)):
-            material = int(lines.take("TRI", "TRI16")[1])
+            material = self._count(lines.take("TRI", "TRI16")[1:], SafetyLimits.MOST_BONES)
             triangle = []
             for _ in range(3):
                 corner = int(lines.take("VERT", "VERT32")[0])
@@ -136,7 +139,7 @@ class XmodelExportReader:
         if not lines.skip_until("NUMMATERIALS"):
             return []
         materials = []
-        for _ in range(int(lines.take("NUMMATERIALS")[0])):
+        for _ in range(XmodelExportReader._count(lines.take("NUMMATERIALS"), SafetyLimits.MOST_BONES)):
             if not lines.skip_until("MATERIAL"):
                 break
             words = lines.take("MATERIAL")                           # number, name, kind, picture

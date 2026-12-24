@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "checks.h"
+#include "split_screen/view_clip.h"
 #include "split_screen/view_places.h"
 
 namespace {
@@ -37,6 +38,7 @@ const std::vector<Fraction> kQuarters{{0, 0, .5, .5}, {.5, 0, .5, .5}, {0, .5, .
 const std::vector<Fraction> kShifted{{0, .1067, .5, .64}, {.5, .2533, .5, .64}};              // World at War
 const std::vector<Fraction> kShifted43{{.1071, 0, .6696, .4941}, {.2232, .5059, .6696, .4941}};
 
+// Checks the views' places for every layout the games use.
 class ViewPlacesTest {
  public:
   int Run() {
@@ -48,7 +50,10 @@ class ViewPlacesTest {
     WhereTheyWereWrong();
     OneView();
     OneViewGrowsOverTheOther();
+    SeenParts();
     Clip();
+    TwoD();
+    Bars();
     Shape();
     WithoutASize();
     return checks_.Report();
@@ -125,6 +130,86 @@ class ViewPlacesTest {
     const auto other = Drawn(part, {100, 50, 200, 100});
     checks_.That(other.size() == 1 && other[0].scissor_x == 100 && other[0].scissor_width == 200,
                  "a rectangle that isn't a player's view is cut to itself");
+  }
+
+  // What a view's post effect may cover: its own place, and nothing once a later view lies all over it.
+  // What no view shows: the bars beside World at War's shifted views, nothing with stacked halves or one view.
+  void Bars() {
+    const ViewPlaces shifted = Places(kShifted, kScreen, kScreen);
+    const auto bars = shifted.BarFractions();
+    float area = 0;
+    bool clear_of_views = true;
+    for (const auto& bar : bars) {
+      area += (bar[2] - bar[0]) * (bar[3] - bar[1]);
+      for (const Fraction& view : kShifted) {
+        const auto seen = shifted.Fractions(view.In(kScreen));
+        clear_of_views = clear_of_views && (bar[2] <= seen[0] || bar[0] >= seen[2] || bar[3] <= seen[1] ||
+                                            bar[1] >= seen[3]);
+      }
+    }
+    checks_.That(std::fabs(area - 0.36f) < 0.005f, "bars: all that the shifted views leave");
+    checks_.That(clear_of_views, "bars: none over a view");
+    checks_.That(Places(kHalves, kScreen, kScreen).BarFractions().empty(), "bars: none with halves");
+    checks_.That(Places({{0, 0, 1, 1}}, kScreen, kScreen).BarFractions().empty(), "bars: none with one view");
+  }
+
+  // A view's 2D: moved to the view and cut at its edges, the picture and color cut along with the shape.
+  void TwoD() {
+    struct Corner {
+      float x, y, u, v;
+      uint32_t color;
+    };
+    using split_screen::ViewClip;
+    checks_.That(!ViewClip::OfViewport({0, 0, 1280, 720}, 1280, 720),
+                 "2D: the whole screen is left as it is");
+    checks_.That(!ViewClip::OfViewport({0, 0, 0, 0}, 1280, 720),
+                 "2D: not a rectangle");
+    checks_.That(!ViewClip::OfViewport({700, 0, 640, 360}, 1280, 720),
+                 "2D: past the screen");
+    const auto right = ViewClip::OfViewport({640, 182, 640, 461}, 1280, 720);
+    checks_.That(right.has_value(),
+                 "2D: a shifted view is a part");
+    checks_.That(ViewClip::OfViewport({0, 0, 1280, 360}, 1280, 720).has_value(),
+                 "2D: a stacked half at 0 0 is a part");
+    if (!right) return;
+    std::vector<Corner> out;
+    right->Add(Corner{10, 20, 0, 0, 0xFF000000}, Corner{30, 20, 1, 0, 0xFF000000}, Corner{10, 40, 0, 1, 0xFF000000},
+               out);
+    checks_.That(out.size() == 3 && out[0].x == 650 && out[0].y == 202 && out[1].x == 670 && out[2].y == 222,
+                 "2D: a triangle inside is moved");
+    out.clear();
+    right->Add(Corner{700, 0, 0, 0, 0}, Corner{800, 0, 1, 0, 0}, Corner{700, 100, 0, 1, 0}, out);
+    checks_.That(out.empty(),
+                 "2D: a triangle past the view is gone");
+    right->Add(Corner{540, 0, 0, 0, 0x00000000}, Corner{740, 0, 1, 0, 0xC8C8C8C8}, Corner{540, 100, 0, 1, 0}, out);
+    float furthest = 0, u = 0;
+    uint32_t color = 0;
+    for (const Corner& corner : out)
+      if (corner.x >= furthest) furthest = corner.x, u = std::max(u, corner.u), color = std::max(color, corner.color);
+    checks_.That(!out.empty() && out.size() % 3 == 0 && furthest == 1280,
+                 "2D: cut at the view's edge");
+    checks_.That(std::abs(u - 0.5f) < 1e-4f,
+                 "2D: the picture is cut with it");
+    checks_.That(color == 0x64646464u,
+                 "2D: the color is cut with it");
+    out.clear();
+    right->Add(Corner{-100, -100, 0, 0, 0}, Corner{2000, -100, 1, 0, 0}, Corner{-100, 2000, 0, 1, 0}, out);
+    bool within = !out.empty();
+    for (const Corner& corner : out)
+      within = within && corner.x >= 640 && corner.x <= 1280 && corner.y >= 182 && corner.y <= 643;
+    checks_.That(within,
+                 "2D: a fade over everything stays in its view");
+  }
+
+  void SeenParts() {
+    ViewPlaces apart = Places(kShifted, kScreen, kScreen);
+    const auto own = apart.SeenFractions(kShifted[1].In(kScreen));
+    checks_.That(own.size() == 1 && own[0] == apart.Fractions(kShifted[1].In(kScreen)), "a view alone in its place");
+    ViewPlaces covered(kScreen, kScreen);
+    covered.Add({0, 0, 640, 360});
+    covered.Add({0, 0, 1280, 720});
+    checks_.That(covered.SeenFractions({0, 0, 640, 360}).empty(), "a covered view has nothing to color");
+    checks_.That(covered.SeenFractions({5, 5, 100, 100}).empty(), "a rectangle that isn't a view has none");
   }
 
   // The second view grows from its own place to the whole screen, as when World at War's views merge.

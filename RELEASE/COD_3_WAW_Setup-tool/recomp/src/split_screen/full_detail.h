@@ -8,6 +8,7 @@
 
 namespace split_screen {
 
+// What a game is told where it decides detail: with full detail on, that one player plays.
 class FullDetail {
  public:
   // `on`: the game's setting, read once at the start, so that the game's server and its players always agree.

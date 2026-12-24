@@ -106,12 +106,16 @@ using f2::Section;
 // [f2-menus] 2026-11-10 22:25: multiplayer's dvar list is made (dev/agents/f2-menus/dvars/COD2_MP_DVARS.md): it has
 // the dvars of 11 to 16 too, and cg_drawCrosshairNames (8), which the campaign lacks. Not 10: cg_drawHUD is the
 // campaign's only.
-const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16,
+// [menus-native] 2026-12-07 portcheat: not 1, 4, 5, 6, 9 (cheat protected:
+// cg_crosshairEnemyColor, aim assist, cg_drawGun).
+const int kGameOptionRows[] = {0, 2, 3, 8, 11, 12, 13, 14, 15, 16,
                                23, 24, 25, 26};  // [f2-menus] 2026-11-11 07:50 the picture switches (VIDEO page)
 #else
 // [f2-menus] 2026-11-10 20:30: 11 to 16 (controller, hints and small effects), all in the campaign's dvar list
 // (dev/agents/f2-menus/dvars/COD2_SP_DVARS.md).
-const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 9, 10,  // 9, 10: the weapon in view, the HUD
+// [menus-native] 2026-12-07 portcheat: not 1, 4, 5, 6, 9 (cheat protected:
+// cg_crosshairEnemyColor, aim assist, cg_drawGun).
+const int kGameOptionRows[] = {0, 2, 3, 10,  // 10: the HUD
                                11, 12, 13, 14, 15, 16,
                                23, 24, 25, 26};  // [f2-menus] 2026-11-11 07:35 the picture switches (VIDEO page)
 #endif
@@ -343,18 +347,30 @@ f2::PortSpec Spec() {
   s.pad_shortcut_setting = "cod2_f2_pad_shortcut";
   s.game_options = kGameOptionRows;
   s.game_option_count = kGameOptionRowCount;
+  // [f2-function] 2026-12-08 shared-gamerows: cod2_pc_input.cpp sets the game's sensitivity from this port's own
+  // cod2_mouse_sensitivity row, so the shared one would be put back at once.
+  s.game_mouse_sensitivity = false;
+#ifdef COD2_MP
+  s.game_corpses = false;  // no ai_corpseCount in multiplayer (COD2_MP_DVARS.md)
+#endif
   s.game_brightness = false;  // r_gamma only: the campaign has no r_brightness
-  s.console_vsync_note = "This port runs that signal at 1000 Hz itself (game/frame_rate.cpp), so the frame rate limit "
-                         "is the one that counts.";
+  s.console_vsync_note = "This port runs that signal itself, so the frame rate limit is the one that counts.";
   // ---------------------------------------------------------------------------------------------- VIDEO
-  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "cod2_graphics_api"); };
+  // [waw-decomp] 2026-12-07 Graphics API row dropped: Vulkan only (2026-12-01); the setup tool passes it on Windows.
   s.frame_rate = [](PageContext& c) {
     if (f2::Has("cod2_max_fps")) {
-      c.dirty |= f2::SliderInt("Frame rate limit", "cod2_max_fps", 0, 500, "%d fps", Applies::kAtOnce, &c.restart);
-      Help("The most frames a second the game draws (the Xbox 360's 60 by default). 0 = no limit. The player's "
+      {  // [menus-native] 2026-12-07 portlayout: Call of Duty 3's list, in this port's numbers
+        const char* v[] = {"60", "0", "30", "75", "85", "120", "144", "165", "200", "240", "300", "360", "500"};
+        const char* n[] = {"The game's own (60)", "No limit", "30", "75", "85", "120", "144", "165", "200", "240",
+                           "300", "360", "500"};
+        if (f2::Choice("Frame rate limit", "cod2_max_fps", v, n, 13, Applies::kAtOnce, &c.restart)) {
+          c.dirty = true;
+        }
+      }
+      Help("The most frames a second the game draws. The player's "
            "movement keeps its own fixed steps, so jumps and speeds don't change with it.");
     }
-    c.dirty |= f2::Check("Show the frame rate", "cod2_show_fps", Applies::kAtOnce, &c.restart);  // [f2-menus] 21:40
+    c.dirty |= f2::Check("Show FPS", "cod2_show_fps", Applies::kAtOnce, &c.restart);  // [f2-menus] 21:40
     Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
   };
   // [f2-menus] 2026-11-11 13:35 waw-decomp's cod2_native_vulkan (their 13:17), as Call of Duty 3's row.
@@ -373,7 +389,7 @@ f2::PortSpec Spec() {
          "default): the emulated Xbox 360 GPU draws it, as the game always has. The Vulkan renderer is still being "  // [f2-menus]
          "finished (no model shadows or glow yet), so a few things look different. Applies after a restart.");  // [f2-menus]
   };
-  s.video_settings = {"cod2_max_fps", "cod2_graphics_api", "cod2_show_fps", "cod2_native_vulkan"};
+  s.video_settings = {"cod2_max_fps", "cod2_show_fps", "cod2_native_vulkan"};
   // ---------------------------------------------------------------------------------------------- GAME
   s.view = [](PageContext& c) {
     Section("Field of view");
@@ -450,16 +466,22 @@ f2::PortSpec Spec() {
     Help("Pushing the mouse away looks down.");
     c.dirty |= f2::Check("Smooth mouse", "cod2_mouse_smooth", Applies::kAtOnce, &c.restart);
     Help("Each turn is the average of the last two reads of the mouse: smoother, and a little later.");
-    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
-    c.dirty |= f2::Check("Even turning at high frame rates", "cod2_mouse_resample", Applies::kAtOnce, &c.restart);
-    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-         "Applies at once.");
+    // [menus-native] 2026-12-08 cod2_mouse_resample has no row (owner: "the f2 menu shouldn't even mention
+    // it"): always on, its default; Reset keeps it on.
     // [acct2-main] 2026-11-28 input-port's ADS turn (game/ads.cpp) had no row
     f2::DrawAdsRows(c, "cod2_ads_model", "cod2_ads_coefficient", "cod2_ads_percent");
   };
   // [acct2-main] 2026-11-28 input-port's cod2_rumble_with_keys (game/rumble.cpp) had no row: Call of Duty 3's row
-  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "cod2_rumble_with_keys"); };
+  s.controller = [](PageContext& c) {
+    f2::DrawRumbleWithKeysRow(c, "cod2_rumble_with_keys");
+    // [acct2-main] 2026-11-28 cod2_stick_turn_subms (frame_rate.cpp): the stick's turn by each frame's real time
+    c.dirty |= f2::Check("Even stick turning at high frame rates", "cod2_stick_turn_subms", Applies::kAtOnce,
+                         &c.restart);
+    Help("On (the default): the right stick turns the view, and the aim assist pulls it, by each frame's real "
+         "time, so it turns evenly at any frame rate. Off: by the game's whole milliseconds, which make the turn "
+         "jolt from frame to frame (a seventh at 144 fps, a third at 300). Every player's stick in split screen. "
+         "Applies at once.");
+  };
   s.keys = [](PageContext& c) {
     if (!f2::Has("cod2_pc_keys")) return;
     Section("The PC copy's keys");
@@ -474,7 +496,8 @@ f2::PortSpec Spec() {
   };
   s.controls_settings = {"cod2_mouse_look", "cod2_mouse_sensitivity", "cod2_mouse_match_pc", "cod2_mouse_invert",
                          "cod2_mouse_smooth", "cod2_mouse_resample", "cod2_pc_keys", "cod2_pc_binds",
-                         "cod2_ads_model", "cod2_ads_coefficient", "cod2_ads_percent", "cod2_rumble_with_keys"};
+                         "cod2_ads_model", "cod2_ads_coefficient", "cod2_ads_percent", "cod2_rumble_with_keys",
+                         "cod2_stick_turn_subms"};  // [acct2-main] 2026-11-28
   // ---------------------------------------------------------------------------------------------- CONSOLE
   // [menus-native] 2026-11-25 sub-tabs Console, Problems and Logs, as Call of Duty 3's CONSOLE (f2_console.h)
   s.console_page = &g_console_page;

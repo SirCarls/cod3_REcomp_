@@ -45,7 +45,15 @@ if(EXISTS "${COD3_RECOMP_SRC}/f2/f2_window.cpp" AND EXISTS "${COD3_RECOMP_SRC}/u
         "${COD3_RECOMP_SRC}/f2/f2_pad.cpp"
         "${COD3_RECOMP_SRC}/f2/f2_rows.cpp"
         "${COD3_RECOMP_SRC}/f2/f2_theme.cpp"
-        "${COD3_RECOMP_SRC}/f2/f2_window.cpp")
+        "${COD3_RECOMP_SRC}/f2/f2_window.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/d3d_no_hardware.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/d3d_gamma.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/d3d_queries.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/d3d_skip_draws.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/xenos_texture.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/gpu/xenos_vertex.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/mem/native_arena64.cpp"
+        "${COD3_RECOMP_SRC}/x360_native/mem/handle_table64.cpp")
     message(STATUS "cod2: F2 settings window: on (${COD3_RECOMP_SRC}/f2)")
 else()
     message(STATUS "cod2: F2 settings window: left out (no f2/ under COD3_RECOMP_SRC=${COD3_RECOMP_SRC})")
@@ -110,6 +118,13 @@ if(NOT EXISTS "${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 endif()
 include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 inputkit_add_library()
+# [pkg-1215] 2026-12-15 xplat's headers (the project's xplat/, next to inputkit/): xplat/game_title.h, the window
+# title every game shares
+get_filename_component(_xplat_include "${INPUTKIT_DIR}/../xplat/include" ABSOLUTE)
+if(NOT EXISTS "${_xplat_include}/xplat/game_title.h")
+    message(FATAL_ERROR "cod2: the project's xplat/ folder wasn't found next to inputkit/ (${_xplat_include}).")
+endif()
+target_include_directories(cod2 PRIVATE "${_xplat_include}")
 target_link_libraries(cod2 PRIVATE inputkit::inputkit)
 
 # MinGW: the SDK's entry point is wWinMain, which MinGW's C runtime calls

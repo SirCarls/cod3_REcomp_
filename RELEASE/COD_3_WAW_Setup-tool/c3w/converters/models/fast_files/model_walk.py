@@ -11,6 +11,8 @@ from .zone_pointer import ZonePointer
 
 
 class ModelWalk:
+    """One walk over everything a model wrote into its zone."""
+
     def __init__(self, stream: ByteStream, blocks: MemoryBlocks) -> None:
         self.stream = stream                  # where the walk is in the file
         self.blocks = blocks

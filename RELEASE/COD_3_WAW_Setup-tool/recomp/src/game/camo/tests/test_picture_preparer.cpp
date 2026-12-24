@@ -157,15 +157,42 @@ TEST_CASE(odd_sizes_get_a_whole_chain) {
   }
 }
 
-TEST_CASE(the_mean_is_the_stored_pictures_mean) {
-  const TestMap flat = TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(8, 8, 255, 51, 0), 8, 8, 1);
-  const MeanColour mean = PicturePreparer::MeanOf(Stored(flat));
-  CHECK(run, std::fabs(mean.red - 1.0f) < 1e-6f && std::fabs(mean.green - 0.2f) < 1e-6f && mean.blue == 0.0f);
-  // Half black, half white.
-  std::vector<uint8_t> halves = TestPictures::Flat(8, 8, 0, 0, 0);
-  for (size_t at = 0; at < halves.size() / 2; ++at) halves[at] = 255;
-  const MeanColour grey = PicturePreparer::MeanOf(Stored(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, halves, 8, 8, 1)));
-  CHECK(run, std::fabs(grey.red - 0.5f) < 1e-6f && std::fabs(grey.Brightest() - 0.5f) < 1e-6f);
+// A BC1 block whose first colour is not above its second holds three colours and a see-through one (number 3). This
+// one is grey in its upper half and see-through in its lower half.
+TestMap HalfSeeThrough(uint32_t side, uint32_t level_count) {
+  const std::vector<uint8_t> block = {0x10, 0x84, 0x10, 0x84, 0x00, 0x00, 0xFF, 0xFF};
+  TestMap map;
+  map.format = PixelFormat::Bc1, map.width = map.height = side;
+  for (uint32_t level = 0; level < level_count; ++level) {
+    std::vector<uint8_t> blocks;
+    const uint64_t bytes = LevelMath::BytesOfLevel(PixelFormat::Bc1, LevelMath::SideOfLevel(side, level),
+                                                   LevelMath::SideOfLevel(side, level));
+    while (blocks.size() < bytes) blocks.insert(blocks.end(), block.begin(), block.end());
+    map.levels.push_back(std::move(blocks));
+  }
+  return map;
+}
+
+// The parts of a camo where its glow shows through must stay see-through in the smaller levels made here.
+TEST_CASE(see_through_pixels_survive_when_levels_are_made) {
+  const PicturePreparer preparer(Rules(BlockSupport::All()));
+  const TestMap one_level = HalfSeeThrough(16, 1);
+  const GpuPicture made = preparer.Prepare(Stored(one_level));
+  CHECK(run, !made.blocks && made.format == PixelFormat::Rgba8 && made.levels.size() == 5);
+  CheckChain(run, made);
+  for (size_t level = 0; level < made.levels.size(); ++level) {
+    // (alpha is each pixel's fourth byte) half of every picture's light is let through, at every size
+    double alpha = 0;
+    for (size_t at = 3; at < made.levels[level].size(); at += 4) alpha += made.levels[level][at];
+    CHECK(run, std::fabs(alpha / double(made.levels[level].size() / 4) - 127.5) <= 1.0);
+  }
+  // Stored with all its levels, nothing has to be made: the blocks go to the GPU as they are.
+  const TestMap every_level = HalfSeeThrough(16, 5);
+  const GpuPicture kept = preparer.Prepare(Stored(every_level));
+  CHECK(run, kept.blocks && kept.format == PixelFormat::Bc1 && kept.levels == every_level.levels);
+  // A solid BC1 picture stays blocks either way.
+  const TestMap solid = TestPictures::Map(MapKind::Colour, PixelFormat::Bc1, 16, 16, 1, 28);
+  CHECK(run, preparer.Prepare(Stored(solid)).blocks);
 }
 
 }  // namespace

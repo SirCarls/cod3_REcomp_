@@ -27,6 +27,7 @@
 #include "usb/ohci.h"
 #include "fh_console.h"     /* [acct2-fh] 11-14 */
 #include "fh_debug.h"
+#include "fh_disc_program.h" /* [portable-1221] 2026-12-22 is the program from the right disc? */
 #include "fh_host.h"          /* [waw-decomp/fh2] 11-23: UTF-8 paths on Windows */
 #include "fh_relaunch.h"     /* [acct2-fh] 11-15 */
 #include "fh_settings.h"
@@ -208,6 +209,7 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("[fh] %s: %zu bytes\n", xbe_path, xbe_size);
+    fh_check_disc_program(xbe_path, xbe, xbe_size);     /* [portable-1221] 2026-12-22 (src/fh_disc_program.c) */
 
     if (!xbox_MemoryLayoutInit(xbe, xbe_size)) {
         fprintf(stderr, "[fh] could not map the Xbox address space (the low 64 MB must be free)\n");

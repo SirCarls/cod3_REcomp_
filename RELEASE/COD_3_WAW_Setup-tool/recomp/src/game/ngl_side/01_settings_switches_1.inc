@@ -153,12 +153,11 @@ REXCVAR_DEFINE_INT32(cod3_debug_solids_at_send_check, 0, "cod3/Debug",
                      "with the game's thread held, and compared with the early ones (0: off; slow)")
     .range(0, 1000000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-// 2026-12-22: the game's render job runs beside the game's main thread, as on the console (game/render_job.h). Off by
-// default for now: with it on, the Windows programs show the light of shots only in views 1 and 2 of 4.
-REXCVAR_DEFINE_BOOL(cod3_native_render_job_beside, false, "cod3/Display",
+// 2026-12-22: the game's render job runs beside the game's main thread, as on the console (game/render_job.h). The
+// light of shots in split screen needs game/mp/split_screen_lights.h (dev/agents/split-speed/WHY.md)
+REXCVAR_DEFINE_BOOL(cod3_native_render_job_beside, true, "cod3/Display",
                     "With cod3_native_solids_at_send, let the game go on with its next frame while its render job makes "
-                    "this frame's smoke, flashes, haze and rain (off by default: the game waits for the job, "
-                    "which is slower with 3 and 4 players)")
+                    "this frame's smoke, flashes, haze and rain (off: the game waits for the job, slower)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // 2026-12-22: a frame's solids are shared out over several threads (ngl_side/solid_threads/solid_runs.inc)
 REXCVAR_DEFINE_INT32(cod3_native_solid_threads, 0, "cod3/Display",
@@ -1511,6 +1510,15 @@ REXCVAR_DEFINE_BOOL(cod3_native_split_screen_echo, true, "cod3/Display",
                     "With cod3_native_vulkan and two to four players on one screen, a concussion's echo (hit, fall, "
                     "explosion) is drawn in that player's view as it is with one player; off: as before (the view "
                     "goes dark and shows no echo)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(cod3_fix_mp_afterimage_inset, true, "cod3/Video",
+                    "Multiplayer's motion blur is drawn as the console draws it, in each view's own part and not "
+                    "streaming outward (no player's colors in another's view); off: streaming toward the screen's "
+                    "middle, as before")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(cod3_fix_screen_echo_rate, true, "cod3/Video",
+                    "The screen echo's trail (a hit, a fall, an explosion) lasts and moves the same at any frame rate, "
+                    "as at the console's 60; off: per drawn frame, as the game (shorter above 60, longer below)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_debug_ngl_side_screen_echo_this, false, "cod3/Debug",
                     "With cod3_debug_ngl_side_screen_echo, the quad takes this frame's picture so far (rn47o's "

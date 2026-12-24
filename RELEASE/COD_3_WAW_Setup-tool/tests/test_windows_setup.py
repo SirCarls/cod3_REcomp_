@@ -5,6 +5,7 @@ environment are patched; nothing is installed, downloaded or run for real.
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -17,6 +18,7 @@ sys.path.insert(0, str(TOOL))
 
 from c3w import common, cross, deps, pc_check, pipeline  # noqa: E402
 from c3w.common import Log, Runner, SetupError  # noqa: E402
+from c3w.dependency_table import DependencyTable  # noqa: E402
 
 
 def on_windows():
@@ -86,12 +88,12 @@ class CompilerOnWindowsTests(Patched):
             mock.patch.object(deps, "console_python", lambda: "/project/work/tools/python/python.exe")])
 
     def unpack_llvm_mingw(self) -> Path:
-        _, sub, sha256 = deps.PORTABLE["llvm-mingw-win"]
-        folder = self.tools / "llvm-mingw-win" / sub
+        compiler = deps.PORTABLE["llvm-mingw-win"]
+        folder = self.tools / "llvm-mingw-win" / compiler.folder
         folder.mkdir(parents=True)
         for name in ("clang", "clang++"):
             cross.program(folder, name).write_bytes(b"MZ")
-        (self.tools / "llvm-mingw-win" / ".verified").write_text(sha256, encoding="ascii")
+        (self.tools / "llvm-mingw-win" / ".verified").write_text(compiler.file.sha256, encoding="ascii")
         return folder
 
     def detect(self) -> deps.Toolchain:
@@ -322,13 +324,23 @@ class SetupBatTests(unittest.TestCase):
 
     def test_python_is_downloaded_checked_and_unpacked_never_installed(self):
         text = self.INNER.read_text()
-        self.assertRegex(text, r'set "PYSHA256=[0-9a-f]{64}"')
-        self.assertIn("https://github.com/astral-sh/python-build-standalone/releases/download/", text)
-        steps = [text.index(step) for step in ("curl.exe\" --fail", "certutil.exe\" -hashfile", "goto wrong_file",
+        self.assertNotRegex(text, r"[0-9a-f]{64}")   # the version, SHA-256 and places are in the list alone
+        self.assertEqual(text.count('find.exe" /i "%PYSHA256%"'), 1)
+        steps = [text.index(step) for step in ("curl.exe\" --fail", "certutil.exe\" -hashfile", "goto wrong_file", "set PYREADY=1",
                                                "tar.exe\" -xf", 'set PY="%PYDIR%\\python.exe"\ngoto run')]
         self.assertEqual(steps, sorted(steps))   # nothing is unpacked or run before its hash was right
         for installer in ("winget", "msiexec", "/quiet", "InstallAllUsers"):
             self.assertNotIn(installer, text)
+
+    def test_the_list_it_reads_says_the_same_as_the_table(self):
+        lines = [line.split(" ") for line in
+                 (TOOL / "data" / "python-for-windows.txt").read_text(encoding="ascii").splitlines()[1:]]
+        python = DependencyTable.of_this_tool().programs["python"]
+        file = python.file("windows x86_64")
+        self.assertEqual(lines, [["version", python.version], ["file", file.name], ["sha256", file.sha256],
+                                 *(["from", address] for address in file.addresses)])
+        words = set(re.findall(r'if "%%A"=="(\w+)"', self.INNER.read_text()))
+        self.assertEqual(words, {line[0] for line in lines})
 
     def test_yes_asks_nothing_and_waits_for_no_key(self):
         text = self.INNER.read_text()

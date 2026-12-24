@@ -75,7 +75,7 @@ class CheckTests(unittest.TestCase):
         tc = FakeToolchain(["ninja"])
         needs, ip = self.check(tc, build_linux=True, build_windows=False)
         self.assertTrue(needs.recomp)
-        ip.assert_called_once_with(True)
+        ip.assert_called_once_with(True, tc=tc)
         needs, ip = self.check(tc, build_linux=False, build_windows=False)
         self.assertFalse(needs.recomp)
         self.assertEqual(needs.problems, [])           # nothing compiled: the C++ tools aren't needed

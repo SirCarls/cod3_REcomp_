@@ -9,12 +9,12 @@ concept = "field_of_view"
 label = "OPT_FIELD_OF_VIEW"
 help = "OPT_FIELD_OF_VIEW_HELP"
 kind = "SliderDouble"
-range = ["1.0", "160.0"]   # %.0f
+range = ["1.0", "160.0"]   # format %.0f
 page = "gameplay"
 section = "View"
 scope = "per player (_p2.._p4: their own view, input and HUD)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:204"
+source = "bro/src/f2/bro_f2.cpp:205"
 
 [[setting]]
 name = "display.skip_movies"
@@ -26,7 +26,7 @@ page = "gameplay"
 section = "Films"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:298"
+source = "bro/src/f2/bro_f2.cpp:338"
 
 [[setting]]
 name = "display.movie_pacing"
@@ -38,7 +38,45 @@ page = "gameplay"
 section = "Films"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:296"
+source = "bro/src/f2/bro_f2.cpp:336"
+
+[[setting]]
+name = "game.invert_look"
+concept = "invert_look"
+label = "OPT_INVERT_LOOK"
+help = "OPT_INVERT_LOOK_HELP"
+kind = "Check"
+page = "controller"
+section = "Look"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:270"
+
+[[setting]]
+name = "game.look_speed_x"
+concept = "look_speed_horizontal"
+label = "OPT_LOOK_SPEED_HORIZONTAL"
+help = "OPT_LOOK_SPEED_HORIZONTAL_HELP"
+kind = "SliderInt"
+range = ["0", "50"]   # format %d
+page = "controller"
+section = "Look"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:271"
+
+[[setting]]
+name = "game.look_speed_y"
+concept = "look_speed_vertical"
+label = "OPT_LOOK_SPEED_VERTICAL"
+help = "OPT_LOOK_SPEED_VERTICAL_HELP"
+kind = "SliderInt"
+range = ["0", "50"]   # format %d
+page = "controller"
+section = "Look"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:273"
 
 [[setting]]
 name = "input.dead_zone"
@@ -46,12 +84,62 @@ concept = "dead_zone"
 label = "OPT_DEAD_ZONE"
 help = "OPT_DEAD_ZONE_HELP"
 kind = "SliderDouble"
-range = ["0.0", "0.9"]   # %.2f
+range = ["0.0", "0.9"]   # format %.2f
 page = "controller"
 section = "Sticks"
 scope = "per player (_p2.._p4: their own view, input and HUD)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:260"
+source = "bro/src/f2/bro_f2.cpp:265"
+
+[[setting]]
+name = "game.controller_layout"
+concept = "button_layout"
+label = "OPT_BUTTON_LAYOUT"
+help = "OPT_BUTTON_LAYOUT_HELP"
+kind = "Choice"
+values = ["0", "1", "2", "3"]
+names = ["Layout 1", "Layout 2", "Layout 3", "Layout 4"]
+page = "controller"
+section = "Buttons"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:279"
+
+[[setting]]
+name = "game.aim_toggle"
+concept = "aim_toggle"
+label = "OPT_AIM_TOGGLE"
+help = "OPT_AIM_TOGGLE_HELP"
+kind = "Check"
+page = "controller"
+section = "Buttons"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:281"
+
+[[setting]]
+name = "game.tank_controls"
+concept = "tank_controls"
+label = "OPT_TANK_CONTROLS"
+help = "OPT_TANK_CONTROLS_HELP"
+kind = "Check"
+page = "controller"
+section = "Buttons"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:282"
+
+[[setting]]
+name = "game.vibration"
+concept = "vibration"
+label = "OPT_VIBRATION"
+help = "OPT_VIBRATION_HELP"
+kind = "Check"
+page = "controller"
+section = "Vibration"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:283"
 
 [[setting]]
 name = "input.raw_mouse"
@@ -63,7 +151,7 @@ page = "mouse"
 section = "Mode"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:228"
+source = "bro/src/f2/bro_f2.cpp:233"
 
 [[setting]]
 name = "input.mouse_sensitivity"
@@ -71,12 +159,12 @@ concept = "mouse_sensitivity"
 label = "OPT_MOUSE_SENSITIVITY"
 help = "OPT_MOUSE_SENSITIVITY_HELP"
 kind = "SliderDouble"
-range = ["0.1", "30.0"]   # %.2f
+range = ["0.1", "30.0"]   # format %.2f
 page = "mouse"
 section = "Sensitivity"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:229"
+source = "bro/src/f2/bro_f2.cpp:234"
 
 [[setting]]
 name = "input.mouse_scale_x"
@@ -84,12 +172,12 @@ concept = "mouse_horizontal"
 label = "OPT_MOUSE_HORIZONTAL"
 help = "OPT_MOUSE_HORIZONTAL_HELP"
 kind = "SliderDouble"
-range = ["0.1", "4.0"]   # %.2f
+range = ["0.1", "4.0"]   # format %.2f
 page = "mouse"
 section = "Sensitivity"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:232"
+source = "bro/src/f2/bro_f2.cpp:237"
 
 [[setting]]
 name = "input.mouse_scale_y"
@@ -97,12 +185,12 @@ concept = "mouse_vertical"
 label = "OPT_MOUSE_VERTICAL"
 help = "OPT_MOUSE_VERTICAL_HELP"
 kind = "SliderDouble"
-range = ["0.1", "4.0"]   # %.2f
+range = ["0.1", "4.0"]   # format %.2f
 page = "mouse"
 section = "Sensitivity"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:234"
+source = "bro/src/f2/bro_f2.cpp:239"
 
 [[setting]]
 name = "input.invert_y"
@@ -114,7 +202,7 @@ page = "mouse"
 section = "Sensitivity"
 scope = "per player (_p2.._p4: their own view, input and HUD)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:236"
+source = "bro/src/f2/bro_f2.cpp:241"
 
 [[setting]]
 name = "input.zoom_sensitivity"
@@ -122,12 +210,12 @@ concept = "ads_sensitivity"
 label = "OPT_ADS_SENSITIVITY"
 help = "OPT_ADS_SENSITIVITY_HELP"
 kind = "SliderDouble"
-range = ["0.05", "4.0"]   # %.2f
+range = ["0.05", "4.0"]   # format %.2f
 page = "mouse"
 section = "Aiming Down Sights"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:237"
+source = "bro/src/f2/bro_f2.cpp:242"
 
 [[setting]]
 name = "input.binds"
@@ -139,7 +227,19 @@ page = "mouse"
 section = "Keys"
 scope = "per player (the player with the keyboard and mouse: player 1 unless picked)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:266"
+source = "bro/src/f2/bro_f2.cpp:287"
+
+[[setting]]
+name = "game.crosshair"
+concept = "game_crosshair"
+label = "OPT_GAME_CROSSHAIR"
+help = "OPT_GAME_CROSSHAIR_HELP"
+kind = "Check"
+page = "aim"
+section = "Game Crosshair"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:342"
 
 [[setting]]
 name = "display.fullscreen"
@@ -153,7 +253,7 @@ page = "video"
 section = "Display"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:165"
+source = "bro/src/f2/bro_f2.cpp:166"
 
 [[setting]]
 name = "display.vsync"
@@ -165,8 +265,33 @@ page = "video"
 section = "Display"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-applies = "after a restart"
-source = "bro/src/f2/bro_f2.cpp:169"
+source = "bro/src/f2/bro_f2.cpp:170"
+
+[[setting]]
+name = "display.widescreen"
+concept = "widescreen"
+label = "OPT_WIDESCREEN"
+help = "OPT_WIDESCREEN_HELP"
+kind = "Check"
+page = "video"
+section = "Display"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp (VIDEO > Display, brodisp)"
+
+[[setting]]
+name = "display.hud_safe_area"
+concept = "hud_area"
+label = "OPT_HUD_AREA"
+help = "OPT_HUD_AREA_HELP"
+kind = "Choice"
+values = ["16:9", "4:3", "edges"]
+names = ["Within 16:9", "Within 4:3", "Screen Edges"]
+page = "interface"
+section = "HUD"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp (INTERFACE > On screen > HUD, brodisp)"
 
 [[setting]]
 name = "display.size"
@@ -181,8 +306,7 @@ page = "video"
 section = "Resolution"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-applies = "after a restart"
-source = "bro/src/f2/bro_f2.cpp:177"
+source = "bro/src/f2/bro_f2.cpp:178"
 
 [[setting]]
 name = "display.max_fps"
@@ -190,12 +314,12 @@ concept = "frame_rate_limit"
 label = "OPT_FRAME_RATE_LIMIT"
 help = "OPT_FRAME_RATE_LIMIT_HELP"
 kind = "SliderInt"
-range = ["0", "1000"]   # %d fps
+range = ["0", "1000"]   # format %d fps
 page = "video"
 section = "Frame Rate"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:182"
+source = "bro/src/f2/bro_f2.cpp:183"
 
 [[setting]]
 name = "display.show_fps"
@@ -207,4 +331,80 @@ page = "video"
 section = "Frame Rate"
 scope = "whole screen (one value for every player)"
 programs = "as F2 (campaign (bro))"
-source = "bro/src/f2/bro_f2.cpp:185"
+source = "bro/src/f2/bro_f2.cpp:186"
+
+[[setting]]
+name = "sound.master_volume"
+concept = "volume"
+label = "OPT_VOLUME"
+help = "OPT_VOLUME_HELP"
+kind = "SliderDouble"
+range = ["0.0", "1.0"]   # format %.2f
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:313"
+
+[[setting]]
+name = "game.music"
+concept = "music_volume"
+label = "OPT_MUSIC_VOLUME"
+help = "OPT_MUSIC_VOLUME_HELP"
+kind = "SliderInt"
+range = ["0", "50"]   # format %d
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:320"
+
+[[setting]]
+name = "sound.effects_volume"
+concept = "effects_volume"
+label = "OPT_EFFECTS_VOLUME"
+help = "OPT_EFFECTS_VOLUME_HELP"
+kind = "SliderDouble"
+range = ["0.0", "1.0"]   # format %.2f
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:314"
+
+[[setting]]
+name = "sound.music_volume"
+concept = "streams_volume"
+label = "OPT_STREAMS_VOLUME"
+help = "OPT_STREAMS_VOLUME_HELP"
+kind = "SliderDouble"
+range = ["0.0", "1.0"]   # format %.2f
+page = "audio"
+section = "Volume"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:316"
+
+[[setting]]
+name = "game.subtitles"
+concept = "subtitles"
+label = "OPT_SUBTITLES"
+help = "OPT_SUBTITLES_HELP"
+kind = "Check"
+page = "interface"
+section = "HUD"
+scope = "whole screen (one value for every player)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:344"
+
+[[setting]]
+name = "game.friendly_names"
+concept = "squad_names"
+label = "OPT_SQUAD_NAMES"
+help = "OPT_SQUAD_NAMES_HELP"
+kind = "Check"
+page = "interface"
+section = "HUD"
+scope = "per player (_p2.._p4: their own view, input and HUD)"
+programs = "as F2 (campaign (bro))"
+source = "bro/src/f2/bro_f2.cpp:343"

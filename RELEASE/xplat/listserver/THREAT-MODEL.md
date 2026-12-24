@@ -51,6 +51,7 @@ file covers who attacks, what they want, what stops them, and what is left. The 
     - They run under libFuzzer with ASan and UBSan, and as a standalone driver natively on Linux and as the Windows
       .exe under Wine.
     - The corpus is kept.
+    - Results are in `<work>/mp-listserver/SUMMARY.md`.
   - **Unit tests.** They refuse every prefix of every valid message and every single-byte change to sealed packets.
 
 ### 3.2 Authenticity: who said what (malicious server, spoofer, on-path)
@@ -147,9 +148,9 @@ through `xnet_udp_lan_list` and `mpls_xnet_row_to_server`. I read it on 2026-12-
   nonce. Each reply is smaller than about 280 bytes against a query of 11 or more, so amplification is ≤ 25× on the LAN
   only. Broadcast is never routed, and the allow filter (`allowed()`) runs before any parse.
 - The VDP game path in `xnet_udp.c` passes datagrams through and leaves the 2-byte length to the game. That length must
-  be checked in the game's socket body (FH: `cXboxSocket`).
+  be checked in the game's socket body (FH: `cXboxSocket`; see SUMMARY.md, "FH integration").
 
-Low-risk notes about Big Red One (known, not changed):
+Low-risk notes for the BRO lane (reported, not changed):
 1. The LAN list (`upsert_server`) has no per-address cap. One LAN machine that sees a query's nonce can answer with many
    ports from one address and push real rows out of the oldest slots. The impact is LAN-only list spam. A cap of a few
    rows per address would end it.
@@ -168,12 +169,13 @@ mapping they use. `mpls_xnet_pump` handles each datagram in this order:
 
 **An introduction admits nobody.** Anyone can ask the list server to introduce them to a host. So the adapter never
 opens the game's traffic filter for a punched address (an earlier `xnet_udp_admit(peer, 60)` there was removed on
-2026-12-15, after a review). The group bridge (`mpls_xnet_group.c`) hands the punch to the group code with
+2026-12-15, from the BRO lane's review). The group bridge (`mpls_xnet_group.c`) hands the punch to the group code with
 the peer's key. That code binds it only to a member expected to have that key, and uses the address only after a
 sealed frame from it opens. Relay channels and their bytes go to the group code only, never to the game.
 `tests/mpls_xnet_test.c` checks all of this.
 
 Relayed XNG frames must be ≤ 1100 bytes: `mpls_node_relay_send` returns `MPLS_ESIZE` and never splits.
+Details: `<work>/mp-listserver/BRO-INTEGRATION.md`.
 
 ## 5. Residual risks
 

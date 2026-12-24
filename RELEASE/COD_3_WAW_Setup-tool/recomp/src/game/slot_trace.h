@@ -30,7 +30,6 @@ namespace cod3::slot_trace {
 
 enum Slot : int {
   kSceneView = 0,     // post_effects.cpp: the scene end's view, read by effect 10 (KeepMenuBlurView)
-  kMenuBlurArm,       // the game's per-view menu blur arm (cod3mp 0x82BCC8C0 + 4v): menu writes, scene end consumes
   kPostEffectWords,   // ngl_side.cpp g_post_effects[type]: one record per type for every view (H1/H3)
   kFilmTime,          // ngl_side.cpp g_film_time (post effect 7's time)
   kHeatStrip,         // ngl_side.cpp g_heat_strips: the first view's strip for the whole picture
@@ -38,7 +37,7 @@ enum Slot : int {
   kGunApproachDvar,   // helpers/vehicles/fix-v2 gun_approach.cpp: the rate dvar's value lent for one call (V2)
   kSlots
 };
-inline constexpr const char* kSlotNames[kSlots] = {"scene view", "menu blur arm", "post effect words",
+inline constexpr const char* kSlotNames[kSlots] = {"scene view", "post effect words",
                                                    "film time", "heat haze strip", "motion blur inset",
                                                    "gun approach dvar (lent)"};
 

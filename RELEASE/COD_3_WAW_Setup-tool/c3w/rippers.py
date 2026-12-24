@@ -19,8 +19,11 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from . import deps, fastfiles
-from .common import (APPROVAL, IS_WINDOWS, Install, Log, Runner, SetupError, exe_name, host_triple, read_json,
-                     write_json)
+from .common import (APPROVAL, IS_WINDOWS, Install, Log, NotApproved, Runner, SetupError, exe_name, host_triple,
+                     read_json, write_json)
+from .pinned_crates import PinnedCrates
+from .pinned_download import PinnedDownloader
+from .project_paths import CHOSEN_BY_USER
 
 # What `rip version` must print for a prebuilt binary to be used; bumped
 # whenever the output layout changes. 2 (2026-10-10): textures/hd_keys.tsv
@@ -51,12 +54,32 @@ def engine_dir(tool_root: Path) -> Path:
     return tool_root.parent / "engine"
 
 
-def crates_install(cargo_home: Optional[Path] = None) -> Install:
-    """The approval entry for the libraries cargo downloads to build the
-    ripper (miniz_oxide and what it needs, pinned by Cargo.lock)."""
-    home = cargo_home or Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+def crates_install(tools_dir: Path) -> Install:
+    """The approval entry for the libraries the ripper is built with
+    (miniz_oxide and what it needs, pinned by Cargo.lock)."""
     return Install("crates", "Rust libraries the ripper is built with, pinned by engine/Cargo.lock",
-                   str(home / "registry"), "a few MB", "crates.io")
+                   str(crates_folder(tools_dir)), "under 1 MB", "crates.io")
+
+
+def crates_folder(tools_dir: Path) -> Path:
+    return deps.rust_dir(tools_dir) / "crates"
+
+
+def library_arguments(tool_root: Path, tools_dir: Path, runner: Runner, log: Log) -> List[str]:
+    """How cargo gets the ripper's libraries: from the project's pinned copies, without the network. When those can't
+    be had, or the user has cargo settings of their own (CARGO_HOME: a company mirror, an offline copy), cargo gets
+    them its own way; Cargo.lock's checksums hold either way."""
+    if "CARGO_HOME" in CHOSEN_BY_USER:
+        return []
+    crates = PinnedCrates(crates_folder(tools_dir), engine_dir(tool_root) / "Cargo.lock")
+    try:
+        crates.prepare(tools_dir / "downloads", PinnedDownloader(log, runner.cancel), crates_install(tools_dir), log)
+    except NotApproved:
+        raise
+    except SetupError as problem:
+        log.warn(f"{problem}\nLetting cargo get the libraries itself.")
+        return []
+    return crates.cargo_arguments()
 
 
 def needs_build(tool_root: Path, runner: Runner) -> bool:
@@ -81,7 +104,7 @@ def _works(rip: Path, runner: Runner) -> bool:
     return rc == 0 and m is not None and int(m.group(1)) == RIP_OUTPUT_VERSION
 
 
-def get_rip(tool_root: Path, target_dir: Path, cargo: Optional[Path], jobs: int, runner: Runner,
+def get_rip(tool_root: Path, target_dir: Path, tools_dir: Path, cargo: Optional[Path], jobs: int, runner: Runner,
             log: Log, env: Optional[dict] = None) -> Path:
     """A working ripper: the prebuilt one if it fits, else a fresh build."""
     ready = prebuilt(tool_root)
@@ -95,13 +118,14 @@ def get_rip(tool_root: Path, target_dir: Path, cargo: Optional[Path], jobs: int,
     if not cargo:
         raise SetupError("Building the ripper needs Rust. Turn on 'Install missing tools' and run again, "
                          "or install it from https://rustup.rs")
-    APPROVAL.require([crates_install(Path(env["CARGO_HOME"]) if env and env.get("CARGO_HOME") else None)], log)
+    APPROVAL.require([crates_install(tools_dir)], log)
     log.info("Building the ripper (Rust, about a minute the first time)...")
     build_env = dict(os.environ if env is None else env)
     build_env["CARGO_TARGET_DIR"] = str(target_dir)
     # cargo lives next to rustc; make sure that folder is on PATH too.
     build_env["PATH"] = str(Path(cargo).parent) + (";" if IS_WINDOWS else ":") + build_env.get("PATH", "")
-    runner.run([cargo, "build", "--release", "--locked", "--jobs", str(max(1, jobs)), "-p", "rip"],
+    runner.run([cargo, "build", "--release", "--locked", *library_arguments(tool_root, tools_dir, runner, log),
+                "--jobs", str(max(1, jobs)), "-p", "rip"],
                cwd=engine, env=build_env)
     rip = target_dir / "release" / exe_name("rip")
     if not rip.is_file():
@@ -112,27 +136,23 @@ def get_rip(tool_root: Path, target_dir: Path, cargo: Optional[Path], jobs: int,
 WINDOWS_TARGET = deps.WINDOWS_RUST_TARGET
 
 
-def build_windows_rip(tool_root: Path, target_dir: Path, cargo: Path, mingw: Optional[Path], jobs: int,
-                      runner: Runner, log: Log, env: Optional[dict] = None, own_rust: bool = False) -> Path:
+def build_windows_rip(tool_root: Path, target_dir: Path, tools_dir: Path, cargo: Path, mingw: Optional[Path],
+                      jobs: int, runner: Runner, log: Log, env: Optional[dict] = None) -> Path:
     """Builds the Windows ripper (rip.exe) on Linux: Rust's Windows GNU target,
     linked by the MinGW-w64 cross compiler. Returns the .exe."""
     if not mingw:
         raise SetupError("Making Windows .exe files on Linux needs the MinGW-w64 cross compiler "
                          "(x86_64-w64-mingw32-gcc). Turn on 'Install missing tools' and run again.")
     if not deps.has_rust_target(runner, cargo, WINDOWS_TARGET):
-        rustup = Path(cargo).with_name("rustup")
-        if not own_rust or not rustup.is_file():
-            raise SetupError(f"This PC's Rust has no Windows target ({WINDOWS_TARGET}), and the project only adds "
-                             "one to its own Rust. Turn on 'Install missing tools' and run again.")
-        log.info(f"Adding Rust's Windows target ({WINDOWS_TARGET})...")
-        runner.run([rustup, "target", "add", WINDOWS_TARGET], env=env)
+        raise SetupError(f"This PC's Rust has no Windows target ({WINDOWS_TARGET}), and the project only adds one "
+                         "to its own Rust. Turn on 'Install missing tools' and run again.")
     build_env = dict(env or {})
     build_env["CARGO_TARGET_DIR"] = str(target_dir)
     build_env["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = str(mingw)
     build_env["PATH"] = str(Path(cargo).parent) + ":" + build_env.get("PATH", "")
     log.info("Building the Windows ripper (rip.exe)...")
-    runner.run([cargo, "build", "--release", "--locked", "--jobs", str(max(1, jobs)), "-p", "rip",
-                "--target", WINDOWS_TARGET], cwd=engine_dir(tool_root), env=build_env)
+    runner.run([cargo, "build", "--release", "--locked", *library_arguments(tool_root, tools_dir, runner, log),
+                "--jobs", str(max(1, jobs)), "-p", "rip", "--target", WINDOWS_TARGET], cwd=engine_dir(tool_root), env=build_env)
     exe = target_dir / WINDOWS_TARGET / "release" / "rip.exe"
     if not exe.is_file():
         raise SetupError("The Windows ripper build finished but no rip.exe was produced; see the log.")

@@ -11,6 +11,7 @@ from .model_walk import ModelWalk
 from .picture_row_name import PictureRowName
 from .shared_part import SharedPart
 from .zone_format import ZoneFormat
+from .zone_picture import ZonePictureReader
 from .zone_pointer import ZonePointer
 
 
@@ -40,23 +41,25 @@ class ModelMaterials:
     MATERIAL = "material"             # the kind of the parts whose value is a ZoneMaterial
     WATER = 11                        # not a picture but a pool of moving water
     MOST_PICTURES = 32
-    LARGEST_PIXELS = 64 * 1024 * 1024
     USES = PictureRowName.uses()
 
     def __init__(self, form: ZoneFormat, walk: ModelWalk, head) -> None:
         """Walks over the list of materials, one for each surface, and those that are written out behind it."""
         self._format = form
         self._walk = walk
+        self._picture_reader = ZonePictureReader(form)
+        pointer_bytes = form.pointer_bytes
         if ZonePointer.is_earlier(head.materials_part):         # the whole list is an earlier model's
             start = walk.blocks.address(head.materials_part, walk.blocks.lists)
-            self._of_surfaces = [SharedPart(walk.blocks.lists, self.MATERIAL, "materials", points_at=start + 4 * number)
+            self._of_surfaces = [SharedPart(walk.blocks.lists, self.MATERIAL, "materials",
+                                            points_at=start + pointer_bytes * number)
                                  for number in range(head.surfaces)]
             walk.parts.extend(self._of_surfaces)
             return
         ZonePointer.must_follow(head.materials_part, "materials")
-        pointers = walk.stream.take(f"{head.surfaces}I")
-        step = walk.plan.place(4 * head.surfaces, 4)
-        self._of_surfaces = [walk.pointer(self.MATERIAL, "materials", step, 4 * number, pointer)
+        pointers = walk.stream.take(f"{head.surfaces}{form.pointer}")
+        step = walk.plan.place(pointer_bytes * head.surfaces, pointer_bytes)
+        self._of_surfaces = [walk.pointer(self.MATERIAL, "materials", step, pointer_bytes * number, pointer)
                              for number, pointer in enumerate(pointers)]
         for part, pointer in zip(self._of_surfaces, pointers):
             if ZonePointer.follows(pointer):
@@ -83,6 +86,7 @@ class ModelMaterials:
             states = self._walk.stream.take(f"{2 * head.states}I")
             self._walk.plan.place(8 * head.states, 4)
             material.states = MaterialStates(head.state_of_each_way, states[0::2])
+        self._step_over_layers(head)
         return material
 
     def _pictures(self, material: ZoneMaterial, count: int) -> None:
@@ -107,14 +111,14 @@ class ModelMaterials:
             material.pictures.setdefault(Material.COLOUR, without_a_use[0])
 
     def _picture(self) -> str:
-        head = self._format.image.read(self._walk.stream)
-        ZonePointer.must_follow(head.name, "pictures' names")
-        name = self._walk.text()
-        if ZonePointer.follows(head.pixels_part):
-            if head.pixels_part == ZonePointer.FOLLOWS_AND_IS_KEPT:
-                self._walk.plan.place(4, 4)           # where the game will keep the pixels' address
-            size = self._format.pixel_head.read(self._walk.stream).pixel_bytes
-            if size > self.LARGEST_PIXELS:
-                raise ConversionError(f"picture {name} of {size} bytes")
-            self._walk.stream.skip(size)
-        return name.lstrip(ZoneMaterial.OF_ANOTHER_FILE)
+        return self._picture_reader.read(self._walk).name.lstrip(ZoneMaterial.OF_ANOTHER_FILE)
+
+    def _step_over_layers(self, material) -> None:
+        """The names of the materials that this one lays over each other, in the games that have such."""
+        layers = getattr(material, "layers", 0)
+        if layers and ZonePointer.follows(material.layers_part):
+            names = self._walk.stream.take(f"{layers}{self._format.pointer}")
+            self._walk.plan.place(self._format.pointer_bytes * layers, self._format.pointer_bytes)
+            for name in names:
+                if ZonePointer.follows(name):
+                    self._walk.text()

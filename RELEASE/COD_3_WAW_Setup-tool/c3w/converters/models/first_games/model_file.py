@@ -10,6 +10,7 @@ from .file_version import FileVersion
 
 
 class ModelFile:
+    """Reads xmodel/<model>: the names of the files a model is made of."""
     # A model is kept once for every distance it is seen from.
     DETAIL_LEVELS = {FileVersion.FIRST_GAME: 3, FileVersion.SECOND_GAME: 4}
     SIZE_BYTES = 24                                   # two corners of the box around the model

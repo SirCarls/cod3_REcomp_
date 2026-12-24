@@ -1,5 +1,5 @@
-// One camo file becomes a camo ready for the drawing thread: only the colour map, with its mean, crawl and frames.
-#include <cmath>
+// One camo file becomes a camo ready for the drawing thread: every map of it, each in its own place, with the speeds
+// of what moves.
 #include <cstdio>
 #include <string>
 
@@ -19,83 +19,72 @@ PrepareRules AllBlocks() {
   return rules;
 }
 
-TEST_CASE(only_the_colour_map_is_loaded) {
+TEST_CASE(every_map_is_loaded_in_its_place) {
   CamoFileBuilder builder;
-  builder.crawl_u = 0.5f, builder.scale = 4.0f;
+  builder.version = 4;
+  builder.speeds.pattern.u = 0.5f, builder.scale = 4.0f;
+  builder.speeds.glow_first = {0.02f, 0.12f}, builder.speeds.glow_second = {0.24f, 0.06f};
+  // (a file may hold them in any order, and each at a size of its own)
   builder.maps.push_back(TestPictures::Map(MapKind::Specular, PixelFormat::Bc1, 32, 32, 1, 31));
+  builder.maps.push_back(TestPictures::Map(MapKind::Glow, PixelFormat::Bc7, 16, 16, 1, 34));
   builder.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc3, 64, 64, 1, 32));
-  builder.maps.push_back(TestPictures::Map(MapKind::Environment, PixelFormat::Bc1, 32, 32, 1, 33));
+  builder.maps.push_back(TestPictures::Map(MapKind::Environment, PixelFormat::Rgba8, 4, 4, 1, 33));
   PreparedCamo camo;
   std::string why;
   CHECK(run, CamoLoader(AllBlocks()).LoadBytes(builder.Bytes(), &camo, &why));
-  CHECK(run, camo.colour_frames.size() == 1);
-  if (camo.colour_frames.size() != 1) return;
-  CHECK(run, camo.colour_frames[0].width == 64 && camo.colour_frames[0].format == PixelFormat::Bc3);
-  CHECK(run, camo.colour_frames[0].levels.size() == 7);
-  CHECK(run, camo.crawl_u == 0.5f && camo.scale == 4.0f && camo.frames_per_second == 0.0f);
-  CHECK(run, camo.Bytes() == camo.colour_frames[0].Bytes());
+  CHECK(run, camo.maps.colour_frames.size() == 1 && camo.maps.size() == 4);
+  if (camo.maps.colour_frames.size() != 1) return;
+  const GpuPicture& colour = camo.maps.colour_frames[0];
+  CHECK(run, colour.kind == MapKind::Colour && colour.width == 64 && colour.format == PixelFormat::Bc3);
+  CHECK(run, colour.levels.size() == 7);
+  CHECK(run, camo.maps.specular.kind == MapKind::Specular && camo.maps.specular.width == 32);
+  CHECK(run, camo.maps.environment.kind == MapKind::Environment && camo.maps.environment.width == 4);
+  CHECK(run, camo.maps.glow.kind == MapKind::Glow && camo.maps.glow.width == 16);
+  CHECK(run, camo.scale == 4.0f && camo.speeds.pattern.u == 0.5f && camo.speeds.frames_per_second == 0.0f);
+  CHECK(run, camo.speeds.glow_first.v == 0.12f && camo.speeds.glow_second.u == 0.24f);
+  // In one row: the colour maps first, then the other three.
+  CHECK(run, &camo.maps.At(0) == &colour && &camo.maps.At(1) == &camo.maps.specular);
+  CHECK(run, &camo.maps.At(2) == &camo.maps.environment && &camo.maps.At(3) == &camo.maps.glow);
+  CHECK(run, camo.Bytes() == colour.Bytes() + camo.maps.specular.Bytes() + camo.maps.environment.Bytes() +
+                                 camo.maps.glow.Bytes());
+  CHECK(run, camo.Description() == "64 x 64 as BC3 blocks, 7 levels, 0.0 MB; "
+                                   "specular 32 x 32 as BC1 blocks, 6 levels, 0.0 MB; "
+                                   "environment 4 x 4 as plain pixels, 3 levels, 0.0 MB; "
+                                   "glow 16 x 16 as BC7 blocks, 5 levels, 0.0 MB");
 }
 
-TEST_CASE(an_older_files_mean_comes_from_its_pixels) {
+TEST_CASE(a_map_the_camo_has_not_stays_empty) {
   CamoFileBuilder builder;
-  builder.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 204, 102, 51), 16, 16, 1));
+  builder.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc1, 32, 32, 6, 32));
   PreparedCamo camo;
   std::string why;
   CHECK(run, CamoLoader(AllBlocks()).LoadBytes(builder.Bytes(), &camo, &why));
-  CHECK(run, std::fabs(camo.mean.red - 0.8f) < 1e-5f && std::fabs(camo.mean.green - 0.4f) < 1e-5f &&
-                      std::fabs(camo.mean.blue - 0.2f) < 1e-5f);
+  for (const GpuPicture* map : {&camo.maps.specular, &camo.maps.environment, &camo.maps.glow})
+    CHECK(run, map->levels.empty() && map->Bytes() == 0);
+  CHECK(run, camo.Description() == "32 x 32 as BC1 blocks, 6 levels, 0.0 MB");
 }
 
-TEST_CASE(a_newer_files_stored_mean_is_used) {
-  CamoFileBuilder builder;
-  builder.version = 3;
-  builder.mean = {0.1f, 0.6f, 0.9f};
-  builder.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 204, 102, 51), 16, 16, 1));
-  PreparedCamo camo;
-  std::string why;
-  CHECK(run, CamoLoader(AllBlocks()).LoadBytes(builder.Bytes(), &camo, &why));
-  CHECK(run, std::fabs(camo.mean.red - 0.1f) < 1e-4f && std::fabs(camo.mean.green - 0.6f) < 1e-4f &&
-                      std::fabs(camo.mean.blue - 0.9f) < 1e-4f);
-}
-
-TEST_CASE(a_camo_without_a_usable_colour_map_is_refused) {
+TEST_CASE(a_camo_without_a_colour_map_is_refused) {
   PreparedCamo camo;
   std::string why;
   CamoFileBuilder no_colour;
   no_colour.maps.push_back(TestPictures::Map(MapKind::Specular, PixelFormat::Bc1, 32, 32, 1, 34));
   CHECK(run, !CamoLoader(AllBlocks()).LoadBytes(no_colour.Bytes(), &camo, &why) && why == "it has no colour map");
 
+  // Black Ops' own gold is a black colour map: its gold is all in the specular map. Black is a colour like any other.
   CamoFileBuilder black;
-  black.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 3, 3, 3), 16, 16, 1));
-  CHECK(run, !CamoLoader(AllBlocks()).LoadBytes(black.Bytes(), &camo, &why) && why == "its colour map is black");
+  black.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 0, 0, 0), 16, 16, 1));
+  CHECK(run, CamoLoader(AllBlocks()).LoadBytes(black.Bytes(), &camo, &why) && camo.maps.colour_frames.size() == 1);
 
-  // Dark, but not black: one channel carries the pattern.
-  CamoFileBuilder dark_red;
-  dark_red.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 40, 0, 0), 16, 16, 1));
-  CHECK(run, CamoLoader(AllBlocks()).LoadBytes(dark_red.Bytes(), &camo, &why));
-
-  std::vector<uint8_t> damaged = dark_red.Bytes();
+  std::vector<uint8_t> damaged = black.Bytes();
   damaged.back() ^= 0x55;
   CHECK(run, !CamoLoader(AllBlocks()).LoadBytes(damaged, &camo, &why) && why == "its data checksum is wrong");
-  CHECK(run, camo.colour_frames.empty());
-}
-
-// A glove's picture is the same kind of file. It is drawn as it is, so it may be black.
-TEST_CASE(a_gloves_picture_may_be_black) {
-  CamoFileBuilder black;
-  black.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8, TestPictures::Flat(16, 16, 3, 3, 3), 16, 16, 1));
-  PreparedCamo picture;
-  std::string why;
-  CHECK(run, CamoLoader(AllBlocks(), PictureUse::GlovePicture).LoadBytes(black.Bytes(), &picture, &why));
-  CHECK(run, picture.colour_frames.size() == 1 && picture.colour_frames[0].width == 16);
-  CHECK(run, !CamoLoader(AllBlocks(), PictureUse::GunPattern).LoadBytes(black.Bytes(), &picture, &why));
-  CHECK(run, why == "its colour map is black");
+  CHECK(run, camo.maps.colour_frames.empty());
 }
 
 TEST_CASE(a_flip_books_frames_come_in_order) {
   CamoFileBuilder builder;
-  builder.version = 3, builder.frame_count = 6, builder.frames_per_second = 8.0f;
-  builder.mean = {0.5f, 0.5f, 0.5f};
+  builder.version = 3, builder.frame_count = 6, builder.speeds.frames_per_second = 8.0f;
   for (uint32_t frame = 0; frame < 6; ++frame) {
     TestMap map = TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8,
                                       TestPictures::Flat(8, 8, uint8_t(40 * frame + 20), 90, 90), 8, 8, 1);
@@ -105,11 +94,12 @@ TEST_CASE(a_flip_books_frames_come_in_order) {
   PreparedCamo camo;
   std::string why;
   CHECK(run, CamoLoader(AllBlocks()).LoadBytes(builder.Bytes(), &camo, &why));
-  CHECK(run, camo.colour_frames.size() == 6 && camo.frames_per_second == 8.0f);
-  for (uint32_t frame = 0; frame < camo.colour_frames.size(); ++frame) {
-    CHECK(run, camo.colour_frames[frame].frame == frame);
-    CHECK(run, camo.colour_frames[frame].levels[0][2] == 40 * frame + 20);   // red is the third byte
-    CHECK(run, camo.colour_frames[frame].levels.size() == 4);
+  const std::vector<GpuPicture>& frames = camo.maps.colour_frames;
+  CHECK(run, frames.size() == 6 && camo.speeds.frames_per_second == 8.0f);
+  for (uint32_t frame = 0; frame < frames.size(); ++frame) {
+    CHECK(run, frames[frame].frame == frame);
+    CHECK(run, frames[frame].levels[0][2] == 40 * frame + 20);   // red is the third byte
+    CHECK(run, frames[frame].levels.size() == 4);
   }
 }
 

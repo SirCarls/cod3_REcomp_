@@ -51,6 +51,7 @@ struct FrameTime {
   }
 };
 
+// The game's one clock: it reads the timer once a frame and says how much game time the frame is worth.
 class GameClock {
  public:
   // A longer frame that nobody announced (a debugger stop, a suspended PC) is not made up. No frame rate worth the

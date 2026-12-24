@@ -41,6 +41,8 @@
 
 #include "recomp_types.h"           /* MEM8, MEM32, PUSH32, g_esp and the other registers: guest state */
 #include "fh_frame_clock.h"
+#include "fh_subtitle.h"
+#include "fh_weapon_animations.h"
 
 #define PLAY_FLAGS          0x003B46D0u     /* the in-play loop's flags */
 #define PLAY_LOOP_ON        0x01u           /* the loop goes on while set (0x000A33A7) */
@@ -56,6 +58,7 @@ void fh_lifted_000DCB90(void);
 void sub_000A2FE0(void);
 void sub_000DCB90(void);
 
+static int drawing_late;                    /* [glyphs-1221] draw_now: no update since the drawing left out */
 static int draw_skipped;                    /* the last in-play drawing was skipped for a further update */
 static unsigned long frames_split, frames_stopped, draws_after;
 
@@ -87,7 +90,9 @@ static void draw_now(void)
 
     PUSH32(g_esp, 0u);
     PUSH32(g_esp, DRAW_RETURN);
+    drawing_late = 1;
     sub_000DCB90();
+    drawing_late = 0;
     g_eax = eax_was;
     g_ebx = ebx_was;
     g_ecx = ecx_was;
@@ -125,6 +130,7 @@ void sub_000A2FE0(void)
         if (++draws_after <= 5)
             fprintf(stderr, "[fh] update: drawn after %d updates (the last didn't reach the drawing)\n", ran);
     }
+    fh_weapon_animations_update();          /* [fh-rocket] 2026-12-22 */
 }
 
 void sub_000DCB90(void)
@@ -133,12 +139,14 @@ void sub_000DCB90(void)
     uint32_t step_was, unlimited_was;
 
     if (MEM32(g_esp) != DRAW_RETURN || !fh_frame_clock_split_on()) {
+        fh_subtitle_before_drawing(!fh_frame_clock_drawing_held());     /* [glyphs-1221] 2026-12-21 */
         fh_lifted_000DCB90();
         return;
     }
     if (fh_frame_clock_split_more() > 0) {  /* another update follows: the drawing after it */
         g_esp += 4;                         /* the ret; 0x000A3228's add esp, 4 takes the argument */
         draw_skipped = 1;
+        fh_subtitle_drawing_left_out();     /* [glyphs-1221] 2026-12-21 */
         fh_frame_clock_split_draw_skipped(1);
         return;
     }
@@ -149,6 +157,7 @@ void sub_000DCB90(void)
     unlimited_was = MEM32(STEP_UNLIMITED);
     MEM32(STEP) = float_bits((float)(owed > limit ? limit : owed));
     MEM32(STEP_UNLIMITED) = float_bits((float)owed_unlimited);
+    fh_subtitle_before_drawing(!drawing_late);  /* [glyphs-1221] 2026-12-21 */
     fh_lifted_000DCB90();
     MEM32(STEP) = step_was;
     MEM32(STEP_UNLIMITED) = unlimited_was;

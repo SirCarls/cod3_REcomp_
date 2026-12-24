@@ -91,7 +91,7 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 003C765D	DSOUND__IDirectSound_SetEffectData	directsound	24		undefined	zero	int param_1, uint param_2, int param_3, undefined4 * param_4, uint param_5, byte param_6	42	
 003C7687	DSOUND__IDirectSound_EnableHeadphones	directsound	8		undefined	zero	int param_1, int param_2	28	
 003C76A3	DSOUND__IDirectSound_SetMixBinHeadroom	directsound	12		undefined	zero	int param_1, int param_2, undefined1 param_3	32	
-003C76C3	DSOUND__IDirectSound_SynchPlayback	directsound	4		undefined	zero	int param_1	24	
+003C76C3	DSOUND__IDirectSound_SynchPlayback	directsound	4		undefined	bro_media_synch_playback()	int param_1	24	
 003C76DB	DSOUND__IDirectSoundBuffer_SetVolume	directsound	8		undefined	bro_sound_buffer_set_volume(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2	28	
 003C76F7	DSOUND__IDirectSoundBuffer_SetEG	directsound	8		undefined	zero	int param_1, int * param_2	28	
 003C7713	DSOUND__IDirectSoundBuffer_SetHeadroom	directsound	8		undefined	bro_sound_buffer_set_headroom(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2	28	
@@ -106,8 +106,8 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 003C7827	DSOUND__IDirectSoundStream_SetVolume	directsound	8		undefined4	bro_media_stream_volume(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2	5	ret from tail-called 0x003C74EE
 003C782C	DSOUND__IDirectSoundStream_SetEG	directsound	8		undefined4	zero	int param_1, int * param_2	5	ret from tail-called 0x003C7540
 003C7831	DSOUND__IDirectSoundStream_SetHeadroom	directsound	8		undefined4	bro_media_stream_headroom(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2	5	ret from tail-called 0x003C7592
-003C7836	DSOUND__IDirectSoundStream_SetMixBinVolumes_8	directsound	8		undefined4	zero	int param_1, uint * param_2	5	ret from tail-called 0x003C75E4
-003C783B	DSOUND__IDirectSoundStream_Pause	directsound	8		undefined4	zero	int param_1, int param_2	5	ret from tail-called 0x003C6FED
+003C7836	DSOUND__IDirectSoundStream_SetMixBinVolumes_8	directsound	8		undefined4	bro_media_stream_mix_bin_volumes(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, uint * param_2	5	ret from tail-called 0x003C75E4
+003C783B	DSOUND__IDirectSoundStream_Pause	directsound	8		undefined4	bro_media_stream_pause(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2	5	ret from tail-called 0x003C6FED
 003C7840	DSOUND__IDirectSoundStream_FlushEx	directsound	16		undefined	bro_media_stream_flush(MEM32(g_esp + 4))	int param_1, int param_2, int param_3, int param_4	24	
 003C7858	DSOUND__DirectSoundDoWork	directsound	0		undefined	bro_media_pump()	void	41	
 003C7881	DSOUND__XAudioDownloadEffectsImage	directsound	16		uint	zero	undefined * param_1, undefined4 * param_2, byte param_3, undefined4 * param_4	514	
@@ -116,21 +116,21 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 003C83B5	DSOUND__IDirectSoundBuffer_SetMixBins	directsound	8		undefined	bro_sound_buffer_set_mix_bins(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, uint * param_2	28	
 003C83D1	DSOUND__IDirectSoundBuffer_SetAllParameters	directsound	12		undefined	bro_sound_buffer_set_3d(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2, byte param_3	32	
 003C83F1	DSOUND__IDirectSoundBuffer_SetMode	directsound	12		undefined	bro_sound_buffer_set_mode(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, undefined4 param_2, byte param_3	32	
-003C8411	DSOUND__IDirectSoundBuffer_SetRolloffCurve	directsound	16		undefined	zero	int param_1, undefined4 param_2, undefined4 param_3, byte param_4	36	
+003C8411	DSOUND__IDirectSoundBuffer_SetRolloffCurve	directsound	16		undefined	bro_sound_buffer_set_rolloff(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	int param_1, undefined4 param_2, undefined4 param_3, byte param_4	36	
 003C8435	DSOUND__IDirectSoundBuffer_SetPlayRegion	directsound	12		undefined	bro_sound_buffer_set_play_region(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	int param_1, int param_2, int param_3	32	
 003C8455	DSOUND__IDirectSoundStream_SetFrequency	directsound	8		undefined4	zero	int param_1, int param_2	5	ret from tail-called 0x003C81EF
-003C845A	DSOUND__IDirectSoundStream_SetMixBins	directsound	8		undefined4	zero	int param_1, uint * param_2	5	ret from tail-called 0x003C8241
-003C845F	DSOUND__IDirectSoundStream_SetAllParameters	directsound	12		undefined4	zero	int param_1, int param_2, byte param_3	5	ret from tail-called 0x003C8293
-003C8464	DSOUND__IDirectSoundStream_SetMode	directsound	12		undefined4	zero	int param_1, undefined4 param_2, byte param_3	5	ret from tail-called 0x003C82E9
-003C8469	DSOUND__IDirectSoundStream_SetRolloffCurve	directsound	16		undefined4	zero	int param_1, undefined4 param_2, undefined4 param_3, byte param_4	5	ret from tail-called 0x003C833F
+003C845A	DSOUND__IDirectSoundStream_SetMixBins	directsound	8		undefined4	bro_media_stream_mix_bins(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, uint * param_2	5	ret from tail-called 0x003C8241
+003C845F	DSOUND__IDirectSoundStream_SetAllParameters	directsound	12		undefined4	bro_media_stream_3d(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, int param_2, byte param_3	5	ret from tail-called 0x003C8293
+003C8464	DSOUND__IDirectSoundStream_SetMode	directsound	12		undefined4	bro_media_stream_mode(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, undefined4 param_2, byte param_3	5	ret from tail-called 0x003C82E9
+003C8469	DSOUND__IDirectSoundStream_SetRolloffCurve	directsound	16		undefined4	bro_media_stream_rolloff(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	int param_1, undefined4 param_2, undefined4 param_3, byte param_4	5	ret from tail-called 0x003C833F
 003C8A8D	DSOUND__IDirectSoundBuffer_SetFormat	directsound	8		undefined	bro_sound_buffer_set_format(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, short * param_2	28	
 003C8AA9	DSOUND__IDirectSoundBuffer_SetBufferData	directsound	12		undefined	bro_sound_buffer_set_data(MEM32(g_esp + 4), MEM32(g_esp + 8), MEM32(g_esp + 12))	int param_1, int param_2, uint param_3	32	
 003C8AC9	DSOUND__IDirectSoundStream_SetFormat	directsound	8		undefined4	bro_media_stream_set_format(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, short * param_2	5	ret from tail-called 0x003C8A3B
-003C8F89	DSOUND__IDirectSound_CommitDeferredSettings	directsound	4		undefined	zero	int param_1	24	
+003C8F89	DSOUND__IDirectSound_CommitDeferredSettings	directsound	4		undefined	(bro_sound_commit_deferred(), 0)	int param_1	24	
 003C92BB	DSOUND__IDirectSound_CreateSoundBuffer	directsound	16		undefined	bro_sound_create_buffer(MEM32(g_esp + 8), MEM32(g_esp + 12))	int param_1, int param_2, uint * param_3	36	
 003C92DF	DSOUND__IDirectSound_SetDistanceFactor	directsound	12	ecx	undefined	zero	int param_1, undefined4 param_2, byte param_3	36	
-003C9303	DSOUND__IDirectSound_SetOrientation	directsound	32		undefined	(bro_sound_listener_orientation(MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20), MEM32(g_esp + 24), MEM32(g_esp + 28)), 0)	int param_1, undefined4 param_2, undefined4 param_3, undefined4 param_4, undefined4 param_5, undefined4 param_6, undefined4 param_7, byte param_8	74	
-003C934D	DSOUND__IDirectSound_SetPosition	directsound	20		undefined	(bro_sound_listener_position(MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16)), 0)	int param_1, undefined4 param_2, undefined4 param_3, undefined4 param_4, byte param_5	53	
+003C9303	DSOUND__IDirectSound_SetOrientation	directsound	32		undefined	(bro_sound_listener_orientation(MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20), MEM32(g_esp + 24), MEM32(g_esp + 28), MEM32(g_esp + 32)), 0)	int param_1, undefined4 param_2, undefined4 param_3, undefined4 param_4, undefined4 param_5, undefined4 param_6, undefined4 param_7, byte param_8	74	
+003C934D	DSOUND__IDirectSound_SetPosition	directsound	20		undefined	(bro_sound_listener_position(MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20)), 0)	int param_1, undefined4 param_2, undefined4 param_3, undefined4 param_4, byte param_5	53	
 003C9382	DSOUND__IDirectSound_SetVelocity	directsound	20		undefined	zero	int param_1, undefined4 param_2, undefined4 param_3, undefined4 param_4, byte param_5	53	
 003C955D	DSOUND__DirectSoundCreate	directsound	12	ecx	int	zero	undefined4 param_1, uint * param_2	71	
 003C95A4	DSOUND__DirectSoundCreateBuffer	directsound	8	ecx	int	bro_sound_create_buffer(MEM32(g_esp + 4), MEM32(g_esp + 8))	int param_1, uint * param_2	87	
@@ -245,11 +245,17 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 002B1CA0	Sys_Milliseconds	frame	0		int	native bro_sys_milliseconds	void	161	
 001E6F2A	XGetLanguage	settings	0		int	native bro_x_get_language	void	45	
 0027A7B0	CG_GetViewFov	view	0		float	native bro_cg_get_view_fov	void	796	
+00061CC0	nglSetAspect	view	0		void	native bro_ngl_set_aspect	float aspect	32	
+002843E0	CG_CalcFov	view	0		int	native bro_cg_calc_fov	void	1692	
 002DB7D0	PM_UpdateStickyAim	input	0	ecx	void	native bro_pm_update_sticky_aim	pmove (ecx), 2 stack args	3036	
 00332230	FE_PlayFilm	frontend	0	esi	void	native bro_play_front_end_film	const char *name (esi), 1 stack arg	349	
 0031FC10	UIScreenMgr_HandleInput	frontend	0	ecx	void	native bro_ui_handle_input	void *manager (ecx)	356	
 00321160	UITextBase_Draw	frontend	0	ecx	void	native bro_ui_text_draw	void *text (ecx)	276	
+0030F900	UIText_Draw	frontend	0	ecx	void	native bro_ui_text_lines_draw	void *text (ecx)	73	
+003110E0	HudCompHint_Draw	hud	0	ecx	void	native bro_hud_hint_draw	void *hint (ecx)	63	
 00318840	HudCompTankHealth_Update	hud	0	ecx	void	native bro_tank_health_update	void *component (ecx), float dt	612	
+0032EED0	UI_ResolveActionToken	frontend	0		int	native bro_ui_resolve_action_token	const char *token	1759	
+002726B0	ClientThink	frame	0		void	native bro_client_think	int entity_handle	166	
 007AA976	XInitDevices	online	8		void	native bro_x_init_devices	DWORD prealloc_count, PXDEVICE_PREALLOC_TYPE prealloc_types	121	
 0037A3E0	XOnlineStartup	online	4		HRESULT	native bro_xonline_startup	PXONLINE_STARTUP_PARAMS params	253	
 00379E96	XOnlineGetUsers	online	8		HRESULT	native bro_xonline_get_users	PXONLINE_USER users, DWORD * user_count	11	
@@ -294,3 +300,6 @@ address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size
 00274660	G_RunFrame	frame	0		void	native bro_turret_g_run_frame	int msec	2512	
 00288DF0	Turret_UpdateTurnFxAndBones	turret	0	edi,edx	void	native bro_turret_update_turn_fx_and_bones	gentity_t * turret (edi), bool from_player_clamp (dl)	896	
 0028ACC0	CG_PredictPlayerState	turret	0		void	native bro_turret_predict_player_state	void	1376	
+002E2F50	G_PushCapsuleOutOfSolids	pmove	0		bool	native bro_pm_push_capsule_out_of_solids	pmove_t * pm, float radius	1819	the game's code, then its origin put back bit for bit when nothing pushed (al = 0): no creep at rest; BRO_PM_EXACT_REST=0 off
+002538F0	Player_Touch	pmove	0		void	native bro_player_touch	gentity_t * self, gentity_t * other, int touched	274	the game's code, with its "is the player standing still" test measured in time, not frames (bro_player_held.c); BRO_PLAYER_HELD=0 off
+002D5D50	G_PushAwayFromEntities	pmove	0	esi xmm3	bool	native bro_push_away_from_entities	pmove_t * pm (esi), float radius (xmm3)	218	sideways only: the player keeps his own height (bro_push_apart.c); BRO_PUSH_APART=0 off

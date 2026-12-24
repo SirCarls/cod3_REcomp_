@@ -9,3 +9,53 @@
 0x85043128 = {}  # b from 0x85032044
 0x85045120 = {}  # b from 0x85024608
 0x85044400 = {}  # b from 0x85033398
+# [codclassic] 2026-12-08 engine-call stubs (lis r11 / li r3,N / lwz r11 / mtctr / bctr), each right after the previous
+# stub's bctr, reached only through tables (campaign run r5 hit cgame_sp's). Found by W/codclassic/scripts/stub_starts.py.
+0x85043C38 = {}
+0x85044100 = {}
+0x85044190 = {}
+0x850441C0 = {}
+0x850442C8 = {}
+0x85044388 = {}
+0x85044458 = {}
+0x85044D08 = {}
+0x85044D90 = {}
+0x85045050 = {}
+0x85045150 = {}
+0x850453E8 = {}
+0x850454A0 = {}
+0x850455C0 = {}
+0x850455D8 = {}
+0x850455F0 = {}
+0x85045608 = {}
+0x85052A60 = {}
+0x85052A70 = {}
+0x85052A80 = {}
+0x85052A90 = {}
+0x85052AA0 = {}
+0x85052AB0 = {}
+0x85052AC0 = {}
+0x85052AD0 = {}
+0x85052AE0 = {}
+0x85054348 = {}
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x8505DA98 = {}  # in data at 0x8509862C
+0x85063B08 = {}  # in data at 0x8500C0C8
+0x85063EF0 = {}  # in data at 0x8500E280
+0x85063F40 = {}  # in data at 0x8500E288
+0x850649BC = {}  # in data at 0x8500E2B8
+0x8507104C = {}  # in data at 0x8500C140
+0x85079118 = {}  # in data at 0x8500C220
+0x8507936C = {}  # in data at 0x8500C248
+0x8507CAFC = {}  # in data at 0x8500C350
+0x8507CB0C = {}  # in data at 0x8500C358
+0x8507E818 = {}  # in data at 0x8500C380
+0x8507FF0C = {}  # in data at 0x8500C3B0
+0x850804FC = {}  # in data at 0x8500C3F0
+0x85080C44 = {}  # in data at 0x8500C418
+0x85080DBC = {}  # in data at 0x8500C428
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x85052AF0 = {}

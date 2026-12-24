@@ -7,7 +7,8 @@
 // Rules, in order:
 //   1. Use the stored levels as they are, starting from the largest one the GPU can hold.
 //   2. A picture stored without its smaller levels gets them made here, so it doesn't sparkle at a distance.
-//   3. Only when the GPU can't take the blocks are the levels decoded to plain pixels.
+//   3. The levels are decoded to plain pixels only when the GPU can't take the blocks, or when levels have to be made
+//      for a BC1 picture with see-through pixels (the BC1 blocks made here are always solid).
 #pragma once
 
 #include <cstdint>
@@ -29,15 +30,12 @@ class PicturePreparer {
 
   GpuPicture Prepare(const StoredMap& map) const;
 
-  // The mean colour of a map's largest stored level. The camo pass divides by it, so it must not depend on the
-  // machine: it is always taken from the stored picture, never from a shrunken or re-packed one.
-  static MeanColour MeanOf(const StoredMap& map);
-
   // Half the size (each new pixel is the mean of a 2 x 2 square; an odd side repeats its last row or column).
   static std::vector<uint8_t> Halve(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height,
                                     uint32_t* new_width, uint32_t* new_height);
 
  private:
+  bool CanStayBlocks(const StoredMap& map) const;
   uint32_t FirstLevelThatFits(const StoredMap& map) const;
   void AddLevel(GpuPicture* picture, const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height) const;
 

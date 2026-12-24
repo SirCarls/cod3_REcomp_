@@ -2,36 +2,28 @@
 from __future__ import annotations
 
 import posixpath
-import re
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from .arms import Arms, ArmsSurface
-from ..camos.camo_builder import CamoBuilder
-from ..camos.camo_file import Camo, CamoMap
-from ..camos.camo_origin import CamoOrigin
-from ..camos.camo_set import CamoSet
+from .arms_picture_reader import ArmsPictureReader
+from ..camos.camo_file import Camo
 from ..camos.camo_settings_file import CamoSettingsFile
 from ..camos.picture_name import PictureName
 from ..errors import ConversionError
 from ..models.found_model import FoundModel
 from ..models.material import Material
-from ..pictures.normal_map import NormalMap
-from ..pictures.picture_colours import PictureColours
 from ..pictures.readers.picture_reader import PictureReader
-from ..pictures.shine_map import ShineMap
 from ..sources.source_file import SourceFile
 from ..sources.source_index import SourceIndex
 
 
 class GlovePictures:
-    """The pictures of one pair of arms, each stored the way a camo is, at its full size. A .gif, a sprite sheet or a
-    settings file beside a colour picture makes it move, as it does for a camo.
+    """The pictures of one pair of arms, each stored the way a camo is (see ArmsPictureReader).
 
     Without its colour picture a surface is drawn in one plain colour, without its normal map as if it were smooth and
     without its specular map as if it never shone. Netting, hair and glass are flat sheets that get their shape from
     their colour picture; without it they would be plain sheets around the arm, so those are left out."""
 
-    LONGEST_KEY = 48                  # a picture's name in our files
     ENGINES_OWN = "$"                 # "$identitynormalmap": a plain picture that is in the game's program, in no file
     # Endings a model file puts behind a picture's name; anything else after a "." is part of the name.
     PICTURE_ENDINGS = PictureReader.ENDINGS + tuple(PictureReader.NOT_READ)
@@ -41,13 +33,12 @@ class GlovePictures:
     def __init__(self, index: SourceIndex, found: FoundModel) -> None:
         self._index = index
         self._found = found
-        self._moving_reader = CamoBuilder(may_be_black=True)
-        self._still_reader = PictureReader(normal_maps=True)
+        self._reader = ArmsPictureReader(index)
         self._key_of: Dict[tuple, str] = {}             # (use, the model's name for a picture) -> its name in our files
         self.pictures: Dict[str, Camo] = {}             # name in our files -> the picture
         # Where each picture is from; its name for one that can't be used. Arms of one shape are told apart by these.
         self.origins: List[Union[SourceFile, str]] = []
-        self.notes: List[str] = []                      # what the player should know, a line each
+        self.notes = self._reader.notes                 # what the player should know, a line each
 
     @staticmethod
     def wants(path: str) -> bool:
@@ -62,6 +53,18 @@ class GlovePictures:
         if not arms.surfaces:
             raise ConversionError("none of its pictures can be used, and without them nothing of it can be drawn")
 
+    def files_worn(self, arms: Arms) -> List[Tuple[str, int, SourceFile]]:
+        """(use, triangles that wear it, file) of every picture that dress() would look for and that is there.
+        Nothing is read."""
+        worn = []
+        for surface in arms.surfaces:
+            for use in self.WITHOUT_IT:
+                wanted = surface.material.pictures.get(use, "")
+                file = None if self._names_no_file(wanted) else self._file_for(wanted)
+                if file is not None:
+                    worn.append((use, len(surface.triangles), file))
+        return worn
+
     def _dressed(self, surface: ArmsSurface) -> ArmsSurface:
         of = surface.material
         keys = {use: self._key_for(use, of) for use in self.WITHOUT_IT}
@@ -75,7 +78,7 @@ class GlovePictures:
     def _key_for(self, use: str, material: Material) -> str:
         """The name in our files of one of the material's pictures; "" if it has none that can be used."""
         wanted = material.pictures.get(use, "")
-        if not wanted or wanted.startswith(self.ENGINES_OWN):
+        if self._names_no_file(wanted):
             if use == Material.COLOUR:
                 self._go_without(use, material, f"its material {material.name} names no picture" if material.name
                                  else "one of its materials was not found")
@@ -83,6 +86,12 @@ class GlovePictures:
         if (use, wanted) not in self._key_of:
             self._key_of[use, wanted] = self._read(use, wanted, material)
         return self._key_of[use, wanted]
+
+    def _names_no_file(self, wanted: str) -> bool:
+        """Nothing at all, one of the engine's own, or only an ending: a ripper writes "../images/.dds" for a row of a
+        material that has no picture."""
+        name = posixpath.basename(wanted.replace("\\", "/"))
+        return not name or name.startswith(self.ENGINES_OWN) or name.lower() in self.PICTURE_ENDINGS
 
     def _read(self, use: str, wanted: str, material: Material) -> str:
         """Reads one picture. Returns its name in our files, or "" and leaves a note."""
@@ -93,7 +102,7 @@ class GlovePictures:
         if file.ending in PictureReader.NOT_READ:
             return self._go_without(use, material, f"its picture {file.path} is {PictureReader.NOT_READ[file.ending]}")
         try:
-            picture = self._moving(file) if use == Material.COLOUR else self._still(file, use)
+            picture = self._reader.read(file, use)
         except ConversionError as error:
             return self._go_without(use, material, f"its picture {file.path} can't be used ({error})")
         if picture is None:
@@ -107,32 +116,6 @@ class GlovePictures:
         self.notes.append(f"{why}: {'left out, as ' + material.look if is_left_out else self.WITHOUT_IT[use]}")
         return ""
 
-    def _moving(self, file: SourceFile) -> Camo:
-        """A colour picture, and how it moves if it does."""
-        name = PictureName(file.stem)
-        picture_set = CamoSet(CamoOrigin(file, file.stem))
-        picture_set.files[CamoMap.COLOUR] = file
-        picture_set.name_says_crawl, picture_set.name_grid = name.says_crawl, name.grid
-        settings = self._index.beside(file, file.stem + CamoSettingsFile.ENDING)
-        picture_set.settings_files = [settings] if settings is not None else []
-        built = self._moving_reader.build(picture_set)
-        self.notes.extend(f"{file.name}: {note}" for note in built.notes)
-        self.notes.extend(f"{path}: {why}" for path, why in built.skipped_files)
-        if built.camo is None:
-            raise ConversionError(built.error)
-        return built.camo
-
-    def _still(self, file: SourceFile, use: str) -> Optional[Camo]:
-        """A normal or specular map; None for a specular map that is all black, which says that nothing shines."""
-        picture = file.read_frames(self._still_reader).first
-        if use == Material.NORMAL:
-            picture = NormalMap.as_the_games_keep_it(picture)
-        elif PictureColours(picture).is_black:
-            return None
-        elif not ShineMap.holds_a_colour(picture):
-            raise ConversionError("it holds separate numbers for another way of drawing, not a colour")
-        return Camo([CamoMap(CamoMap.COLOUR, picture)])
-
     def _file_for(self, wanted: str) -> Optional[SourceFile]:
         """Where the model says the picture is: a path beside the model (exporters), or a name in one of the game's
         own folders (the games themselves). Else the file of that name nearest to the model."""
@@ -142,12 +125,19 @@ class GlovePictures:
         folder, name = posixpath.split(wanted.replace("\\", "/"))
         stem = posixpath.splitext(name)[0] if posixpath.splitext(name)[1].lower() in self.PICTURE_ENDINGS else name
         of_game = self._index.of_game(self._found.file, posixpath.basename(folder).lower(), stem)
-        of_game = [file for file in of_game if self.wants(file.path.lower())]
+        of_game = [file for file in of_game if self._is_picture(file)]
         if of_game:
-            return min(of_game, key=self._ending_rank)               # of equals the first: the one the game would use
+            first = of_game[0]                    # the nearest game's, and of its files the one that it would use
+            in_the_same = [file for file in of_game
+                           if (file.picked, file.game_folder) == (first.picked, first.game_folder)]
+            return min(in_the_same, key=self._ending_rank)
         named = self._index.named(stem) or self._index.named(PictureName(stem).plain)
-        named = [file for file in named if self.wants(file.path.lower())]
+        named = [file for file in named if self._is_picture(file)]
         return min(named, key=self._how_far, default=None)
+
+    @classmethod
+    def _is_picture(cls, file: SourceFile) -> bool:
+        return file.is_picture or cls.wants(file.path.lower())
 
     def _how_far(self, file: SourceFile) -> tuple:
         """Sorts pictures of one name: the ones that share more of their path with the model come first, then the
@@ -161,8 +151,8 @@ class GlovePictures:
         return endings.index(file.ending) if file.ending in endings else len(endings)
 
     def _new_key(self, stem: str) -> str:
-        """A name for our files: small letters, digits and "_", and no two pictures of a model with the same one."""
-        key = re.sub(r"[^a-z0-9]+", "_", PictureName(stem).plain).strip("_")[:self.LONGEST_KEY] or "picture"
+        """The picture's name in our files. No two pictures of a model get the same one."""
+        key = ArmsPictureReader.key_of(stem)
         free, number = key, 2
         while free in self.pictures:
             free, number = f"{key}_{number}", number + 1

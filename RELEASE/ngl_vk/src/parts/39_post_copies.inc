@@ -1,32 +1,53 @@
-/* Part of ngl_vk.c (included there, in order; lines 11513-11887 of the one-file version): the copies the post effects need, and recording glow and depth of field. */
+/* Part of ngl_vk.cpp (included there, in order; lines 11513-11887 of the one-file version): the copies the post effects need, and recording glow and depth of field. */
 
-/* After the tint's pass (its overlay pass ended, the target left ready to be copied): the target copied whole into
- * post_history, the last frame's 3D for the next frame's motion blur. */
+/* The finished picture into an image of the scene's size that is ready to be copied into: as it is, or, when the scene
+ * has a size of its own (ngl_vk_set_scene_scale), brought to that size. */
+static void copy_finished_picture_into(VkImage image)
+{
+    const FinishedPicture from = finished_picture();
+    VkImageSubresourceLayers whole_color = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+
+    if (same_size(from.size, { vk.width, vk.height })) {
+        VkImageCopy copy = { 0 };
+
+        copy.srcSubresource = copy.dstSubresource = whole_color;
+        copy.extent = { vk.width, vk.height, 1 };
+        vkCmdCopyImage(renderer.commands.buffer(), from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    } else {
+        VkImageBlit blit = { 0 };
+
+        blit.srcSubresource = blit.dstSubresource = whole_color;
+        blit.srcOffsets[1] = { (int32_t)from.size.width, (int32_t)from.size.height, 1 };
+        blit.dstOffsets[1] = { (int32_t)vk.width, (int32_t)vk.height, 1 };
+        vkCmdBlitImage(renderer.commands.buffer(), from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
+}
+
+/* After the tint's pass (its overlay pass ended, the target left ready to be copied): the finished
+ * picture copied whole into post_history, the last frame's 3D for the next frame's motion blur. */
 static void record_history_copy(void)
 {
-    VkImageCopy copy = { 0 };
+    const VkImage picture = finished_picture().image;
 
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    image_barrier(vk.post_history, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
-    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.srcSubresource.layerCount = 1;
-    copy.dstSubresource = copy.srcSubresource;
-    copy.extent.width = vk.width;
-    copy.extent.height = vk.height;
-    copy.extent.depth = 1;
-    vkCmdCopyImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_history,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(vk.post_history, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    vk.history_frame = vk.frames_done + 1;  /* this frame's (frames_done counts the frames finished) */
+    renderer.commands.image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.post_history, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_finished_picture_into(vk.post_history);
+    renderer.commands.image_barrier(vk.post_history, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vk.history_frame = renderer.commands.frame_being_built();
 }
 
 /* Between a part of the main pass and the overlay pass: the target (left ready to be copied) copied whole for the
@@ -36,27 +57,28 @@ static void record_post_copy(void)
     VkImageCopy copy = { 0 };
 
     if (!vk.history_layout_ok) {  /* the last frame's, sampled before anything is copied in (its share 0 then) */
-        image_barrier(vk.post_history, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-                      VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        renderer.commands.image_barrier(vk.post_history, VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+                                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         vk.history_layout_ok = 1;
     }
 
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(
+        vk.post_copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.srcSubresource.layerCount = 1;
     copy.dstSubresource = copy.srcSubresource;
     copy.extent.width = vk.width;
     copy.extent.height = vk.height;
     copy.extent.depth = 1;
-    vkCmdCopyImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_copy,
+    vkCmdCopyImage(renderer.commands.buffer(), vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_copy,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 }
 
 /* [rexglue-native] 2026-11-10 rn41b: in a frame with a motion blur or post effect 7, after the tint's draw (its pass
@@ -66,26 +88,30 @@ static void record_film_copy(void)
 {
     VkImageCopy copy = { 0 };
 
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
     copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.srcSubresource.layerCount = 1;
     copy.dstSubresource = copy.srcSubresource;
     copy.extent.width = vk.width;
     copy.extent.height = vk.height;
     copy.extent.depth = 1;
-    vkCmdCopyImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_copy,
+    vkCmdCopyImage(renderer.commands.buffer(), vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_copy,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    renderer.commands.image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 }
 
 /* [rexglue-native] 2026-11-11 rn47g: after the afterimage's first draw (its pass ended, the target left ready to be
@@ -100,12 +126,14 @@ static void record_after_copy(void)
     if (vk.after_small_on && vk.after_small_image && vk.after_image) {
         VkImageBlit blit = { 0 };
 
-        image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        image_barrier(vk.after_small_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+        renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+        renderer.commands.image_barrier(vk.after_small_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT);
         blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         blit.srcSubresource.layerCount = 1;
         blit.dstSubresource = blit.srcSubresource;
@@ -115,51 +143,56 @@ static void record_after_copy(void)
         blit.dstOffsets[1].x = (int32_t)vk.after_small_width;
         blit.dstOffsets[1].y = (int32_t)vk.after_small_height;
         blit.dstOffsets[1].z = 1;
-        vkCmdBlitImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.after_small_image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-        image_barrier(vk.after_small_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_PIPELINE_STAGE_TRANSFER_BIT);
-        image_barrier(vk.after_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdBlitImage(renderer.commands.buffer(), vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       vk.after_small_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        renderer.commands.image_barrier(vk.after_small_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+        renderer.commands.image_barrier(vk.after_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         blit.srcOffsets[1] = blit.dstOffsets[1];
         blit.dstOffsets[1].x = (int32_t)vk.width;
         blit.dstOffsets[1].y = (int32_t)vk.height;
-        vkCmdBlitImage(vk.commands, vk.after_small_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.after_image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-        image_barrier(vk.after_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      VK_ACCESS_TRANSFER_READ_BIT,
-                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        vk.after_frame = vk.frames_done + 1;
+        vkCmdBlitImage(renderer.commands.buffer(), vk.after_small_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       vk.after_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        renderer.commands.image_barrier(vk.after_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        vk.after_frame = renderer.commands.frame_being_built();
         return;
     }
 
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    image_barrier(vk.after_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.after_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.srcSubresource.layerCount = 1;
     copy.dstSubresource = copy.srcSubresource;
     copy.extent.width = vk.width;
     copy.extent.height = vk.height;
     copy.extent.depth = 1;
-    vkCmdCopyImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.after_image,
+    vkCmdCopyImage(renderer.commands.buffer(), vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.after_image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(vk.after_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    vk.after_frame = vk.frames_done + 1;  /* this frame's (frames_done counts the frames finished) */
+    renderer.commands.image_barrier(vk.after_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vk.after_frame = renderer.commands.frame_being_built();
 }
 
 /* [rexglue-native] 2026-11-11 rn47o: for a quad drawn with the picture so far (NGL_VK_THIS_FRAME), between two parts
@@ -167,28 +200,24 @@ static void record_after_copy(void)
  * as record_film_copy does it, but whatever post_copy held or was last used for (its old picture isn't wanted). */
 static void record_this_frame_copy(void)
 {
-    VkImageCopy copy = { 0 };
+    const VkImage picture = finished_picture().image;
 
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
-    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.srcSubresource.layerCount = 1;
-    copy.dstSubresource = copy.srcSubresource;
-    copy.extent.width = vk.width;
-    copy.extent.height = vk.height;
-    copy.extent.depth = 1;
-    vkCmdCopyImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.post_copy,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    image_barrier(vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    renderer.commands.image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_finished_picture_into(vk.post_copy);
+    renderer.commands.image_barrier(vk.post_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 }
 
 /* [rexglue-native thread2 ssview] 2026-12-08: the glow view by split-screen view, as cod3mp draws it (its glow node,
@@ -234,22 +263,22 @@ static void draw_glow_views(VkRenderPassBeginInfo *pass, const VkViewport *view,
         area.extent.height = (uint32_t)(px[3] - px[1]);
         last = record_glow_part(part, vk.glow_view_lean[v], vk.glow_view_toward[v]);
         pass->renderPass = vk.overlay_pass;
-        vkCmdBeginRenderPass(vk.commands, pass, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(vk.commands, 0, 1, &own);
-        vkCmdSetScissor(vk.commands, 0, 1, &area);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_add_pipeline);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
+        vkCmdBeginRenderPass(renderer.commands.buffer(), pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &own);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_add_pipeline);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
                                 &vk.glow_set[last], 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float),
-                           strength);
-        vkCmdDraw(vk.commands, 3, 1, 0, 0);
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           4 * sizeof(float), strength);
+        vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+        vkCmdEndRenderPass(renderer.commands.buffer());
     }
     /* the overlay pass open again for what follows, over the whole picture */
     pass->renderPass = vk.overlay_pass;
-    vkCmdBeginRenderPass(vk.commands, pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, view);
-    vkCmdSetScissor(vk.commands, 0, 1, whole);
+    vkCmdBeginRenderPass(renderer.commands.buffer(), pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, view);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, whole);
 }
 
 /* [rexglue-native] 2026-11-10: this frame's sky glow (ngl_vk_set_glow), called inside a part of the main pass, which
@@ -264,7 +293,7 @@ static void draw_glow(VkRenderPassBeginInfo *pass, const VkViewport *view, const
     float strength[4] = { vk.glow_strength, 0.0f, 0.0f, 0.0f };
     int last;
 
-    vkCmdEndRenderPass(vk.commands);
+    vkCmdEndRenderPass(renderer.commands.buffer());
     if (after_tint)
         record_film_copy();
     else
@@ -276,17 +305,18 @@ static void draw_glow(VkRenderPassBeginInfo *pass, const VkViewport *view, const
 
         last = record_bloom(screen, 1);
         pass->renderPass = vk.overlay_pass;
-        vkCmdBeginRenderPass(vk.commands, pass, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(vk.commands, 0, 1, view);
-        vkCmdSetScissor(vk.commands, 0, 1, whole);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_bleed_pipeline);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
+        vkCmdBeginRenderPass(renderer.commands.buffer(), pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, view);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, whole);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_bleed_pipeline);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
                                 &vk.glow_set[last], 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof bleed, bleed);
-        vkCmdDraw(vk.commands, 3, 1, 0, 0);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof bleed,
+                           bleed);
+        vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
         if (vk.glow_strength <= 0.0f)
             return;
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdEndRenderPass(renderer.commands.buffer());
     }
     if (!vk.bloom_on && vk.glow_view_count > 0) {
         draw_glow_views(pass, view, whole, screen, strength);
@@ -294,14 +324,15 @@ static void draw_glow(VkRenderPassBeginInfo *pass, const VkViewport *view, const
     }
     last = record_glow(screen);
     pass->renderPass = vk.overlay_pass;
-    vkCmdBeginRenderPass(vk.commands, pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, view);
-    vkCmdSetScissor(vk.commands, 0, 1, whole);
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_add_pipeline);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
+    vkCmdBeginRenderPass(renderer.commands.buffer(), pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, view);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, whole);
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_add_pipeline);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
                             &vk.glow_set[last], 0, NULL);
-    vkCmdPushConstants(vk.commands, vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof strength, strength);
-    vkCmdDraw(vk.commands, 3, 1, 0, 0);
+    vkCmdPushConstants(renderer.commands.buffer(), vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof strength,
+                       strength);
+    vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
 }
 
 /* Between the second half and the overlay pass: the target (left ready to be copied) shrunk to a half and then a
@@ -317,8 +348,9 @@ static void record_dof(int rounds, float spacing, int game_taps)
     VkViewport view = { 0 };
     VkRect2D area = { { 0, 0 }, { 0, 0 } };
 
-    image_barrier(vk.dof_half, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.dof_half, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.layerCount = 1;
     blit.dstSubresource = blit.srcSubresource;
@@ -328,21 +360,24 @@ static void record_dof(int rounds, float spacing, int game_taps)
     blit.dstOffsets[1].x = (int32_t)(vk.dof_width * 2u);
     blit.dstOffsets[1].y = (int32_t)(vk.dof_height * 2u);
     blit.dstOffsets[1].z = 1;
-    vkCmdBlitImage(vk.commands, vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.dof_half,
+    vkCmdBlitImage(renderer.commands.buffer(), vk.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.dof_half,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    image_barrier(vk.dof_half, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT);
-    image_barrier(vk.dof_quarter, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.dof_half, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+    renderer.commands.image_barrier(vk.dof_quarter, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
     blit.srcOffsets[1] = blit.dstOffsets[1];
     blit.dstOffsets[1].x = (int32_t)vk.dof_width;
     blit.dstOffsets[1].y = (int32_t)vk.dof_height;
-    vkCmdBlitImage(vk.commands, vk.dof_half, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.dof_quarter,
+    vkCmdBlitImage(renderer.commands.buffer(), vk.dof_half, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.dof_quarter,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    image_barrier(vk.dof_quarter, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.image_barrier(vk.dof_quarter, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
     view.width = (float)vk.dof_width;
     view.height = (float)vk.dof_height;
@@ -363,14 +398,15 @@ static void record_dof(int rounds, float spacing, int game_taps)
             step[2] = down ? 2.0f : 1.0f;
         }
         pass.framebuffer = down ? vk.dof_quarter_framebuffer : vk.dof_temp_framebuffer;
-        vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(vk.commands, 0, 1, &view);
-        vkCmdSetScissor(vk.commands, 0, 1, &area);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.dof_blur_pipeline);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.dof_blur_layout, 0, 1,
+        vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.dof_blur_pipeline);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.dof_blur_layout, 0, 1,
                                 down ? &vk.dof_temp_set : &vk.dof_quarter_set, 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.dof_blur_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof step, step);
-        vkCmdDraw(vk.commands, 3, 1, 0, 0);
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.dof_blur_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof step,
+                           step);
+        vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+        vkCmdEndRenderPass(renderer.commands.buffer());
     }
 }

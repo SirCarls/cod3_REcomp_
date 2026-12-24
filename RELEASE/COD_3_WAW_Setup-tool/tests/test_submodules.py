@@ -15,10 +15,12 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import common, git_folder, pipeline  # noqa: E402
+from c3w import common, git_folder, pinned_sources, pipeline  # noqa: E402
+from c3w.pinned_files import PinnedSource  # noqa: E402
 
 GIT = shutil.which("git")
 
@@ -58,10 +60,10 @@ class SubmoduleRepairTests(unittest.TestCase):
     def fake_pipeline(self):
         log = common.Log()
         runner = common.Runner(log, threading.Event())
-        p = SimpleNamespace(log=log, runner=runner, sdk_src=self.clone, protected=[],
+        p = SimpleNamespace(log=log, runner=runner, sdk_src=self.clone, protected=[], tools_dir=self.tmp / "tools",
                             tc=SimpleNamespace(git=Path(GIT), env=self.env))
         for name in ("_git", "_git_config", "_repair_submodules", "_fetch_submodules", "_start_submodules_over",
-                     "_clean_checkout"):
+                     "_clean_checkout", "_source_fetcher", "_sdk_parts_approval"):
             setattr(p, name, getattr(pipeline.Pipeline, name).__get__(p))
         p._SUBMODULE_ERROR = pipeline.Pipeline._SUBMODULE_ERROR
         return p
@@ -79,6 +81,23 @@ class SubmoduleRepairTests(unittest.TestCase):
         (self.clone / "thirdparty" / "lib" / ".git").write_text("gitdir: ../../.git/modules/thirdparty/lib\n")
         self.fake_pipeline()._fetch_submodules()
         self.assertTrue((self.clone / "thirdparty" / "lib" / "a.txt").is_file())
+
+    def test_a_project_that_is_gone_is_fetched_from_its_next_place(self):
+        """2026-12-22: the address the SDK names can disappear; the commit is what counts, wherever it comes from."""
+        moved = self.tmp / "another site"
+        (self.tmp / "lib").rename(moved)
+        commit = subprocess.run([GIT, "rev-parse", "HEAD"], cwd=moved, stdout=subprocess.PIPE, check=True,
+                                universal_newlines=True).stdout.strip()
+        lib = PinnedSource("lib", commit, ((self.tmp / "lib").as_uri(), (self.tmp / "gone too").as_uri(),
+                                           moved.as_uri()))
+        with mock.patch.dict(pinned_sources.SDK_PARTS, {"lib": lib}):
+            self.fake_pipeline()._fetch_submodules()
+        self.assertTrue((self.clone / "thirdparty" / "lib" / "a.txt").is_file())
+
+    def test_a_project_that_is_gone_everywhere_is_an_error_that_names_it(self):
+        shutil.rmtree(self.tmp / "lib")
+        with self.assertRaisesRegex(common.SetupError, "thirdparty/lib"):
+            self.fake_pipeline()._fetch_submodules()
 
     def test_a_checkout_that_was_cut_off_is_put_right(self):
         """2026-12-22: a build stopped while git wrote a submodule's files left its lock file and one emptied header;

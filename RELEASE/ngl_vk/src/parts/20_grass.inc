@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 4585-5028 of the one-file version): grass: pipelines, patches and drawing. */
+/* Part of ngl_vk.cpp (included there, in order; lines 4585-5028 of the one-file version): grass: pipelines, patches and drawing. */
 
 /* The grass (Call of Duty 3's GrassRenderNode): the game's own vertex and pixel shaders translated (shaders/grass.vert,
  * grass.frag), one indexed strip of blades (16-bit indices, 0xFFFF between blades) drawn once per patch. Sets 0 and 1
@@ -19,7 +19,7 @@ static void make_grass_views(void)
     VkPhysicalDeviceProperties properties;
     VkDeviceSize alignment;
 
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+    vkGetPhysicalDeviceProperties(renderer.gpu.physical_device(), &properties);
     alignment = properties.limits.minUniformBufferOffsetAlignment ? properties.limits.minUniformBufferOffsetAlignment
                                                                   : 1u;
     vk.grass_extra_stride = (GRASS_CONSTANT_BYTES + alignment - 1u) / alignment * alignment;
@@ -28,10 +28,10 @@ static void make_grass_views(void)
     set_info.descriptorPool = vk.grass_pool;
     set_info.descriptorSetCount = NGL_VK_GRASS_VIEWS - 1;
     set_info.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(vk.device, &set_info, vk.grass_extra_sets) != VK_SUCCESS ||
-        make_host_buffer(vk.grass_extra_stride * (NGL_VK_GRASS_VIEWS - 1), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                         &vk.grass_extra_constants, &vk.grass_extra_constant_memory,
-                         &vk.grass_extra_constant_data)) {
+    if (vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, vk.grass_extra_sets) != VK_SUCCESS ||
+        renderer.gpu.make_host_buffer(vk.grass_extra_stride * (NGL_VK_GRASS_VIEWS - 1),
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &vk.grass_extra_constants,
+                                      &vk.grass_extra_constant_memory, &vk.grass_extra_constant_data)) {
         fprintf(stderr, "[ngl_vk] no grass for split screen's other views\n");
         vk.grass_extra_constant_data = NULL;
         return;
@@ -48,7 +48,7 @@ static void make_grass_views(void)
         write.descriptorCount = 1;
         write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         write.pBufferInfo = &buffer_info;
-        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+        vkUpdateDescriptorSets(renderer.gpu.device(), 1, &write, 0, NULL);
     }
 }
 
@@ -99,17 +99,18 @@ static int make_grass_pipeline_parts(int pipeline_only)
         binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         set_layout_info.bindingCount = 1;
         set_layout_info.pBindings = &binding;
-        CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.grass_set_layout));
+        CHECK(vkCreateDescriptorSetLayout(renderer.gpu.device(), &set_layout_info, NULL, &vk.grass_set_layout));
         pool_info.maxSets = NGL_VK_GRASS_VIEWS;
         pool_info.poolSizeCount = 1;
         pool_info.pPoolSizes = &pool_size;
-        CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.grass_pool));
+        CHECK(vkCreateDescriptorPool(renderer.gpu.device(), &pool_info, NULL, &vk.grass_pool));
         set_info.descriptorPool = vk.grass_pool;
         set_info.descriptorSetCount = 1;
         set_info.pSetLayouts = &vk.grass_set_layout;
-        CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.grass_set));
-        if (make_host_buffer((NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                             &vk.grass_constants, &vk.grass_constant_memory, &vk.grass_constant_data))
+        CHECK(vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, &vk.grass_set));
+        if (renderer.gpu.make_host_buffer((NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float),
+                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &vk.grass_constants,
+                                          &vk.grass_constant_memory, &vk.grass_constant_data))
             return -1;
         memset(vk.grass_constant_data, 0, (NGL_VK_GRASS_CONSTANTS + 1) * 4 * sizeof(float));
         buffer_info.buffer = vk.grass_constants;
@@ -118,22 +119,23 @@ static int make_grass_pipeline_parts(int pipeline_only)
         write.descriptorCount = 1;
         write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         write.pBufferInfo = &buffer_info;
-        vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+        vkUpdateDescriptorSets(renderer.gpu.device(), 1, &write, 0, NULL);
         /* [rexglue-native thread2] 2026-11-24 split: the extra views' (without them: view 0 only) */
         make_grass_views();
 
-        set_layouts[0] = set_layouts[1] = set_layouts[2] = vk.set_layout;
+        set_layouts[0] = set_layouts[1] = set_layouts[2] = renderer.picture_set_layout.handle();
         set_layouts[3] = vk.grass_set_layout;
         layout_info.setLayoutCount = 4;
         layout_info.pSetLayouts = set_layouts;
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &place;
-        CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.grass_layout));
+        CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.grass_layout));
     }
 
-    if ((loose_positions_built ? make_shader(grass_loose_vert_spirv, sizeof grass_loose_vert_spirv, &vertex_shader)
-                               : make_shader(grass_vert_spirv, sizeof grass_vert_spirv, &vertex_shader)) ||
-        make_shader(grass_frag_spirv, sizeof grass_frag_spirv, &fragment_shader))
+    if ((loose_positions_built
+             ? renderer.gpu.make_shader(grass_loose_vert_spirv, sizeof grass_loose_vert_spirv, &vertex_shader)
+             : renderer.gpu.make_shader(grass_vert_spirv, sizeof grass_vert_spirv, &vertex_shader)) ||
+        renderer.gpu.make_shader(grass_frag_spirv, sizeof grass_frag_spirv, &fragment_shader))
         return -1;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertex_shader;
@@ -162,7 +164,7 @@ static int make_grass_pipeline_parts(int pipeline_only)
     blend.pAttachments = &blend_attachment;
     depth.depthTestEnable = VK_TRUE;
     depth.depthWriteEnable = VK_TRUE;
-    depth.depthCompareOp = scene_depth_compare();  /* [rexglue-native thread2] 2026-11-24 rz: the meshes' test */
+    depth.depthCompareOp = renderer.depth_direction.nearer_or_level();     /* (rz: the meshes' test) */
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
 
@@ -181,9 +183,9 @@ static int make_grass_pipeline_parts(int pipeline_only)
     info.subpass = 0;
     result = renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.grass_pipeline);
     if (result == VK_SUCCESS)
-        f1_make_grass_twin(&info);     /* [thread2] tr7 F1: GRASS_TWIN only */
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+        renderer.grass_twin.make(info, { vk.msaa_opaque_pass, vk.msaa_samples }, grass_plain_built != 0);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
     if (result != VK_SUCCESS) {
         fprintf(stderr, "[ngl_vk] vkCreateGraphicsPipelines (grass) failed (%d)\n", (int)result);
         vk.grass_pipeline = VK_NULL_HANDLE;
@@ -203,15 +205,16 @@ int ngl_vk_grass_mesh(const void *vertices, uint32_t vertex_count, const uint16_
 
     if (!vk.grass_pipeline || !vertices || !indices || !vertex_count || !index_count || vk.grass_index_count)
         return -1;
-    if (make_host_buffer((VkDeviceSize)vertex_count * NGL_VK_GRASS_VERTEX_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                         &vk.grass_vertices, &vk.grass_vertex_memory, &vertex_data) ||
-        make_host_buffer((VkDeviceSize)index_count * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                         &vk.grass_indices, &vk.grass_index_memory, &index_data))
+    if (renderer.gpu.make_host_buffer((VkDeviceSize)vertex_count * NGL_VK_GRASS_VERTEX_BYTES,
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk.grass_vertices, &vk.grass_vertex_memory,
+                                      &vertex_data) ||
+        renderer.gpu.make_host_buffer((VkDeviceSize)index_count * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                      &vk.grass_indices, &vk.grass_index_memory, &index_data))
         return -1;
     memcpy(vertex_data, vertices, (size_t)vertex_count * NGL_VK_GRASS_VERTEX_BYTES);
     memcpy(index_data, indices, (size_t)index_count * sizeof(uint16_t));
     vk.grass_index_count = index_count;
-    f1_grass_list(indices, index_count);   /* [thread2] tr7 F1: GRASS_LIST only */
+    renderer.grass_twin.make_list(indices, index_count);
     return 0;
 }
 
@@ -223,7 +226,7 @@ void ngl_vk_set_grass(const float *constants, uint32_t bend, uint32_t blade_text
     vk.grass_extra_count = 0;   /* [rexglue-native thread2] 2026-11-24 split: views added after this call only */
     if (!vk.grass_constant_data || !constants)
         return;
-    finish_frame();
+    renderer.last_frame.finish();
     if (count > GRASS_PATCHES_MOST)
         count = GRASS_PATCHES_MOST;
     memcpy(vk.grass_constant_data, constants, NGL_VK_GRASS_CONSTANTS * 4 * sizeof(float));
@@ -267,7 +270,7 @@ int ngl_vk_set_grass_capacity(uint32_t patches, uint32_t views)
         patches = views = 0;
     if (patches == vk.grass_capacity && views == vk.grass_views)
         return 1;
-    finish_frame();
+    renderer.last_frame.finish();
     vk.grass_patch_count = 0;
     vk.grass_extra_count = 0;
     grass_arrays_free();
@@ -302,7 +305,7 @@ void ngl_vk_add_grass(const float *constants, uint32_t bend, uint32_t blade_text
 
     if (!vk.grass_extra_constant_data || !constants || vk.grass_extra_count >= NGL_VK_GRASS_VIEWS - 1)
         return;
-    finish_frame();     /* the last frame's reads of the block are done */
+    renderer.last_frame.finish();     /* the last frame's reads of the block are done */
     if (count > GRASS_PATCHES_MOST)
         count = GRASS_PATCHES_MOST;
     view = &vk.grass_extra[vk.grass_extra_count];
@@ -358,6 +361,13 @@ static VkRect2D scissor_within(int32_t x, int32_t y, uint32_t width, uint32_t he
     return area;
 }
 
+/* [thread2] tr7 F1: whether grass drawn now goes into the multisampled half with its twin (../probes/grass_twin.h): inside
+ * that half (the MSAA twins in their places), with a twin that fits it. Never without the probe. */
+static bool grass_twin_draws(void)
+{
+    return vk.msaa_swapped && renderer.grass_twin.can_draw_in({ vk.msaa_opaque_pass, vk.msaa_samples });
+}
+
 /* [rexglue-native thread2] 2026-11-24 split: one view's grass (what draw_grass drew, its commands in the same order):
  * its set 3 (its constants), its blade texture, its patches, kept to its part (the whole target given back after);
  * returns 1 when it bound the grass's buffers. */
@@ -365,52 +375,57 @@ static int draw_grass_view(VkDescriptorSet constants, uint32_t blade_texture, co
                            uint32_t count, VkRect2D part)
 {
     VkDeviceSize no_offset = 0;
-    VkDescriptorSet blade, untextured = vk.texture_count ? vk.textures[1].set : vk.set;
+    VkDescriptorSet blade;
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } };
     int kept = memcmp(&part, &whole, sizeof whole) != 0;
-    /* [thread2] tr7 F1: inside the multisampled half (GRASS_TWIN) the twin, its list and its draw limit; else
-     * (and always without the probe) the one-sample pipeline and the strips, as before */
-    const int in_samples = f1_grass_in_samples();
-    const int as_list = in_samples && f1.grass_list != VK_NULL_HANDLE;
+    /* [thread2] tr7 F1: with the twin, its list and its draw limit; else the one-sample pipeline and the strips */
+    GrassTwin &twin = renderer.grass_twin;
+    const bool with_twin = grass_twin_draws();
+    const bool as_list = with_twin && twin.list() != VK_NULL_HANDLE;
 
     if (!vk.grass_pipeline || !vk.grass_index_count || !count)
         return 0;
-    if (in_samples && f1.grass_draw_limit && count > f1.grass_draw_limit)
-        count = f1.grass_draw_limit;
+    if (with_twin)
+        count = twin.patches_to_draw(count);
     if (kept)
-        vkCmdSetScissor(vk.commands, 0, 1, &part);
-    blade = blade_texture && blade_texture <= vk.texture_count ? vk.textures[blade_texture].set : untextured;
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, in_samples ? f1.grass_twin : vk.grass_pipeline);
-    vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.grass_vertices, &no_offset);
-    vkCmdBindIndexBuffer(vk.commands, as_list ? f1.grass_list : vk.grass_indices, 0, VK_INDEX_TYPE_UINT16);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 2, 1, &blade, 0, NULL);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 3, 1, &constants, 0, NULL);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &part);
+    blade = renderer.textures.has(blade_texture) ? renderer.textures.set(blade_texture) : untextured_set();
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      with_twin ? twin.pipeline() : vk.grass_pipeline);
+    vkCmdBindVertexBuffers(renderer.commands.buffer(), 0, 1, &vk.grass_vertices, &no_offset);
+    vkCmdBindIndexBuffer(renderer.commands.buffer(), as_list ? twin.list() : vk.grass_indices, 0,
+                         VK_INDEX_TYPE_UINT16);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 2, 1, &blade,
+                            0, NULL);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 3, 1,
+                            &constants, 0, NULL);
     for (uint32_t i = 0; i < count; i++) {
         const struct ngl_vk_grass_patch *p = &patches[i];
         VkDescriptorSet sets[2];
 
-        if (!p->color_texture || p->color_texture > vk.texture_count || !p->cell_texture ||
-            p->cell_texture > vk.texture_count)
+        if (!renderer.textures.has(p->color_texture) || !renderer.textures.has(p->cell_texture))
             continue;
-        sets[0] = vk.textures[p->color_texture].set;
-        sets[1] = vk.textures[p->cell_texture].set;
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 0, 2, sets, 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.grass_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof p->place, p->place);
+        sets[0] = renderer.textures.set(p->color_texture);
+        sets[1] = renderer.textures.set(p->cell_texture);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.grass_layout, 0, 2,
+                                sets, 0, NULL);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.grass_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof p->place,
+                           p->place);
         {
             uint32_t strip = p->index_count && p->index_count < vk.grass_index_count ? p->index_count
                                                                                     : vk.grass_index_count;
 
-            if (as_list)        /* [thread2] tr7 F1: the list's share of those strip indices */
-                strip = strip <= f1.grass_list_strip_count ? f1.grass_list_prefix[strip] : 0u;
-            if (in_samples)
-                f1_checkpoint(F1_MARK_GRASS, f1.grass_view << 12 | (i & 0xFFFu));
-            vkCmdDrawIndexed(vk.commands, strip, 1, 0, 0, 0);
+            if (as_list)
+                strip = twin.list_index_count(strip);
+            if (with_twin)
+                twin.mark_patch(renderer.commands.buffer(), i);
+            vkCmdDrawIndexed(renderer.commands.buffer(), strip, 1, 0, 0, 0);
         }
     }
-    if (in_samples)
-        f1_checkpoint(F1_MARK_GRASS_DONE, f1.grass_view);
+    if (with_twin)
+        twin.mark_view_done(renderer.commands.buffer());
     if (kept)
-        vkCmdSetScissor(vk.commands, 0, 1, &whole);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &whole);
     return 1;
 }
 
@@ -431,13 +446,12 @@ static int draw_grass(void)
     vk.grass_patch_count = 0;   /* a frame's patches are drawn once */
     vk.grass_scissor_width = vk.grass_scissor_height = 0;
     vk.grass_extra_count = 0;   /* and the views added */
-    f1.grass_view = 0;          /* [thread2] tr7 F1: the checkpoints' view */
+    renderer.grass_twin.begin_view(0);
     drew = draw_grass_view(vk.grass_set, vk.grass_blade, vk.grass_patches, count, part);
     for (uint32_t view = 0; view < extra; view++) {
         const struct grass_view *v = &vk.grass_extra[view];
 
-        f1.grass_view = view + 1u;
-
+        renderer.grass_twin.begin_view(view + 1u);
         drew |= draw_grass_view(vk.grass_extra_sets[view], v->blade, v->patches, v->patch_count,
                                 scissor_within(v->scissor_x, v->scissor_y, v->scissor_width, v->scissor_height));
     }

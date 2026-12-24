@@ -1,6 +1,7 @@
 // waw - Call of Duty: World at War (Xbox 360) static recompilation, host application. [acct2-waw]
 
 #include "waw_app.h"
+#include <xplat/game_title.h>  // [pkg-1215] 2026-12-15 the window title every game shares
 
 #include <cstdlib>
 #include <memory>
@@ -104,7 +105,7 @@ void WawApp::OnPreSetup(rex::RuntimeConfig& config) {
     REXLOG_WARN("waw: gpu_plugin '{}' isn't a plain plugin name; using xenos", config.gpu_plugin);
     config.gpu_plugin = "xenos";
   }
-  // [waw-decomp-waw] 2026-11-11 round 5: the native renderer as the game's picture (waw_native_vulkan, off by
+  // [waw-decomp-waw] 2026-11-11 round 5: the native renderer as the game's picture (waw_native_vulkan, on by
   // default): the plugin's host backend in place of the GPU emulation (waw_native_window.h); then the block below is
   // skipped (config.graphics is set)
   waw::native::StartNativeVulkan(config);
@@ -183,6 +184,10 @@ void WawApp::OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style)
 }
 
 void WawApp::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  // [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game. This
+  // includes launching MP"): the SDK titles the window "<program> <build stamp>" when it makes it; from here on it
+  // is only the game's title (xplat/game_title.h), the same for the campaign and multiplayer.
+  if (auto* win = window()) win->SetTitle(xplat_game_title("waw"));
   // The window is made and closed after the frame that asks for it, outside the drawer's loop over its windows.
   waw::f2ui::Attach(drawer, window(), root_dir_ / "waw.toml",
                     [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); });

@@ -30,6 +30,37 @@ uint64_t ngl_vk_take_texture_uploads(uint64_t *flushes);
  * NULL), since the last call; the counts start again from 0. On the thread that draws. */
 uint64_t ngl_vk_take_gpu_wait(uint32_t *waits);
 
+/* The parts of a frame the GPU's time is told apart by, in the order they are recorded. A part a frame doesn't have
+ * takes no time. */
+enum ngl_vk_gpu_part {
+    NGL_VK_GPU_UPLOADS,          /* the copies of new corners, textures and the game's picture */
+    NGL_VK_GPU_SHADOW_MAPS,      /* the shadow maps: the sun's and the lamps' */
+    NGL_VK_GPU_SOLID_SCENE,      /* the solid meshes of every view */
+    NGL_VK_GPU_DEPTH_COPY,       /* the depth and the picture kept for what is drawn through (multisampling resolved) */
+    NGL_VK_GPU_SEE_THROUGH,      /* the sea and the blended meshes */
+    NGL_VK_GPU_EFFECT_LAYER,     /* the half size effects, the heat haze, and their mix back */
+    NGL_VK_GPU_DEPTH_OF_FIELD,   /* depth of field and the menus' blur */
+    NGL_VK_GPU_POST_EFFECTS,     /* tint, glow, motion blur and the film effect */
+    NGL_VK_GPU_QUADS,            /* the 2D quads and the last frame's picture kept */
+    NGL_VK_GPU_PRESENT,          /* everything from there to the frame's end: what shows it */
+    NGL_VK_GPU_PARTS
+};
+
+/* The GPU's time on the frames ngl_vk has waited for: by part (in ns, summed over the frames) and how many frames. A
+ * part's edge is where the GPU finished the work before it, so work that overlaps an edge can count on either side of
+ * it; the parts together are the frame's whole time. */
+struct ngl_vk_gpu_times {
+    uint64_t part_ns[NGL_VK_GPU_PARTS];
+    uint32_t frames;
+};
+
+/* The times since the last call; the counts start again from 0. All 0 on a GPU without time stamps. On the thread that
+ * draws. */
+void ngl_vk_take_gpu_times(struct ngl_vk_gpu_times *times);
+
+/* A part's name in words, for a log. */
+const char *ngl_vk_gpu_part_name(enum ngl_vk_gpu_part part);
+
 /* [acct2-bro] 2026-11-12: anisotropic filtering. most: how many samples at most a texture with smaller levels
  * (ngl_vk_texture_levels with more than one level) is read with along the direction it is stretched in on the
  * screen: 2, 4, 8 or 16 (the GPU's own most if that is less); 1 or less: none (the default: every texture read as

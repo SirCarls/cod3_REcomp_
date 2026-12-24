@@ -37,8 +37,18 @@ id = "controller"
 label = "OPT_PAGE_CONTROLLER"
 title = "OPT_PAGE_CONTROLLER"
 rows = [
+  # Look
+  { row = "setting:game.invert_look", note = "OPT_INVERT_LOOK_HELP" },
+  { row = "setting:game.look_speed_x", note = "OPT_LOOK_SPEED_HORIZONTAL_HELP" },
+  { row = "setting:game.look_speed_y", note = "OPT_LOOK_SPEED_VERTICAL_HELP" },
   # Sticks
   { row = "setting:input.dead_zone", note = "OPT_DEAD_ZONE_HELP" },
+  # Buttons
+  { row = "setting:game.controller_layout", note = "OPT_BUTTON_LAYOUT_HELP" },
+  { row = "setting:game.aim_toggle", note = "OPT_AIM_TOGGLE_HELP" },
+  { row = "setting:game.tank_controls", note = "OPT_TANK_CONTROLS_HELP" },
+  # Vibration
+  { row = "setting:game.vibration", note = "OPT_VIBRATION_HELP" },
 ]
 
 [[page]]
@@ -60,6 +70,15 @@ rows = [
 ]
 
 [[page]]
+id = "aim"
+label = "OPT_PAGE_AIM"
+title = "OPT_PAGE_AIM"
+rows = [
+  # Game Crosshair
+  { row = "setting:game.crosshair", note = "OPT_GAME_CROSSHAIR_HELP" },
+]
+
+[[page]]
 id = "video"
 label = "OPT_PAGE_VIDEO"
 title = "OPT_PAGE_VIDEO"
@@ -67,9 +86,33 @@ rows = [
   # Display
   { row = "setting:display.fullscreen", note = "OPT_DISPLAY_MODE_HELP" },
   { row = "setting:display.vsync", note = "OPT_VSYNC_HELP" },
+  { row = "setting:display.widescreen", note = "OPT_WIDESCREEN_HELP" },
   # Resolution
   { row = "setting:display.size", note = "OPT_RESOLUTION_HELP" },
   # Frame Rate
   { row = "setting:display.max_fps", note = "OPT_FRAME_RATE_LIMIT_HELP" },
   { row = "setting:display.show_fps", note = "OPT_SHOW_FRAME_RATE_HELP" },
+]
+
+[[page]]
+id = "audio"
+label = "OPT_PAGE_AUDIO"
+title = "OPT_PAGE_AUDIO"
+rows = [
+  # Volume
+  { row = "setting:sound.master_volume", note = "OPT_VOLUME_HELP" },
+  { row = "setting:game.music", note = "OPT_MUSIC_VOLUME_HELP" },
+  { row = "setting:sound.effects_volume", note = "OPT_EFFECTS_VOLUME_HELP" },
+  { row = "setting:sound.music_volume", note = "OPT_STREAMS_VOLUME_HELP" },
+]
+
+[[page]]
+id = "interface"
+label = "OPT_PAGE_INTERFACE"
+title = "OPT_PAGE_INTERFACE"
+rows = [
+  # HUD
+  { row = "setting:display.hud_safe_area", note = "OPT_HUD_AREA_HELP" },
+  { row = "setting:game.subtitles", note = "OPT_SUBTITLES_HELP" },
+  { row = "setting:game.friendly_names", note = "OPT_SQUAD_NAMES_HELP" },
 ]

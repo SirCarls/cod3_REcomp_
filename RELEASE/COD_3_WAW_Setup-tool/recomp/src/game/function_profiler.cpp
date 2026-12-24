@@ -489,6 +489,35 @@ bool WantsCallers(const Place& p) {
          p.module.rfind("graphics driver", 0) == 0;
 }
 
+// Whether a thread has run since the last look, so the sampler skips one that only waits. Wine can't say
+// (QueryThreadCycleTime is a stub there): then every look takes a sample, and the report says so.
+class ThreadRunWatch {
+ public:
+#if defined(_WIN32)
+  static bool SystemCanTell() {
+    ULONG64 cycles = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &cycles) != 0;
+  }
+  explicit ThreadRunWatch(HANDLE thread) : thread_(thread), can_tell_(SystemCanTell()) {
+    QueryThreadCycleTime(thread_, &last_cycles_);
+  }
+  bool RanSinceLastLook() {
+    if (!can_tell_) return true;
+    ULONG64 cycles = 0;
+    if (!QueryThreadCycleTime(thread_, &cycles) || cycles == last_cycles_) return false;
+    last_cycles_ = cycles;
+    return true;
+  }
+
+ private:
+  HANDLE thread_;
+  bool can_tell_;
+  ULONG64 last_cycles_ = 0;
+#else
+  static bool SystemCanTell() { return true; }  // Linux: its samplers have their own way
+#endif
+};
+
 // ----------------------------------------------------------------- report --
 
 std::filesystem::path WriteProfile(const ThreadRow& thread, double seconds, double cpu_share,
@@ -713,9 +742,11 @@ std::filesystem::path WriteProfile(const ThreadRow& thread, double seconds, doub
                 thread.role.empty() ? "no known role" : thread.role.c_str(), thread.id);
   out << line;
   std::snprintf(line, sizeof(line),
-                "Captured %.1f s: %zu samples, taken while the thread ran; it was busy %.0f%% of "
-                "the time (its CPU time).\n",
-                seconds, pcs.size(), cpu_share * 100.0);
+                "Captured %.1f s: %zu samples, %s; it was busy %.0f%% of the time (its CPU time).\n",
+                seconds, pcs.size(),
+                ThreadRunWatch::SystemCanTell() ? "taken while the thread ran"
+                                                : "taken every millisecond, waiting ones too",
+                cpu_share * 100.0);
   out << line;
   out << "Self time: the function the thread was running when sampled (not counting what it\n"
          "called). Game functions carry their Xbox 360 address.\n\n";
@@ -1130,13 +1161,10 @@ bool Capture(uint32_t tid, int seconds, double* cpu_seconds, const std::string&)
   if (!h) return false;
   const double cpu_start = CpuSeconds(h);
   const auto end = Clock::now() + std::chrono::seconds(seconds);
-  ULONG64 last_cycles = 0;
-  QueryThreadCycleTime(h, &last_cycles);
+  ThreadRunWatch watch(h);
   while (Clock::now() < end) {
     Sleep(1);
-    ULONG64 cycles = 0;
-    if (!QueryThreadCycleTime(h, &cycles) || cycles == last_cycles) continue;  // it didn't run
-    last_cycles = cycles;
+    if (!watch.RanSinceLastLook()) continue;
     if (SuspendThread(h) == DWORD(-1)) continue;
     CONTEXT ctx{};
     ctx.ContextFlags = CONTEXT_CONTROL;

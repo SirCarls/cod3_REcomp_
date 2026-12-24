@@ -1,0 +1,12 @@
+{
+  "about": ["The rippers this tool can start: rippers/ripper_list.py reads this list.",
+            "download: its name among the programs in data/dependencies.json, which says where its file is fetched.",
+            "programs: the names their program can have, in the order they are looked for. A .exe is started through Wine on Linux.",
+            "games: the title in games.json, and what the ripper calls that game."],
+  "rippers": [
+    {"title": "OpenAssetTools", "kind": "open_asset_tools", "page": "https://github.com/Laupetin/OpenAssetTools",
+     "download": "openassettools",
+     "programs": ["Unlinker", "Unlinker.exe"],
+     "games": {"Call of Duty: Black Ops II": "t6"}}
+  ]
+}

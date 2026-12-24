@@ -116,8 +116,8 @@ class Pages:
             rip = self._installed_rip()
             self.btn_user_pack.configure(state="normal" if rip else "disabled")
             self.v_user_pack_reason.set("" if rip else "Build the game first (Set up): the texture pack needs it.")
-        if getattr(self, "page", "") == "camos_gloves":
-            self._camos_gloves.refresh()
+        if getattr(self, "page", "") == "camos_gloves" and hasattr(self, "_camos_gloves"):
+            self._camos_gloves.update_buttons()
         self._update_repair_state()
         self._update_game_settings_state()
         self._update_profile_buttons()
@@ -133,6 +133,8 @@ class Pages:
         self._log_refresh_sources()
         if getattr(self, "page", "") == "play":
             self._load_game_settings()
+        elif getattr(self, "page", "") == "camos_gloves" and hasattr(self, "_camos_gloves"):
+            self._camos_gloves.refresh()
 
     def _refresh_page(self, key: str) -> None:
         """F5 on a page."""
@@ -1150,10 +1152,11 @@ class Pages:
         self.symbol_choice.texture_pack_is_built()
         self.symbol_choice.refresh()
         tool_root = Path(__file__).resolve().parent.parent
+        jobs = self._jobs()
 
         def work():
             runner = common.Runner(self.log, threading.Event())
-            keys = user_textures.build(rip, data, tool_root, self._jobs(), runner, self.log)
+            keys = user_textures.build(rip, data, tool_root, jobs, runner, self.log)
             pack = user_textures.pack_dir(data)
             censor = censor_builtin.status(data)   # [acct2-decomp]
             self.q.put(("info", "Texture pack",
@@ -1164,7 +1167,7 @@ class Pages:
 
     # ------------------------------------------------------------------ Camos & gloves page
     def _page_camos_gloves(self, t) -> None:
-        self._camos_gloves = CamosGlovesPage(self, t)
+        self._camos_gloves = CamosGlovesPage(self, t, lazy=True)
         self.pages["camos_gloves"]["on_show"] = self._camos_gloves.refresh
 
     # ------------------------------------------------------------------ Mods & maps page
@@ -1208,11 +1211,13 @@ class Pages:
             self._info("No output folder", "Choose the output folder on Set up first.", kind="warning")
             return
         output = Path(out)
+        tools_dir = self._tools_dir()
+        work_dir = Path(self.v_work.get() or common.default_work_dir())
 
         def work():
             runner = common.Runner(self.log, self.cancel)
-            tc = deps.detect(self._tools_dir(), runner)
-            maps = waw.install_custom_map(Path(src), output, Path(self.v_work.get() or common.default_work_dir()) /
+            tc = deps.detect(tools_dir, runner)
+            maps = waw.install_custom_map(Path(src), output, work_dir /
                                           "scratch", waw.Unpackers(tc.sevenzip, tc.innoextract, tc.unar),
                                           runner, self.log, threading.Event())
             rip = output / "tools" / common.exe_name("rip")
@@ -1384,10 +1389,14 @@ class Pages:
         # the build needs none (a release download's prebuilt ripper), and rows for the tools only some
         # options add (llvm-mingw, appimagetool, waifu2x).
         opts = self._options()
+        tools_dir = self._tools_dir()
+        work_dir = Path(self.v_work.get() or common.default_work_dir())
+        out_text = self.v_out.get()
+        out = Path(out_text) if out_text.strip() else None
 
         def work():
             runner = common.Runner(self.log, threading.Event())
-            tc = deps.detect(self._tools_dir(), runner)
+            tc = deps.detect(tools_dir, runner)
             needs = build_needs.check(opts, tc=tc, runner=runner)
             recomp, problems = needs.recomp, needs.problems
             rows = [(n, True, (d + "; " if d else "") + "not needed for this build")
@@ -1395,8 +1404,6 @@ class Pages:
                     for n, found, d in tc.rows()] + needs.option_rows
             # For each problem why it matters and the fix, and what about
             # this PC can get in the way (pc_check); the log gets them too.
-            work_dir = Path(self.v_work.get() or common.default_work_dir())
-            out = Path(self.v_out.get()) if self.v_out.get().strip() else None
             notes = pc_check.tool_notes(tc, recomp=recomp, rust=needs.rust) + pc_check.system_notes(work_dir, out)
             self.log.info("This PC:\n" + "\n".join(pc_check.system_lines()) + "\n" + tc.summary() +
                           "".join(f"\n{n:<20}  {d}" for n, _f, d in needs.option_rows) +
@@ -1498,12 +1505,14 @@ class Pages:
         common.APPROVAL.ask = self._ask_approval
 
         opts = self._options()   # [acct2-decomp]
+        tools_dir = self._tools_dir()
+        windows_exe = IS_LINUX and self.v_windows.get()
 
         def work():
             runner = common.Runner(self.log, self.cancel)
             rust = build_needs.check(opts, runner=runner).rust   # [acct2-decomp] no Rust when none is needed
-            tc = deps.ensure(self._tools_dir(), runner, self.log, self.cancel, True, recomp=recomp,
-                             windows_exe=IS_LINUX and self.v_windows.get(), rust=rust)
+            tc = deps.ensure(tools_dir, runner, self.log, self.cancel, True, recomp=recomp,
+                             windows_exe=windows_exe, rust=rust)
             left = tc.problems(recomp=recomp)
             if not rust:
                 left = [x for x in left if x not in tc.rust_problems()]
@@ -1536,8 +1545,8 @@ class Pages:
                  "unless you keep them. xboxrecomp and its Python stay in the downloaded tools.")]
         local_rust = deps.rust_dir(tools)
         if deps.has_own_rust(tools) or not deps.find_cargo():
-            rows.append(("Rust", str(local_rust), "Installed here by the tool when the PC has no fitting Rust (cargo/, "
-                                                  "rustup/); nothing goes into your home folder."))
+            rows.append(("Rust", str(local_rust), "Put here by the tool when the PC has no fitting Rust; nothing "
+                                                  "goes into your home folder."))
         else:
             rows.append(("Rust (already on this PC)", str(deps.cargo_bin_dir().parent),
                          "Yours, installed before; used as it is and never updated or changed. What it downloads "

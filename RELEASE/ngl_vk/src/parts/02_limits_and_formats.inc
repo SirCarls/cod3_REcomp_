@@ -1,17 +1,10 @@
-/* Part of ngl_vk.c (included there, in order; lines 179-351 of the one-file version): the sizes, formats and bit layouts used throughout, and the CHECK macro. */
+/* Part of ngl_vk.cpp (included there, in order; lines 179-351 of the one-file version): the sizes and bit layouts used throughout.
+ * The pictures' formats are in ../picture_formats.h and the CHECK macro in ../vulkan_check.h since step 3b. */
 
-#define TARGET_FORMAT   VK_FORMAT_R8G8B8A8_UNORM
-#define DEPTH_FORMAT    VK_FORMAT_D32_SFLOAT
 /* [acct2-bro] 2026-11-22 rn113: MSAA (ngl_vk_set_msaa): the pipelines that get multisampled twins (msaa_slot), and
  * the most samples the multisampled target may hold (a 3840x2160 picture with four) */
 enum { MSAA_MESH, MSAA_CULL_CW, MSAA_CULL_CCW, MSAA_TWINS };
 #define MSAA_MOST_SAMPLES (3840ull * 2160ull * 4ull)
-#define PICTURE_FORMAT  VK_FORMAT_B8G8R8A8_UNORM     /* X8R8G8B8 in memory: blue, green, red, unused */
-#define BYTES_PER_PIXEL 4u
-#define WAIT_NS         5000000000ull               /* 5 s: a draw that takes longer has hung */
-#define MAX_SWAP_IMAGES 8u                          /* a window's swapchain images */
-#define MAX_VERTICES    (8192u * 6u)                /* 8192 quads a draw */
-#define MAX_TEXTURES    2048u                       /* textures made with ngl_vk_texture */
 #define DOF_SETS        2u                          /* the depth of field's two blurred pictures' sets */
 #define POST_SETS       3u                          /* the tint's copy of the target, the last frame's (motion blur);
                                                      * [rexglue-native] 2026-11-11 rn47g: and the afterimage's kept
@@ -19,17 +12,7 @@ enum { MSAA_MESH, MSAA_CULL_CW, MSAA_CULL_CCW, MSAA_TWINS };
 #define GLOW_SIZE       256u                        /* [rexglue-native] the sky glow's two targets, each way (make_glow) */
 #define GLOW_MOST_BLURS 8u                          /* [rexglue-native] and the most blurs it draws (the game's levels: 4) */
 #define BLOOM_MOST_BLURS 4u                         /* [cod2-native] 2026-11-24: the IW bloom's blurs (the game: 2 a set) */
-#define OUTPUT_SETS     2u                          /* ngl_vk_output's: the target, the color table */
 #define EMPTY_CUBE_SETS 1u                          /* [rexglue-native] rn34: the empty cube's (make_empty_cube) */
-#define WINDOW_FX_SETS  4u                          /* [acct2-fh] the window's CAS / FSR 1: the target, the color
-                                                     * table's image, its own 2 images */
-#define MAX_TEXTURE_LEVELS 14u                      /* a texture's levels: 8192 x 8192 down to 1 x 1 */
-#define MAX_MESHES      65536u                      /* meshes made with ngl_vk_mesh */
-#define FRAME_CORNERS   (512u << 10)                /* a frame's own corners (skinned meshes), at the buffer's end */
-/* corners all meshes share: the meshes' own (3.5M, as before), then two frames' own (side214: the frame being
-   built writes one half while the GPU may still draw the last frame from the other, so it needn't wait) */
-#define MESH_CORNERS    ((4u << 20) + FRAME_CORNERS)
-#define CORNER_FLOATS   NGL_VK_CORNER_FLOATS        /* x, y, z, u, v, lightmap u, v, color, normal x, y, z */
 #define MESH_TEXTURED   0x40000000u                 /* in a mesh draw's instance number: it samples its texture */
 #define MESH_SHADING_SHIFT 28u                      /* and its shading, 2 bits */
 #define MESH_ALPHA_TEST 0x80000000u                 /* and whether it is alpha-tested */
@@ -45,16 +28,10 @@ enum { MSAA_MESH, MSAA_CULL_CW, MSAA_CULL_CCW, MSAA_TWINS };
 #define MESH_MODE_SPECULAR  64u     /* and a highlight times a specular map (set 2) */
 #define MESH_MODE_LIGHTMAP_SUN 128u /* Call of Duty 3's lightmapped world: the lightmap x (1 + up x the normal's up
                                      * part) + the sun x the lightmap's alpha (ngl_vk.h lightmap_scale) */
-#define MESH_INDICES    (16u << 20)                 /* 16-bit indices all meshes share: 32 MB */
-#define STAGING_HALF    ((VkDeviceSize)32u << 20)   /* side220: a frame's corners and indices on their way to the GPU */
-#define MAX_STAGED_COPIES 4096u                     /* copies waiting in one half, for each of the two buffers */
-/* [rexglue-native] 2026-11-09: batched textures (ngl_vk_set_batched_textures): a frame's new textures on their way */
-#define TEXTURE_STAGING_HALF ((VkDeviceSize)48u << 20)
-#define MAX_PENDING_TEXTURES 1024u                  /* new textures waiting in one half */
 /* [rexglue-native thread2] 2026-12-01 drawcut: the frame's list's first size; it grows to the largest frame and stays
  * (ngl_vk_set_meshes: a frame's draws are never dropped; it was MAX_MESH_DRAWS, the rest left out) */
 #define MESH_DRAWS_FIRST 16384u
-#define DRAW_LIGHT_FLOATS 120u                      /* [thread2 f1-wind] 30 vec4s (was 92: 23 + WIND_FLOATS_AT's 7)
+#define DRAW_LIGHT_FLOATS 128u                      /* 32 vec4s: the 30 below and FOG_HEIGHT_FLOATS_AT's 2
                                                      * a draw's own lights, 23 vec4s: 2 nearby lights (place in its
                                                      * mesh's space and inverse range, then color and whether it is
                                                      * there), the 9 irradiance rows (row 0's w 1 when there), the
@@ -100,6 +77,11 @@ enum { MSAA_MESH, MSAA_CULL_CW, MSAA_CULL_CCW, MSAA_TWINS };
  *   vec4 29: wind[0..2] and 1 when the draw sways; all 0: none (written every frame for every draw: mesh.vert reads it
  *   for every corner; vec4s 23-28 only when it sways, and read only then). */
 #define WIND_FLOATS_AT 92u
+/* The draw's fog that thins with height (ngl_vk.h fog_thinning), vec4s 30 and 31 (mesh.vert's FOG_HEIGHT_AT):
+ *   vec4 30: the height row, a corner's height above the eye = dot(row.xyz, corner) + row.w;
+ *   vec4 31: (fog_thinning, fog_distance, 1 when the draw uses either, 0); all 0: none (written every frame for
+ *   every draw: mesh.vert reads it for every fogged corner; vec4 30 only when the 1 is there). */
+#define FOG_HEIGHT_FLOATS_AT 120u
 #define SHADOW_TINT_TEXTURED 1u     /* the shadow pass samples the base texture (draw_shadow's MESH_TEXTURED) */
 #define SHADOW_TINT_ALPHA_TEST 2u   /* and the draw is alpha-tested (draw_shadow's MESH_ALPHA_TEST) */
 #define DRAW_MARK_CORNER_TIMES_MAP 1u   /* [waw-decomp] 2026-11-24: its alpha is its corners' x its base texture's
@@ -150,25 +132,9 @@ static uint64_t caps_light_frames;      /* frames with draws left without their 
  * floats), the bias, a texel, 0, 0, and room to 32 floats */
 #define SHADOW_UNIFORM_BYTES ((VkDeviceSize)(32u * sizeof(float)))
 #define SHADOW_BIAS     0.0004f                     /* how much nearer the sun a caster must be (of its depth range) */
+#define SUN_CASTER_BIAS         1.0f                /* the sun's casters moved away from it: by depth steps, */
+#define SUN_CASTER_SLOPE_BIAS   1.5f                /* and by the depth's slope across a texel */
 /* What a frame's main pass waits for before it clears and writes the target and the depth: the last frame's depth
  * tests, its copies of the target (out for the host, into the window) and ngl_vk_output's reads of it */
 #define TARGET_LAST_USES (VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | \
                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-
-#define CHECK(call)                                                                 \
-    do {                                                                            \
-        VkResult result_ = (call);                                                  \
-        if (result_ != VK_SUCCESS) {                                                \
-            fprintf(stderr, "[ngl_vk] %s failed (%d)\n", #call, (int)result_);      \
-            return -1;                                                              \
-        }                                                                           \
-    } while (0)
-
-/* A non-dispatchable Vulkan handle (VkImage, VkImageView) from the 64-bit value ngl_vk.h passes it as: a pointer on
- * 64-bit builds, a 64-bit integer on 32-bit ones */
-#if UINTPTR_MAX > 0xFFFFFFFFu
-#define HANDLE_FROM_BITS(type, bits) ((type)(uintptr_t)(bits))
-#else
-#define HANDLE_FROM_BITS(type, bits) ((type)(bits))
-#endif
-

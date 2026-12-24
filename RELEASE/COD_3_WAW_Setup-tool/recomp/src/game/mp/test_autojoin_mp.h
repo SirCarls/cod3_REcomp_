@@ -19,9 +19,6 @@ void SyslinkFrame(uint8_t* base);
 uint32_t MenuRouteDrawBegin(uint8_t* base, uint32_t system);
 void MenuRouteDrawEnd(uint32_t outer);
 void MenuRouteText(uint8_t* base, uint32_t text);
-// [rexglue-native thread2 land] 2026-12-01: the in-match system's update (InGameMenuSystem__vfunc_16, 0x824DBAA8),
-// hooked by post_effects.cpp (P16), calls this before the game's update with r3 (the system).
-void MenuRouteUpdate(uint8_t* base, uint32_t system);
 
 // [rexglue-native thread2] 2026-12-01 src3 (cod3_debug_menu_route, debug, off). pc_menu.cpp's HandleButton hook
 // (FEMenuSystem__vfunc_17 = cod3mp FEMenuSystem__HandleButton 0x824D5A08) calls MenuRouteButton first with r3 (the

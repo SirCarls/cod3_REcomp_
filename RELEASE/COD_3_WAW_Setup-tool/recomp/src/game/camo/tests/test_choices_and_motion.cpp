@@ -15,6 +15,13 @@ namespace {
 const char* const kCamoA = "camo_0123456789ab";
 const char* const kCamoB = "camo_ba9876543210";
 
+// A flip book that also crawls: `u` and `v` pattern widths and `frames` pictures a second.
+CamoSpeeds Moving(float u, float v, float frames) {
+  CamoSpeeds speeds;
+  speeds.pattern = {u, v}, speeds.frames_per_second = frames;
+  return speeds;
+}
+
 TEST_CASE(a_guns_own_choice_wins_over_the_every_gun_choice) {
   const CamoChoices choices(std::string("p1 springfield=") + kCamoA + "; p1 *=" + kCamoB + "; p2:all=" + kCamoA);
   CHECK(run, choices.IdFor(1, "springfield") == kCamoA);
@@ -62,59 +69,71 @@ TEST_CASE(a_camo_id_is_camo_and_twelve_hex_digits) {
     CHECK(run, !CamoChoices::IsCamoId(wrong));
 }
 
-// The same real time gives the same crawl and the same flip-book frame, however many frames it was split into.
+// The same real time gives the same slides and the same flip-book frame, however many frames it was split into.
 TEST_CASE(motion_is_the_same_at_every_frame_rate) {
   const double seconds = 10.1;
-  double first_u = 0, first_v = 0;
-  uint32_t first_frame = 0;
-  bool have_first = false;
-  for (double frames_a_second : {5.0, 10.0, 20.0, 30.0, 60.0, 144.0, 1000.0}) {
-    CamoMotion motion(0.3f, -0.07f, 6, 4.0f);
-    const long steps = std::lround(seconds * frames_a_second);
-    for (long step = 0; step < steps; ++step) motion.Advance(seconds / double(steps), 1.0);
-    if (!have_first) first_u = motion.offset_u(), first_v = motion.offset_v(), first_frame = motion.frame();
-    have_first = true;
-    CHECK(run, std::fabs(motion.offset_u() - first_u) < 1e-5);
-    CHECK(run, std::fabs(motion.offset_v() - first_v) < 1e-5);
-    CHECK(run, motion.frame() == first_frame);
-  }
+  CamoSpeeds speeds = Moving(0.3f, -0.07f, 4.0f);
+  speeds.glow_first = {0.02f, 0.12f}, speeds.glow_second = {0.24f, 0.06f};
   // 10.1 s at 0.3 widths a second is 3.03 widths: 0.03 past a whole one. 10.1 s at 4 frames a second is frame 40.4:
   // 4 past six whole turns of a six-frame book.
-  CHECK(run, std::fabs(first_u - 0.03) < 1e-5);
-  CHECK(run, std::fabs(first_v - -0.707) < 1e-5);
-  CHECK(run, first_frame == 4);
+  const auto stands_at = [](const Slide& slide, double right, double down) {
+    return std::fabs(slide.so_far().right - right) < 1e-5 && std::fabs(slide.so_far().down - down) < 1e-5;
+  };
+  for (double frames_a_second : {5.0, 10.0, 20.0, 30.0, 60.0, 144.0, 1000.0}) {
+    CamoMotion motion(speeds, 6);
+    const long steps = std::lround(seconds * frames_a_second);
+    for (long step = 0; step < steps; ++step) motion.Advance(seconds / double(steps), 1.0);
+    CHECK(run, stands_at(motion.pattern(), 0.03, -0.707));
+    CHECK(run, stands_at(motion.glow_first(), 0.202, 0.212));    // 0.202 and 1.212 widths
+    CHECK(run, stands_at(motion.glow_second(), 0.424, 0.606));   // 2.424 and 0.606
+    CHECK(run, motion.frame() == 4);
+  }
 }
 
 TEST_CASE(one_long_frame_moves_as_far_as_many_short_ones) {
-  CamoMotion stalled(0.3f, 0.0f, 6, 4.0f), smooth(0.3f, 0.0f, 6, 4.0f);
+  CamoMotion stalled(Moving(0.3f, 0.0f, 4.0f), 6), smooth(Moving(0.3f, 0.0f, 4.0f), 6);
   stalled.Advance(7.3, 1.0);   // a 7.3 second stall: no clamp, the camo is where real time says it is
   for (int step = 0; step < 7300; ++step) smooth.Advance(0.001, 1.0);
-  CHECK(run, std::fabs(stalled.offset_u() - smooth.offset_u()) < 1e-5);
+  CHECK(run, std::fabs(stalled.pattern().so_far().right - smooth.pattern().so_far().right) < 1e-5);
   CHECK(run, stalled.frame() == smooth.frame());
 }
 
-TEST_CASE(the_speed_setting_scales_crawl_and_flip_book_alike) {
-  CamoMotion normal(0.2f, 0.0f, 8, 2.0f), doubled(0.2f, 0.0f, 8, 2.0f), still(0.2f, 0.0f, 8, 2.0f);
+TEST_CASE(the_speed_setting_scales_every_motion_alike) {
+  CamoSpeeds speeds = Moving(0.2f, 0.0f, 2.0f);
+  speeds.glow_second = {0.0f, 0.5f};
+  CamoMotion normal(speeds, 8), doubled(speeds, 8), still(speeds, 8);
   normal.Advance(1.2, 1.0);
   doubled.Advance(0.6, 2.0);
   still.Advance(5.0, 0.0);
-  CHECK(run, std::fabs(normal.offset_u() - doubled.offset_u()) < 1e-6 && normal.frame() == doubled.frame());
-  CHECK(run, still.offset_u() == 0.0f && still.frame() == 0);
+  CHECK(run, std::fabs(normal.pattern().so_far().right - doubled.pattern().so_far().right) < 1e-6);
+  CHECK(run, std::fabs(normal.glow_second().so_far().down - doubled.glow_second().so_far().down) < 1e-6);
+  CHECK(run, normal.frame() == doubled.frame());
+  CHECK(run, still.pattern().so_far().right == 0.0f && still.glow_second().so_far().down == 0.0f && still.frame() == 0);
+}
+
+TEST_CASE(a_camo_moves_when_any_part_of_it_does) {
+  CHECK(run, !CamoMotion().is_moving() && !CamoMotion(CamoSpeeds(), 1).is_moving());
+  CHECK(run, CamoMotion(Moving(0.1f, 0.0f, 0.0f), 1).is_moving() && CamoMotion(Moving(0.0f, 0.0f, 4.0f), 2).is_moving());
+  CamoSpeeds glowing;
+  glowing.glow_second = {0.0f, -0.1f};
+  CHECK(run, CamoMotion(glowing, 1).is_moving() && !CamoMotion(glowing, 1).is_flip_book());
 }
 
 TEST_CASE(motion_stays_in_range_whatever_time_it_is_given) {
-  CamoMotion motion(-16.0f, 16.0f, 128, 120.0f);
+  CamoSpeeds fastest = Moving(-16.0f, 16.0f, 120.0f);
+  fastest.glow_first = {16.0f, -16.0f};
+  CamoMotion motion(fastest, 128);
   TestNumbers numbers(5);
   const double not_a_number = std::nan("");
   for (int step = 0; step < 20000; ++step) {
     const double seconds = step % 97 == 0 ? 1e9 : step % 89 == 0 ? -1.0 : step % 83 == 0 ? not_a_number
                                                                                            : double(numbers.Next() % 1000) / 500.0;
     motion.Advance(seconds, step % 7 == 0 ? 4.0 : 1.0);
-    CHECK(run, motion.offset_u() >= -1.0f && motion.offset_u() <= 1.0f);
-    CHECK(run, motion.offset_v() >= -1.0f && motion.offset_v() <= 1.0f);
+    for (const Slide* slide : {&motion.pattern(), &motion.glow_first(), &motion.glow_second()})
+      CHECK(run, std::fabs(slide->so_far().right) <= 1.0f && std::fabs(slide->so_far().down) <= 1.0f);
     CHECK(run, motion.frame() < 128);
   }
-  CamoMotion not_a_flip_book(0.1f, 0.1f, 1, 0.0f);
+  CamoMotion not_a_flip_book(Moving(0.1f, 0.1f, 0.0f), 1);
   not_a_flip_book.Advance(3.0, 1.0);
   CHECK(run, not_a_flip_book.frame() == 0 && !not_a_flip_book.is_flip_book());
 }

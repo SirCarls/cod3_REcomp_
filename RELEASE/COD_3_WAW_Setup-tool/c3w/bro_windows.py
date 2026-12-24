@@ -9,7 +9,7 @@ The build bro/README.md describes under "For Windows", done by the setup tool (c
   Duty 3's build downloads (deps.py).
 - On Linux the Windows version can be built too (bro.BuildOptions.windows), with llvm-mingw's Linux toolchain.
 
-Call of Duty 3 uses the same two (deps.PORTABLE, deps.llvm_mingw_key()). Both are llvm-mingw 20260908 compiling for the same target, so bro.exe is the same program whichever system built it.
+Call of Duty 3 uses the same two (deps.PORTABLE, deps.llvm_mingw_key()). Both are the same llvm-mingw release compiling for the same target, so bro.exe is the same program whichever system built it.
 The program is linked statically: it needs only Windows' own DLLs and the Vulkan loader (vulkan-1.dll, which every
 Vulkan driver installs). Its imports are checked after the build.
 
@@ -35,36 +35,24 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from . import common, cross, deps
 from . import build_speed   # [waw-decomp/speed1] 2026-11-23 configure_folder: compared without the speed arguments
 from .common import IS_WINDOWS, APPROVAL, Install, Log, Runner, SetupError, console_python
+from .deps import PortableTool
+from .pinned_download import PinnedDownloader
+from .pinned_files import PinnedSource
+from .pinned_sources import SDK_PARTS, SourceFetcher
 
-# Pinned downloads only this build uses, in deps.PORTABLE's form: (url, folder with the programs, sha256). The
-# hashes are the ones GitHub publishes with each release file.
-DOWNLOADS: Dict[str, Tuple[str, str, str]] = {
-    "bro-glslang-win": ("https://github.com/KhronosGroup/glslang/releases/download/16.6.0/"
-                        "glslang-16.6.0-windows-x86_64-release.zip", "",
-                        "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"),
+# Pinned downloads only this build uses.
+DOWNLOADS: Dict[str, PortableTool] = {
+    "bro-glslang-win": PortableTool("glslang", deps.WINDOWS),
     # [bro1-native1] 2026-12-15 for the multiplayer program, on both systems (xplat/cmake/Libsodium.cmake has the
-    # same version and hash)
-    "bro-libsodium": ("https://download.libsodium.org/libsodium/releases/libsodium-1.0.22.tar.gz", "libsodium-1.0.22",
-                      "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"),
-}
-DOWNLOAD_INFO: Dict[str, Tuple[str, str]] = {
-    "bro-glslang-win": ("glslang 16.6.0, Khronos' shader compiler (turns the graphics shaders into SPIR-V)",
-                        "about 13 MB"),
-    "bro-libsodium": ("libsodium 1.0.22 (ISC licence): encryption for Big Red One's multiplayer", "about 2 MB"),
+    # same version)
+    "bro-libsodium": PortableTool("libsodium", "any"),
 }
 
-# The sources, at the commits Call of Duty 3's SDK pins (rexglue-sdk/.gitmodules; a git commit names its content, so
-# a fetch checks itself).
-SOURCES: Dict[str, Tuple[str, str]] = {
-    "sdl3": ("https://github.com/libsdl-org/SDL.git", "8bf3b7215ad9fc3deb583c6a3a37c6c67f2e24e4"),
-    "vulkan-headers": ("https://github.com/KhronosGroup/Vulkan-Headers.git", "e3b1eec08173d6b825cd3ac88c885a63b621504a"),
-    "vulkan-loader": ("https://github.com/KhronosGroup/Vulkan-Loader.git", "5f157b62e333c63260d05d81bf66faa216ab0fb8"),
-    "imgui": ("https://github.com/ocornut/imgui.git", "6d910d5487d11ca567b61c7824b0c78c569d62f0"),
-    "FFmpeg": ("https://github.com/wmarti/FFmpeg.git", "0604b464c7cb4ebc94940cf1f324a3b26b87717c"),
-}
 # [portable-1221] 2026-12-22 What both Xbox games' Windows versions are built with. FFmpeg is for Finest Hour's films
 # alone (fh_windows.film_source).
 COMMON_SOURCES = ("sdl3", "vulkan-headers", "vulkan-loader", "imgui")
+# The sources, at the commits Call of Duty 3's SDK pins.
+SOURCES: Dict[str, PinnedSource] = {name: SDK_PARTS[name] for name in (*COMMON_SOURCES, "FFmpeg")}
 SOURCE_INFO: Dict[str, Tuple[str, str]] = {
     "sdl3": ("SDL 3 (zlib licence): the window, sound and pads", "about 20 MB"),
     "vulkan-headers": ("the Vulkan headers (Apache-2.0)", "about 5 MB"),
@@ -93,41 +81,36 @@ C_FLAGS = "-Wno-error=int-conversion"
 # Pinned downloads
 # ---------------------------------------------------------------------------
 def download_install(key: str, tools: Path) -> Install:
-    url = DOWNLOADS[key][0]
-    what, size = DOWNLOAD_INFO[key]
-    return Install(key, what, str(Path(tools) / key), size, common.url_host(url))
+    return DOWNLOADS[key].install(key, tools)
 
 
 def _verified(tools: Path, key: str) -> bool:
     try:
-        return (Path(tools) / key / ".verified").read_text(encoding="ascii").strip().lower() == DOWNLOADS[key][2]
+        return (Path(tools) / key / ".verified").read_text(encoding="ascii").strip().lower() == DOWNLOADS[key].file.sha256
     except OSError:
         return False
 
 
 def have_download(tools: Path, key: str) -> bool:
-    sub = DOWNLOADS[key][1]
-    folder = Path(tools) / key / sub if sub else Path(tools) / key
-    return _verified(tools, key) and folder.is_dir()
+    return _verified(tools, key) and (Path(tools) / key / DOWNLOADS[key].folder).is_dir()
 
 
 def fetch(key: str, tools: Path, log: Log, cancel: threading.Event) -> Path:
     """One of DOWNLOADS: downloaded (after approval), checked against its SHA-256 and unpacked into tools/<key>;
     returns its program folder. Nothing in it is run to install."""
-    url, sub, sha = DOWNLOADS[key]
+    wanted = DOWNLOADS[key]
     tools = Path(tools)
     dest = tools / key
-    folder = dest / sub if sub else dest
+    folder = dest / wanted.folder
     if have_download(tools, key):
         return folder
-    archive = common.download(url, tools / "downloads" / url.rsplit("/", 1)[1], log, cancel, sha256=sha,
-                              approval=download_install(key, tools))
+    archive = PinnedDownloader(log, cancel).fetch(wanted.file, tools / "downloads", download_install(key, tools))
     if dest.exists():
         common.safe_rmtree(dest, tools, [], log)
     common.extract_archive(archive, dest, log)
     if not folder.is_dir():
-        raise SetupError(f"{archive.name} didn't contain {sub}/ as expected.")
-    (dest / ".verified").write_text(sha, encoding="ascii")
+        raise SetupError(f"{archive.name} didn't contain {wanted.folder}/ as expected.")
+    (dest / ".verified").write_text(wanted.file.sha256, encoding="ascii")
     return folder
 
 
@@ -175,7 +158,7 @@ def source_dir(name: str, tools: Path, git: Optional[Path], runner: Runner) -> O
     None when it has to be fetched."""
     if not git:
         return None
-    commit = SOURCES[name][1]
+    commit = SOURCES[name].commit
     for folder in (sdk_thirdparty(tools) / name, sources_dir(tools) / name):
         if _at_commit(Path(git), folder, commit, runner):
             return folder
@@ -183,17 +166,17 @@ def source_dir(name: str, tools: Path, git: Optional[Path], runner: Runner) -> O
 
 
 def source_install(name: str, tools: Path) -> Install:
-    url, commit = SOURCES[name]
+    source = SOURCES[name]
     what, size = SOURCE_INFO[name]
-    return Install(f"bro-src-{name}", f"{what}, its source at commit {commit[:12]}", str(sources_dir(tools) / name),
-                   size, common.url_host(url))
+    return Install(f"bro-src-{name}", f"{what}, its source at commit {source.commit[:12]}",
+                   str(sources_dir(tools) / name), size, source.sites_text())
 
 
 def ensure_source(name: str, tools: Path, git: Path, runner: Runner, log: Log) -> Path:
     found = source_dir(name, tools, git, runner)
     if found:
         return found
-    url, commit = SOURCES[name]
+    source = SOURCES[name]
     APPROVAL.require([source_install(name, tools)], log)
     dest = sources_dir(tools) / name
     if dest.exists():
@@ -201,10 +184,10 @@ def ensure_source(name: str, tools: Path, git: Path, runner: Runner, log: Log) -
     dest.mkdir(parents=True)
     no_crlf = ["-c", "core.autocrlf=false"]
     runner.run([git, "init", "-q", dest])
-    runner.run([git, *no_crlf, "-C", dest, "fetch", "--depth", "1", url, commit])
-    runner.run([git, *no_crlf, "-C", dest, "checkout", "-q", "--force", "--detach", commit])
-    if not _at_commit(Path(git), dest, commit, runner):
-        raise SetupError(f"{name} in {dest} isn't at commit {commit[:12]} after the download.")
+    SourceFetcher(tools, git, runner, log, settings=no_crlf, approval=source_install(name, tools)).fetch(source, dest)
+    runner.run([git, *no_crlf, "-C", dest, "checkout", "-q", "--force", "--detach", source.commit])
+    if not _at_commit(Path(git), dest, source.commit, runner):
+        raise SetupError(f"{name} in {dest} isn't at commit {source.commit[:12]} after the download.")
     return dest
 
 
@@ -213,7 +196,7 @@ def ensure_source(name: str, tools: Path, git: Path, runner: Runner, log: Log) -
 # ---------------------------------------------------------------------------
 def toolchain_key() -> str:
     """What the compiler is, for the stamps of what was built with it."""
-    return deps.PORTABLE[deps.llvm_mingw_key()][2]
+    return deps.PORTABLE[deps.llvm_mingw_key()].file.sha256
 
 
 def toolchain_install(tools: Path) -> Optional[Install]:
@@ -338,7 +321,7 @@ def ensure_sdl3(src: Path, tools: Path, cmake: Path, ninja: Optional[Path], tool
     base = Path(tools) / "bro-windows"
     build, install = base / "sdl3-build", base / "sdl3"
     lib = install / "lib" / "libSDL3.a"
-    key = {"commit": SOURCES["sdl3"][1], "toolchain": toolchain_key(), "options": SDL3_OPTIONS}
+    key = {"commit": SOURCES["sdl3"].commit, "toolchain": toolchain_key(), "options": SDL3_OPTIONS}
     stamp = base / "sdl3.stamp.json"
     if common.read_json(stamp) == key and lib.is_file() and (install / "include" / "SDL3" / "SDL.h").is_file():
         return install / "include", lib

@@ -49,14 +49,21 @@
 // their color map and their lightmap (the secondary lightmap's color; the primary's first channel as the sun's share,
 // with the sun's color for the techniques that have the sun). No models, sky, effects, 2D, fog or shadows yet.
 // [waw-decomp-cod4] 2026-11-11 09:55: the lightmap's page is taken by the surface's lightmap index
-// (FindWorldPages, SetMeshes), and the kept picture goes through the film pass and the display's gamma ramp as the
-// game's does (ShownColors, FilmFrom).
+// (LoadedWorld::LightmapPage, SetMeshes), and the kept picture goes through the film pass and the display's gamma ramp
+// as the game's does (ShownColors, FilmFrom).
 //
 // Textures are decoded on the CPU once each (kept by the Direct3D texture's address and fetch constant). Nothing the
 // console's GPU made is read: every texture and mesh is made from what the game submitted.
 
 #include "cod4_native_side.h"
+#include "cod4_code_matrix.h"
+#include "f2/f2_render_size.h"  // [split-detail] 2026-12-22: the size the game draws its 3D scene at
+#include "split_screen/view_places.h"  // [split-detail] 2026-12-22: each view's place in the picture
+#include "split_screen/view_log.h"
+#include "cod4_loaded_world.h"  // [nglvk-oop] 2026-12-22: the level's surfaces and lightmap pages
 #include "cod4_native_window.h"  // [waw-decomp-cod4] 2026-11-11 round 6: the native picture as the game's
+#include "x360_native/gpu/xenos_texture.h"  // the shared texture decoder
+#include "x360_native/gpu/xenos_vertex.h"  // [x360-native-gpu-mem] shared Xenos vertex half16 decoder
 
 #include <rex/cvar.h>
 
@@ -90,6 +97,11 @@ REXCVAR_DEFINE_BOOL(cod4_native_2d, true, "cod4",
 REXCVAR_DEFINE_BOOL(cod4_native_sky, true, "cod4",
                     "The native renderer: the sky (a material named sky, drawn by the game with its cube map) as a box "
                     "of the cube's six faces around the eye, behind everything else (off: drawn as round 7 did)");
+// [waw-decomp] 2026-12-08 stale C4-1 (waw-decomp-stale/AUDIT.md): split screen's film by part, each part's own,
+// taken at its own frame's end (needs ngl_vk's ngl_vk_set_post_view; without it the switch does nothing)
+REXCVAR_DEFINE_BOOL(cod4_native_film_per_part, false, "cod4",
+                    "Split screen: each player's part gets its own film (vision), taken at that player's frame; off: "
+                    "the drawn frame's player's film over the whole picture");
 REXCVAR_DEFINE_BOOL(cod4_native_omni, true, "cod4",
                     "The native renderer: the game's dynamic omni lights (technique type 15, the added light pass) as "
                     "point lights on the lit draws they light");
@@ -207,9 +219,6 @@ constexpr uint32_t kPassArguments = 0x50u;
 constexpr uint32_t kDeviceVertexConstants = 0x780u;
 constexpr uint32_t kSourceCodeConstants = 0x800u;
 constexpr uint32_t kCodeConstantSunPosition = 35, kCodeConstantSunDiffuse = 36;
-constexpr uint32_t kCodeConstantWorldViewProjection = 78;  // 79 its inverse, 80 its transpose, 81 both
-constexpr uint32_t kCodeConstantViewProjection = 74;       // the same four for the view-projection
-constexpr uint32_t kCodeConstantWorld = 58;                // and for the world matrix (60 its transpose)
 constexpr uint32_t kCodeImageLightmapPrimary = 4, kCodeImageLightmapSecondary = 5;
 // [waw-decomp-cod4] 2026-11-11 round 5: the static models' light: the model lighting texture (code image 3, IW3's
 // TEXTURE_SRC_CODE_MODEL_LIGHTING) and the vertex register the model's place in it goes to (c8: 0x820FC6C0 writes it
@@ -305,9 +314,11 @@ struct MeshDraw {
   uint64_t key = 0;            // its geometry's fingerprint: the vertex address, the stride and those vertices
   uint32_t material = 0, technique_type = 0;
   uint32_t state0 = 0;         // the material's state bits for this technique, word 0 (IW3's GFXS0)
+  uint32_t state1 = 0x1u;      // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): word 1 (GFXS1; GameDepthState)
   TextureRef color, lightmap_primary, lightmap_secondary;
   float rows[4][4] = {};       // the vertex shader's four registers of the world-view-projection
   bool columns = true;         // the registers are the matrix's columns (dotted with (p, 1)), else its rows
+  bool world_columns = true;   // the same for world_rows
   uint32_t matrix_index = 0;   // the code constant they came from (74, 76, 78 or 80)
   // [cod4-r19] 2026-11-25: the draw's viewport (state + 0xA5C: x, y, width, height in the game's 3D pixels); split
   // screen gives each local player's draws their own (SplitView)
@@ -328,9 +339,6 @@ struct MeshDraw {
   // k_8_8_8_8 texture twice as tall as wide); SetMeshes learns the pages of the lightmap indices from these draws
   bool page_checked = false;
   bool model = false;  // 10:10: a static model's draw (kStaticModelSurfaces): 32-byte corners, no lightmap
-  // [waw-decomp-cod4] 2026-11-11 round 5: how many of the sampled corners landed on the screen with the registers taken
-  // as columns and as rows (CornersOnScreen), for the vote by view in SetMeshes
-  uint32_t on_screen_as_columns = 0, on_screen_as_rows = 0;
   // a static model's light: the model lighting texture's fetch constant (all 0: none found) and the model's place in
   // it (vertex c8), read at the draw; the texels are read at the frame's end (ModelLightTexels)
   std::array<uint32_t, 6> lighting_fetch{};
@@ -518,25 +526,9 @@ float GpuF32(const uint8_t* base, uint32_t physical) {
 
 // [cod4-r13] 2026-11-24: a 16-bit half float (sign, 5 exponent bits, 10 mantissa bits). IW3's texture coordinate
 // halves (Vec2PackTexCoords) are this form for every value a texture coordinate takes (0.5 is 0x3800, 2 is 0x4000).
+// [x360-native-gpu-mem] Delegated to shared iw::x360::gpu::XenosVertex::HalfToFloat.
 float HalfToFloat(uint32_t h) {
-  const uint32_t sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1Fu, mantissa = h & 0x3FFu;
-  uint32_t bits;
-  if (exponent == 0) {
-    if (mantissa == 0) {
-      bits = sign;
-    } else {  // a subnormal: m x 2^-24
-      const float f = std::ldexp(static_cast<float>(mantissa), -24);
-      std::memcpy(&bits, &f, 4);
-      bits |= sign;
-    }
-  } else if (exponent == 31) {
-    bits = sign | 0x7F800000u | (mantissa << 13);
-  } else {
-    bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
-  }
-  float f;
-  std::memcpy(&f, &bits, 4);
-  return f;
+  return iw::x360::gpu::XenosVertex::HalfToFloat(static_cast<uint16_t>(h & 0xFFFFu));
 }
 
 // [cod4-r13] a corner's texture coordinate: the world's (44 bytes) two floats at +0x14; a model's (32 bytes) one word
@@ -707,26 +699,6 @@ bool InstancePlacement(const uint8_t* base, uint32_t device, uint32_t first_regi
 }
 
 
-// How many of up to 48 of a draw's corners land in front of the eye and on the screen through the world matrix's and
-// the view-projection's registers taken as the matrices' columns (each dotted with (p, 1)) or as their rows (p.x row 0
-// + p.y row 1 + p.z row 2 + row 3).
-uint32_t CornersOnScreen(const uint8_t* base, const MeshDraw& m, bool columns) {
-  uint32_t inside = 0;
-  const size_t step = std::max<size_t>(1, m.used.size() / 48);
-  for (size_t i = 0; i < m.used.size(); i += step) {
-    const uint32_t v = m.vertices + m.used[i] * m.stride;
-    const float corner[4] = {GpuF32(base, v), GpuF32(base, v + 4u), GpuF32(base, v + 8u), 1.0f};
-    float p[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    for (int r = 0; r < 3; ++r)
-      for (int k = 0; k < 4; ++k) p[r] += columns ? corner[k] * m.world_rows[r][k] : corner[k] * m.world_rows[k][r];
-    float clip[4] = {};
-    for (int r = 0; r < 4; ++r)
-      for (int k = 0; k < 4; ++k) clip[r] += columns ? p[k] * m.rows[r][k] : p[k] * m.rows[k][r];
-    if (clip[3] > 0.0f && std::fabs(clip[0]) <= clip[3] * 1.05f && std::fabs(clip[1]) <= clip[3] * 1.05f) ++inside;
-  }
-  return inside;
-}
-
 // Direct3D's SetTexture 0x82099D38 (called by 0x820D4D28 with the word at the state's sampler entry): the texture
 // bound to sampler s is kept at device + 0x30F8 + 4 s, and the GPU's fetch constant built from its record (+0x1C to
 // +0x30) at device + 0x480 + 24 s. The world's lightmaps are bound there without a pass argument (run cod4side7: the
@@ -760,7 +732,6 @@ constexpr uint32_t kWorldPointer = 0x84CD3510u;
 constexpr uint32_t kWorldPointer = 0x835A0F10u;
 #endif
 constexpr uint32_t kLightmapSampler = 3;  // the lm shaders' tf3 (KeepWorldDraw)
-constexpr uint32_t kWorldSurfaceArray = 0x2F4u, kSurfaceSize = 0x48u, kMaxSurfaces = 32768u;
 
 // [waw-decomp-cod4] 2026-11-11 12:00: the world (*kWorldPointer), 0 when none. In cod4mp, whose address is taken
 // from the campaign's by the block's offset (not read from its own code), only a world whose name starts with
@@ -776,27 +747,15 @@ uint32_t TheWorld(const uint8_t* base) {
 
 int FindSurface(const uint8_t* base, uint32_t first_index, uint32_t stream_offset, uint32_t& lightmap,
                 uint32_t& probe) {
-  const uint32_t world = TheWorld(base);
-  if (!IsGuestData(world)) return -1;
-  const uint32_t surfaces = LoadU32(base, world + kWorldSurfaceArray);
-  if (!IsGuestData(surfaces)) return -1;
-  int by_index = -1;
-  for (uint32_t i = 0; i < kMaxSurfaces; ++i) {
-    const uint32_t s = surfaces + kSurfaceSize * i;
-    if (!IsGuestData(s + kSurfaceSize)) break;
-    if (LoadU32(base, s + 0x0Cu) != first_index) continue;
-    if (by_index < 0) by_index = static_cast<int>(i);
-    if (LoadU32(base, s + 0x04u) * kWorldStride == stream_offset) {
-      by_index = static_cast<int>(i);
-      break;
-    }
+  const uint32_t address = TheWorld(base);
+  if (address == 0) return -1;
+  const LoadedWorld world(base, address, LoadU32);
+  const int number = world.FindSurface(first_index, stream_offset);
+  if (number >= 0) {
+    lightmap = LoadU8(base, world.SurfaceAddress(number) + LoadedWorld::kSurfaceLightmap);
+    probe = LoadU8(base, world.SurfaceAddress(number) + LoadedWorld::kSurfaceReflectionProbe);
   }
-  if (by_index >= 0) {
-    const uint32_t s = surfaces + kSurfaceSize * static_cast<uint32_t>(by_index);
-    lightmap = LoadU8(base, s + 0x2Cu);
-    probe = LoadU8(base, s + 0x2Du);
-  }
-  return by_index;
+  return number;
 }
 
 // Keeps one lit world draw: everything the native picture needs is copied or noted now, at the game's own draw.
@@ -900,14 +859,17 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
     const uint32_t value = LoadU32(base, argument + 4u);
     if (type == 3) {  // a code constant for the vertex shader: index, first row, row count
       const uint32_t index = value >> 16, first_row = (value >> 8) & 0xFFu;
-      const bool matrix = index == kCodeConstantWorldViewProjection || index == kCodeConstantWorldViewProjection + 2u ||
-                          index == kCodeConstantViewProjection || index == kCodeConstantViewProjection + 2u;
-      if (matrix && first_row == 0 && matrix_register < 0) {
+      const CodeMatrix matrix(index);
+      if (first_row == 0 && matrix_register < 0 &&
+          (matrix.Is(CodeMatrix::kViewProjection) || matrix.Is(CodeMatrix::kWorldViewProjection))) {
         matrix_register = static_cast<int>(destination);
         m.matrix_index = index;
+        m.columns = matrix.RegistersAreColumns();
       }
-      if ((index == kCodeConstantWorld || index == kCodeConstantWorld + 2u) && first_row == 0)
+      if (first_row == 0 && matrix.Is(CodeMatrix::kWorld)) {
         world_register = static_cast<int>(destination);
+        m.world_columns = matrix.RegistersAreColumns();
+      }
     } else if (type == 2) {  // one of the material's textures, by its name's hash
       if (first_sampler < 0) first_sampler = static_cast<int>(destination);
       if (destination < 32) material_samplers |= 1u << destination;
@@ -1046,15 +1008,7 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
     for (uint32_t k = 0; k < 4; ++k)
       m.rows[r][k] = LoadF32(base, device + kDeviceVertexConstants +
                                         16u * (static_cast<uint32_t>(matrix_register) + r) + 4u * k);
-  // columns or rows: the way more corners land on the screen; on a tie, the transposed constants (60, 76, 80) are
-  // columns, as Direct3D's shaders take a matrix by default
-  const uint32_t as_columns = CornersOnScreen(base, m, true), as_rows = CornersOnScreen(base, m, false);
-  const bool transposed = m.matrix_index == kCodeConstantWorldViewProjection + 2u ||
-                          m.matrix_index == kCodeConstantViewProjection + 2u;
-  m.columns = as_columns != as_rows ? as_columns > as_rows : transposed;
   if (!m.columns) ++f.as_rows;
-  m.on_screen_as_columns = as_columns;  // [waw-decomp-cod4] 2026-11-11 round 5: for the vote by view (SetMeshes)
-  m.on_screen_as_rows = as_rows;
   for (uint32_t k = 0; k < 4; ++k) {
     m.sun_position[k] = LoadF32(base, source + kSourceCodeConstants + 16u * kCodeConstantSunPosition + 4u * k);
     m.sun_diffuse[k] = LoadF32(base, source + kSourceCodeConstants + 16u * kCodeConstantSunDiffuse + 4u * k);
@@ -1062,6 +1016,8 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
   const uint32_t entry = LoadU8(base, material + kMaterialStateEntries + technique_type);
   const uint32_t state_table = LoadU32(base, material + kMaterialStateTable);
   m.state0 = entry != 0xFFu && IsGuestData(state_table) ? LoadU32(base, state_table + 8u * entry) : 0x800u;
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): and word 1 (depth write and test, polygon offset)
+  m.state1 = entry != 0xFFu && IsGuestData(state_table) ? LoadU32(base, state_table + 8u * entry + 4u) : 0x1u;
   if (model) {  // 10:10: the static models: the first two of a kept frame in short
     ++f.model_draws;
     if (!f.quiet && f.model_samples < 2) {  // [waw-decomp-cod4] round 6: saved frames only
@@ -1129,8 +1085,8 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
     const float p[3] = {GpuF32(base, v), GpuF32(base, v + 4u), GpuF32(base, v + 8u)};
     float q[3] = {};
     for (int r = 0; r < 3; ++r)
-      q[r] = m.columns ? p[0] * m.world_rows[r][0] + p[1] * m.world_rows[r][1] + p[2] * m.world_rows[r][2] +
-                             m.world_rows[r][3]
+      q[r] = m.world_columns
+                 ? p[0] * m.world_rows[r][0] + p[1] * m.world_rows[r][1] + p[2] * m.world_rows[r][2] + m.world_rows[r][3]
                        : p[0] * m.world_rows[0][r] + p[1] * m.world_rows[1][r] + p[2] * m.world_rows[2][r] +
                              m.world_rows[3][r];
     float clip[4];
@@ -1138,13 +1094,13 @@ void KeepWorldDraw(const uint8_t* base, uint32_t state, uint32_t source, uint32_
       clip[r] = m.columns ? q[0] * m.rows[r][0] + q[1] * m.rows[r][1] + q[2] * m.rows[r][2] + m.rows[r][3]
                           : q[0] * m.rows[0][r] + q[1] * m.rows[1][r] + q[2] * m.rows[2][r] + m.rows[3][r];
     REXLOG_INFO("cod4: native side: sample: material \"{}\", technique type {} \"{}\", {} indices from {} (base "
-                "vertex {}), vertices at {:08X}; matrix (code constant {}, corners on screen as columns {}, as rows "
-                "{}) at c{}, samplers color {} primary {} secondary {}; textures "
+                "vertex {}), vertices at {:08X}; matrix (code constant {}) "
+                "at c{}, samplers color {} primary {} secondary {}; textures "
                 "{:08X} {:08X} {:08X}, color fetch {:08X} {:08X} {:08X}; state word 0 {:08X}; first corner {:.1f} "
                 "{:.1f} {:.1f} -> clip {:.2f} {:.2f} {:.4f} {:.2f}; sun {:.3f} {:.3f} {:.3f}, color {:.3f} {:.3f} "
                 "{:.3f}",
                 NameOf(base, material), technique_type, NameOf(base, LoadU32(base, state + kStateTechnique)),
-                index_count, first_index, base_vertex, m.vertices, m.matrix_index, as_columns, as_rows,
+                index_count, first_index, base_vertex, m.vertices, m.matrix_index,
                 matrix_register, color_sampler, primary_sampler,
                 secondary_sampler, m.color.texture, m.lightmap_primary.texture, m.lightmap_secondary.texture,
                 m.color.fetch[0], m.color.fetch[1], m.color.fetch[2], m.state0, p[0], p[1], p[2], clip[0], clip[1],
@@ -1344,425 +1300,23 @@ void RunHelper() {
 
 #if defined(COD4_NGL_VK)
 // ---------------------------------------------------------------------------------------------------------------
-// Xenos textures to BGRA8: the same formats, tiling and packed-mip rule as Call of Duty 3's ngl_side.cpp (from
-// rexglue's and Xenia's texture code), read through the host's whole mapping of physical memory.
+// Xenos textures to BGRA8: the shared decoder (x360_native/gpu/xenos_texture.h) holds the formats, the tiling, the
+// packed-mip rule and the size the console gives each level. It reads the GPU's memory through the host's whole mapping
+// of physical memory, as GpuPointer does.
 
-constexpr size_t kMaxTextureBytes = 32u << 20;
+iw::x360::gpu::PhysicalSpan PhysicalSpanOf(const uint8_t* base) { return {GpuPointer(base, 0), kPhysicalBytes}; }
 
-struct Format {
-  uint32_t block;  // texels across a block (1 or 4)
-  uint32_t bytes;  // bytes a block
-  uint32_t log2_bytes;
-};
-
-bool FormatOf(uint32_t format, Format* f) {
-  switch (format) {
-    case 2:   // k_8
-    case 8:   // k_8_A
-    case 9:   // k_8_B
-      *f = {1, 1, 0};
-      return true;
-    case 10:  // k_8_8
-    case 3:   // k_1_5_5_5
-    case 4:   // k_5_6_5
-    case 5:   // k_6_5_5
-    case 15:  // k_4_4_4_4
-      *f = {1, 2, 1};
-      return true;
-    case 6:   // k_8_8_8_8
-    case 50:  // k_8_8_8_8_AS_16_16_16_16
-    case 7:   // k_2_10_10_10
-    case 54:  // k_2_10_10_10_AS_16_16_16_16
-    case 16:  // k_10_11_11
-    case 55:  // k_10_11_11_AS_16_16_16_16
-    case 17:  // k_11_11_10
-    case 56:  // k_11_11_10_AS_16_16_16_16
-      *f = {1, 4, 2};
-      return true;
-    case 18:  // k_DXT1
-    case 51:  // k_DXT1_AS_16_16_16_16
-    case 58:  // k_DXT3A
-    case 59:  // k_DXT5A
-      *f = {4, 8, 3};
-      return true;
-    case 19:  // k_DXT2_3
-    case 20:  // k_DXT4_5
-    case 52:  // k_DXT2_3_AS_16_16_16_16
-    case 53:  // k_DXT4_5_AS_16_16_16_16
-    case 49:  // k_DXN
-      *f = {4, 16, 4};
-      return true;
-    default:
-      return false;
-  }
-}
-
-// The Xenos 2D tiling, in blocks: the row's part, then the block's offset (Xenia's TiledOffset2DOuter / Inner).
-int32_t TiledRow(int32_t y, int32_t width, uint32_t log2_bytes) {
-  const int32_t macro = ((y >> 5) * (width >> 5)) << (log2_bytes + 7);
-  const int32_t micro = ((y & 6) << 2) << log2_bytes;
-  return macro + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 8) << (3 + log2_bytes)) + ((y & 1) << 4);
-}
-
-int32_t TiledOffset(int32_t x, int32_t y, uint32_t log2_bytes, int32_t row) {
-  const int32_t macro = (x >> 5) << (log2_bytes + 7);
-  const int32_t micro = (x & 7) << log2_bytes;
-  const int32_t offset = row + (macro + ((micro & ~0xF) << 1) + (micro & 0xF));
-  return ((offset & ~0x1FF) << 3) + ((offset & 0x1C0) << 2) + (offset & 0x3F) + ((y & 16) << 7) +
-         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
-}
-
-// The Xenos 3D tiling (tiles of 32 x 32 x 4 texels): texel (x, y, z)'s byte offset from the texture's start, with
-// pitch and height in texels (rounded up to 32 here) and log2_bytes the texel's size (2: 4 bytes). The same steps as
-// the SDK's texture_util::GetTiledOffset3D (rexglue-sdk src/graphics/pipeline/texture/util.cpp, from Xenia, which
-// reconstructed it from XGRAPHICS::TileVolume); written out here to be read beside the 2D one.
-int32_t TiledOffset3D(int32_t x, int32_t y, int32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes) {
-  pitch = (pitch + 31u) & ~31u;
-  height = (height + 31u) & ~31u;
-  const int32_t macro_outer =
-      ((y >> 4) + (z >> 2) * static_cast<int32_t>(height >> 4)) * static_cast<int32_t>(pitch >> 5);
-  const int32_t macro = ((((x >> 5) + macro_outer) << (log2_bytes + 6)) & 0xFFFFFFF) << 1;
-  const int32_t micro = (((x & 7) + ((y & 6) << 2)) << (log2_bytes + 6)) >> 6;
-  const int32_t offset_outer = ((y >> 3) + (z >> 2)) & 1;
-  const int32_t offset1 = offset_outer + ((((x >> 3) + (offset_outer << 1)) & 3) << 1);
-  const int32_t offset2 =
-      ((macro + (micro & ~15)) << 1) + (micro & 15) + ((z & 3) << (log2_bytes + 6)) + ((y & 1) << 4);
-  int32_t address = (offset1 & 1) << 3;
-  address += (offset2 >> 6) & 7;
-  address <<= 3;
-  address += offset1 & ~1;
-  address <<= 2;
-  address += offset2 & ~511;
-  address <<= 3;
-  address += offset2 & 63;
-  return address;
-}
-
-// The fetch constant's endianness: 1 swaps the bytes in each 16 bits, 2 in each 32, 3 the 16-bit halves.
-void SwapBlock(uint8_t* b, uint32_t bytes, uint32_t endian) {
-  for (uint32_t i = 0; i + 3 < bytes; i += 4) {
-    uint8_t* w = b + i;
-    switch (endian) {
-      case 1:
-        std::swap(w[0], w[1]);
-        std::swap(w[2], w[3]);
-        break;
-      case 2:
-        std::swap(w[0], w[3]);
-        std::swap(w[1], w[2]);
-        break;
-      case 3:
-        std::swap(w[0], w[2]);
-        std::swap(w[1], w[3]);
-        break;
-      default:
-        break;
-    }
-  }
-}
-
-void Color565(uint16_t c, uint8_t out[4]) {
-  out[0] = static_cast<uint8_t>(((c >> 11) & 31) * 255 / 31);
-  out[1] = static_cast<uint8_t>(((c >> 5) & 63) * 255 / 63);
-  out[2] = static_cast<uint8_t>((c & 31) * 255 / 31);
-  out[3] = 255;
-}
-
-// A BC1 color block (little-endian, after the swap) into 16 rgba texels; four colors always when `four` (BC2, BC3).
-void DecodeColors(const uint8_t* b, bool four, uint8_t texels[16][4]) {
-  const uint16_t c0 = static_cast<uint16_t>(b[0] | b[1] << 8), c1 = static_cast<uint16_t>(b[2] | b[3] << 8);
-  uint8_t colors[4][4];
-  Color565(c0, colors[0]);
-  Color565(c1, colors[1]);
-  if (four || c0 > c1) {
-    for (int k = 0; k < 4; ++k) {
-      colors[2][k] = static_cast<uint8_t>((2 * colors[0][k] + colors[1][k]) / 3);
-      colors[3][k] = static_cast<uint8_t>((colors[0][k] + 2 * colors[1][k]) / 3);
-    }
-  } else {
-    for (int k = 0; k < 4; ++k) colors[2][k] = static_cast<uint8_t>((colors[0][k] + colors[1][k]) / 2);
-    colors[3][0] = colors[3][1] = colors[3][2] = colors[3][3] = 0;
-  }
-  const uint32_t bits = static_cast<uint32_t>(b[4] | b[5] << 8 | b[6] << 16) | static_cast<uint32_t>(b[7]) << 24;
-  for (int t = 0; t < 16; ++t) std::memcpy(texels[t], colors[(bits >> (2 * t)) & 3], 4);
-}
-
-// A BC4 block (two ends, then 3-bit picks) into one channel of 16 texels.
-void DecodeChannelBlock(const uint8_t* b, uint8_t texels[16][4], int channel) {
-  uint32_t a[8] = {b[0], b[1]};
-  if (a[0] > a[1]) {
-    for (int k = 1; k < 7; ++k) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
-  } else {
-    for (int k = 1; k < 5; ++k) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5;
-    a[6] = 0;
-    a[7] = 255;
-  }
-  uint64_t bits = 0;
-  for (int k = 0; k < 6; ++k) bits |= static_cast<uint64_t>(b[2 + k]) << (8 * k);
-  for (int t = 0; t < 16; ++t) texels[t][channel] = static_cast<uint8_t>(a[(bits >> (3 * t)) & 7]);
-}
-
-void DecodeBlock(const uint8_t* b, uint32_t format, uint8_t texels[16][4]) {
-  if (format == 58 || format == 59 || format == 49) {  // one or two channels; the others 0, 0, 1 as sampled
-    for (int t = 0; t < 16; ++t) {
-      texels[t][0] = texels[t][1] = texels[t][2] = 0;
-      texels[t][3] = 255;
-    }
-    if (format == 58) {
-      for (int t = 0; t < 16; ++t) texels[t][0] = static_cast<uint8_t>(((b[t / 2] >> (4 * (t & 1))) & 15) * 17);
-    } else {
-      DecodeChannelBlock(b, texels, 0);
-      if (format == 49) DecodeChannelBlock(b + 8, texels, 1);
-    }
-    return;
-  }
-  if (format == 51) format = 18;  // the AS_16_16_16_16 kinds hold the same blocks
-  if (format == 52) format = 19;
-  if (format == 53) format = 20;
-  if (format == 18) {
-    DecodeColors(b, false, texels);
-  } else if (format == 19) {
-    DecodeColors(b + 8, true, texels);
-    for (int t = 0; t < 16; ++t) texels[t][3] = static_cast<uint8_t>(((b[t / 2] >> (4 * (t & 1))) & 15) * 17);
-  } else {  // 20: BC3, its alpha a BC4 block
-    DecodeColors(b + 8, true, texels);
-    DecodeChannelBlock(b, texels, 3);
-  }
-}
-
-uint32_t Log2Ceil(uint32_t v) {
-  uint32_t l = 0;
-  while (l < 31 && (1u << l) < v) ++l;
-  return l;
-}
-
-// A packed texel's fields x, y, z, w (x in the low bits): each one's bits; a format with no w field gets 255 there.
-struct PackedFields {
-  uint8_t bits[4];
-};
-
-bool PackedFormat(uint32_t format, PackedFields* fields) {
-  switch (format) {
-    case 3: *fields = {{5, 5, 5, 1}}; return true;    // k_1_5_5_5
-    case 4: *fields = {{5, 6, 5, 0}}; return true;    // k_5_6_5
-    case 5: *fields = {{6, 5, 5, 0}}; return true;    // k_6_5_5
-    case 15: *fields = {{4, 4, 4, 4}}; return true;   // k_4_4_4_4
-    case 7:
-    case 54: *fields = {{10, 10, 10, 2}}; return true;  // k_2_10_10_10
-    case 16:
-    case 55: *fields = {{10, 11, 11, 0}}; return true;  // k_10_11_11
-    case 17:
-    case 56: *fields = {{11, 11, 10, 0}}; return true;  // k_11_11_10
-    default: return false;
-  }
-}
-
-void UnpackTexel(uint32_t word, const PackedFields& fields, uint8_t texel[4]) {
-  uint32_t shift = 0;
-  for (int k = 0; k < 4; ++k) {
-    const uint32_t n = fields.bits[k];
-    if (n == 0) {
-      texel[k] = 255;
-      continue;
-    }
-    const uint32_t value = (word >> shift) & ((1u << n) - 1);
-    texel[k] = static_cast<uint8_t>((value * 255 + ((1u << n) - 1) / 2) / ((1u << n) - 1));
-    shift += n;
-  }
-}
-
-// One surface's texels as BGRA8 rows: width x height texels in blocks of format f from `source` (`bytes` long), tiled
-// or not with pitch_blocks blocks a row, the first block at (offset_x, offset_y) in blocks (a level inside a packed
-// surface); each texel's channels picked by the fetch constant's swizzle (0-3 a channel, 4 zero, 5 one).
-void DecodeSurface(const uint8_t* source, size_t bytes, const Format& f, uint32_t format, uint32_t endian,
-                   uint32_t swizzle, bool tiled, uint32_t pitch_blocks, uint32_t offset_x, uint32_t offset_y,
-                   uint32_t width, uint32_t height, std::vector<uint8_t>& bgra) {
-  const uint32_t blocks_x = (width + f.block - 1) / f.block, blocks_y = (height + f.block - 1) / f.block;
-  bgra.assign(static_cast<size_t>(width) * height * 4, 0);
-  uint8_t block[16];
-  uint8_t texels[16][4];
-  PackedFields packed{};
-  const bool is_packed = PackedFormat(format, &packed);
-  for (uint32_t by = 0; by < blocks_y; ++by) {
-    const int32_t sy = static_cast<int32_t>(by + offset_y);
-    const int32_t row = tiled ? TiledRow(sy, static_cast<int32_t>(pitch_blocks), f.log2_bytes) : 0;
-    for (uint32_t bx = 0; bx < blocks_x; ++bx) {
-      const int32_t sx = static_cast<int32_t>(bx + offset_x);
-      const uint32_t index = tiled ? static_cast<uint32_t>(TiledOffset(sx, sy, f.log2_bytes, row)) >> f.log2_bytes
-                                   : static_cast<uint32_t>(sy) * pitch_blocks + static_cast<uint32_t>(sx);
-      if (static_cast<size_t>(index) * f.bytes + f.bytes > bytes) continue;
-      if (f.bytes < 4) {  // one or two bytes a texel: each byte found through the 32-bit word swap
-        const size_t at = static_cast<size_t>(index) * f.bytes;
-        const size_t flip = endian == 1 ? 1u : endian == 2 ? 3u : endian == 3 ? 2u : 0u;
-        uint8_t v[2] = {0, 0};
-        for (uint32_t k = 0; k < f.bytes; ++k) {
-          const size_t from = (at + k) ^ flip;
-          v[k] = from < bytes ? source[from] : uint8_t{0};
-        }
-        if (is_packed) {
-          UnpackTexel(uint32_t{v[0]} | uint32_t{v[1]} << 8, packed, texels[0]);
-        } else {
-          texels[0][0] = v[0];
-          texels[0][1] = f.bytes > 1 ? v[1] : 0;
-          texels[0][2] = 0;
-          texels[0][3] = 255;
-        }
-      } else if (f.block == 1) {
-        std::memcpy(block, source + static_cast<size_t>(index) * f.bytes, f.bytes);
-        SwapBlock(block, f.bytes, endian);
-        if (is_packed) {
-          UnpackTexel(uint32_t{block[0]} | uint32_t{block[1]} << 8 | uint32_t{block[2]} << 16 |
-                          uint32_t{block[3]} << 24,
-                      packed, texels[0]);
-        } else {
-          std::memcpy(texels[0], block, 4);
-        }
-      } else {
-        std::memcpy(block, source + static_cast<size_t>(index) * f.bytes, f.bytes);
-        SwapBlock(block, f.bytes, endian);
-        DecodeBlock(block, format, texels);
-      }
-      for (uint32_t ty = 0; ty < f.block; ++ty) {
-        for (uint32_t tx = 0; tx < f.block; ++tx) {
-          const uint32_t x = bx * f.block + tx, y = by * f.block + ty;
-          if (x >= width || y >= height) continue;
-          const uint8_t* t = texels[ty * f.block + tx];
-          uint8_t c[4];
-          for (int k = 0; k < 4; ++k) {
-            const uint32_t s = (swizzle >> (3 * k)) & 7;
-            c[k] = s < 4 ? t[s] : s == 5 ? 255 : 0;
-          }
-          uint8_t* out = &bgra[(static_cast<size_t>(y) * width + x) * 4];
-          out[0] = c[2];
-          out[1] = c[1];
-          out[2] = c[0];
-          out[3] = c[3];
-        }
-      }
-    }
-  }
-}
-
-// A texture's top level from its fetch constant: dword 0 tiled (bit 31) and pitch (bits 22-30, x 32 texels); dword 1
-// format (bits 0-5), endianness (bits 6-7) and address (& 0x1FFFF000); dword 2 width - 1 and height - 1 (13 bits
-// each); dword 3 swizzle (bits 1-12); dword 5 packed mips (bit 11). False (and why) when it can't be read.
+// A texture's top level from its fetch constant, BGRA8 rows. False (and why) when it can't be read.
 bool DecodeFetch(const uint8_t* base, const std::array<uint32_t, 6>& fetch, std::vector<uint8_t>& bgra,
-                 uint32_t& width, uint32_t& height, std::string& why, bool as_linear = false) {
-  if ((fetch[0] & 3) != 2) {
-    why = "not a texture fetch constant";
-    return false;
-  }
-  const bool tiled = (fetch[0] >> 31) != 0 && !as_linear;  // as_linear: a test, read as if not tiled
-  const uint32_t pitch = ((fetch[0] >> 22) & 0x1FF) * 32;
-  const uint32_t format = fetch[1] & 0x3F, endian = (fetch[1] >> 6) & 3;
-  const uint32_t physical = fetch[1] & 0x1FFFF000;
-  width = (fetch[2] & 0x1FFF) + 1;
-  height = ((fetch[2] >> 13) & 0x1FFF) + 1;
-  const uint32_t swizzle = (fetch[3] >> 1) & 0xFFF;
-  const bool packed = ((fetch[5] >> 11) & 1) != 0;
-  Format f;
-  if (!FormatOf(format, &f)) {
-    why = "format " + std::to_string(format);
-    return false;
-  }
-  const uint32_t blocks_x = (width + f.block - 1) / f.block, blocks_y = (height + f.block - 1) / f.block;
-  // a small texture's top level in its packed mip tile (Xenia's GetPackedMipOffset, level 0)
-  uint32_t offset_x = 0, offset_y = 0;
-  if (packed && std::min(Log2Ceil(width), Log2Ceil(height)) <= 4) {
-    if (Log2Ceil(width) > Log2Ceil(height)) {
-      offset_y = 16 / f.block;
-    } else {
-      offset_x = 16 / f.block;
-    }
-  }
-  uint32_t pitch_blocks = std::max(pitch / f.block, blocks_x + offset_x);
-  if (tiled) pitch_blocks = (pitch_blocks + 31) & ~31u;
-  const uint32_t rows = tiled ? (blocks_y + offset_y + 31) & ~31u : blocks_y + offset_y;
-  const size_t bytes = static_cast<size_t>(pitch_blocks) * rows * f.bytes;
-  if (bytes > kMaxTextureBytes || physical == 0) {
-    why = "size or address out of range";
-    return false;
-  }
-  DecodeSurface(GpuPointer(base, physical), std::min(bytes, PhysicalRoom(physical)), f, format, endian, swizzle,
-                tiled, pitch_blocks, offset_x, offset_y, width, height, bgra);
-  return true;
+                 uint32_t& width, uint32_t& height, std::string& why) {
+  return iw::x360::gpu::XenosTexture::DecodeTopLevel(PhysicalSpanOf(base), fetch, bgra, width, height, why);
 }
 
-// The game's own smaller levels of a texture (1 to its last, the fetch constant's dword 4 bits 6-9), BGRA8
-// rows each, from where the GPU keeps them; with only the top level, far alpha-tested surfaces (the pines) kept every
-// texel of the top level and came out fuller than the game's. The layout is Call of Duty 3's DecodeLevelsFetch
-// (ngl_side.cpp, rexglue-native and acct2-decomp; checked there on 7,169 textures), the same Xenos rules: after the top
-// level each level is a tiled surface of its own, pitch and rows rounded up to 32 blocks, until the first level whose
-// shorter side is 16 texels or less; in a packed texture (dword 5 bit 11) that level and every smaller one share one
-// surface, each at Xenia's GetPackedMipOffset place. Levels 1 on start at the mip address (dword 5, & 0x1FFFF000)
-// when there is one, else right after the top level. Only tiled 2D textures whose sides are powers of two; for others
-// `levels` stays empty (the top level alone, as before).
+// The game's own smaller levels of a texture (1 to its last), BGRA8 rows each; empty when it has none the decoder
+// reads. With the top level alone, far alpha-tested surfaces (the pines) came out fuller than the game's.
 void DecodeLevelsFetch(const uint8_t* base, const std::array<uint32_t, 6>& fetch,
                        std::vector<std::vector<uint8_t>>& levels) {
-  levels.clear();
-  const uint32_t format = fetch[1] & 0x3F, endian = (fetch[1] >> 6) & 3;
-  const uint32_t physical = fetch[1] & 0x1FFFF000;
-  const uint32_t width = (fetch[2] & 0x1FFF) + 1, height = ((fetch[2] >> 13) & 0x1FFF) + 1;
-  const uint32_t swizzle = (fetch[3] >> 1) & 0xFFF;
-  const uint32_t last = (fetch[4] >> 6) & 0xF;
-  const uint32_t mip_address = fetch[5] & 0x1FFFF000;
-  const bool tiled = (fetch[0] >> 31) != 0, packed = ((fetch[5] >> 11) & 1) != 0;
-  Format f;
-  if ((fetch[0] & 3) != 2 || !tiled || last == 0 || physical == 0 || !FormatOf(format, &f) ||
-      (width & (width - 1)) != 0 || (height & (height - 1)) != 0)
-    return;
-  const uint32_t log2_w = Log2Ceil(width), log2_h = Log2Ceil(height);
-  const uint32_t shorter = std::min(log2_w, log2_h);
-  const uint32_t first_packed = shorter > 4 ? shorter - 4 : 0;  // the first level in the shared surface
-  auto round32 = [](uint32_t v) { return (v + 31) & ~31u; };
-  size_t next = 0, shared_at = 0, top_bytes = 0;  // top_bytes: the top level's own surface (0 when it is shared)
-  uint32_t shared_pitch = 0, shared_rows = 0;
-  bool shared = false;
-  for (uint32_t level = 0; level <= last; ++level) {
-    const uint32_t w = std::max(1u, width >> level), h = std::max(1u, height >> level);
-    const uint32_t blocks_x = (w + f.block - 1) / f.block, blocks_y = (h + f.block - 1) / f.block;
-    size_t at;
-    uint32_t pitch, rows, x = 0, y = 0;  // x, y: the level's place in a shared surface, in texels
-    if (packed && level >= first_packed) {
-      if (!shared) {
-        shared = true;
-        shared_at = next;
-        shared_pitch = round32(blocks_x);
-        shared_rows = round32(blocks_y);
-        next += static_cast<size_t>(shared_pitch) * shared_rows * f.bytes;
-      }
-      const uint32_t step = level - first_packed;
-      const bool wider = log2_w > log2_h;
-      if (step < 3) {
-        (wider ? y : x) = 16u >> step;
-      } else {
-        (wider ? x : y) = (1u << ((wider ? log2_w : log2_h) - first_packed)) >> (step - 2);
-      }
-      at = shared_at;
-      pitch = shared_pitch;
-      rows = shared_rows;
-    } else {
-      at = next;
-      pitch = round32(blocks_x);
-      rows = round32(blocks_y);
-      next += static_cast<size_t>(pitch) * rows * f.bytes;
-      if (level == 0) top_bytes = next;
-    }
-    if (level == 0) continue;  // the top level is DecodeFetch's
-    const size_t bytes = static_cast<size_t>(pitch) * rows * f.bytes;
-    // a surface shared with the top level is at the base; every other is counted from where levels 1 on start
-    const bool with_top = shared && first_packed == 0;
-    const uint32_t start =
-        with_top ? physical : mip_address ? mip_address : physical + static_cast<uint32_t>(top_bytes);
-    const size_t from = with_top ? at : at - top_bytes;
-    if (from + bytes > kMaxTextureBytes || PhysicalRoom(static_cast<size_t>(start) + from) == 0) {
-      levels.clear();
-      return;
-    }
-    levels.emplace_back();
-    DecodeSurface(GpuPointer(base, start) + from, std::min(bytes, PhysicalRoom(static_cast<size_t>(start) + from)), f,
-                  format, endian, swizzle, true, pitch, x / f.block, y / f.block, w, h, levels.back());
-  }
+  iw::x360::gpu::XenosTexture::DecodeMipLevels(PhysicalSpanOf(base), fetch, levels);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1892,6 +1446,38 @@ uint32_t g_sky_box[6] = {};
 // how far from the eye the box's faces are: the 360's projection has no far plane (its z register is the near plane's
 // 4 alone, run cod4r8b: "depth far away 0.0000"), so the box only has to be past the world's farthest corner
 constexpr float kSkyBoxReach = 262144.0f;
+
+// [acct2-bro] 2026-11-28 iw3fix1128 (A3): the world the game has loaded, as FrameEnd sees it at every frame's end:
+// TheWorld() (kWorldPointer; GfxWorld's first field is its name, "maps/..."). A world seen with another name, at
+// another address, or again after a frame that saw none is a new world: everything ngl_vk holds is forgotten before
+// the next drawn frame (DrawFrame), because every cache here is keyed by guest addresses, which the next level's
+// assets reuse (the lightmaps by their Direct3D textures alone, with no fetch constant). World at War's and Call of
+// Duty 2's native sides have the same (their iw3fix1128 rounds).
+struct WorldSeen {
+  bool known = false, absent = false, changed = false;
+  uint32_t address = 0;
+  std::string name, was;
+  uint64_t changes = 0;
+};
+WorldSeen g_world;
+
+void NoteWorld(const uint8_t* base) {
+  const uint32_t world = TheWorld(base);
+  const std::string name = IsGuestData(world) ? Text(base, LoadU32(base, world)) : std::string();
+  if (name.empty() || name == "-" || name == "?") {  // none now (or its name not readable yet)
+    if (g_world.known) g_world.absent = true;
+    return;
+  }
+  if (g_world.known && !g_world.absent && world == g_world.address && name == g_world.name) return;
+  g_world.was = !g_world.known ? std::string("none")
+                               : "\"" + g_world.name + (g_world.absent ? "\", then none" : "\"");
+  g_world.known = true;
+  g_world.absent = false;
+  g_world.changed = true;
+  g_world.address = world;
+  g_world.name = name;
+  ++g_world.changes;
+}
 
 void ForgetAll() {
   ngl_vk_forget();
@@ -2067,20 +1653,14 @@ const SkyFaces* SkyFacesFor(const uint8_t* base, const TextureRef& ref) {
   const uint32_t format = ref.fetch[1] & 0x3Fu, physical = ref.fetch[1] & 0x1FFFF000u;
   const uint32_t width = (ref.fetch[2] & 0x1FFFu) + 1, height = ((ref.fetch[2] >> 13) & 0x1FFFu) + 1;
   const bool tiled = (ref.fetch[0] >> 31) != 0;
-  const uint32_t pitch = ((ref.fetch[0] >> 22) & 0x1FFu) * 32;
-  Format f;
   std::string why;
-  uint32_t face_bytes = 0;
+  const uint32_t face_bytes = iw::x360::gpu::XenosTexture::CubeFaceBytes(ref.fetch);
   double sum[6][3] = {};
-  if (!FormatOf(format, &f)) {
+  if (face_bytes == 0) {
     why = "format " + std::to_string(format);
   } else if (width != height || width <= 16 || physical == 0) {
     why = "not a square face past 16 texels, or no address";  // a small cube's faces share packed tiles
   } else {
-    const uint32_t blocks = (width + f.block - 1) / f.block;
-    uint32_t pitch_blocks = std::max(pitch / f.block, blocks), rows = blocks;
-    if (tiled) pitch_blocks = (pitch_blocks + 31) & ~31u, rows = (rows + 31) & ~31u;
-    face_bytes = static_cast<uint32_t>((static_cast<size_t>(pitch_blocks) * rows * f.bytes + 4095) & ~size_t{4095});
     for (uint32_t face = 0; face < 6; ++face) {
       std::array<uint32_t, 6> fetch = ref.fetch;
       fetch[1] = (fetch[1] & ~0x1FFFF000u) | ((physical + face * face_bytes) & 0x1FFFF000u);
@@ -2320,59 +1900,29 @@ uint32_t AlphaOf(uint32_t state0) {
 // r_lightMap other than 1 binds the debug images 0x835A0E88 / 8C / 90 instead. So each index has one page, a word
 // pointing to its Direct3D texture, which the lm shaders read at tf3. Run cod4side15 read the pages at sampler 3
 // (index 0 B21D8F84, 1 B21D9020, 2 B21D90BC) but 21 draws' sampler 3 held something else (index 1's 11, index 31's
-// 10), so the scan took a reflection probe for them. The tess function is called through the table 0x8202FDA0 with
-// a context made elsewhere, so the arrays' place in the world (*0x835A0F10) wasn't read from the decompile: it is
-// looked for once a world, as the word in the world's first 0x800 bytes pointing to an array whose entries at the
-// indices seen hold the pages checked at sampler 3 (entries 4 bytes apart as the tess loop indexes them; 8 with the
-// page first or second also tried, for IW3's GfxLightmapArray of a primary and a secondary image). When none is
-// found the frame's most frequent checked page of the index is taken; index 0x1F has no lightmap.
+// 10), so the scan took a reflection probe for them.
+// [nglvk-oop] 2026-12-22: the pages come from the array that the game itself makes for sampler 3 (LoadedWorld in
+// cod4_loaded_world.h, which also tells what was wrong before). When an entry holds no texture, the frame's most
+// frequent checked page of the index is taken; index 0x1F has no lightmap.
 constexpr uint32_t kNoLightmapIndex = 0x1Fu;
 
-struct WorldPages {
-  uint32_t world = 0;  // the world it was looked for in (0: not yet)
-  uint32_t offset = 0, stride = 0, inner = 0;
-  bool found = false;
-};
-WorldPages g_world_pages;
-
-void FindWorldPages(const uint8_t* base, const std::map<uint32_t, uint32_t>& checked) {
-  const uint32_t world = TheWorld(base);
-  if (!IsGuestData(world) || checked.empty() || g_world_pages.world == world) return;
-  g_world_pages = WorldPages{};
-  g_world_pages.world = world;
-  constexpr uint32_t kLayouts[3][2] = {{4, 0}, {8, 0}, {8, 4}};  // entry size, the page's place in an entry
-  for (uint32_t offset = 0; offset < 0x800u && !g_world_pages.found; offset += 4) {
-    const uint32_t array = LoadU32(base, world + offset);
-    if (!IsGuestData(array)) continue;
-    for (const auto& layout : kLayouts) {
-      bool all = true;
-      for (const auto& [index, texture] : checked) {
-        const uint32_t holder = array + layout[0] * index + layout[1];
-        if (!IsGuestData(holder) || LoadU32(base, holder) != texture) {
-          all = false;
-          break;
-        }
-      }
-      if (all) {
-        g_world_pages.offset = offset;
-        g_world_pages.stride = layout[0];
-        g_world_pages.inner = layout[1];
-        g_world_pages.found = true;
-        break;
-      }
-    }
+// Writes a level's lightmap pages to the log, once for each level: the pages in the game's own array beside those that
+// its draws had at sampler 3 (`checked`, by lightmap index).
+void LogLightmapPages(const uint8_t* base, uint32_t address, const std::map<uint32_t, uint32_t>& checked) {
+  static uint32_t logged_world = 0;
+  if (address == 0 || checked.empty() || logged_world == address) return;
+  logged_world = address;
+  const LoadedWorld world(base, address, LoadU32);
+  std::string pages;
+  for (const auto& [index, texture] : checked) {
+    const uint32_t page = world.LightmapPage(index);
+    char entry[96];
+    std::snprintf(entry, sizeof entry, "; %u: %08X, drawn with %08X", index, page != 0 ? LoadU32(base, page) : 0u,
+                  texture);
+    pages += entry;
   }
-  std::string known;
-  for (const auto& [index, texture] : checked) known += " " + std::to_string(index);
-  if (g_world_pages.found) {
-    REXLOG_INFO("cod4: native side: the world {:08X}'s lightmap pages: the array at its +0x{:X} ({:08X}), entries {} "
-                "bytes apart, the page at +{} (matched at the indices{}); the word before it {:08X}", world,
-                g_world_pages.offset, LoadU32(base, world + g_world_pages.offset), g_world_pages.stride,
-                g_world_pages.inner, known, LoadU32(base, world + g_world_pages.offset - 4u));
-  } else {
-    REXLOG_INFO("cod4: native side: the world {:08X}'s lightmap pages: no array in its first 0x800 bytes holds the "
-                "pages checked at the indices{}; the frame's own checked pages are used", world, known);
-  }
+  REXLOG_INFO("cod4: native side: the world {:08X} has {} lightmap pages and {} surfaces in {} brush models{}", address,
+              world.lightmap_count(), world.surface_count(), world.brush_model_count(), pages);
 }
 
 // [waw-decomp-cod4] 2026-11-11 09:55: what the game does to its picture after the scene, read from the decompile:
@@ -2591,7 +2141,8 @@ bool ModelLightTexels(const uint8_t* base, const MeshDraw& m, float texels[8][4]
   for (int corner = 0; corner < 8; ++corner) {
     int32_t xyz[3];
     for (int k = 0; k < 3; ++k) xyz[k] = std::clamp(low[k] + ((corner >> k) & 1), 0, size[k] - 1);
-    const int32_t offset = tiled ? TiledOffset3D(xyz[0], xyz[1], xyz[2], pitch, static_cast<uint32_t>(size[1]), 2)
+    const int32_t offset = tiled ? iw::x360::gpu::XenosTexture::TiledOffset3D(xyz[0], xyz[1], xyz[2], pitch,
+                                       static_cast<uint32_t>(size[1]), 2)
                                  : ((xyz[2] * size[1] + xyz[1]) * static_cast<int32_t>(pitch) + xyz[0]) * 4;
     uint32_t word = GpuU32(base, at + static_cast<uint32_t>(offset));  // 0xAARRGGBB with endian 2
     if (endian == 0u) word = __builtin_bswap32(word);
@@ -2684,43 +2235,15 @@ void ModelLightRows(const float texels[8][4], const float toward_sun[4], const f
   }
 }
 
-// [waw-decomp-cod4] 2026-11-11 round 5: a view's registers' way. KeepWorldDraw decides columns or rows per draw by
-// which way more of up to 48 of its corners land on the screen, and on a tie (often 0 to 0: a wall near the eye whose
-// corners are all off the screen) by the code constant's index. Run cod4mpside5 (mp_crash, in play in a garage) took
-// 133 of 791 draws as rows against 9 in Killhouse (cod4side24), and its native picture showed the buildings beyond the
-// garage's walls: walls drawn with their matrix turned over. The same four registers can only be right one way (a
-// projection's matrix is not its own transpose), so every draw with the same view-projection's registers takes the way
-// most of its draws that weren't tied chose (the draw's own when none was clear).
-uint64_t ViewKey(const MeshDraw& m) {
-  uint64_t key = 14695981039346656037ull;
-  for (const auto& row : m.rows)
-    for (const float value : row) {
-      uint32_t bits;
-      std::memcpy(&bits, &value, 4);
-      key = (key ^ bits) * 1099511628211ull;
-    }
-  return key;
-}
-
 // [cod4-r19] 2026-11-25: split screen's 3D (the splitscreen audit; Call of Duty 3's per-player scissor in ngl_side.cpp
 // and ngl_vk.h's scissor fields, its pattern, not its code). Each local player's world draws carry that player's
 // viewport (state + 0xA5C, in the game's 3D pixels), and the GPU puts their clip space there. ngl_vk draws a mesh over
-// its whole target, so round 18 showed every player's 3D over the whole screen, one on top of the other. Now the
-// screen is the viewports' whole extent and a draw whose viewport isn't all of it has its clip space moved into its
-// part (x' = x sx + w ox, y' = y sy + w oy: a viewport's transform in clip space, so depth and clipping are untouched)
-// and is cut to that part by ngl_vk's scissor, in the target's pixels. With one view nothing changes.
+// its whole target, so round 18 showed every player's 3D over the whole screen, one on top of the other. Now
+// split_screen::ViewPlaces moves each draw into its view's place and cuts it to that.
 // [cod4-r19d] Runs cod4r22 to cod4r25: the 360 draws split screen one player a frame of the back end: frame n holds
 // player 1's scene alone (every world draw's viewport 0,0 1024x300, the top), frame n + 1 player 2's (0,300 1024x300,
 // the bottom), and the GPU's copy of each to its part keeps the other's. So each frame is joined with the other
-// players' latest scenes before it is drawn (SplitJoin), and the screen is at least the whole 3D screen.
-constexpr int32_t kSplit3DWidth = 1024, kSplit3DHeight = 600;  // the 360's 3D screen (kPictureWidth's comment)
-bool SaneViewport(const std::array<int32_t, 4>& v) {
-  return v[0] >= 0 && v[1] >= 0 && v[0] <= 8192 && v[1] <= 8192 && v[2] >= 64 && v[2] <= 8192 && v[3] >= 64 &&
-         v[3] <= 8192;
-}
-
-// Moves d's clip space into viewport v's part of an extent_w x extent_h screen and sets its scissor; false (d as it
-// was) when v is not sane or covers the whole screen.
+// players' latest scenes before it is drawn (SplitJoin).
 // [cod4-r19f] 2026-11-25: the depth ranges, as the console's viewport gives them (run cod4r28, both programs): the
 // scene's draws go from 0.984 at the near plane to 0 far away, the gun and arms from 1 to 0.984 (IW3's view models in
 // a band of their own in front of everything, so they never go into a wall). Its depth test keeps the larger; ngl_vk
@@ -2739,28 +2262,116 @@ bool DepthBand(float depth_near, float depth_far, float view_projection[16]) {
   return view_model;
 }
 
-bool SplitView(const std::array<int32_t, 4>& v, float extent_w, float extent_h, ngl_vk_mesh_draw& d) {
-  if (!SaneViewport(v) || extent_w <= 0.0f || extent_h <= 0.0f) return false;
-  const float x = static_cast<float>(v[0]), y = static_cast<float>(v[1]);
-  const float w = static_cast<float>(v[2]), h = static_cast<float>(v[3]);
-  if (x <= 0.0f && y <= 0.0f && x + w >= extent_w && y + h >= extent_h) return false;
-  const float sx = w / extent_w, ox = (2.0f * x + w) / extent_w - 1.0f;
-  const float sy = h / extent_h, oy = 1.0f - (2.0f * y + h) / extent_h;  // clip y is up, the screen's y down
-  for (int i = 0; i < 4; ++i) {
-    float* row = d.view_projection + 4 * i;
-    row[0] = sx * row[0] + ox * row[3];
-    row[1] = sy * row[1] + oy * row[3];
+// The places of these draws' views. [split-detail] 2026-12-22: from the size the game draws its scene at now, 1280 x
+// 720 or the console's 1024 x 600 (game_draw_size). Counted from the last draw to the first: the frame's own view
+// stands first (SplitJoin), and where a kept one of an older layout overlaps it, the own one is seen.
+split_screen::ViewPlaces PlacesOfViews(const std::vector<MeshDraw>& meshes) {
+  const f2::DrawSizes game = f2::DrawSizesNow();
+  split_screen::ViewPlaces places({game.scene_width, game.scene_height},
+                                  {static_cast<int32_t>(g_picture_width), static_cast<int32_t>(g_picture_height)});
+  for (auto m = meshes.rbegin(); m != meshes.rend(); ++m) places.Add(m->viewport);
+  return places;
+}
+
+// [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the pass's depth state, GFXS1 (the material's state bits, word 1: the
+// state table's entry + 4), as World at War's GameDepthState reads it (the same IW3 bits: 0 depth write, 1 no depth
+// test, 2-3 the function in IW3's order ALWAYS, LESS, EQUAL, LESS_OR_EQUAL, 4-5 the polygon offset n, 6 stencil).
+// R_SetPolygonOffset is World at War's code (its bias -n x r_polygonOffsetBias x 2^-16 turned over for the 360's
+// depth; twice that and no slope part when the slope byte is 0). ngl_vk's z is 1 - the console's window depth (the
+// turn and DepthBand: d = 1 - depth in the scene's band and the view models'), so the move is n x bias x 2^-16 x
+// (1 or 2), times kSceneDepthNear / its range for a scene draw with a range of its own (d = 1 - 0.984 z there), and
+// only on a draw whose z was turned. The slope part goes on ngl_vk's decal pipelines (ngl_vk_set_decal_depth_bias).
+// Dvar pointers (their current value at +0xC): run iw3fix1128's decompile reads of the 360 programs.
+#if defined(COD4_MP)
+constexpr uint32_t kPolygonOffsetBiasDvar = 0x85009B1Cu, kPolygonOffsetScaleDvar = 0x85009B00u;
+constexpr uint32_t kPolygonOffsetSlope = 0x84CD3965u;
+#else
+constexpr uint32_t kPolygonOffsetBiasDvar = 0x83781CE0u, kPolygonOffsetScaleDvar = 0x83781CC4u;
+constexpr uint32_t kPolygonOffsetSlope = 0x835A1069u;
+#endif
+constexpr uint32_t kDvarCurrent = 0xCu;
+constexpr uint32_t kGfxs1DepthWrite = 0x1u, kGfxs1NoDepthTest = 0x2u, kGfxs1DepthFunction = 0xCu;
+constexpr uint32_t kGfxs1PolygonOffset = 0x30u, kGfxs1Stencil = 0x40u;
+enum : uint32_t { kDepthAlways = 0, kDepthLess = 1, kDepthEqual = 2, kDepthLessEqual = 3 };  // bits 2-3
+
+struct GameOffset {
+  bool known = false;  // both dvars found under their names
+  float bias = 0.0f, scale = 0.0f;
+  bool slope = false;
+};
+
+GameOffset ReadGameOffset(const uint8_t* base) {
+  GameOffset g;
+  const uint32_t bias = LoadU32(base, kPolygonOffsetBiasDvar), scale = LoadU32(base, kPolygonOffsetScaleDvar);
+  if (IsGuestData(bias) && IsGuestData(scale) && Text(base, LoadU32(base, bias)) == "r_polygonOffsetBias" &&
+      Text(base, LoadU32(base, scale)) == "r_polygonOffsetScale") {
+    g.bias = LoadF32(base, bias + kDvarCurrent);
+    g.scale = LoadF32(base, scale + kDvarCurrent);
+    g.known = std::isfinite(g.bias) && std::isfinite(g.scale) && std::fabs(g.bias) <= 64.0f &&
+              std::fabs(g.scale) <= 64.0f;
   }
-  const double tw = static_cast<double>(g_picture_width), th = static_cast<double>(g_picture_height);
-  const int32_t x0 = static_cast<int32_t>(std::floor(x * tw / extent_w));
-  const int32_t y0 = static_cast<int32_t>(std::floor(y * th / extent_h));
-  const int32_t x1 = static_cast<int32_t>(std::ceil((x + w) * tw / extent_w));
-  const int32_t y1 = static_cast<int32_t>(std::ceil((y + h) * th / extent_h));
-  d.scissor_x = x0;
-  d.scissor_y = y0;
-  d.scissor_width = static_cast<uint32_t>(std::max(1, x1 - x0));
-  d.scissor_height = static_cast<uint32_t>(std::max(1, y1 - y0));
-  return true;
+  g.slope = LoadU8(base, kPolygonOffsetSlope) != 0;
+  static std::string logged;  // once, and again when any of it changes
+  char text[160];
+  std::snprintf(text, sizeof text, "%s, r_polygonOffsetBias %.3f, r_polygonOffsetScale %.3f, the slope byte %u",
+                g.known ? "found" : "not found", g.bias, g.scale, g.slope ? 1u : 0u);
+  if (logged != text) {
+    logged = text;
+    REXLOG_INFO("cod4: native side: iw3fix: the polygon offset's dvars {}", text);
+  }
+  return g;
+}
+
+struct DecalCensus {  // since the last 600-frame line (FrameEnd)
+  uint64_t by_offset[4] = {}, moved = 0, to_decal = 0, to_decal_alpha = 0, kept_opaque = 0, kept_blend = 0;
+  uint64_t unplaced = 0, opaque_no_write = 0, no_test = 0, no_test_honored = 0, always = 0, always_honored = 0;
+  uint64_t less = 0, equal = 0, stencil = 0;
+  float most_move = 0.0f;
+};
+DecalCensus g_decals;
+
+void GameDepthState(const MeshDraw& m, const GameOffset& g, bool turned, ngl_vk_mesh_draw& d) {
+  DecalCensus& c = g_decals;
+  const uint32_t s1 = m.state1;
+  const uint32_t n = (s1 & kGfxs1PolygonOffset) >> 4, function = (s1 & kGfxs1DepthFunction) >> 2;
+  const bool writes = (s1 & kGfxs1DepthWrite) != 0, opaque = d.alpha != NGL_VK_ALPHA_BLEND;
+  const bool untested = (s1 & kGfxs1NoDepthTest) != 0;
+  ++c.by_offset[n];
+  c.stencil += (s1 & kGfxs1Stencil) != 0;
+  if (untested) ++c.no_test;
+  else if (function == kDepthAlways) ++c.always;
+  else if (function == kDepthEqual) ++c.equal;
+  else if (function == kDepthLess) ++c.less;
+  if (n == 1 || n == 2) {
+    if (!g.known || !turned) {
+      ++c.unplaced;
+    } else {
+      const bool view_model = m.depth_far > 0.5f && m.depth_near > m.depth_far;  // DepthBand's
+      const float range = m.depth_near - m.depth_far;
+      const float scale = view_model || !(std::fabs(range) > 0.01f) ? 1.0f : kSceneDepthNear / std::fabs(range);
+      const float move = float(n) * g.bias * (1.0f / 65536.0f) * (g.slope ? 1.0f : 2.0f) * scale;
+      for (int i = 0; i < 4; ++i) d.view_projection[4 * i + 2] += move * d.view_projection[4 * i + 3];
+      ++c.moved;
+      c.most_move = std::max(c.most_move, std::fabs(move));
+      if (opaque && !writes) {
+        d.decal_alpha = d.alpha;
+        d.alpha = NGL_VK_ALPHA_BLEND;
+        d.blend = NGL_VK_BLEND_DECAL;
+        ++c.to_decal;
+      } else if (!opaque && d.blend == NGL_VK_BLEND_ALPHA) {
+        d.blend = NGL_VK_BLEND_DECAL_ALPHA;
+        ++c.to_decal_alpha;
+      } else {
+        ++(opaque ? c.kept_opaque : c.kept_blend);
+      }
+    }
+  } else if (opaque && !writes && n == 0) {
+    ++c.opaque_no_write;
+  }
+  if ((untested || function == kDepthAlways) && d.alpha == NGL_VK_ALPHA_BLEND) {
+    for (int i = 0; i < 4; ++i) d.view_projection[4 * i + 2] = 0.0f;
+    ++(untested ? c.no_test_honored : c.always_honored);
+  }
 }
 
 // Hands the kept frame's world draws to ngl_vk.
@@ -2771,6 +2382,10 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
   const double asked = REXCVAR_GET(cod4_debug_native_light_scale);
   const float light_scale = asked > 0.0 ? static_cast<float>(asked) : kLightScale;
   bool logged = false;
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the game's polygon offset this frame (GameDepthState), its slope part
+  // on the decal pipelines
+  const GameOffset game_offset = ReadGameOffset(base);
+  ngl_vk_set_decal_depth_bias(0.0f, game_offset.known && game_offset.slope ? game_offset.scale : 0.0f);
   // [waw-decomp-cod4] 08:55: the pages: for each surface lightmap index (FindSurface) the textures its draws read
   // the lightmap from, and how often (logged once). 09:55: and the pages the draws are given (page_of).
   std::map<uint32_t, std::map<uint32_t, uint32_t>> seen;
@@ -2804,8 +2419,9 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       listed += entry;
     }
   }
-  FindWorldPages(base, checked);
-  // the page a draw is lit from: by its surface's lightmap index (FindWorldPages' comment); `none` when the index
+  const uint32_t world_address = TheWorld(base);
+  LogLightmapPages(base, world_address, checked);
+  // the page a draw is lit from: by its surface's lightmap index (kNoLightmapIndex's comment); `none` when the index
   // says it has no lightmap
   auto page_of = [&](const MeshDraw& m, bool& none) -> TextureRef {
     none = false;
@@ -2815,10 +2431,9 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       none = true;
       return TextureRef{};
     }
-    if (g_world_pages.found) {
-      const uint32_t array = LoadU32(base, g_world_pages.world + g_world_pages.offset);
-      const TextureRef ref =
-          TextureAt(base, array + g_world_pages.stride * m.lightmap_index + g_world_pages.inner);
+    if (world_address != 0) {
+      const LoadedWorld world(base, world_address, LoadU32);
+      const TextureRef ref = TextureAt(base, world.LightmapPage(m.lightmap_index));
       if (ref.texture != 0) return ref;
     }
     if (const auto found = checked.find(m.lightmap_index); found != checked.end())
@@ -2849,25 +2464,12 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       std::snprintf(text, sizeof text, "; index %u: %08X (%u draws changed)", index, entry.first, entry.second);
       pages += text;
     }
-    char where[96] = "not found";
-    if (g_world_pages.found)
-      std::snprintf(where, sizeof where, "the world's +0x%X (entries %u bytes apart, the page at +%u)",
-                    g_world_pages.offset, g_world_pages.stride, g_world_pages.inner);
-    REXLOG_INFO("cod4: native side: frame {}: lightmap pages by index, the array {}{}", frame, where, pages);
+    REXLOG_INFO("cod4: native side: frame {}: lightmap pages by index{}", frame, pages);
   }
   uint32_t models = 0;
-  // [waw-decomp-cod4] 2026-11-11 round 5: the registers' way by view (ViewKey), and the static models lit by their
-  // block of the model lighting texture (ModelLightTexels)
-  std::unordered_map<uint64_t, std::array<uint32_t, 2>> votes;  // view -> draws that chose columns, rows
-  for (const MeshDraw& m : kept.meshes)
-    if (m.on_screen_as_columns != m.on_screen_as_rows)
-      ++votes[ViewKey(m)][m.on_screen_as_columns > m.on_screen_as_rows ? 0 : 1];
-  auto columns_of = [&votes](const MeshDraw& m) {
-    const auto found = votes.find(ViewKey(m));
-    if (found == votes.end() || found->second[0] == found->second[1]) return m.columns;
-    return found->second[0] > found->second[1];
-  };
-  uint32_t turned_by_view = 0, models_lit = 0, omni_draws = 0, sky_draws = 0;
+  // [waw-decomp-cod4] 2026-11-11 round 5: the static models lit by their block of the model lighting texture
+  // (ModelLightTexels)
+  uint32_t models_lit = 0, omni_draws = 0, sky_draws = 0;
   uint32_t view_models = 0;  // [cod4-r19f] draws in the view models' depth band (DepthBand)
   // [cod4-r12] 2026-11-24: the sky's box is drawn after the other draws, through the first world surface's
   // view-projection (the box is in the eye-relative world axes that one takes), not the sky draw's own registers:
@@ -2877,21 +2479,10 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     const SkyFaces* sky_faces = nullptr;
     float sky_own_vp[16] = {}, world_vp[16] = {};
     bool have_world_vp = false;
-    ngl_vk_mesh_draw cut{};  // the view's scissor (SplitView), none with one view
+    float shape = 0.0f;  // [split-detail] the width by the height that the game made its picture for
   };
   std::map<std::array<int32_t, 4>, SkyView> views;
-  float extent_w = 0.0f, extent_h = 0.0f;  // [cod4-r19] the viewports' whole extent (SplitView)
-  bool part_seen = false;  // [cod4-r19d] a viewport clearly smaller than the 3D screen: a split-screen player's
-  for (const MeshDraw& m : kept.meshes)
-    if (SaneViewport(m.viewport)) {
-      extent_w = std::max(extent_w, static_cast<float>(m.viewport[0] + m.viewport[2]));
-      extent_h = std::max(extent_h, static_cast<float>(m.viewport[1] + m.viewport[3]));
-      part_seen = part_seen || m.viewport[2] * 3 / 2 < kSplit3DWidth || m.viewport[3] * 3 / 2 < kSplit3DHeight;
-    }
-  if (part_seen) {  // [cod4-r19d] the screen is at least the whole 3D screen, also while one player's part is known
-    extent_w = std::max(extent_w, float(kSplit3DWidth));
-    extent_h = std::max(extent_h, float(kSplit3DHeight));
-  }
+  const split_screen::ViewPlaces places = PlacesOfViews(kept.meshes);  // [split-detail]
   uint32_t split_draws = 0;
   for (const MeshDraw& m : kept.meshes) {
     if (m.model && mode == 6) continue;  // 10:10: mode 6 is mode 0 without the static models
@@ -2935,16 +2526,13 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     d.alpha = AlphaOf(m.state0);
     if (d.alpha == NGL_VK_ALPHA_BLEND) d.blend = ((m.state0 >> 4) & 0xFu) == 2 ? NGL_VK_BLEND_ADD : NGL_VK_BLEND_ALPHA;
     // the world matrix (KeepWorldDraw; for the world's surfaces a move by the eye's place) in Direct3D's row-vector
-    // form, the registers taken the same way as the view-projection's
-    // [waw-decomp-cod4] 2026-11-11 round 5: the way the draw's view chose (columns_of), not the draw's own
-    const bool columns = columns_of(m);
-    turned_by_view += columns != m.columns;
+    // form
     for (int i = 0; i < 4; ++i)
-      for (int r = 0; r < 4; ++r) d.world[4 * i + r] = columns ? m.world_rows[r][i] : m.world_rows[i][r];
+      for (int r = 0; r < 4; ++r) d.world[4 * i + r] = m.world_columns ? m.world_rows[r][i] : m.world_rows[i][r];
     // Direct3D's row-vector matrix from the four registers: as columns, entry [i][r] = register r's part i; as
     // rows, entry [i][r] = register i's part r
     for (int i = 0; i < 4; ++i)
-      for (int r = 0; r < 4; ++r) d.view_projection[4 * i + r] = columns ? m.rows[r][i] : m.rows[i][r];
+      for (int r = 0; r < 4; ++r) d.view_projection[4 * i + r] = m.columns ? m.rows[r][i] : m.rows[i][r];
     // [waw-decomp-cod4] 2026-11-11 round 5: a static model lit by its block of the model lighting texture (else
     // unlit, as before); not in mode 3 (nothing lit there)
     if (m.model && mode != 3) {
@@ -2983,6 +2571,7 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
         d.view_projection[4 * i + 2] = d.view_projection[4 * i + 3] - d.view_projection[4 * i + 2];
     }
     view_models += DepthBand(m.depth_near, m.depth_far, d.view_projection);  // [cod4-r19f]
+    if (!m.sky) GameDepthState(m, game_offset, limit < 0.5f, d);  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1)
     if (!logged && mode == 0 && !quiet) {  // [waw-decomp-cod4] round 6: saved frames only
       logged = true;
       REXLOG_INFO("cod4: native side: frame {}: the first draw's registers: x {:.4f} {:.4f} {:.4f} {:.2f}, y {:.4f} "
@@ -2994,12 +2583,10 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
     }
     // [cod4-r9] 2026-11-24: the sky's draw as the box of its cube's faces (SkyFacesFor), seen through the same
     // view-projection (its depth already turned over), unlit and without fog as the sky's pixel shader is
-    split_draws += SplitView(m.viewport, extent_w, extent_h, d);  // [cod4-r19]
     SkyView& view = views[m.viewport];
-    if (d.scissor_width > 0) {
-      view.cut.scissor_x = d.scissor_x, view.cut.scissor_y = d.scissor_y;
-      view.cut.scissor_width = d.scissor_width, view.cut.scissor_height = d.scissor_height;
-    }
+    if (!m.model && !m.dynamic && m.surface >= 0) view.shape = split_screen::ShapeOf(d.view_projection);
+    places.MoveInto(m.viewport, d.view_projection);
+    split_draws += places.IsPart(m.viewport);
     if (m.sky) {
       if (const SkyFaces* faces = SkyFacesFor(base, m.cube)) {
         view.sky_faces = faces;  // [cod4-r12] drawn after the loop (below)
@@ -3012,7 +2599,7 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       std::memcpy(view.world_vp, d.view_projection, sizeof view.world_vp);
       view.have_world_vp = true;
     }
-    draws.push_back(d);
+    places.AddDraw(m.viewport, d, draws);
   }
   for (auto& entry : views) {
     SkyView& view = entry.second;
@@ -3036,9 +2623,7 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
         s.alpha = NGL_VK_ALPHA_OPAQUE;
         for (int i = 0; i < 16; ++i) s.world[i] = (i % 5 == 0) ? 1.0f : 0.0f;
         std::memcpy(s.view_projection, vp, sizeof s.view_projection);
-        s.scissor_x = view.cut.scissor_x, s.scissor_y = view.cut.scissor_y;  // [cod4-r19] its view's part
-        s.scissor_width = view.cut.scissor_width, s.scissor_height = view.cut.scissor_height;
-        draws.push_back(s);
+        places.AddDraw(entry.first, s, draws);  // [cod4-r19] its view's part
       }
       if (mode == 0 && !quiet) {
         std::string where;
@@ -3060,6 +2645,15 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       }
     }
   }  // [cod4-r19] each view
+  if (split_screen::ViewLog::On()) {  // [split-detail] 2026-12-22
+    static split_screen::ViewLog log("cod4");
+    for (const auto& [viewport, view] : views) log.View("3D", viewport, view.shape);
+    for (const auto& [viewport, count] : kept.viewports_2d)
+      log.View("2D", viewport, float(viewport[2]) / float(viewport[3]));
+    for (const Draw2D& d : kept.draws_2d)
+      log.Cover(NameOf(base, d.material), d.view, kept.corners_2d.data() + d.first, d.count);
+    log.Write(frame, places.Text());
+  }
   if (mode == 0 && !quiet) {  // [cod4-r19] the world draws' viewports, and how many were moved into their part
     std::string listed_views;
     for (const auto& [viewport, count] : kept.viewports_3d) {
@@ -3067,16 +2661,15 @@ void SetMeshes(const uint8_t* base, uint64_t frame, const Frame& kept, int mode,
       std::snprintf(entry, sizeof entry, " %d,%d %dx%d:%u", viewport[0], viewport[1], viewport[2], viewport[3], count);
       listed_views += entry;
     }
-    REXLOG_INFO("cod4: native split 3D: frame {}: viewports:{}; extent {:.0f}x{:.0f}; {} draws moved into their part; "
+    REXLOG_INFO("cod4: native split 3D: frame {}: viewports:{}; {}; {} draws moved into their part; "
                 "target {}x{}; {} draws in the view models' depth band", frame,  // [cod4-r19f]
-                listed_views.empty() ? " none" : listed_views, extent_w, extent_h, split_draws, g_picture_width,
+                listed_views.empty() ? " none" : listed_views, places.Text(), split_draws, g_picture_width,
                 g_picture_height, view_models);
   }
   ngl_vk_set_meshes(draws.data(), static_cast<uint32_t>(draws.size()));
   ngl_vk_set_sun_shadow(nullptr, nullptr);
   summary = std::to_string(draws.size()) + " world draws (" + std::to_string(models) + " of them static models', " +
-            std::to_string(models_lit) + " models lit by their light's texture, " + std::to_string(turned_by_view) +
-            " with their registers' way taken from their view, " +
+            std::to_string(models_lit) + " models lit by their light's texture, " +
             std::to_string(textured) + " textured, " + std::to_string(lightmapped) + " lightmapped, " +
             std::to_string(turned) + " with the depth turned over, " + std::to_string(built) + " meshes made, " +
             std::to_string(failed) + " not made, " + std::to_string(omni_draws) + " with omni lights, " +
@@ -3140,6 +2733,17 @@ std::vector<V> Clip(const std::vector<V>& poly, int axis, float edge, float side
 // Draws a kept frame natively and hands the picture to the helper thread. [waw-decomp-cod4] 2026-11-11 round 6: with
 // cod4_native_vulkan every frame, each picture handed to the window (cod4_native_window.h); only the saved frames (the
 // check's) are logged, read back and saved then.
+// [waw-decomp] 2026-12-08 stale C4-1: the drawn frame's other parts' films (SplitJoin) for DrawFrame
+struct SplitFilm {
+  std::array<int32_t, 4> part{};
+  bool on = false;
+  Film film{};
+};
+std::vector<SplitFilm> g_split_films;
+std::array<int32_t, 4> g_split_own_part{};
+bool g_split_own = false;
+uint64_t g_split_film_parts = 0;  // parts given their own film so far (logged with the frame's summary)
+
 void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   if (g_state < 0) return;
   const bool saved = SavedFrame(frame);
@@ -3218,7 +2822,15 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   uint32_t textures_used = 0, texture_room = 0;
   ngl_vk_room(&textures_used, &texture_room, nullptr, nullptr);
   const bool textures_full = texture_room > 0 && textures_used > texture_room / 4 * 3;
-  if (g_forget || textures_full || corners_used > (NativeVulkanOn() ? corner_room / 4 * 3 : corner_room / 2)) {
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): and at a new world (NoteWorld), once per level, logged every time
+  if (g_world.changed)
+    REXLOG_INFO("cod4: native side: frame {}: a new world, \"{}\" at {:08X} (was {}): everything made is forgotten "
+                "({} of {} textures in ngl_vk, {} kept here, {} lightmaps, {} of {} mesh corners)", frame, g_world.name,
+                g_world.address, g_world.was, textures_used, texture_room, g_textures.size(), g_lightmaps.size(),
+                corners_used, corner_room);
+  if (g_forget || textures_full || g_world.changed ||
+      corners_used > (NativeVulkanOn() ? corner_room / 4 * 3 : corner_room / 2)) {
+    g_world.changed = false;  // [acct2-bro] 2026-11-28 iw3fix1128 (A3)
     static int forgets_logged = 0;
     if (NativeVulkanOn() && forgets_logged < 12) {
       ++forgets_logged;
@@ -3284,6 +2896,11 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
       extent_w = std::max(extent_w, d.view[0] + d.view[2]);
       extent_h = std::max(extent_h, d.view[1] + d.view[3]);
     }
+    if (g_split_own) {  // [split-detail] 2026-12-22: also while the other players' views are still to come
+      const f2::DrawSizes game = f2::DrawSizesNow();
+      extent_w = std::max(extent_w, float(game.screen_width));
+      extent_h = std::max(extent_h, float(game.screen_height));
+    }
     if (extent_w > 0 && extent_h > 0) {
       screen_width = extent_w;
       screen_height = extent_h;
@@ -3329,7 +2946,26 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
     // picture, the gun included, so no depth is kept (keep_depth 0). ngl_vk applies it only in a frame with meshes;
     // the picture read back then has it, so the CPU's ApplyFilm is skipped for it (below)
     const bool film_on_gpu = film_on && mode == 0 && on_gpu && !kept.meshes.empty();
-    if (film_on_gpu) ngl_vk_set_film_tweak(film.bias, film.base, film.delta, 0.0f);
+    // [waw-decomp] 2026-12-08 stale C4-1: in split screen each part's own film inside its rectangle
+    // (cod4_native_film_per_part; ngl_vk_set_post_view), a part with none left as drawn
+    bool per_part = false;
+#if defined(NGL_VK_POST_VIEWS)
+    if (g_split_own && mode == 0 && on_gpu && !kept.meshes.empty() && REXCVAR_GET(cod4_native_film_per_part)) {
+      per_part = true;
+      int view = 0;
+      const split_screen::ViewPlaces places = PlacesOfViews(kept.meshes);  // [split-detail]
+      auto give = [&view, &places](const std::array<int32_t, 4>& p, bool on, const Film& pf) {
+        if (!on || view >= NGL_VK_POST_VIEWS) return;
+        ngl_vk_set_post_view(view++, places.Fractions(p).data());
+        ngl_vk_set_film_tweak(pf.bias, pf.base, pf.delta, 0.0f);
+      };
+      give(g_split_own_part, film_on, film);
+      for (const SplitFilm& other : g_split_films) give(other.part, other.on, other.film);
+      ngl_vk_set_post_view(-1, nullptr);
+      g_split_film_parts += static_cast<uint64_t>(view);
+    }
+#endif
+    if (film_on_gpu && !per_part) ngl_vk_set_film_tweak(film.bias, film.base, film.delta, 0.0f);
     const auto draw_start = std::chrono::steady_clock::now();
     const ngl_vk_vertex none{};
     if (quads.size() > kMax2DCorners) quads.resize(kMax2DCorners);
@@ -3545,24 +3181,17 @@ struct SplitPartKept {
   Frame frame;
   uint64_t at = 0;
   std::array<int32_t, 4> part{};  // [cod4-r19e] its rectangle
+  bool film_on = false;  // [waw-decomp] 2026-12-08 stale C4-1: its film, read at its own frame's end (SplitKeep)
+  Film film{};
 };
 std::map<std::pair<int32_t, int32_t>, SplitPartKept> g_split_parts;
 
-// The part a frame's scene is drawn in: its world draws' one viewport, when that is a split-screen player's (clearly
-// smaller than the 3D screen and inside it); false for one view, or for a frame whose draws have more than one.
+// The part a frame's scene is drawn in: its draws' one viewport, when that is a split-screen player's (not the whole 3D
+// screen); false for one view, or for a frame whose draws have more than one.
 bool SplitPartOf(const Frame& f, std::array<int32_t, 4>& part) {
-  bool any = false;
-  for (const MeshDraw& m : f.meshes) {
-    if (!SaneViewport(m.viewport)) continue;
-    if (!any) {
-      part = m.viewport;
-      any = true;
-    } else if (m.viewport != part) {
-      return false;
-    }
-  }
-  return any && (part[2] * 3 / 2 < kSplit3DWidth || part[3] * 3 / 2 < kSplit3DHeight) &&
-         part[0] + part[2] <= kSplit3DWidth && part[1] + part[3] <= kSplit3DHeight;
+  const auto only = PlacesOfViews(f.meshes).OnlyPart();
+  if (only) part = *only;
+  return only.has_value();
 }
 
 // What of a joined frame is its own (the first draws and corners), to be kept for the next frames (SplitKeep).
@@ -3577,10 +3206,14 @@ struct SplitOwn {
 SplitOwn SplitJoin(uint64_t frame, Frame& kept) {
   SplitOwn own;
   std::array<int32_t, 4> part{};
+  g_split_films.clear();  // [waw-decomp] 2026-12-08 stale C4-1
+  g_split_own = false;
   if (!SplitPartOf(kept, part)) {
     g_split_parts.clear();
     return own;
   }
+  g_split_own = true;
+  g_split_own_part = part;
   own.split = true;
   own.key = {part[0], part[1]};
   own.part = part;
@@ -3593,6 +3226,7 @@ SplitOwn SplitJoin(uint64_t frame, Frame& kept) {
       continue;
     }
     if (it->first != own.key) {
+      g_split_films.push_back({it->second.part, it->second.film_on, it->second.film});  // stale C4-1
       const Frame& other = it->second.frame;
       kept.meshes.insert(kept.meshes.end(), other.meshes.begin(), other.meshes.end());
       const uint32_t first_corner = static_cast<uint32_t>(kept.corners_2d.size());
@@ -3629,6 +3263,10 @@ void SplitKeep(const uint8_t* base, uint64_t frame, Frame& kept, const SplitOwn&
   SplitPartKept& slot = g_split_parts[own.key];
   slot.part = own.part;
   slot.at = frame;
+  {  // [waw-decomp] 2026-12-08 stale C4-1: this part's film now, from this frame's own view (not at a later frame)
+    std::string settings;
+    slot.film_on = FilmFrom(base, kept.film_view, slot.film, settings);
+  }
   Frame& f = slot.frame;
   f.meshes.assign(std::make_move_iterator(kept.meshes.begin()),
                   std::make_move_iterator(kept.meshes.begin() + static_cast<std::ptrdiff_t>(own.meshes)));
@@ -3648,6 +3286,9 @@ void SplitKeep(const uint8_t* base, uint64_t frame, Frame& kept, const SplitOwn&
 // The kept frame's end, on the back end's render thread.
 void FrameEnd(const uint8_t* base) {
   const uint64_t frame = g_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+#if defined(COD4_NGL_VK)
+  NoteWorld(base);  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): every frame's end
+#endif
   if (!DrawnFrame(frame)) return;  // [waw-decomp-cod4] round 6: or every frame (cod4_native_vulkan)
   Frame kept;
   {
@@ -3660,6 +3301,20 @@ void FrameEnd(const uint8_t* base) {
   const SplitOwn own = SplitJoin(frame, kept);  // [cod4-r19d] split screen: every player's part in every frame
   DrawFrame(base, frame, kept);
   SplitKeep(base, frame, kept, own);
+  if (NativeVulkanOn() && frame % kKeepEvery == 0) {  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): GameDepthState
+    const DecalCensus& e = g_decals;
+    REXLOG_INFO("cod4: native Vulkan: frame {}: iw3fix depth: polygon offset 0/1/2/3 in {} {} {} {} draws; moved {} "
+                "(at most {:.2e}): to decals {}, to alpha decals {}, kept opaque {}, kept on another blend {}; not "
+                "moved (z not turned or no dvars) {}; opaque without depth write and no offset {}; no depth test {} "
+                "({} given z 0), ALWAYS {} ({} given z 0), LESS {}, EQUAL {}; stencil {}", frame, e.by_offset[0],
+                e.by_offset[1], e.by_offset[2], e.by_offset[3], e.moved, e.most_move, e.to_decal, e.to_decal_alpha,
+                e.kept_opaque, e.kept_blend, e.unplaced, e.opaque_no_write, e.no_test, e.no_test_honored, e.always,
+                e.always_honored, e.less, e.equal, e.stencil);
+    g_decals = DecalCensus{};
+    if (REXCVAR_GET(cod4_native_film_per_part))  // [waw-decomp] 2026-12-08 stale C4-1: the A/B's count
+      REXLOG_INFO("cod4: native Vulkan: frame {}: film per part: {} parts given their own film so far ({} parts kept "
+                  "now)", frame, g_split_film_parts, g_split_parts.size());
+  }
 #else
   (void)base;
   if (frame == kKeepEvery && SavedFrame(frame))

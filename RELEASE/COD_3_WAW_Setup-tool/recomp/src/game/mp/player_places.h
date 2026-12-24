@@ -7,7 +7,8 @@
 
 namespace cod3::mp {
 
-// The game keeps 24 places, numbers 0 to 23. In its own records 24 stands for "no place yet".
+// Says whether a number names one of the game's places for players. The game keeps 24, numbers 0 to 23; in its own
+// records 24 stands for "no place yet".
 class PlayerPlaces {
  public:
   static bool Has(uint32_t number) { return number < kPlaces; }

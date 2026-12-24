@@ -16,8 +16,9 @@ import tempfile
 import threading
 import zlib
 from collections import deque
+from contextlib import closing
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Callable, Deque, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 
 class SevenZipError(Exception):
@@ -98,6 +99,11 @@ class SevenZipArchive:
     spread over the whole file."""
     # The line between what 7-Zip says about the archive itself and its list of files.
     LIST_STARTS_BELOW = "-" * 10
+    # A list longer than this is no camo pack's: a hundred thousand files with long names take a quarter of it.
+    LONGEST_LIST_BYTES = 128 * 1024 * 1024
+    # 7-Zip goes through the whole archive in each run. After so many in a row that brought no whole file, the rest is
+    # taken for damaged too: of an archive that was cut short, every file behind the cut would cost a run of its own.
+    MOST_RUNS_IN_VAIN = 4
 
     def __init__(self, seven_zip: "SevenZip", path: Path) -> None:
         self.path = Path(path)
@@ -117,16 +123,49 @@ class SevenZipArchive:
         don't take all of them: that ends the program."""
         names = set(names)
         wanted = deque(entry for entry in self.entries if entry.name in names and not entry.is_locked)
-        while wanted:
-            with NameList(entry.name for entry in wanted) as list_of_names, \
-                    self._seven_zip.run("x", "-so", list_of_names.switch, archive=self.path) as output:
-                all_whole = True
-                while wanted and all_whole:
-                    entry = wanted.popleft()
-                    data = output.read(entry.size)
-                    all_whole = entry.is_whole(data)
-                    yield entry, data if all_whole else None
-                # Behind a damaged file, the bytes of the others can't be told apart: they come in a new run.
+        runs_in_vain = 0
+        while wanted and runs_in_vain < self.MOST_RUNS_IN_VAIN:
+            runs_in_vain += 1
+            with closing(self._one_run(wanted)) as run:
+                for entry, data in run:
+                    if data:
+                        runs_in_vain = 0
+                    yield entry, data
+        for entry in wanted:
+            yield entry, None
+
+    def _one_run(self, wanted: Deque[PackedEntry]) -> Iterator[Tuple[PackedEntry, Optional[bytes]]]:
+        """Takes from `wanted` what one run of 7-Zip gives, at least one file. A damaged file can come out shorter than
+        it should be, and then nobody knows where the next one starts. So the run goes on behind a damaged file only
+        when the next one's checksum says that it is whole; else that one is the first of a new run."""
+        with NameList(entry.name for entry in wanted) as list_of_names, \
+                self._seven_zip.run("x", "-so", list_of_names.switch, archive=self.path) as output:
+            behind_a_damaged_one = False
+            while wanted:
+                entry = wanted[0]
+                data = output.read(entry.size)
+                is_whole = entry.is_whole(data)
+                if behind_a_damaged_one and entry.size and not (is_whole and entry.checksum is not None):
+                    return
+                behind_a_damaged_one = not is_whole or (behind_a_damaged_one and not entry.size)
+                wanted.popleft()
+                yield entry, data if is_whole else None
+
+    def pieces_of(self, entry: PackedEntry, most: int) -> Iterator[bytes]:
+        """One file, at most so many bytes at a time, for a file that is too large to be held in memory. Raises
+        SevenZipError when what came turns out to be damaged."""
+        left, checksum = entry.size, 0
+        with NameList([entry.name]) as list_of_names, \
+                self._seven_zip.run("x", "-so", list_of_names.switch, archive=self.path) as output:
+            while left:
+                piece = output.read(min(most, left))
+                if not piece:
+                    break
+                left -= len(piece)
+                checksum = zlib.crc32(piece, checksum)
+                yield piece
+        if left or (entry.checksum is not None and checksum != entry.checksum):
+            raise SevenZipError("can't be unpacked (its archive is damaged there)")
 
     def read(self, names: Iterable[str]) -> Dict[str, bytes]:
         """The bytes of these files. A file that is damaged or locked is missing in the answer. All of them are held in
@@ -135,7 +174,9 @@ class SevenZipArchive:
 
     def _read_list(self) -> List[PackedEntry]:
         with self._seven_zip.run("l", "-slt", archive=self.path) as output:
-            text = output.read().decode("utf-8", "surrogateescape")
+            text = output.read(self.LONGEST_LIST_BYTES).decode("utf-8", "surrogateescape")
+            if output.read(1):
+                raise SevenZipError("its list of files is longer than this tool reads")
             if not output.ended_well() and self.LIST_STARTS_BELOW not in text:
                 raise SevenZipError(self._why_not_opened(output.errors))
         entries, properties = [], {}

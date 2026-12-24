@@ -21,8 +21,7 @@ struct ReadOutcome {
 
 class CamoReadingThread {
  public:
-  // Reads files of `folder`, whose pictures are for `use`.
-  CamoReadingThread(std::filesystem::path folder, PictureUse use);
+  explicit CamoReadingThread(std::filesystem::path folder);
 
   // Queues <folder>/<id>.c3camo. False when the queue is full: ask again in a later frame.
   bool Ask(const std::string& id, const PrepareRules& rules) { return reader_.Ask({id, rules}); }
@@ -39,8 +38,7 @@ class CamoReadingThread {
   ReadOutcome Read(const Request& request) const;
 
   const std::filesystem::path folder_;
-  const PictureUse use_;
-  BackgroundReader<Request, ReadOutcome> reader_;   // last: its thread uses the two above
+  BackgroundReader<Request, ReadOutcome> reader_;   // last: its thread uses the folder
 };
 
 }  // namespace cod3::camo

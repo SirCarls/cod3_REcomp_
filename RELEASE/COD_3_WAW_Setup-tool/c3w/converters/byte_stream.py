@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import struct
-from typing import Union
+from typing import List, Union
 
 from .byte_cursor import ByteCursor
 from .errors import ConversionError
 
 
 class ByteStream:
+    """Reads a file from front to back and refuses every step past its end."""
     LONGEST_TEXT = 1024
 
-    def __init__(self, data: bytes, what: str, start: int = 0) -> None:
+    LOWEST_BYTE_FIRST, HIGHEST_BYTE_FIRST = "<", ">"       # as struct writes them; PCs, and the PS3 and Xbox 360
+
+    def __init__(self, data: bytes, what: str, start: int = 0, byte_order: str = LOWEST_BYTE_FIRST) -> None:
         """what: for the error text, "a .semodel file"."""
+        self.byte_order = byte_order
         self._cursor = ByteCursor(data, what)
         self.at = start
 
@@ -22,10 +26,15 @@ class ByteStream:
         return len(self._cursor.data) - self.at
 
     def take(self, layout: str) -> tuple:
-        """The next numbers, as struct writes a layout ("H3f"), lowest byte first."""
-        values = self._cursor.unpack("<" + layout, self.at)
-        self.at += struct.calcsize("<" + layout)
+        """The next numbers, as struct writes a layout ("H3f"), in the stream's byte order."""
+        values = self._cursor.unpack(self.byte_order + layout, self.at)
+        self.at += struct.calcsize(self.byte_order + layout)
         return values
+
+    def rows(self, layout: str, count: int) -> List[tuple]:
+        """The next `count` rows of numbers, each of the same layout."""
+        layout = self.byte_order + layout
+        return list(struct.iter_unpack(layout, self.bytes(struct.calcsize(layout) * count)))
 
     def number(self, layout: str) -> Union[int, float]:
         """The next single number."""

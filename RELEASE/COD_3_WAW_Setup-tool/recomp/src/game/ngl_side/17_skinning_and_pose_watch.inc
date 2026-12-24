@@ -6,34 +6,6 @@ namespace cod3::ngl_side {
 namespace {
 #if defined(COD3_NGL_VK)
 
-// [rexglue-native thread2 helper impactmark] 2026-12-07: the im1 line (cod3_debug_ngl_side, every 5 s of real time,
-// so the same at every cap and with no picture frame needed): the impact-mark nodes the lists held, how many were
-// drawn and how many marks that was, and why any was left out. The WaW thread's 12-07 A/B logged none because their
-// reasons only reach the log on picture frames, and the last of those (frame 4800) came before the shots.
-namespace impactlog {
-uint64_t nodes = 0, drawn = 0, marks = 0, frames = 0, frames_with = 0;
-std::map<std::string, uint64_t> left_out;
-std::chrono::steady_clock::time_point last{};
-bool Frame(uint64_t frame, int nodes_this_frame) {  // true when it wrote its line
-  ++frames;
-  if (nodes_this_frame > 0) ++frames_with;
-  nodes += static_cast<uint64_t>(std::max(0, nodes_this_frame));
-  const auto now = std::chrono::steady_clock::now();
-  if (last.time_since_epoch().count() == 0) last = now;
-  if (now - last < std::chrono::seconds(5)) return false;
-  last = now;
-  std::string why;
-  for (const auto& [reason, n] : left_out) why += (why.empty() ? "" : ", ") + reason + " x" + std::to_string(n);
-  REXLOG_INFO("cod3: ngl side: im1 frame {}: impact marks over {} frames: {} cdDynamicDecal nodes in the lists ({} "
-              "frames with any), {} drawn natively ({} marks; cod3_native_impact_marks {}), left out: {}",
-              frame, frames, nodes, frames_with, drawn, marks, REXCVAR_GET(cod3_native_impact_marks) ? "on" : "off",
-              why.empty() ? "none" : why);
-  nodes = drawn = marks = frames = frames_with = 0;
-  left_out.clear();
-  return true;
-}
-}  // namespace impactlog
-
 // Skinned surfaces (their declaration has BLENDINDICES as UBYTE4 and BLENDWEIGHT as UBYTE4N// Skinned surfaces (their declaration has BLENDINDICES as UBYTE4 and BLENDWEIGHT as UBYTE4N, run side18): each of a
 // vertex's four index bytes names a palette slot and the weight byte in the same place its share; slot s is the
 // skeleton's bone given by the 16-bit number at surface +0x70 + 2s; the object holds the bones' matrices (+0xA4 their

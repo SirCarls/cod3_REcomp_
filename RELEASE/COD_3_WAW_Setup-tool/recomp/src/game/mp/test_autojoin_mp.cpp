@@ -475,13 +475,12 @@ void RouteLine(uint8_t* base, uint32_t system, const char* what) {
 
 }  // namespace
 
-// [rexglue-native thread2 land] 2026-12-01: InGameMenuSystem__vfunc_16 (0x824DBAA8, the in-match system's update)
-// is hooked by post_effects.cpp (P16, the menus' blur arm guard; one hook a function); its hook calls this first.
-namespace cod3::mp_test {
-void MenuRouteUpdate(uint8_t* base, uint32_t system) {
-  if (REXCVAR_GET(cod3_debug_menu_route)) RouteLine(base, system, "update");  // tr2 (debug, off)
+// InGameMenuSystem__vfunc_16 (0x824DBAA8): the in-match system's update.
+REX_EXTERN(__imp__InGameMenuSystem__vfunc_16);
+REX_HOOK_RAW(InGameMenuSystem__vfunc_16) {
+  if (REXCVAR_GET(cod3_debug_menu_route)) RouteLine(base, ctx.r3.u32, "update");  // tr2 (debug, off)
+  __imp__InGameMenuSystem__vfunc_16(ctx, base);
 }
-}  // namespace cod3::mp_test
 
 // [rexglue-native thread2] 2026-12-01 src3 (cod3_debug_menu_route, debug, off): 0x824C9D18 sets a client's spawn
 // page state (generated cod3mp_recomp.39.cpp): pages[11] of *(0x82C6B1FC + 208 + 4 * r4), its +0x4C = r3, then

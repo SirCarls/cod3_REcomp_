@@ -14,6 +14,12 @@
 #include "game/camo/camo_system.h"
 #include "game/ngl_renderer_textures.h"
 
+#if defined(COD3_NGL_VK)
+extern "C" {
+#include "ngl_vk.h"
+}
+#endif
+
 REXCVAR_DEFINE_BOOL(cod3_camo, true, "cod3/Display",
                     "With cod3_native_vulkan, the camos chosen in F2 (GAME > Camos) on the first-person guns. Off: "
                     "every gun exactly as the game draws it (the kill switch)");
@@ -22,11 +28,12 @@ REXCVAR_DEFINE_STRING(cod3_camo_choices, "", "cod3/Display",
                       "(player 1-4, the gun as its own textures name it, or * for every gun, a camo of "
                       "data/cod3/camos/index.tsv)");
 REXCVAR_DEFINE_INT32(cod3_camo_strength, 100, "cod3/Display",
-                     "How strongly a chosen camo covers the gun, in percent (100 = fully, as in Black Ops)")
+                     "How strongly a chosen camo covers the gun, its shine included, in percent (100 = fully, as in "
+                     "Black Ops)")
     .range(0, 100);
 REXCVAR_DEFINE_INT32(cod3_camo_crawl, 100, "cod3/Display",
-                     "How fast moving camos move (crawling ones and flip books alike), in percent of their own speed "
-                     "(0 = still, 100 = as imported)")
+                     "How fast moving camos move (crawling ones, flip books and glows alike), in percent of their own "
+                     "speed (0 = still, 100 = as imported)")
     .range(0, 400);
 REXCVAR_DEFINE_INT32(cod3_camo_largest_side, 0, "cod3/Display",
                      "The largest side a camo is used at, in pixels (0 = its full size, the default). Lower it on a "
@@ -108,15 +115,25 @@ void BeginFrame() {
 }
 
 bool LayerFor(int player, std::string_view weapon, Layer* out) {
-  camo::GunLayer layer;
-  if (!out || !Camos::Get().system.LayerFor(player, weapon, &layer)) return false;
-  out->color = layer.colour_texture;
-  out->mean[0] = layer.mean.red, out->mean[1] = layer.mean.green, out->mean[2] = layer.mean.blue;
-  out->scale = layer.scale;
-  out->offset[0] = layer.offset_u, out->offset[1] = layer.offset_v;
-  out->strength = layer.strength;
-  return true;
+  return Camos::Get().system.LayerFor(player, weapon, out);
 }
+
+#if defined(COD3_NGL_VK)
+void PutOn(const Layer& layer, ngl_vk_mesh_draw* draw) {
+  draw->camo_texture = layer.colour;
+  draw->camo_specular_texture = layer.specular;
+  draw->camo_environment_texture = layer.environment;
+  draw->camo_glow_texture = layer.glow;
+  draw->camo_scale = layer.scale;
+  draw->camo_slide[0] = layer.pattern.right, draw->camo_slide[1] = layer.pattern.down;
+  draw->camo_glow_slides[0] = layer.glow_first.right, draw->camo_glow_slides[1] = layer.glow_first.down;
+  draw->camo_glow_slides[2] = layer.glow_second.right, draw->camo_glow_slides[3] = layer.glow_second.down;
+  draw->camo_strength = layer.strength;
+  draw->camo_is_paint = layer.is_paint ? 1u : 0u;
+}
+#else
+void PutOn(const Layer&, ngl_vk_mesh_draw*) {}
+#endif
 
 void Forget() { Camos::Get().system.Forget(); }
 

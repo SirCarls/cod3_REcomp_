@@ -55,10 +55,13 @@
 #include <string.h>
 
 #include "recomp_types.h"
+#include "bro_settings.h"         /* [waw-decomp/bro1] 2026-11-30 display.mesh_lod */
 #include "xbox_memory_layout.h"     /* MEM32 */
 #include "ngl_mesh.h"
+#include "ngl_frame_clock.h"     /* [waw-decomp/bro1] 2026-12-01 C5 ngl_frame_clock_shader_seconds */
 #include "ngl_scene.h"         /* ngl_call_game */
 #include "ngl_texture_load.h"  /* ngl_texture_lookup */
+#include "bro_viewstate.h"     /* [waw-decomp/bro1] 2026-12-01 P9 (BRO_VIEWSTATE_CHECK=1) */
 int bro_server_step_skeleton_state(uint32_t bone_ptr);     /* [waw-decomp/bro1] 2026-11-30 bro_server_step.c */
 
 #define NGL_CUR_SCENE       0x0090259Cu
@@ -69,12 +72,24 @@ int bro_server_step_skeleton_state(uint32_t bone_ptr);     /* [waw-decomp/bro1] 
 #define SCENE_FOG_COLOR     0x3A0u      /* nglSetFogColor: red, green, blue (floats, 0..1), then 1 */
 #define NGL_UPDATE_SCENE    0x0005FC90u /* nglUpdateScene, the game's own */
 #define NGL_LIGHT_SET       0x00902E44u /* the current light set (nglCreateLightSet makes one and makes it current) */
+#define NGL_FRAME_LIGHT_SET 0x00902E40u /* [waw-decomp/bro1] 12-01 the frame's own (ngl_scene_begin_frame keeps it) */
 #define SCENE_LIGHT_SET     0x314u      /* the scene's own, for a mesh with none (nglSelectMeshLightSet) */
 #define SCENE_ASPECT_FOV    0x3BCu      /* aspect, field of view, near, far (floats) */
 #define CDWORLD_REGISTER    0x000531C0u /* cdWorld's Register function (classes below) */
 
 static float world_fov;     /* [acct2-bro] 2026-11-08 ngl_mesh_world_fov: the world's scene's field of view */
 static uint32_t world_lists;    /* [acct2-bro] 2026-11-08 ngl_mesh_world_lists */
+
+/* [waw-decomp/bro1] 2026-12-01 P9 (bro_viewstate.h, BRO_VIEWSTATE_CHECK=1): this file's program-wide slots that hold
+ * one scene's value (world_fov, the shadow projector, the current light set taken as a fallback) and the per-draw
+ * snapshots of a scene taken when a mesh is added (camera, fog, light set), which the Xbox reads when it renders. */
+static struct bro_viewstate_slot vs_world_fov = { .name = "world_fov (ngl_mesh.c)" };
+static struct bro_viewstate_slot vs_projector = { .name = "shadow projector (ngl_mesh.c)" };
+static struct bro_viewstate_slot vs_light_fallback = { .name = "current light set (ngl_mesh.c read_lights)" };
+static struct bro_viewstate_slot vs_camera = { .name = "scene camera at add vs render (ngl_mesh.c)" };
+static struct bro_viewstate_slot vs_fog = { .name = "scene fog at add vs render (ngl_mesh.c)" };
+static struct bro_viewstate_slot vs_scene_lights = { .name = "scene light set at add vs render (ngl_mesh.c)" };
+static uint32_t projector_record;   /* the record the projector rows came from (P9 check only) */
 
 float ngl_mesh_world_fov(void)
 {
@@ -88,6 +103,11 @@ uint32_t ngl_mesh_world_lists(void)
 #define TEXTURE_FRAME_PARAM 0x00902918u /* the texture-frame param's number among a draw's params */
 #define LIGHT_SET_PARAM     0x00902914u /* the light-set param's number (nglSelectMeshLightSet 0x0006FE00) */
 #define DECAL_BIAS_PARAM    0x0090291Cu /* [waw-decomp/bro1] the decal depth bias param's number (ShaderPCUV_Draw) */
+#define UV_ANIM_PARAM       0x00902908u /* [waw-decomp/bro1] 2026-12-07 B2: the UV-anim param's number (cdSimpleUVAnim_GetUVParams 0x4D560) */
+#define UV_ANIM_DEFAULT     0x007B5B80u /* [waw-decomp/bro1] 2026-12-07 B2: its 16 bytes for a draw without the param */
+#define UV_ANIM_ROW         0x30u       /* [waw-decomp/bro1] 2026-12-07 B2: the param points at a 4 x 4; GetUVParams copies row 3 */
+#define CDSIMPLEUVANIM_REGISTER 0x0004D400u /* [waw-decomp/bro1] 2026-12-07 B2 */
+static void uv_anim_param(uint32_t block, float shift[2]);    /* [waw-decomp/bro1] 2026-12-07 B2 */
 #define DEFAULT_PARAMS      0x009028F8u /* the param block nglListAddMesh keeps for a draw given none */
 #define PARAMS_SCALE        0x02u       /* nglMeshParams flag: scale the matrix's rows by +0x10/+0x14/+0x18 */
 #define PARAMS_SCALE_XYZ    0x10u       /* (nglScaleMeshMatrix 0x00068680) */
@@ -103,7 +123,7 @@ uint32_t ngl_mesh_world_lists(void)
 #define MESH_CENTER         0x20u
 #define MESH_RADIUS         0x30u
 
-#define MAX_DRAWS           4096        /* meshes kept a frame */
+#define MAX_DRAWS           4096        /* meshes kept a frame at first: the room doubles when a frame needs more */
 #define MAX_SECTION_CORNERS 65536u      /* 16-bit indices */
 #define FAR_AWAY            1.0e6f      /* a corner further out than this isn't a float position */
 
@@ -129,8 +149,11 @@ uint32_t ngl_mesh_world_lists(void)
 /* Direct3D's primitive types (the Xbox's numbering) */
 enum { PRIM_TRIANGLE_LIST = 5, PRIM_TRIANGLE_STRIP = 6, PRIM_TRIANGLE_FAN = 7, PRIM_QUAD_LIST = 8 };
 
-static struct ngl_mesh_draw draws[MAX_DRAWS];
-static unsigned draw_count;
+/* [waw-decomp/bro1] 2026-12-01 the frame's meshes: the room starts at MAX_DRAWS and doubles when a frame needs more,
+ * so no mesh is ever dropped by its place in the order (the gun and hands came last and went first); a refused
+ * allocation is the only drop, counted and logged at once. The peak a frame is logged every 600 frames. */
+static struct ngl_mesh_draw *draws;
+static unsigned draw_count, draw_room, draw_peak;
 static unsigned long frames, dropped;
 static unsigned long skin_draws, skin_odd, skin_world_odd, skin_world_odd_shadow;  /* BRO_SKIN_WATCH (watch_skin) */
 static int skin_watch_on(void);
@@ -419,20 +442,26 @@ static uint32_t unit_byte(float f)
 
 /* The scene's fog (nglSetFog, nglSetFogColor) into a draw, the way the classes' vertex programs get it: the amount
  * goes from the first value to the second between start and end. Logged when it changes (the first 20 times). */
+/* [waw-decomp/bro1] 2026-12-01 a scene's fog as read_fog keeps it, without its log (the P9 check reads it too) */
+static void fog_values(uint32_t scene, float f[7], float fog[3], uint32_t *fog_color)
+{
+    for (int i = 0; i < 4; i++)
+        f[i] = read_float(scene + SCENE_FOG + 4u * (uint32_t)i);
+    for (int i = 0; i < 3; i++)
+        f[4 + i] = read_float(scene + SCENE_FOG_COLOR + 4u * (uint32_t)i);
+    fog[0] = f[0];
+    fog[1] = f[1];
+    fog[2] = f[3];
+    *fog_color = unit_byte(f[4]) | unit_byte(f[5]) << 8 | unit_byte(f[6]) << 16 | unit_byte(f[2]) << 24;
+}
+
 static void read_fog(uint32_t scene, struct ngl_mesh_draw *d)
 {
     static float last[7];
     static int changes;
     float f[7];
 
-    for (int i = 0; i < 4; i++)
-        f[i] = read_float(scene + SCENE_FOG + 4u * (uint32_t)i);
-    for (int i = 0; i < 3; i++)
-        f[4 + i] = read_float(scene + SCENE_FOG_COLOR + 4u * (uint32_t)i);
-    d->fog[0] = f[0];
-    d->fog[1] = f[1];
-    d->fog[2] = f[3];
-    d->fog_color = unit_byte(f[4]) | unit_byte(f[5]) << 8 | unit_byte(f[6]) << 16 | unit_byte(f[2]) << 24;
+    fog_values(scene, f, d->fog, &d->fog_color);
     if (memcmp(f, last, sizeof f) && changes < 20) {
         changes++;
         memcpy(last, f, sizeof f);
@@ -503,6 +532,7 @@ static void read_lights(uint32_t scene, uint32_t mesh, uint32_t block, struct ng
     int group, count = 0, top = 0;
 
     d->lit = 0;
+    d->dyn_set = 0;                                 /* [waw-decomp/bro1] 2026-12-08 B3 */
     memset(d->ambient, 0, sizeof d->ambient);
     memset(d->light_direction, 0, sizeof d->light_direction);
     memset(d->light_color, 0, sizeof d->light_color);
@@ -521,10 +551,23 @@ static void read_lights(uint32_t scene, uint32_t mesh, uint32_t block, struct ng
     } else {
         set = word(scene + SCENE_LIGHT_SET);
     }
-    if (!set || !readable(set))
+    if (!set || !readable(set)) {
         set = word(NGL_LIGHT_SET);
+        /* [waw-decomp/bro1] 2026-12-01 P9: the Xbox's nglSelectMeshLightSet (0x0006FE00) takes the draw's set or its
+         * scene's (+0x314), never the current one; the current one is whichever set was made last (an instanced
+         * prop's, a soldier's), so a draw that comes here is lit by another draw's lights */
+        if (bro_viewstate_on() && set && set != word(NGL_FRAME_LIGHT_SET)) {
+            char what[200];
+
+            snprintf(what, sizeof what, "mesh 0x%08X (scene 0x%08X, +0x314 0x%08X) took the current light set "
+                     "0x%08X, not the frame's 0x%08X: another draw's", mesh, scene, word(scene + SCENE_LIGHT_SET), set,
+                     word(NGL_FRAME_LIGHT_SET));
+            bro_viewstate_mismatch(&vs_light_fallback, what);
+        }
+    }
     if (!set || !readable(set))
         return;
+    d->dyn_set = set;                               /* [waw-decomp/bro1] 2026-12-08 B3 */
     d->lit = 1;
     for (int i = 0; i < 3; i++)
         d->ambient[i] = read_float(set + LIGHT_SET_AMBIENT + 4u * (uint32_t)i);
@@ -537,11 +580,29 @@ static void read_lights(uint32_t scene, uint32_t mesh, uint32_t block, struct ng
 
         if (node && node != set + 0x30 && readable(node) && readable(word(node + 0x2C))) {
             uint32_t record = word(node + 0x2C);    /* run 133: kept for the frame (ngl_mesh_projector) */
+            float before[4][3];
+            const int was_live = projector_live;
 
+            memcpy(before, projector_rows, sizeof before);
             for (uint32_t row = 0; row < 4; row++)
                 for (uint32_t column = 0; column < 3; column++)
                     projector_rows[row][column] = read_float(record + 16u * row + 4u * column);
             projector_live = 1;
+            /* [waw-decomp/bro1] 2026-12-01 P9: one slot for the frame; the last mesh with a projector sets it for
+             * every shadowed draw. Two different ones in a frame (another record, or the record rewritten between two
+             * adds) make the sun shadow hang on which mesh came last */
+            if (bro_viewstate_on()) {
+                if (was_live && (record != projector_record || memcmp(before, projector_rows, sizeof before))) {
+                    char what[200];
+
+                    snprintf(what, sizeof what, "record 0x%08X (light set 0x%08X, scene 0x%08X) after record 0x%08X "
+                             "(scene 0x%08X)%s; the sun shadow takes the last", record, set, scene, projector_record,
+                             vs_projector.view, record == projector_record ? ", rewritten between adds" : "");
+                    bro_viewstate_mismatch(&vs_projector, what);
+                }
+                projector_record = record;
+                bro_viewstate_write(&vs_projector, scene, BRO_PASS_ADD);
+            }
         }
         if (projector_shown < 6 && node && node != set + 0x30 && readable(node)) {
             uint32_t record = word(node + 0x2C);
@@ -757,6 +818,57 @@ static void watch_skin_matrix(const struct ngl_mesh_draw *d, uint32_t matrix)
             real(matrix + 24), real(matrix + 28), real(matrix + 32), real(matrix + 36), real(matrix + 40),
             real(matrix + 44), real(matrix + 48), real(matrix + 52), real(matrix + 56), real(matrix + 60));
 }
+/* [waw-decomp/bro1] 2026-11-30 display.mesh_lod (BRO_MESH_LOD, true: as the original). The original nglListAddMesh
+ * (0x00068850, read in the xbe: 0x000689DD-0x000689FB) picks a mesh's level of detail before anything else is done
+ * with it: when the mesh has an LOD table (count +0x18, entries +0x1C of {mesh, distance}) it puts the mesh's center
+ * (+0x20) through the draw's matrix (x row0 + y row1 + z row2 + row3), then calls nglSelectMeshLod (0x00068560, cdecl;
+ * the mesh in eax; the param block's flags word (0 without one), the param block, the center's address, 16-byte
+ * aligned for its movaps) and draws the mesh it returns. The stand-in never did, so every mesh was drawn at full
+ * detail (popin/POPIN.md). Here the same call is made, on the recompiled nglSelectMeshLod. The flag 2 matrix of
+ * 0x00068680 (a param block scale) isn't applied to the center: the distance then misses that scale only. */
+void sub_00068560(void);
+
+static uint32_t select_lod(uint32_t mesh, uint32_t matrix, uint32_t params)
+{
+    static int on = -1;
+    static unsigned long picked, lower;
+    const uint32_t saved_esp = g_esp, saved_ebx = g_ebx, saved_esi = g_esi, saved_edi = g_edi;
+    uint32_t at, chosen;
+    float c[3];
+
+    if (on < 0) {
+        on = bro_setting_bool("display.mesh_lod", "BRO_MESH_LOD", 1);
+        fprintf(stderr, "[mesh] levels of detail: %s (display.mesh_lod)\n", on ? "the game's, as the original" :
+                "off, every mesh at full detail");
+    }
+    if (!on || !readable(mesh) || !word(mesh + 0x18) || !readable(matrix))
+        return mesh;
+    for (int i = 0; i < 3; i++)
+        c[i] = real(mesh + 0x20u + 4u * (uint32_t)i);
+    at = (g_esp - 0x40u) & ~0xFu;       /* the center, 16-byte aligned, below the caller's stack */
+    for (int k = 0; k < 4; k++)
+        MEMF(at + 4u * (uint32_t)k) = c[0] * real(matrix + 4u * (uint32_t)k) + c[1] * real(matrix + 16u + 4u *
+            (uint32_t)k) + c[2] * real(matrix + 32u + 4u * (uint32_t)k) + real(matrix + 48u + 4u * (uint32_t)k);
+    g_esp = at;
+    g_esp -= 4u; MEM32(g_esp) = at;
+    g_esp -= 4u; MEM32(g_esp) = params;
+    g_esp -= 4u; MEM32(g_esp) = params ? word(params) : 0u;
+    g_esp -= 4u; MEM32(g_esp) = 0x000689F5u;      /* the original's return address */
+    g_eax = mesh;
+    sub_00068560();
+    chosen = g_eax;
+    g_esp = saved_esp; g_ebx = saved_ebx; g_esi = saved_esi; g_edi = saved_edi;
+    picked++;
+    if (chosen != mesh)
+        lower++;
+    if (picked == 1 || picked % 20000 == 0)
+        fprintf(stderr, "[mesh] lod: %lu meshes with a table, %lu drawn at a lower level\n", picked, lower);
+    return readable(chosen) ? chosen : mesh;
+}
+
+
+static void flick_note(uint32_t asked, uint32_t chosen, uint32_t matrix, uint32_t scene);  /* [waw-decomp/bro1] */
+static void flick_end_frame(void);  /* [waw-decomp/bro1] 2026-12-01 used in nglEndFrame before its body */
 
 void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t out)
 {
@@ -766,11 +878,29 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
 
     if (scene && readable(scene) && (word(scene + SCENE_DIRTY) & 0xFFu))
         ngl_call_game(NGL_UPDATE_SCENE, 1, 0);      /* as nglListAddMesh does */
+    {
+        const uint32_t asked = mesh;
+
+        mesh = select_lod(mesh, matrix, params);        /* [waw-decomp/bro1] 2026-11-30 */
+        flick_note(asked, mesh, matrix, scene);         /* [waw-decomp/bro1] 2026-12-01 BRO_FLICKER */
+    }
     if (census_on())
         count_census(mesh, matrix, params, out);
     if (!readable(mesh) || !readable(matrix) || !scene)
         return;
-    if (draw_count == MAX_DRAWS) {
+    if (draw_count == draw_room) {
+        const unsigned room = draw_room ? draw_room * 2u : MAX_DRAWS;
+        struct ngl_mesh_draw *grown = realloc(draws, (size_t)room * sizeof *grown);
+
+        if (grown) {
+            draws = grown;
+            draw_room = room;
+            if (room > MAX_DRAWS)
+                fprintf(stderr, "[mesh] room for %u meshes a frame now (a frame needed more than %u)\n", room,
+                        room / 2u);
+        }
+    }
+    if (draw_count == draw_room) {
         dropped++;
         return;
     }
@@ -780,6 +910,18 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
     d->is_world = 0;                /* [acct2-bro] 2026-11-28 bro1128 F7 */
     if (word(mesh + 0x08) && readable(word(mesh + 0x0C)) &&
         section_class(word(word(mesh + 0x0C) + 4)) == CDWORLD_REGISTER) {
+        if (bro_viewstate_on()) {   /* [waw-decomp/bro1] 2026-12-01 P9: two scenes' fields of view in one slot */
+            const float fov = real(scene + SCENE_ASPECT_FOV + 4);
+
+            if (bro_viewstate_this_frame(&vs_world_fov) && vs_world_fov.view != scene && fov != world_fov) {
+                char what[160];
+
+                snprintf(what, sizeof what, "scene 0x%08X set %g after scene 0x%08X set %g; the pad's zoom reads the "
+                         "last", scene, fov, vs_world_fov.view, world_fov);
+                bro_viewstate_mismatch(&vs_world_fov, what);
+            }
+            bro_viewstate_write(&vs_world_fov, scene, BRO_PASS_ADD);
+        }
         world_fov = real(scene + SCENE_ASPECT_FOV + 4);     /* [acct2-bro] 2026-11-08 ngl_mesh_world_fov */
         world_lists++;
         d->is_world = 1;
@@ -788,6 +930,7 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
     d->bones = params ? word(params + 8) : 0;
     d->texture_frame = texture_frame(param_block(out), scene);
     d->decal_bias = decal_bias_param(param_block(out));     /* [waw-decomp/bro1] 2026-11-23 */
+    uv_anim_param(param_block(out), d->uv_shift);           /* [waw-decomp/bro1] 2026-12-07 B2 */
     read_matrix(matrix, 1, d->world);
     scale_matrix(params, d->world);
     read_matrix(scene + SCENE_VIEW, 1, view);
@@ -856,6 +999,8 @@ void ngl_mesh_list_add(uint32_t mesh, uint32_t matrix, uint32_t params, uint32_t
         }
     }
     read_fog(scene, d);
+    if (bro_viewstate_on())
+        d->scene_light_set = word(scene + SCENE_LIGHT_SET);    /* [waw-decomp/bro1] 2026-12-01 P9 */
     read_lights(scene, mesh, param_block(out), d);
     if ((d->skin_flags & SKIN_FLAGS) && skin_watch_on())
         watch_skin_matrix(d, matrix);
@@ -959,18 +1104,112 @@ unsigned ngl_mesh_frame(const struct ngl_mesh_draw **list)
 void ngl_mesh_end_frame(void)
 {
     frames++;
+    flick_end_frame();      /* [waw-decomp/bro1] 2026-12-01 BRO_FLICKER */
     if (skin_watch_on() && frames % 600 == 0) {
         fprintf(stderr, "[skin] frames %lu-%lu: %lu skinned draws, %lu with a palette row off 1 by over 10 %%, %lu with "
                 "a world row (%lu of them in the shadow scene)\n", frames - 599, frames, skin_draws, skin_odd,
                 skin_world_odd, skin_world_odd_shadow);
         skin_draws = skin_odd = skin_world_odd = skin_world_odd_shadow = 0;
     }
-    if (dropped && frames % 300 == 0) {
-        fprintf(stderr, "[mesh] %lu meshes over the %d a frame kept, so far\n", dropped, MAX_DRAWS);
+    if (dropped) {      /* [waw-decomp/bro1] 12-01 only when the room couldn't grow: loud, every frame it happens */
+        fprintf(stderr, "[mesh] [caps] %lu meshes not drawn this frame: no memory for more than %u\n", dropped,
+                draw_room);
         dropped = 0;
+    }
+    if (draw_count > draw_peak)
+        draw_peak = draw_count;
+    if (frames % 600 == 0) {
+        fprintf(stderr, "[mesh] peak %u meshes a frame in the last 600 frames (room %u)\n", draw_peak, draw_room);
+        draw_peak = 0;
     }
     draw_count = 0;
     projector_live = 0;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 P9 (BRO_VIEWSTATE_CHECK=1): each draw keeps its scene's camera, fog and light set as
+ * they were when it was added; the Xbox renders the whole list with the scene's values at the end of the frame
+ * (nglRenderSceneTree, nglSelectMeshLightSet). A scene whose values changed after some of its meshes were added (one
+ * scene used for two views, a camera or fog set late) shows those meshes from another view than the rest. Called
+ * before ngl_present_frame (whose effects make dirty scenes again): a scene still marked dirty had its camera changed
+ * after its last add. One line per kind at most every BRO_VIEWSTATE_EVERY frames. */
+#define VIEWSTATE_SCENES 32u
+
+static int differs(const float *a, const float *b, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!(fabsf(a[i] - b[i]) <= 1e-4f * (1.0f + fabsf(b[i]))))
+            return 1;
+    return 0;
+}
+
+void ngl_mesh_viewstate_check(void)
+{
+    static struct {
+        uint32_t scene, lights, fog_color;
+        int dirty;
+        float view_projection[16], fog[3];
+    } now[VIEWSTATE_SCENES];
+    unsigned known = 0, cameras = 0, fogs = 0, lights = 0, dirty = 0;
+    uint32_t camera_scene = 0, fog_scene = 0, light_scene = 0, dirty_scene = 0, light_was = 0, light_now = 0;
+    char what[200];
+
+    for (unsigned i = 0; i < draw_count; i++) {
+        const struct ngl_mesh_draw *d = &draws[i];
+        unsigned j = 0;
+
+        while (j < known && now[j].scene != d->scene)
+            j++;
+        if (j == known) {
+            float view[16], projection[16], view_screen[16], f[7];
+
+            if (known == VIEWSTATE_SCENES || !readable(d->scene))
+                continue;
+            known++;
+            now[j].scene = d->scene;
+            now[j].dirty = (word(d->scene + SCENE_DIRTY) & 0xFFu) != 0;
+            now[j].lights = word(d->scene + SCENE_LIGHT_SET);
+            read_matrix(d->scene + SCENE_VIEW, 1, view);
+            read_matrix(d->scene + SCENE_PROJECTION, 0, projection);
+            multiply(view, projection, view_screen);
+            multiply(view_screen, screen_to_clip, now[j].view_projection);
+            fog_values(d->scene, f, now[j].fog, &now[j].fog_color);
+        }
+        if (now[j].dirty) {
+            dirty++;
+            dirty_scene = d->scene;
+            continue;
+        }
+        if (differs(d->view_projection, now[j].view_projection, 16)) {
+            cameras++;
+            camera_scene = d->scene;
+        }
+        if (differs(d->fog, now[j].fog, 3) || d->fog_color != now[j].fog_color) {
+            fogs++;
+            fog_scene = d->scene;
+        }
+        if (d->scene_light_set != now[j].lights) {
+            lights++;
+            light_scene = d->scene;
+            light_was = d->scene_light_set;
+            light_now = now[j].lights;
+        }
+    }
+    if (cameras || dirty) {
+        snprintf(what, sizeof what, "%u of %u draws added with another camera than their scene renders with (last "
+                 "scene 0x%08X); %u in scenes changed after their last add (0x%08X)", cameras, draw_count,
+                 camera_scene, dirty, dirty_scene);
+        bro_viewstate_mismatch(&vs_camera, what);
+    }
+    if (fogs) {
+        snprintf(what, sizeof what, "%u of %u draws added with another fog than their scene's now (last scene "
+                 "0x%08X)", fogs, draw_count, fog_scene);
+        bro_viewstate_mismatch(&vs_fog, what);
+    }
+    if (lights) {
+        snprintf(what, sizeof what, "%u of %u draws added under scene light set 0x%08X, the scene has 0x%08X now "
+                 "(scene 0x%08X)", lights, draw_count, light_was, light_now, light_scene);
+        bro_viewstate_mismatch(&vs_scene_lights, what);
+    }
 }
 
 unsigned ngl_mesh_section_count(uint32_t mesh)
@@ -1064,6 +1303,178 @@ static const struct material_class *section_class_info(uint32_t section)
                    c->third_uv + 8 <= stride ? c : NULL;
     }
     return NULL;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 BRO_FLICKER=1: the 1-frame detector (proof/FLICKER-PATTERNS.md section 4, the meshes'
+ * part). Each mesh added is keyed by the mesh asked for (before the level of detail) and its place (4-unit buckets);
+ * the level of detail chosen is kept. Over the last three frames, with the world's view nearly still (each frame's
+ * view matrix within 0.02 in rotation and 2 units in translation of the last), a key there two frames ago and now but
+ * missing in between (on-off-on), one there only in between (off-on-off), or a level of detail A-B-A, is a 1-frame
+ * flicker: counted per material class, the first 40 logged, a summary every 600 frames. Nothing changes what is
+ * drawn. */
+#define FLICK_SLOTS 16384u
+struct flick_entry { uint32_t key, asked, chosen, klass; };
+static struct flick_entry flick_frame[3][FLICK_SLOTS];
+static unsigned flick_used[3];
+static int flick_on = -1, flick_now, flick_frames_seen;
+static float flick_view[3][16];
+static int flick_view_set[3];
+static unsigned long flick_onoff[32], flick_lod[32], flick_checked, flick_logged, flick_frames_still;
+static uint32_t flick_class_reg[32];
+static const char *flick_class_name[32];
+static int flick_classes;
+
+static int flick_class_index(uint32_t asked)
+{
+    uint32_t reg = 0;
+    const char *name = "?";
+
+    if (word(asked + 0x08) && readable(word(asked + 0x0C))) {
+        const struct material_class *c = section_class_info(word(word(asked + 0x0C) + 4));
+
+        reg = section_class(word(word(asked + 0x0C) + 4));
+        if (c)
+            name = c->name;
+    }
+    for (int i = 0; i < flick_classes; i++)
+        if (flick_class_reg[i] == reg)
+            return i;
+    if (flick_classes == 32)
+        return 31;
+    flick_class_reg[flick_classes] = reg;
+    flick_class_name[flick_classes] = name;
+    return flick_classes++;
+}
+
+static struct flick_entry *flick_find(int f, uint32_t key, uint32_t asked)
+{
+    for (uint32_t h = (key * 2654435761u) & (FLICK_SLOTS - 1), n = 0; n < FLICK_SLOTS;
+         n++, h = (h + 1) & (FLICK_SLOTS - 1)) {
+        struct flick_entry *e = &flick_frame[f][h];
+
+        if (!e->asked)
+            return e;
+        if (e->key == key && e->asked == asked)
+            return e;
+    }
+    return NULL;
+}
+
+static void flick_note(uint32_t asked, uint32_t chosen, uint32_t matrix, uint32_t scene)
+{
+    struct flick_entry *e;
+    uint32_t key;
+
+    if (flick_on < 0) {
+        const char *v = getenv("BRO_FLICKER");
+
+        flick_on = v && v[0] == '1';
+        if (flick_on)
+            fprintf(stderr, "[flick] 1-frame detector on (BRO_FLICKER): meshes on-off-on / off-on-off and level of "
+                    "detail A-B-A while the view is still\n");
+    }
+    if (!flick_on || !readable(asked) || !readable(matrix) || !scene)
+        return;
+    if (scene && word(scene + 0x2F8) && word(scene + 0x2F8) == word(0x0095F6C8u))
+        return;                 /* the shadow projector's scene: not on screen */
+    if (word(asked + 0x08) && readable(word(asked + 0x0C)) &&
+        section_class(word(word(asked + 0x0C) + 4)) == CDWORLD_REGISTER) {
+        float v[16];
+
+        read_matrix(scene + SCENE_VIEW, 1, v);
+        memcpy(flick_view[flick_now], v, sizeof v);
+        flick_view_set[flick_now] = 1;
+    }
+    key = ((uint32_t)(int32_t)(real(matrix + 48u) / 4.0f) * 73856093u) ^
+          ((uint32_t)(int32_t)(real(matrix + 52u) / 4.0f) * 19349663u) ^
+          ((uint32_t)(int32_t)(real(matrix + 56u) / 4.0f) * 83492791u);
+    if (flick_used[flick_now] >= FLICK_SLOTS / 2)
+        return;
+    e = flick_find(flick_now, key, asked);
+    if (e && !e->asked) {
+        e->key = key;
+        e->asked = asked;
+        e->chosen = chosen;
+        e->klass = (uint32_t)flick_class_index(asked);
+        flick_used[flick_now]++;
+    }
+}
+
+static int flick_still(int a, int b)
+{
+    if (!flick_view_set[a] || !flick_view_set[b])
+        return 0;
+    for (int i = 0; i < 16; i++) {
+        const float d = fabsf(flick_view[a][i] - flick_view[b][i]);
+
+        if (d > ((i % 4) == 3 || i >= 12 ? 2.0f : 0.02f))
+            return 0;
+    }
+    return 1;
+}
+
+static void flick_end_frame(void)
+{
+    const int t = flick_now, t1 = (flick_now + 2) % 3, t2 = (flick_now + 1) % 3;
+
+    if (flick_on != 1)
+        return;
+    flick_frames_seen++;
+    if (flick_frames_seen >= 3 && flick_still(t2, t1) && flick_still(t1, t)) {
+        flick_frames_still++;
+        for (uint32_t i = 0; i < FLICK_SLOTS; i++) {     /* on two frames ago */
+            const struct flick_entry *a = &flick_frame[t2][i], *b, *c;
+
+            if (!a->asked)
+                continue;
+            flick_checked++;
+            b = flick_find(t1, a->key, a->asked);
+            c = flick_find(t, a->key, a->asked);
+            if (c && c->asked && (!b || !b->asked)) {
+                flick_onoff[a->klass]++;
+                if (flick_logged++ < 40)
+                    fprintf(stderr, "[flick] frame %lu: %s mesh 0x%08X on, off, on (view still)\n", frames,
+                            flick_class_name[a->klass], a->asked);
+            } else if (b && b->asked && c && c->asked && a->chosen == c->chosen && b->chosen != a->chosen) {
+                flick_lod[a->klass]++;
+                if (flick_logged++ < 40)
+                    fprintf(stderr, "[flick] frame %lu: %s mesh 0x%08X level of detail 0x%08X, 0x%08X, 0x%08X (view "
+                            "still)\n", frames, flick_class_name[a->klass], a->asked, a->chosen, b->chosen, c->chosen);
+            }
+        }
+        for (uint32_t i = 0; i < FLICK_SLOTS; i++) {     /* on only in between */
+            const struct flick_entry *b = &flick_frame[t1][i], *a, *c;
+
+            if (!b->asked)
+                continue;
+            a = flick_find(t2, b->key, b->asked);
+            c = flick_find(t, b->key, b->asked);
+            if ((!a || !a->asked) && (!c || !c->asked)) {
+                flick_onoff[b->klass]++;
+                if (flick_logged++ < 40)
+                    fprintf(stderr, "[flick] frame %lu: %s mesh 0x%08X off, on, off (view still)\n", frames,
+                            flick_class_name[b->klass], b->asked);
+            }
+        }
+    }
+    if (frames % 600 == 0) {
+        unsigned long on = 0, lod = 0;
+
+        for (int k = 0; k < flick_classes; k++) {
+            on += flick_onoff[k];
+            lod += flick_lod[k];
+        }
+        fprintf(stderr, "[flick] frames %lu: %lu still, %lu mesh checks; on/off %lu, level of detail %lu", frames,
+                flick_frames_still, flick_checked, on, lod);
+        for (int k = 0; k < flick_classes; k++)
+            if (flick_onoff[k] || flick_lod[k])
+                fprintf(stderr, "; %s %lu/%lu", flick_class_name[k], flick_onoff[k], flick_lod[k]);
+        fprintf(stderr, "\n");
+    }
+    flick_now = (flick_now + 1) % 3;
+    memset(flick_frame[flick_now], 0, sizeof flick_frame[flick_now]);
+    flick_used[flick_now] = 0;
+    flick_view_set[flick_now] = 0;
 }
 
 /* The base texture's coordinates' offset in a section's vertices, or 0 if not known. */
@@ -1300,6 +1711,53 @@ static uint32_t sky_material(uint32_t section)
     return material && readable(material + SKY_LAYER) ? material : 0;
 }
 
+/* [waw-decomp/bro1] 2026-12-01 the alpha test the game's own draw of this section's class sets (proof/
+ * PROOF-draw-cut.md; FOLIAGE-MATH.md 08:45 addendum: each class's ALPHA_TEST_ENABLE / ALPHA_FUNC / ALPHA_REF from the
+ * NV2A push-buffer writes in its Draw): 0 when the class tests nothing of its own (as now); else *func is the D3DCMP
+ * number (5 GREATER, 7 GREATEREQUAL), *ref the reference (0..1), *final 1 when the test is on a blended draw's final
+ * alpha. */
+int ngl_mesh_section_cut(uint32_t section, float *ref, unsigned *func, int *final)
+{
+    const struct material_class *c = section_class_info(section);
+    uint32_t sky = sky_material(section);
+
+    *final = 0;
+    if (sky) {      /* cdSky_Draw: the test on with GREATER 0 for its blended layers (recomp_0008.c:13452) */
+        if (!(word(sky + SKY_BLENDED) & 0xFFu))
+            return 0;
+        *func = 5u;
+        *ref = 0.0f;
+        *final = 1;
+        return 1;
+    }
+    if (!c)
+        return 0;
+    if (!strcmp(c->name, "cdSimple") || !strcmp(c->name, "cdSimplePrelit") || !strcmp(c->name, "cdSimpleUVAnim") ||
+        !strcmp(c->name, "cdChar") || !strcmp(c->name, "cdGun") || !strcmp(c->name, "cdGunSight")) {
+        *func = 5u;             /* GREATER 0x80 (recomp_0007.c:21417 and the rest) */
+        *ref = 128.0f / 255.0f;
+        return 1;
+    }
+    if (!strcmp(c->name, "cdBackground")) {
+        *func = 7u;             /* GREATEREQUAL 0x80 (recomp_0008.c:12130) */
+        *ref = 128.0f / 255.0f;
+        return 1;
+    }
+    if (!strcmp(c->name, "cdSimpleAlpha")) {
+        *func = 5u;             /* blended, GREATER 0x80 (recomp_0007.c:8709, 9141) */
+        *ref = 128.0f / 255.0f;
+        *final = 1;
+        return 1;
+    }
+    if (!strcmp(c->name, "cdWater")) {
+        *func = 5u;             /* blended, GREATER 0 (recomp_0008.c:3801) */
+        *ref = 0.0f;
+        *final = 1;
+        return 1;
+    }
+    return 0;
+}
+
 int ngl_mesh_section_alpha(uint32_t section)
 {
     const struct material_class *c = section_class_info(section);
@@ -1318,15 +1776,257 @@ int ngl_mesh_section_alpha(uint32_t section)
 #define SKY_DRIFT_SCALE 0.1f
 #define NGL_TIME        0x00901E90u
 
+/* [waw-decomp/bro1] 2026-12-07 B2: the draw's UV-anim shift, as cdSimpleUVAnim_GetUVParams (0x0004D560) picks it: the
+ * param's pointer +0x30 (row 3 of the 4 x 4 R_AddDObjSurfaces 0x00244020 makes: (0.001 x the vehicle's +0xA0, 0, 0, 1)),
+ * or the zeros at 0x007B5B80; x and y are what the vertex program (0x0089C4D0, instruction 19) adds to u and v. */
+static void uv_anim_param(uint32_t block, float shift[2])
+{
+    uint32_t p, from = UV_ANIM_DEFAULT;
+
+    if (block_param(block, word(UV_ANIM_PARAM), &p) && readable(p + UV_ANIM_ROW + 4))
+        from = p + UV_ANIM_ROW;
+    shift[0] = readable(from + 4) ? real(from) : 0.0f;
+    shift[1] = readable(from + 4) ? real(from + 4) : 0.0f;
+    if (!isfinite(shift[0]) || !isfinite(shift[1]))
+        shift[0] = shift[1] = 0.0f;
+}
+
+static int uv_anim_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *v = getenv("BRO_UVANIM");
+
+        on = !(v && v[0] == '0');
+        fprintf(stderr, "[uvanim] cdSimpleUVAnim's texture shift %s (BRO_UVANIM=%d)\n", on ? "on" : "off", on);
+    }
+    return on;
+}
+
+uint32_t ngl_mesh_uv_anim_corners(const struct ngl_mesh_draw *d, uint32_t section, float *out, uint32_t count,
+                                  uint32_t max)
+{
+    static unsigned long shifted, shown;
+
+    if (!d || !uv_anim_on() || section_class(section) != CDSIMPLEUVANIM_REGISTER ||
+        (d->uv_shift[0] == 0.0f && d->uv_shift[1] == 0.0f))
+        return count;
+    if (!count) {
+        struct ngl_section_triangles t;
+
+        if (ngl_mesh_section_triangles(section, &t) != NGL_SECTION_OK)
+            return 0;
+        count = t.corner_count <= max ? t.corner_count : 0;
+        if (count)
+            memcpy(out, t.corners, (size_t)count * NGL_CORNER_FLOATS * sizeof(float));
+        ngl_mesh_free_triangles(&t);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        out[i * NGL_CORNER_FLOATS + 3] += d->uv_shift[0];
+        out[i * NGL_CORNER_FLOATS + 4] += d->uv_shift[1];
+    }
+    if (count && (shown < 8 || ++shifted % 600 == 0)) {
+        shown++;
+        fprintf(stderr, "[uvanim] section 0x%08X: u, v + %.4f %.4f (%u corners)\n", section, (double)d->uv_shift[0],
+                (double)d->uv_shift[1], count);
+    }
+    return count;
+}
+
+/* ---- B3, BRO_DYNLIGHT ---- [waw-decomp/bro1] 2026-12-08 (proof/effects/DESIGN-B2-B4.md)
+ * cdWorld_Draw: the light set's ring (first node at set +0x20, next at node +0x20, back at the set), at most four,
+ * each through nglLightVectorWorld (0x0006F850): kind (+0x28) 0, a point light: its record (+0x2C), the position at
+ * +0x00 and the radius at +0x24; kind 1, a directional one: a point 1e12 units back along its way (record +0x00) from
+ * the mesh's centre, radius 1e24; other kinds none. The vertex programs (0x0089FC58 one light, 0x0089FDE0 two) per
+ * light, with c6 = (0.5, 2) and the corner's normal N, tangent T, binormal B (NORMPACKED3 at +28, +32, +36):
+ *   d = (L - P).N; a = d x (d >= 0 ? 1 : -1); Q = L - a N; r = P - Q; k = rsq(|R^2 - a^2|) (the NV2A's RSQ of |x|)
+ *   uv = (T.r, B.r) x k x 0.5 + 0.5;  w = clamp(1 - a / R, 0, 1)
+ * all in floats as the NV2A does them (R^2 of 1e24 is infinite and its rsq 0: a directional light's disc is the
+ * texture's centre at full weight). Lights in the set's own (world) space, as the game hands them to the program. */
+#define DYNLIGHT_TEXTURE_PTR    0x00901F6Cu
+#define DYNLIGHT_FAR_BACK       0x007BED14u     /* 1e12 */
+#define DYNLIGHT_FAR_RADIUS     0x007BED10u     /* 1e24 */
+#define DYNLIGHT_MOST           4
+
+static int dynlight_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *v = getenv("BRO_DYNLIGHT");
+
+        on = !(v && v[0] == '0');
+        fprintf(stderr, "[dynlight] cdWorld's dynamic-light passes %s (BRO_DYNLIGHT=%d)\n", on ? "on" : "off", on);
+    }
+    return on;
+}
+
+uint32_t ngl_mesh_dynlight_texture(void)
+{
+    return word(DYNLIGHT_TEXTURE_PTR);
+}
+
+static void read_packed(uint32_t at, float out[3])
+{
+    uint32_t n = word(at);
+
+    out[0] = (float)((int32_t)(n << 21) >> 21) / 1023.0f;
+    out[1] = (float)((int32_t)(n << 10) >> 21) / 1023.0f;
+    out[2] = (float)((int32_t)n >> 22) / 511.0f;
+}
+
+static float dot3(const float *a, const float *b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/* one light's disc coordinates and weight at a corner (the vertex program's maths, in floats) */
+static void dynlight_corner(const float light[4], const float p[3], const float n[3], const float t[3],
+                            const float b[3], float uv[2], float *w)
+{
+    float r2[3], q[3], r[3], d, a, rr, k;
+
+    for (int i = 0; i < 3; i++)
+        r2[i] = light[i] - p[i];
+    d = dot3(r2, n);
+    a = d * ((d >= 0.0f ? 1.0f : 0.0f) - 0.5f) * 2.0f;
+    for (int i = 0; i < 3; i++) {
+        q[i] = light[i] - a * n[i];
+        r[i] = p[i] - q[i];
+    }
+    rr = light[3] * light[3] - a * a;
+    k = 1.0f / sqrtf(fabsf(rr));
+    uv[0] = dot3(t, r) * k * 0.5f + 0.5f;
+    uv[1] = dot3(b, r) * k * 0.5f + 0.5f;
+    *w = fmaxf(fminf(-a * (1.0f / light[3]) + 1.0f, 1.0f), 0.0f);
+    if (!isfinite(uv[0]) || !isfinite(uv[1]) || !isfinite(*w))
+        uv[0] = uv[1] = 0.5f, *w = isfinite(*w) ? *w : 0.0f;
+}
+
+int ngl_mesh_dynlight_passes(const struct ngl_mesh_draw *d, uint32_t section, float *out, uint32_t max,
+                             uint32_t *corner_count)
+{
+    static unsigned long by_count[DYNLIGHT_MOST + 1], shown;
+    float lights[DYNLIGHT_MOST][4], center[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t set, node, count = 0, data, stride, corners;
+    int pass_light[2][2], passes;     /* the lights of each pass (-1: none) */
+    struct ngl_section_triangles t;
+
+    *corner_count = 0;
+    if (!d || !dynlight_on())
+        return 0;
+    {   /* [waw-decomp/bro1] 2026-12-15 why no section had a light: what was asked, counted, every 2 million asks */
+        static unsigned long asked, other_class, no_set, no_texture, empty;
+        const int world = section_class(section) == CDWORLD_REGISTER;
+
+        set = d->dyn_set;
+        other_class += !world;
+        no_set += world && (!set || !readable(set + 0x24));
+        no_texture += world && set && !ngl_mesh_dynlight_texture();
+        empty += world && set && readable(set + 0x24) && (!word(set + 0x20) || word(set + 0x20) == set);
+        if (++asked % 2000000ul == 0)
+            fprintf(stderr, "[dynlight] %lu sections asked: %lu not cdWorld's, %lu without a light set, %lu without the "
+                    "texture, %lu with an empty light list\n", asked, other_class, no_set, no_texture, empty);
+        if (!world || !set || !readable(set + 0x24) || !ngl_mesh_dynlight_texture())
+            return 0;
+    }
+    if (readable(d->mesh + 0x2C))      /* the mesh's centre in the world (as select_lod moves it) */
+        for (int k = 0; k < 3; k++)
+            center[k] = real(d->mesh + 0x20) * d->world[k] + real(d->mesh + 0x24) * d->world[4 + k] +
+                        real(d->mesh + 0x28) * d->world[8 + k] + d->world[12 + k];
+    for (node = word(set + 0x20); node && node != set && readable(node + 0x2C) && count < DYNLIGHT_MOST;
+         node = word(node + 0x20)) {
+        uint32_t kind = word(node + 0x28), record = word(node + 0x2C);
+
+        if (!readable(record + 0x28))
+            break;
+        if (kind == 0) {
+            for (int k = 0; k < 3; k++)
+                lights[count][k] = real(record + 4u * (uint32_t)k);
+            lights[count][3] = real(record + 0x24);
+        } else if (kind == 1) {
+            for (int k = 0; k < 3; k++)
+                lights[count][k] = center[k] - real(record + 4u * (uint32_t)k) * real(DYNLIGHT_FAR_BACK);
+            lights[count][3] = real(DYNLIGHT_FAR_RADIUS);
+        } else {
+            continue;   /* nglLightVectorWorld gives none */
+        }
+        count++;
+    }
+    by_count[count]++;
+    if (shown < 6 && count) {
+        shown++;
+        fprintf(stderr, "[dynlight] section 0x%08X: %u lights (first at %g %g %g, radius %g); draws so far by count "
+                "0-4: %lu %lu %lu %lu %lu\n", section, count, (double)lights[0][0], (double)lights[0][1],
+                (double)lights[0][2], (double)lights[0][3], by_count[0], by_count[1], by_count[2], by_count[3],
+                by_count[4]);
+    }
+    if (!count)
+        return 0;
+    /* the passes as cdWorld_Draw picks the programs: count > 2 a first pass by table entry count, then count - 2 */
+    passes = 0;
+    {
+        uint32_t left = count;
+
+        if (left > 2) {
+            pass_light[passes][0] = 0;
+            pass_light[passes][1] = left == 4 ? 1 : -1;
+            passes++;
+            left -= 2;
+        }
+        pass_light[passes][0] = 0;
+        pass_light[passes][1] = left == 2 ? 1 : -1;
+        passes++;
+    }
+    data = word(section + 0x44);
+    stride = word(section + 0x50);
+    if (stride < 40 || ngl_mesh_section_triangles(section, &t) != NGL_SECTION_OK)
+        return 0;
+    corners = t.corner_count;
+    if (!corners || corners * (uint32_t)passes > max || corners != word(section + 0x40) ||
+        !readable(data + corners * stride - 1)) {
+        ngl_mesh_free_triangles(&t);
+        return 0;
+    }
+    for (int p = 0; p < passes; p++)
+        for (uint32_t i = 0; i < corners; i++) {
+            const float *c = &t.corners[i * NGL_CORNER_FLOATS];
+            float *o = &out[((uint32_t)p * corners + i) * NGL_CORNER_FLOATS];
+            float n[3], tn[3], bn[3], uv[2][2] = {{0.5f, 0.5f}, {0.5f, 0.5f}}, w[2] = {0.0f, 0.0f};
+            const uint32_t white_clear = 0x00FFFFFFu;   /* alpha 0: the mixed draw's mix leaves the base as it is */
+
+            read_packed(data + i * stride + 28u, n);
+            read_packed(data + i * stride + 32u, tn);
+            read_packed(data + i * stride + 36u, bn);
+            for (int l = 0; l < 2; l++)
+                if (pass_light[p][l] >= 0)
+                    dynlight_corner(lights[pass_light[p][l]], c, n, tn, bn, uv[l], &w[l]);
+            memcpy(o, c, NGL_CORNER_FLOATS * sizeof(float));
+            o[3] = uv[0][0];
+            o[4] = uv[0][1];
+            o[5] = uv[1][0];
+            o[6] = uv[1][1];
+            memcpy(&o[7], &white_clear, sizeof white_clear);
+            o[8] = w[0];
+            o[9] = w[1];
+            o[10] = 0.0f;
+        }
+    ngl_mesh_free_triangles(&t);
+    *corner_count = corners;
+    return passes;
+}
+
 uint32_t ngl_mesh_drifted_corners(uint32_t section, float *out, uint32_t max)
 {
     uint32_t sky = sky_material(section), count;
     struct ngl_section_triangles t;
-    float time, du, dv;
+    float du, dv;
+    double time;        /* [waw-decomp/bro1] 2026-12-01 C5: the full-precision clock (ngl_frame_clock.c) */
 
     if (!sky)
         return 0;
-    time = real(NGL_TIME);
+    time = ngl_frame_clock_shader_seconds();
     {
         static unsigned long calls;
 
@@ -1334,8 +2034,13 @@ uint32_t ngl_mesh_drifted_corners(uint32_t section, float *out, uint32_t max)
             fprintf(stderr, "[mesh] sky drift: NGL time %g s, layer drift %g %g\n", time, real(sky + SKY_DRIFT_U),
                     real(sky + SKY_DRIFT_V));
     }
-    du = real(sky + SKY_DRIFT_U) * time * SKY_DRIFT_SCALE;
-    dv = real(sky + SKY_DRIFT_V) * time * SKY_DRIFT_SCALE;
+    {   /* the drift's fraction taken in double, then made a float (no float product of a large time) */
+        const double u = (double)real(sky + SKY_DRIFT_U) * time * SKY_DRIFT_SCALE;
+        const double v = (double)real(sky + SKY_DRIFT_V) * time * SKY_DRIFT_SCALE;
+
+        du = isfinite(u) ? (float)(u - (double)(int64_t)u) : 0.0f;
+        dv = isfinite(v) ? (float)(v - (double)(int64_t)v) : 0.0f;
+    }
     if (!isfinite(du) || !isfinite(dv) || fabsf(du) > 1.0e6f || fabsf(dv) > 1.0e6f || (du == 0.0f && dv == 0.0f))
         return 0;
     du -= (float)(int32_t)du;       /* the fraction, as the game keeps it (truncated toward zero) */
@@ -1406,12 +2111,12 @@ static float at_least_one(float f)
 }
 
 /* The fraction of x (x - floor(x)); 0 for a value that isn't a number or is too big to have one. */
-static float fraction(float x)
+static float fraction(double x)        /* [waw-decomp/bro1] 2026-12-01 C5: in double */
 {
-    return isfinite(x) && fabsf(x) < 1.0e7f ? x - floorf(x) : 0.0f;
+    return isfinite(x) ? (float)(x - floor(x)) : 0.0f;
 }
 
-static int ocean_constants(uint32_t set, float time, struct ocean_constants *o)
+static int ocean_constants(uint32_t set, double time, struct ocean_constants *o)
 {
     if (!readable(set) || !readable(set + OCEAN_WAVE_SET_BYTES - 1))
         return 0;
@@ -1457,7 +2162,7 @@ int ngl_mesh_ocean_corners(uint32_t section, const float world[16], float *out, 
     set = readable(material + OCEAN_WAVE_SET) ? word(material + OCEAN_WAVE_SET) : OCEAN_WAVE_SET_COUNT;
     if (set >= OCEAN_WAVE_SET_COUNT)
         return 0;
-    if (!ocean_constants(OCEAN_WAVE_SETS + set * OCEAN_WAVE_SET_BYTES, real(NGL_TIME), &o))
+    if (!ocean_constants(OCEAN_WAVE_SETS + set * OCEAN_WAVE_SET_BYTES, ngl_frame_clock_shader_seconds(), &o))
         return 0;
     /* the third row of the inverse of the node's turn and scale (rows 0-2 of world): z's share of x, y and z */
     det = world[0] * (world[5] * world[10] - world[6] * world[9]) -
@@ -1839,6 +2544,16 @@ uint32_t ngl_mesh_skinned_corners(const struct ngl_mesh_draw *d, uint32_t sectio
 
             between += state == 1;
             restored += state == 2;
+            if (state == 2 && bro_viewstate_on()) {
+                /* [waw-decomp/bro1] 2026-12-01 P9 cross-frame: this draw's body is placed between updates but its
+                 * bones were put back to the update before the picture read them (BRO_RESTORE_AFTER_DRAW=0) */
+                static struct bro_viewstate_slot vs_bones = { .name = "skeleton drawn vs restored (ngl_mesh.c)" };
+                char what[160];
+
+                snprintf(what, sizeof what, "mesh 0x%08X read bones 0x%08X already restored to the update, its body "
+                         "drawn between updates", d->mesh, d->bones);
+                bro_viewstate_mismatch_kind(&vs_bones, BRO_MISMATCH_FRAME, what);
+            }
             if (++reads % 20000 == 0)
                 fprintf(stderr, "[skin] %lu skinned draws: %lu read a skeleton drawn between updates, %lu one already "
                         "put back (restored before the picture)\n", reads, between, restored);

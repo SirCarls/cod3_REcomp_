@@ -26,10 +26,12 @@ class Written(NamedTuple):
 
 class TestFastFile:
     NOTHING, FOLLOWS, FOLLOWS_AND_IS_KEPT = 0, 0xFFFFFFFF, 0xFFFFFFFE
-    # version: (blocks, bits of an address, the block for lists, for corners, for triangles).
-    BLOCKS = {5: (9, 28, 4, 7, 8), 387: (7, 29, 4, 4, 4), 276: (8, 28, 3, 6, 7), 473: (7, 29, 4, 4, 4),
-              1: (9, 28, 3, 6, 7)}
-    WITH_A_DATE = (276, 1)                            # these also keep surfaces in sets and places in 12 bytes
+    # (blocks, bits of an address, the block for lists, for corners, for triangles).
+    BLOCKS = {"Call of Duty 4": (9, 28, 4, 7, 8), "World at War": (7, 29, 4, 4, 4),
+              "Modern Warfare 2": (8, 28, 3, 6, 7), "Black Ops": (7, 29, 4, 4, 4),
+              "Modern Warfare 3": (9, 28, 3, 6, 7)}
+    # These have a date in the head, keep surfaces in sets, and places in 12 bytes.
+    NEWER = ("Modern Warfare 2", "Modern Warfare 3")
     DATE = b"\x01" + bytes(range(8))
     KIND = {Material.COLOUR: 2, Material.NORMAL: 5, Material.SPECULAR: 8}
     # What the games' files have for "colorMap", "normalMap" and "specularMap", and for the other words Black Ops has.
@@ -49,8 +51,8 @@ class TestFastFile:
         self._words = words or self.WORDS
         self._names = list(dict.fromkeys(joint_names))
         self._data = bytearray()                      # everything behind the list of names
-        self._block_count, self._address_bits, self._lists, self._corners, self._triangles = self.BLOCKS[form.version]
-        self._is_newer = form.version in self.WITH_A_DATE
+        self._block_count, self._address_bits, self._lists, self._corners, self._triangles = self.BLOCKS[form.game]
+        self._is_newer = form.game in self.NEWER
         self._memory = [0] * self._block_count        # how much each block of the game's memory holds so far
         self._memory[self._lists] = len(self._list_of_names())
         self._address: Dict[object, int] = {}         # what was written -> where that is in memory
@@ -59,9 +61,15 @@ class TestFastFile:
 
     def file(self, signed: bool = False) -> bytes:
         packed = zlib.compress(self.zone())
-        date = self.DATE if self._is_newer else b""
-        return ((b"IWff0100" if signed else b"IWffu100") + struct.pack("<I", self._form.version) + date
+        return ((b"IWff0100" if signed else b"IWffu100") + self._numbers("I", self._form.version) + self._rest_of_head()
                 + (self.signed(packed) if signed else packed))
+
+    def _rest_of_head(self) -> bytes:
+        return self.DATE if self._is_newer else b""
+
+    def _numbers(self, layout: str, *numbers) -> bytes:
+        """As the game's own processor keeps them."""
+        return struct.pack(self._form.byte_order + layout, *numbers)
 
     @staticmethod
     def signed(packed: bytes) -> bytes:
@@ -72,13 +80,13 @@ class TestFastFile:
 
     def zone(self) -> bytes:
         names = self._list_of_names()
-        counts = struct.pack("<4I", len(self._names), self.FOLLOWS, 0, self.NOTHING)
+        counts = self._numbers("4I", len(self._names), self.FOLLOWS, 0, self.NOTHING)
         size = 8 + 4 * self._block_count + len(counts) + len(names) + len(self._data)
-        return (struct.pack(f"<{2 + self._block_count}I", size, 0, *self._memory) + counts + names
+        return (self._numbers(f"{2 + self._block_count}I", size, 0, *self._memory) + counts + names
                 + bytes(self._data))
 
     def _list_of_names(self) -> bytes:
-        return (struct.pack(f"<{len(self._names)}I", *[self.FOLLOWS] * len(self._names))
+        return (self._numbers(f"{len(self._names)}I", *[self.FOLLOWS] * len(self._names))
                 + b"".join(name.encode() + b"\0" for name in self._names))
 
     def add_something_else(self, size: int, in_memory: bool = False, noise: Optional[random.Random] = None) -> None:
@@ -147,8 +155,8 @@ class TestFastFile:
     def _joint_lists(self, model: Model) -> List[Written]:
         bones = model.skeleton.bones
         hanging = [(number, bone) for number, bone in enumerate(bones) if bone.parent != Bone.NO_PARENT]
-        at_rest = b"".join(struct.pack("<8f", *bone.rotation.as_tuple(), *bone.position, 2.0) for bone in bones)
-        return [Written("names", struct.pack(f"<{len(bones)}H", *(self._names.index(bone.name) for bone in bones)), 2),
+        at_rest = b"".join(self._numbers("8f", *bone.rotation.as_tuple(), *bone.position, 2.0) for bone in bones)
+        return [Written("names", self._numbers(f"{len(bones)}H", *(self._names.index(bone.name) for bone in bones)), 2),
                 Written("parents", bytes(number - bone.parent for number, bone in hanging), 1) if hanging else None,
                 Written("turns", bytes(8 * len(hanging)), 2) if hanging else None,
                 Written("places", bytes((12 if self._is_newer else 16) * len(hanging)), 4) if hanging else None,
@@ -165,10 +173,10 @@ class TestFastFile:
         tied = [corner for corner in corners if len(corner.weights) >= fewest]
         in_groups = corners[len(tied):]
         joints = sorted({corner.weights[0][0] for corner in in_groups})
-        groups = b"".join(struct.pack("<4HI", 64 * joint, sum(c.weights[0][0] == joint for c in in_groups), 0, 0,
+        groups = b"".join(self._numbers("4HI", 64 * joint, sum(c.weights[0][0] == joint for c in in_groups), 0, 0,
                                       self.FOLLOWS if place == 0 else self.NOTHING)
                           for place, joint in enumerate(joints))
-        tree = Written("tree", struct.pack("<6f4I", *[0.0] * 6, 2, self.FOLLOWS, 3, self.FOLLOWS), 4,
+        tree = Written("tree", self._numbers("6f4I", *[0.0] * 6, 2, self.FOLLOWS, 3, self.FOLLOWS), 4,
                        (Written("nodes", bytes(32), 16), Written("leaves", bytes(6), 2)))
         head = dict(corners=len(corners), triangles=len(mesh.triangles), groups=len(joints),
                     tied_corners=tuple(sum(len(corner.weights) == count for corner in tied) for count in range(1, 5)))
@@ -176,24 +184,22 @@ class TestFastFile:
             "ties": Written("ties", b"".join(map(self._ties, tied)), 2) if tied else None,
             "corners": Written("corners", b"".join(map(self._corner, corners)), 16, block=self._corners),
             "groups": Written("groups", groups, 4, (tree,)) if groups else None,
-            "triangles": Written("triangles", struct.pack(f"<{len(numbers)}H", *numbers), 16, block=self._triangles)}
+            "triangles": Written("triangles", self._numbers(f"{len(numbers)}H", *numbers), 16, block=self._triangles)}
 
     @staticmethod
     def _sort_key(corner: Vertex, fewest: int) -> tuple:
         count = len(corner.weights)
         return (0, count, 0) if count >= fewest else (1, 0, corner.weights[0][0])
 
-    @staticmethod
-    def _ties(corner: Vertex) -> bytes:
+    def _ties(self, corner: Vertex) -> bytes:
         first, *others = corner.weights
-        return struct.pack("<H", 64 * first[0]) + b"".join(struct.pack("<2H", 64 * joint, round(share * 65536))
+        return self._numbers("H", 64 * first[0]) + b"".join(self._numbers("2H", 64 * joint, round(share * 65536))
                                                            for joint, share in others)
 
-    @staticmethod
-    def _corner(corner: Vertex) -> bytes:
-        normal = bytes(round(127 * part + 127) for part in corner.normal) + b"\x3f"
+    def _corner(self, corner: Vertex) -> bytes:
         across, down = corner.uv
-        return struct.pack("<4fI2e", *corner.position, 1.0, 0xFFFFFFFF, down, across) + normal + b"\x7f\x7f\xfe\x3f"
+        return struct.pack("<4fI2e", *corner.position, 1.0, 0xFFFFFFFF, down, across) + bytes(
+            round(127 * part + 127) for part in corner.normal) + b"\x3f\x7f\x7f\xfe\x3f"
 
     # Materials and pictures: a later one is meant by the address of the pointer to the first one.
 
@@ -213,10 +219,14 @@ class TestFastFile:
             things = [((use, name), ("picture", name)) for use, name in pictures]
             unused = self._form.picture_row.size - 12     # some games have a number between the kind and the pointer
             self._write_pointers(things, 12 + unused, 8 + unused, b"".join(
-                struct.pack("<I4BI", self._words.get(use, use), 97, 112, 11, self.KIND.get(use, 5), 0) + bytes(unused)
+                self._numbers("I4BI", self._words.get(use, use), 97, 112, 11, self.KIND.get(use, 5), 0) + bytes(unused)
                 for use, _name in pictures), self._write_picture)
         self._put(bytes(32), 16)
-        self._put(b"".join(struct.pack("<2I", state, 13) for state in states), 4)
+        self._put(b"".join(self._numbers("2I", state, 13) for state in states), 4)
+        self._write_behind_material()
+
+    def _write_behind_material(self) -> None:
+        """Nothing in most games."""
 
     def _ways(self) -> tuple:
         """Which state each of the game's ways of drawing uses: two the depth only, many the lit one, most none."""
@@ -244,7 +254,7 @@ class TestFastFile:
             if pointer == self.FOLLOWS:
                 self._address[key] = start + row_bytes * number + offset
                 new.append(thing)
-            struct.pack_into("<I", rows, row_bytes * number + offset, pointer)
+            struct.pack_into(self._form.byte_order + "I", rows, row_bytes * number + offset, pointer)
         self._put(bytes(rows), 4)
         for thing in new:
             write(thing)
@@ -281,8 +291,7 @@ class TestFastFile:
         self._data += data
         return self._take_memory(len(data), multiple_of, block)
 
-    @classmethod
-    def _struct(cls, layout: StructLayout, **values) -> bytes:
+    def _struct(self, layout: StructLayout, **values) -> bytes:
         """A value that is a list has the values of a row of smaller structures."""
         data = bytearray(layout.size)
         for name, value in values.items():
@@ -292,8 +301,9 @@ class TestFastFile:
             if isinstance(value, list):
                 for number, its_values in enumerate(value):
                     start = offset + number * numbers.size
-                    for place, byte in enumerate(cls._struct(numbers, **its_values)):
+                    for place, byte in enumerate(self._struct(numbers, **its_values)):
                         data[start + place] |= byte   # two fields may name the same bytes
             else:
-                struct.pack_into("<" + numbers, data, offset, *(value if isinstance(value, tuple) else (value,)))
+                struct.pack_into(self._form.byte_order + numbers, data, offset,
+                                 *(value if isinstance(value, tuple) else (value,)))
         return bytes(data)

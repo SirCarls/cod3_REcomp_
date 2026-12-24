@@ -12,6 +12,7 @@
 
 namespace cod3 {
 
+// Where the scene's time is right now: the game's time for the frame, and how much has gone by since.
 struct SceneTime {
   int32_t level_ms = 0;     // the game's own time for the scene
   double since_ms = 0.0;    // game time gone by since then

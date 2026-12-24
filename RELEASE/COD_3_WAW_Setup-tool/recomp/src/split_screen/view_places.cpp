@@ -83,6 +83,35 @@ std::array<float, 4> ViewPlaces::Fractions(const ViewRect& view) const {
           float(view[1] + view[3]) / height};
 }
 
+std::vector<std::array<float, 4>> ViewPlaces::SeenFractions(const ViewRect& view) const {
+  std::vector<std::array<float, 4>> parts;
+  const Place* const place = Find(view);
+  if (place == nullptr) return parts;
+  const float width = float(picture_.width), height = float(picture_.height);
+  for (const PicturePart& seen : place->seen) {
+    parts.push_back({float(seen.left) / width, float(seen.top) / height, float(seen.right) / width,
+                     float(seen.bottom) / height});
+  }
+  return parts;
+}
+
+std::vector<std::array<float, 4>> ViewPlaces::BarFractions() const {
+  if (!Split()) return {};
+  std::vector<PicturePart> bare{WholePicture()};
+  for (const Place& place : places_) {
+    std::vector<PicturePart> still_bare;
+    for (const PicturePart& one : bare) AddWithout(one, PartOf(place.view), still_bare);
+    bare = std::move(still_bare);
+  }
+  std::vector<std::array<float, 4>> parts;
+  const float width = float(picture_.width), height = float(picture_.height);
+  for (const PicturePart& one : bare) {
+    parts.push_back({float(one.left) / width, float(one.top) / height, float(one.right) / width,
+                     float(one.bottom) / height});
+  }
+  return parts;
+}
+
 std::string ViewPlaces::Text() const {
   std::vector<ViewRect> views = Views();
   std::sort(views.begin(), views.end());

@@ -11,7 +11,7 @@ GlovesSystem::GlovesSystem(camo::TextureMaker* textures, MeshMaker* meshes, std:
       wear_log_(log),
       meshes_(meshes),
       arms_(meshes, folder_, log),
-      pictures_(textures, folder_, std::move(log), camo::PictureUse::GlovePicture) {}
+      pictures_(textures, folder_, std::move(log)) {}
 
 void GlovesSystem::BeginFrame(const GlovesSettings& settings, double seconds_since_last_frame) {
   on_ = settings.on;
@@ -83,15 +83,18 @@ bool GlovesSystem::HandOut(LiveArms* arms, const GameArms& game, size_t room, st
     const LiveArms::Pictures& pictures = arms->pictures[number];
     const std::span<DrawnCorner> corners(&corners_[first_corner], worn[number].corners.size());
     first_corner += corners.size();
-    if (const camo::LiveCamo* colour = pictures.colour.empty() ? nullptr : pictures_.Wear(pictures.colour))
-      Slide(corners, colour->motion);
     WornSurface surface;
+    if (const camo::LiveCamo* colour = PictureOf(pictures.colour)) {
+      surface.picture = colour->LayerNow();
+      SlideUnder(corners, surface.picture.pattern);
+      surface.picture.pattern = {};         // (the corners have it now)
+      surface.picture.is_paint = false;     // this picture is the arms' own look, nothing shows through it
+    }
     surface.mesh = arms->meshes[number];
     surface.corners = meshes_->FrameCorners(corners);
     if (!surface.corners) return false;
-    surface.colour = TextureOf(pictures.colour);
-    surface.normal = TextureOf(pictures.normal);
-    surface.shine = TextureOf(pictures.shine);
+    if (const camo::LiveCamo* normal = PictureOf(pictures.normal)) surface.normal = normal->ColourNow();
+    if (const camo::LiveCamo* shine = PictureOf(pictures.shine)) surface.shine = shine->ColourNow();
     surface.look = worn[number].look;
     surface.both_sides = worn[number].both_sides;
     ready.push_back(surface);
@@ -100,16 +103,15 @@ bool GlovesSystem::HandOut(LiveArms* arms, const GameArms& game, size_t room, st
   return true;
 }
 
-uint32_t GlovesSystem::TextureOf(const std::string& picture) {
-  const camo::LiveCamo* loaded = picture.empty() ? nullptr : pictures_.Wear(picture);
-  return loaded ? loaded->ColourNow() : 0;
+const camo::LiveCamo* GlovesSystem::PictureOf(const std::string& picture) {
+  return picture.empty() ? nullptr : pictures_.Wear(picture);
 }
 
-// A moving picture slides over the arms by its corners' places on it; the bumps and the shine slide along.
-void GlovesSystem::Slide(std::span<DrawnCorner> corners, const camo::CamoMotion& motion) {
-  const float u = motion.offset_u(), v = motion.offset_v();
-  if (u == 0 && v == 0) return;
-  for (DrawnCorner& corner : corners) corner.uv[0] += u, corner.uv[1] += v;
+// A moving picture slides over the arms by its corners' places on it: where a corner was to the right, it now shows
+// what was to the left of it. The bumps, the shine and the glow slide along.
+void GlovesSystem::SlideUnder(std::span<DrawnCorner> corners, const camo::SlidSoFar& slid) {
+  if (slid.right == 0 && slid.down == 0) return;
+  for (DrawnCorner& corner : corners) corner.uv[0] -= slid.right, corner.uv[1] -= slid.down;
 }
 
 void GlovesSystem::Forget() {

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 6096-6463 of the one-file version): the sun's shadow maps per view, the far fade and related settings. */
+/* Part of ngl_vk.cpp (included there, in order; lines 6096-6463 of the one-file version): the sun's shadow maps per view, the far fade and related settings. */
 
 /* [rexglue-native thread2] 2026-11-24 split: why one screen draws bit for bit as before (ngl_vk_set_sun_shadow, the
  * draws' shadow_caster and sun_shadowed 0 or 1, or the port's 0xFFFFFFFF, which sun_map_of takes as 1):
@@ -90,24 +90,21 @@ static int grow_sun_shadows(void)
 
     if (vk.shadow_layers >= NGL_VK_SUN_SHADOWS)
         return 0;
-    if (vk.shadow_grow_failed || !vk.device || !vk.shadow_pass || !vk.shadow_uniform_data)
+    if (vk.shadow_grow_failed || !renderer.gpu.device() || !vk.shadow_pass || !vk.shadow_uniform_data)
         return -1;
-    if (vk.recording || vk.low_frame_open) {
+    if (renderer.commands.recording_frame() || renderer.commands.game_frame_open()) {
         fprintf(stderr, "[ngl_vk] warning: ngl_vk_set_sun_shadows asked for more than one map inside a frame: one map "
                 "this frame (call it between frames)\n");
         return -1;
     }
-    finish_frame();
-    if (vk.output_pending) {
-        if (vkWaitForFences(vk.device, 1, &vk.output_done, VK_TRUE, WAIT_NS) != VK_SUCCESS) {
-            fprintf(stderr, "[ngl_vk] the last output didn't finish: one sun's shadow map this frame\n");
-            return -1;
-        }
-        vk.output_pending = 0;
+    renderer.last_frame.finish();
+    if (renderer.picture_output.wait_for_last() != VK_SUCCESS) {
+        fprintf(stderr, "[ngl_vk] the last output didn't finish: one sun's shadow map this frame\n");
+        return -1;
     }
 
     /* the new parts, all of them before anything old goes */
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+    vkGetPhysicalDeviceProperties(renderer.gpu.physical_device(), &properties);
     alignment = properties.limits.minUniformBufferOffsetAlignment ? properties.limits.minUniformBufferOffsetAlignment
                                                                   : 1u;
     stride = (SHADOW_UNIFORM_BYTES + alignment - 1u) / alignment * alignment;
@@ -124,13 +121,13 @@ static int grow_sun_shadows(void)
     framebuffer_info.layers = 1;
     for (map = 0; map < NGL_VK_SUN_SHADOWS; map++) {
         framebuffer_info.pAttachments = &views[map];
-        if (vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &framebuffers[map]) != VK_SUCCESS) {
+        if (vkCreateFramebuffer(renderer.gpu.device(), &framebuffer_info, NULL, &framebuffers[map]) != VK_SUCCESS) {
             framebuffers[map] = VK_NULL_HANDLE;
             goto failed;
         }
     }
-    if (make_host_buffer(stride * NGL_VK_SUN_SHADOWS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &uniform, &uniform_memory,
-                         &uniform_data)) {
+    if (renderer.gpu.make_host_buffer(stride * NGL_VK_SUN_SHADOWS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &uniform,
+                                      &uniform_memory, &uniform_data)) {
         uniform_data = NULL;
         goto failed;
     }
@@ -142,21 +139,21 @@ static int grow_sun_shadows(void)
     set_info.descriptorPool = vk.shadow_pool;
     set_info.descriptorSetCount = NGL_VK_SUN_SHADOWS - 1;
     set_info.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(vk.device, &set_info, &vk.shadow_sets[1]) != VK_SUCCESS) {
+    if (vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, &vk.shadow_sets[1]) != VK_SUCCESS) {
         for (map = 1; map < NGL_VK_SUN_SHADOWS; map++)
             vk.shadow_sets[map] = VK_NULL_HANDLE;
         goto failed;
     }
 
     /* the old one map's parts freed, the new ones in their places */
-    vkDestroyFramebuffer(vk.device, vk.shadow_framebuffers[0], NULL);
-    vkDestroyImageView(vk.device, vk.shadow_views[0], NULL);
-    vkDestroyImage(vk.device, vk.shadow_image, NULL);
-    vkFreeMemory(vk.device, vk.shadow_memory, NULL);
+    vkDestroyFramebuffer(renderer.gpu.device(), vk.shadow_framebuffers[0], NULL);
+    vkDestroyImageView(renderer.gpu.device(), vk.shadow_views[0], NULL);
+    vkDestroyImage(renderer.gpu.device(), vk.shadow_image, NULL);
+    vkFreeMemory(renderer.gpu.device(), vk.shadow_memory, NULL);
     if (vk.shadow_uniform_memory)
-        vkUnmapMemory(vk.device, vk.shadow_uniform_memory);
-    vkDestroyBuffer(vk.device, vk.shadow_uniform, NULL);
-    vkFreeMemory(vk.device, vk.shadow_uniform_memory, NULL);
+        vkUnmapMemory(renderer.gpu.device(), vk.shadow_uniform_memory);
+    vkDestroyBuffer(renderer.gpu.device(), vk.shadow_uniform, NULL);
+    vkFreeMemory(renderer.gpu.device(), vk.shadow_uniform_memory, NULL);
     vk.shadow_image = image;
     vk.shadow_memory = memory;
     for (map = 0; map < NGL_VK_SUN_SHADOWS; map++) {
@@ -196,7 +193,8 @@ static int grow_sun_shadows(void)
         writes[1].descriptorCount = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         writes[1].pBufferInfo = &buffer_info;
-        vkUpdateDescriptorSets(vk.device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(renderer.gpu.device(), 2, writes, 0, NULL);
+        point_lamp_lights(vk.effect_shadow_set);
     }
     vk.shadow_cleared = 0;  /* every layer through its clearing pass before a set reads it (layer 0 too: a new image) */
     fprintf(stderr, "[ngl_vk] the sun's shadow: %u maps for split screen (%u MiB)\n", NGL_VK_SUN_SHADOWS,
@@ -205,17 +203,17 @@ static int grow_sun_shadows(void)
 
 failed:
     for (map = 0; map < NGL_VK_SUN_SHADOWS; map++)
-        vkDestroyFramebuffer(vk.device, framebuffers[map], NULL);
+        vkDestroyFramebuffer(renderer.gpu.device(), framebuffers[map], NULL);
     if (image) {
         for (map = 0; map < NGL_VK_SUN_SHADOWS; map++)
-            vkDestroyImageView(vk.device, views[map], NULL);
-        vkDestroyImage(vk.device, image, NULL);
-        vkFreeMemory(vk.device, memory, NULL);
+            vkDestroyImageView(renderer.gpu.device(), views[map], NULL);
+        vkDestroyImage(renderer.gpu.device(), image, NULL);
+        vkFreeMemory(renderer.gpu.device(), memory, NULL);
     }
     if (uniform_data)
-        vkUnmapMemory(vk.device, uniform_memory);
-    vkDestroyBuffer(vk.device, uniform, NULL);
-    vkFreeMemory(vk.device, uniform_memory, NULL);
+        vkUnmapMemory(renderer.gpu.device(), uniform_memory);
+    vkDestroyBuffer(renderer.gpu.device(), uniform, NULL);
+    vkFreeMemory(renderer.gpu.device(), uniform_memory, NULL);
     vk.shadow_grow_failed = 1;
     fprintf(stderr, "[ngl_vk] the sun's shadow maps for split screen couldn't be made: one map (the first view's) "
             "from now on\n");
@@ -225,7 +223,7 @@ failed:
 void ngl_vk_set_sun_shadows(uint32_t count, const float light_view_projection[][16],
                             const float camera_view_projection[][16])
 {
-    finish_frame();
+    renderer.last_frame.finish();
     vk.shadow_on = 0;
     if (!vk.shadow_uniform_data || !light_view_projection || !camera_view_projection)
         return;
@@ -243,7 +241,7 @@ void ngl_vk_set_sun_shadows(uint32_t count, const float light_view_projection[][
 /* map 0 alone, as it always was */
 void ngl_vk_set_sun_shadow(const float light_view_projection[16], const float camera_view_projection[16])
 {
-    finish_frame();
+    renderer.last_frame.finish();
     vk.shadow_on = 0;
     if (vk.shadow_uniform_data && set_sun_map(0, light_view_projection, camera_view_projection))
         vk.shadow_on = 1u;
@@ -269,7 +267,7 @@ void ngl_vk_set_far_fade(float far_depth, float band)
 {
     uint32_t blocks = vk.shadow_layers > 1u ? vk.shadow_layers : 1u;
 
-    finish_frame();
+    renderer.last_frame.finish();
     if (far_depth > 0.0f && far_depth < 1e30f && band > 0.0f && band <= far_depth) {
         vk.far_fade_far = far_depth;
         vk.far_fade_per_unit = 1.0f / band;
@@ -291,7 +289,7 @@ void ngl_vk_set_far_fade_models(float far_depth)
 {
     uint32_t blocks = vk.shadow_layers > 1u ? vk.shadow_layers : 1u;
 
-    finish_frame();
+    renderer.last_frame.finish();
     vk.far_fade_models = far_depth > 0.0f && far_depth < 1e30f ? far_depth : 0.0f;
     for (uint32_t map = 0; vk.shadow_uniform_data && map < blocks; map++) {
         float *block = (float *)((char *)vk.shadow_uniform_data + vk.shadow_uniform_stride * map);
@@ -308,7 +306,7 @@ void ngl_vk_set_far_fade_models_quarters(const float far_depth[NGL_VK_FAR_FADE_Q
     uint32_t blocks = vk.shadow_layers > 1u ? vk.shadow_layers : 1u;
     int any = 0;
 
-    finish_frame();
+    renderer.last_frame.finish();
     for (int q = 0; q < NGL_VK_FAR_FADE_QUARTERS; q++) {
         float f = far_depth ? far_depth[q] : 0.0f;
 

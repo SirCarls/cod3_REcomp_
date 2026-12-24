@@ -2,7 +2,7 @@
 # in a window (src/fh_present.c, through ../ngl_vk and SDL3).
 #
 #   cmake -S fh -B fh/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DFH_GEN_DIR=<recompiler output> \
-#         [-DFH_SDL3_INCLUDE_DIR=<folder holding SDL3/SDL.h> -DFH_SDL3_LIBRARY=<libSDL3.a>]
+#         -DSDL3_DIR=<CoD3's SDK: work/rexglue-sdk/out/install/linux-amd64/lib/cmake/SDL3> \
 #         [-DFH_FFMPEG_SOURCE_DIR=<FFmpeg 4.4 source>   (default: the SDK's, work/rexglue-sdk/thirdparty/FFmpeg)]
 #         [-DFH_IMGUI_DIR=<Dear ImGui>   (the F2 window; default: the SDK's, work/rexglue-sdk/thirdparty/imgui)]
 #   cmake --build fh/out -j
@@ -134,10 +134,13 @@ add_executable(fh
     src/fh_vsh.c
     src/fh_push.c
     src/fh_debug.c
+    src/fh_disc_program.c   # [portable-1221] 2026-12-22 is the game folder from the disc this was made from?
     src/fh_profile.c
     src/fh_settings.c       # [acct2-fh] 2026-11-13 fh.toml (the player's settings)
     src/fh_resolution.c     # [acct2-fh] 2026-11-13 what size the game is drawn at (RESOLUTION.md)
     src/fh_aspect.c         # [acct2-fh] 2026-11-13 the picture's shape, Hor+ (RESOLUTION.md stage 3)
+    src/fh_screen_layer.c   # [glyphs-1221] 2026-12-21 the 2D layer measured with the game's own 4:3 screen
+    src/fh_subtitle.c       # [glyphs-1221] 2026-12-21 the subtitles on every drawing, also those between two updates
     src/fh_console.c        # [acct2-fh] 2026-11-14 the console: the log's last lines and commands (CONSOLE.md)
     src/fh_game_vars.c      # [acct2-fh] 2026-11-14 the game's debug menu's values, by name, for the console
     src/fh_relaunch.c       # [acct2-fh] 2026-11-15 a level change starts the game again (CONSOLE.md, `map`)
@@ -147,6 +150,7 @@ add_executable(fh
     src/fh_text.c           # [waw-decomp-fh2 r19] 2026-11-24 the game's XFONT text at the picture's own size
     src/fh_sound_ramps.c    # [fh-native] 2026-12-07 the volume ramps by the frame's step (any frame rate)
     src/fh_frame_split.c    # [fh-native] 2026-12-07 the in-play update in whole 60ths below 60 fps
+    src/fh_weapon_animations.c  # [fh-rocket] 2026-12-22 every weapon the player has gets its own animations
     src/fh_fade.c           # [waw-decomp/fh13] 2026-11-24 the screen fade in whole 60ths (the same length at any frame rate)
     "${FH_STAND_INS_C}"
     ${FH_GEN_SOURCES})
@@ -196,33 +200,13 @@ if(FH_FFMPEG_FOUND)
     set_property(SOURCE src/fh_movie.c APPEND PROPERTY INCLUDE_DIRECTORIES "${FH_FFMPEG_INCLUDE_DIR}")
 endif()
 
-# [waw-decomp] 2026-11-09. The window through SDL3 (src/fh_present.c): the static SDL3 CoD3's SDK builds, named by
-# FH_SDL3_INCLUDE_DIR (the folder holding SDL3/SDL.h) and FH_SDL3_LIBRARY (libSDL3.a), else an SDL3 CMake finds, as
-# Big Red One's build does. Without SDL3 there is no window: frames are drawn offscreen.
-set(FH_SDL3_INCLUDE_DIR "" CACHE PATH "SDL3's include folder (the one holding SDL3/SDL.h)")
-set(FH_SDL3_LIBRARY "" CACHE FILEPATH "SDL3's static library (libSDL3.a)")
-if(FH_SDL3_INCLUDE_DIR AND FH_SDL3_LIBRARY)
-    add_library(fh_sdl3 STATIC IMPORTED)
-    set_target_properties(fh_sdl3 PROPERTIES IMPORTED_LOCATION "${FH_SDL3_LIBRARY}"
-                          INTERFACE_INCLUDE_DIRECTORIES "${FH_SDL3_INCLUDE_DIR}")
-    if(WIN32)
-        # the system libraries SDL3's own static target names on Windows
-        set_property(TARGET fh_sdl3 PROPERTY INTERFACE_LINK_LIBRARIES kernel32 user32 gdi32 winmm imm32 ole32 oleaut32
-                     version uuid advapi32 setupapi shell32 hid dinput8)
-    else()
-        set_property(TARGET fh_sdl3 PROPERTY INTERFACE_LINK_LIBRARIES m ${CMAKE_DL_LIBS} Threads::Threads)
-    endif()
-    target_link_libraries(fh PRIVATE fh_sdl3)
-    target_compile_definitions(fh PRIVATE FH_HAVE_SDL3=1)
-else()
-    find_package(SDL3 CONFIG QUIET)
-    if(TARGET SDL3::SDL3)
-        target_link_libraries(fh PRIVATE SDL3::SDL3)
-        target_compile_definitions(fh PRIVATE FH_HAVE_SDL3=1)
-    else()
-        message(WARNING "SDL3 not found (FH_SDL3_INCLUDE_DIR, FH_SDL3_LIBRARY): no window, frames are drawn offscreen")
-    endif()
-endif()
+# [waw-decomp] 2026-11-09. The window through SDL3 (src/fh_present.c), as Big Red One's: always the static SDL3 of
+# CoD3's SDK, named by SDL3_DIR or by FH_SDL3_INCLUDE_DIR and FH_SDL3_LIBRARY. Without it the build stops here
+# (xplat/cmake/XplatSdl3.cmake has the reasons).
+include("${FH_REPO_DIR}/xplat/cmake/XplatSdl3.cmake")
+xplat_find_sdl3(FH)
+target_link_libraries(fh PRIVATE xplat::sdl3)
+target_compile_definitions(fh PRIVATE FH_HAVE_SDL3=1)
 if(NOT WIN32)
     # xboxrecomp's input library links SDL2 for a keyboard path this port doesn't use, so only one SDL ends up in the
     # program (as in Big Red One's build)
@@ -248,6 +232,8 @@ if(Vulkan_FOUND AND FH_GLSLC)
     set_source_files_properties("${FH_REPO_DIR}/ngl_vk/src/ngl_vk_low.c" PROPERTIES
                                 COMPILE_DEFINITIONS NGL_VK_HAVE_BACKEND=1)
     target_link_libraries(fh PRIVATE Vulkan::Vulkan)
+    # [missing-deps] Windows: a PC without a graphics driver gets the game's own message, not Windows'
+    xplat_load_vulkan_on_first_call(fh)
     set(FH_SHADER_DIR "${CMAKE_BINARY_DIR}/fh_shaders")
     set(FH_SHADERS)
     # [acct2-fh] 2026-11-13: program.vert runs the game's vertex programs on the GPU (src/fh_draw.c)
@@ -269,7 +255,7 @@ endif()
 # [acct2-fh] 2026-11-14 The F2 settings window (src/f2/, dev/agents/acct2-fh/RESOLUTION.md stage 4): Call of Duty 3's
 # window, shared with the other games' ports (FH_F2_SHARED_DIR: COD_3_WAW_Setup-tool/recomp/src), drawn with Dear
 # ImGui (FH_IMGUI_DIR: the rexglue SDK's thirdparty/imgui, in the project's work folder as the films' FFmpeg is) over
-# ngl_vk's picture, as Big Red One's (bro/src/f2/). Left out without ngl_vk, SDL3, a C++ compiler, Dear ImGui or the
+# ngl_vk's picture, as Big Red One's (bro/src/f2/). Left out without ngl_vk, a C++ compiler, Dear ImGui or the
 # shared rows: the game runs as before, without F2.
 set(FH_IMGUI_DIR "" CACHE PATH "Dear ImGui for the F2 window; empty: Call of Duty 3's SDK's (work/rexglue-sdk/thirdparty/imgui)")
 set(FH_F2_SHARED_DIR "${FH_REPO_DIR}/COD_3_WAW_Setup-tool/recomp/src" CACHE PATH "The shared F2 window's f2/ and ui/")
@@ -279,7 +265,7 @@ if(NOT _fh_imgui)
 endif()
 include(CheckLanguage)
 check_language(CXX)
-if(TARGET ngl_vk AND (TARGET fh_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILER
+if(TARGET ngl_vk AND CMAKE_CXX_COMPILER
    AND EXISTS "${_fh_imgui}/imgui.h" AND EXISTS "${_fh_imgui}/backends/imgui_impl_vulkan.cpp"
    AND EXISTS "${FH_F2_SHARED_DIR}/f2/f2_rows.cpp" AND EXISTS "${FH_F2_SHARED_DIR}/menukit/menukit_nav.cpp")
     enable_language(CXX)
@@ -298,11 +284,7 @@ if(TARGET ngl_vk AND (TARGET fh_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILE
     target_include_directories(fh_f2 PRIVATE src/f2/shim src/f2 src "${FH_F2_SHARED_DIR}" "${_fh_imgui}"
                                "${_fh_imgui}/backends" "${FH_REPO_DIR}/ngl_vk/include")
     # Finest Hour links the Vulkan loader (ngl_vk_low.c), so ImGui's Vulkan backend calls it directly
-    if(TARGET fh_sdl3)
-        target_link_libraries(fh_f2 PRIVATE fh_sdl3 ngl_vk Vulkan::Vulkan)
-    else()
-        target_link_libraries(fh_f2 PRIVATE SDL3::SDL3 ngl_vk Vulkan::Vulkan)
-    endif()
+    target_link_libraries(fh_f2 PRIVATE xplat::sdl3 ngl_vk Vulkan::Vulkan)
     # [acct2-fh] 2026-11-29 the native Options' files (fh/menus/, made by dev/agents/acct2-fh/menus/genmenus2.py):
     # built in (fh_menus_data.inc, for when the copies beside the program are missing) and copied beside the program
     # (menus/), which is read first, so a menu can be changed without a build. Each string stays under MSVC's 16 KB.
@@ -321,7 +303,7 @@ if(TARGET ngl_vk AND (TARGET fh_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILE
     target_compile_definitions(fh_f2 PRIVATE FH_HAVE_F2=1)
     message(STATUS "F2 settings window: on (Dear ImGui from ${_fh_imgui})")
 else()
-    message(STATUS "F2 settings window: left out (needs ngl_vk, SDL3, a C++ compiler, Dear ImGui (FH_IMGUI_DIR) and "
+    message(STATUS "F2 settings window: left out (needs ngl_vk, a C++ compiler, Dear ImGui (FH_IMGUI_DIR) and "
                    "the shared rows and menukit (FH_F2_SHARED_DIR))")
 endif()
 # Registers the lifted code can name that user code never really uses (Big Red One's src/x86_privileged.h)

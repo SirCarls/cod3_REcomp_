@@ -9,6 +9,7 @@ from ..rotation import Vector
 
 
 class AnimationFile:
+    """Reads xanim/<animation>, as far as it says where the joints are when it starts."""
     VERSION = 14                                      # in all three games
     MOVES_THE_WHOLE_MODEL = 2                         # a flag; first-person animations don't have it
     MOST_FRAMES_FOR_A_BYTE = 256                      # longer ones number their frames with two bytes

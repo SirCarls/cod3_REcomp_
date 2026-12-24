@@ -9,7 +9,7 @@ class PlainPixels:
     how much memory is read."""
 
     # order name -> bytes for one pixel
-    BYTES_PER_PIXEL = {"RGBA": 4, "BGRA": 4, "BGRX": 4, "RGBX": 4, "BGR": 3, "RGB": 3,
+    BYTES_PER_PIXEL = {"RGBA": 4, "BGRA": 4, "BGRX": 4, "RGBX": 4, "ABGR": 4, "BGR": 3, "RGB": 3,
                        "LA": 2, "L": 1, "A": 1}
 
     @classmethod
@@ -27,10 +27,10 @@ class PlainPixels:
         source = bytes(data[:needed])
         out = bytearray(count * 4)
         opaque = b"\xff" * count
-        if order in ("RGBA", "RGBX", "BGRA", "BGRX"):
-            red, blue = (0, 2) if order.startswith("RGB") else (2, 0)
-            out[0::4], out[1::4], out[2::4] = source[red::4], source[1::4], source[blue::4]
-            out[3::4] = source[3::4] if order.endswith("A") else opaque
+        if cls.BYTES_PER_PIXEL[order] == 4:
+            for place, channel in enumerate("RGB"):
+                out[place::4] = source[order.index(channel)::4]
+            out[3::4] = source[order.index("A")::4] if "A" in order else opaque
         elif order in ("RGB", "BGR"):
             red, blue = (0, 2) if order == "RGB" else (2, 0)
             out[0::4], out[1::4], out[2::4] = source[red::3], source[1::3], source[blue::3]

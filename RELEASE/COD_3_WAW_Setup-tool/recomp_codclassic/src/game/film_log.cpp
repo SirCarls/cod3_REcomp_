@@ -41,6 +41,8 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 
+#include "guest_addr.h"  // (same folder: this file is also built into the game modules)
+
 REXCVAR_DEFINE_BOOL(codclassic_log_films, true, "codclassic/Debug",
                     "A log line at each film's start and end: its frame rate, its clock and its speed "
                     "against that rate");
@@ -101,7 +103,7 @@ Film g_films[kSlotCount];
 
 int32_t ReadGuest32(const uint8_t* base, uint32_t address) {
   uint32_t value;
-  std::memcpy(&value, base + address, sizeof(value));
+  std::memcpy(&value, codclassic::guest::At(base, address), sizeof(value));
   return static_cast<int32_t>(__builtin_bswap32(value));
 }
 
@@ -111,7 +113,7 @@ int32_t SlotField(const uint8_t* base, int handle, uint32_t offset) {
 
 std::string GuestString(const uint8_t* base, uint32_t address) {
   if (address == 0) return {};
-  const char* text = reinterpret_cast<const char*>(base + address);
+  const char* text = reinterpret_cast<const char*>(codclassic::guest::At(base, address));
   return std::string(text, strnlen(text, 128));
 }
 

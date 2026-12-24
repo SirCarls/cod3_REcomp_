@@ -1,0 +1,69 @@
+{
+"seed": 157,
+"actions": [
+[
+"add",
+"\u00e9/\u00e9/\u00e9/zone"
+],
+[
+"press",
+"noise.xpak",
+2
+],
+[
+"unsure add",
+"images/pack.ZIP",
+11
+],
+[
+"unsure add",
+"missing",
+2
+],
+[
+"unsure add",
+".",
+6
+],
+[
+"press",
+"Call of Duty Black Ops/pack.7z",
+10
+],
+[
+"add",
+"Call of Duty Black Ops/pack.7z",
+6
+],
+[
+"full",
+"images",
+2
+],
+[
+"spoil list",
+"noise.xpak",
+8
+],
+[
+"spoil list",
+"\u00e9",
+10
+],
+[
+"press",
+".",
+0
+]
+],
+"links": {
+"\u00e9/trail a\tb<x>.txt": "missing"
+},
+"files": {
+"noise.xpak": "H+sCUCmaY5vat",
+"\u00e9/\u00e9/\u00e9/zone/dds_c.dds": "L;",
+"Call of Duty Black Ops/pack.7z": "H+sCUCma9-%TeCFI1>N>00000asU7T00000g!`N?;BDU%FkJu_i;VVC3Tp6?Qg;",
+"images/pack.ZIP": "P)h>@6aWAK006GFmt8p=y<+wN008y?000R9003fba9?9CVr_6jP4)l)0000005$*s04M+e00;m800;m80096P0000000000000000000000000000000N>3h{LM`n&2l!)ms8EWaLwV3%?7H?E5ev4-<VDOm~t7Imo}KZQ<&j!m<ElQE2U#7!edR}V{-gsml<QcHe=yaV+L?zD~K*Ar7lgvE^^;4m;5fg87|>AE(TLBD{J{Ei1|&W`EtVfm*4rk{Q2P-`35%mD^A2HYs5{6#B!y?m%_xn-^Ahk#0D9}D>08KPLEA%k8+5Qm!*%q!jIwKj|TjYD->ENF<MPdT5@Yzmxx-trCQ;_S_a=*D^N=V1QY-O00024wU=E`I>`?w0{{Rg0{{RC0001KZf<3AE_!KjP)h>@6aWAK006GFmt8*~+}r~I00093000R9003!jZe?;VdTDTh+BZ;30|XQR00000uC<q4jsqZ&4FCWD4FCWDDgXcgFflSSG&MFiI5|N=LqtVJFflSSG&MFiI5|N=LqtVJFflSSG&MFiG%`#~NmfMw000000000`O9KQH000000Is!{T@hmEOA-M901^QJ00{s90CZ<zUt=zGXJG&U0ssI200000000O82ml}`6j~_%F<MRkPFiyRYg(88h+4e=rCQ<t!deFZ-&!mGF^?$!PLEChYmajOh>w^5rH{P-!jIwq-;W0W{EsXDPQ)nxYs5|eh{SULrNo#2!o<A)-^Ahn{KN+T8N@69YxyYui1|(brTKFI!ugl~-}$`%{Q2Sk8TkhPHu)?6h%PAqr7lhX!Y*?E-!7N`{4Tuz87|@fHZBJLQ!Xq2rDG`n!edSU-(zzB{9~8@8DqTvHe=!cQ)34IaAPa~!k8%k-<VDR{Frk88JL&<HkiEsQ<&lZaF_=FjhHL{-_0oh{LM}O8O?J4HqDp+Q_Z~paLwWWjm-xCs?96^P)h>@6aWAK006GFmtA6)PE02N001Wd000mG003ieZgX#JWiM`JcV%)eW@brOW@dFUFfafB0Sy5F0RjUr1qKHI000F5000C400031eE<*u08mQ-0u%!j000000Is!{T|Xe)+yejr00RI300{s900000000000Du7i0001KZf<3AE_!KjP)h*<6ay3h00000uC<q4jsqZ&4FCWD4FCWDDgXcg0000000000fB`B1001yCGBY$aHa9pqK|(`BMMf|&GBY$aHa9pqK|(`BMMf|&GBY$aHa9dfP)h*<6ay3h00000uC<q45n|^{5&-}J5&-}J2><{90000000000fB}C1004AnVP9h|bZ22uO928D0~7!N00024wU=FDmrhJ40000d0000G00000000000001h0k{DG0Ap`%b8l>AFK%UbWpXZNW>8B71^@s600aO800aR501W~F0000`O928D0~7!N00024wU=Ev9KB-p0002?0000900000000000001h0RR910Ag)$Ut=y}ZE#Ra0Rj{Q6aWAK006GFmt9ag$qy$3001Wg000R90000000000004ji9RUCUX>M+1axQvla8OGH1^@s600IC40B!&P0BZyQ0000",
+"\u00e9/materials/Call of Duty Black Ops/images/game.zip": "P)h>@6aWAK2mr3NmtD`fBU2Ut000yK000pH001v$a&K*4bZBK?bZ>AjaBgP{@MdNaVPIh3U|6?xI-4|Gh{FHJ08mQ<1QY-O00;oCwU=FP1fR7V0000$0000B0001KcWGZZUt=z5cWLts&*WeL0&WHlAY^24U_b@(KOV440|71?08mQ<1QY-O00;oCwU=EuRx5!M0000H000010001C3-D%U5n*6p;9yv{b$YDgoXr4GO928D0~7!N00;oCwU=Gbxg%2+0000K0000H00000000000001h0RR91054{8Z*5<6Xk}k?Z*VSfZf8(S0Rj{Q6aWAK2mr3NmtAfIpS2qR002M$000XB0000000000004jiMF0Q*X?JN~IA3EfX?JN*O928D0~7!N00;oCwU=EuRx5!M0000H0000100000000000001h0f_(r0AWx|1qJ{B000930|2K0006rH00000"
+}
+}

@@ -92,7 +92,7 @@ class TabKit:
             tooltip=f"The same output folder as Call of Duty 3's: this game goes into its {where} there.")
 
     def _kit_more_options(self, t, row: int, boxes: Sequence[Tuple[str, tk.Variable, str]], page_key: str,
-                          sdk_note: str = "") -> None:
+                          sdk_note: str = "") -> Dict[str, ttk.Checkbutton]:
         """Call of Duty 3's "Show more options" link and its section: the work folder, build threads and the
         tab's boxes (the same settings as Call of Duty 3's)."""
         more = ttk.Frame(t)
@@ -110,11 +110,13 @@ class TabKit:
         ttk.Label(jf, text=f"{common.cpu_count()} CPU threads, {common.total_ram_gb():.0f} GB RAM "
                            f"({common.recommended_jobs()} recommended)", style="Hint.TLabel").pack(
             side="left", padx=(px(10), 0))
+        checks: Dict[str, ttk.Checkbutton] = {}
         for i, (text, var, help_text) in enumerate(boxes):
             cb = ttk.Checkbutton(adv, text=text, variable=var)
             cb.grid(row=2 + i, column=0, columnspan=3, sticky="w", pady=px(1))
             if help_text:
                 tip(cb, help_text)
+            checks[str(var)] = cb
         state = {"shown": False}
 
         def toggle() -> None:
@@ -132,6 +134,7 @@ class TabKit:
         link.pack(side="left")
         adv.grid_remove()
         adv.head.grid_remove()
+        return checks
 
     def _kit_footer(self, t, row: int) -> None:
         hint(t, "Nothing is downloaded before you approve the list (what, from where, into which folder). "
@@ -165,13 +168,14 @@ class TabKit:
         tabs are). Returns {"refresh", "show", "reason", "titles"}."""
         hint(s, intro).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, px(2)))
         variables: List[tk.Variable] = []
+        controls: Dict[str, tk.Widget] = {}
         if top:
             tf = ttk.Frame(s)
             self._grid_cols(tf)
             tf.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(px(4), 0))
             r = 0
             for row in top:
-                r = self._kit_row(tf, row, r, variables)
+                r = self._kit_row(tf, row, r, variables, controls)
         bar = ttk.Frame(s)
         bar.grid(row=2, column=0, columnspan=3, sticky="w", pady=(px(10), px(4)))
         frames: Dict[str, ttk.Frame] = {}
@@ -182,7 +186,7 @@ class TabKit:
             f.grid(row=3, column=0, columnspan=3, sticky="nsew")
             r = 0
             for row in rows:
-                r = self._kit_row(f, row, r, variables)
+                r = self._kit_row(f, row, r, variables, controls)
             frames[title] = f
             buttons[title] = ttk.Button(bar, text=title, style="SubTab.Ghost.TButton", width=0,
                                         command=lambda t=title: show(t))
@@ -225,9 +229,11 @@ class TabKit:
         if groups:
             show(groups[0][0])
         refresh()
-        return {"refresh": refresh, "show": show, "reason": reason, "titles": [title for title, _ in groups]}
+        return {"refresh": refresh, "show": show, "reason": reason,
+                "titles": [title for title, _ in groups], "controls": controls}
 
-    def _kit_row(self, f, row: tuple, r: int, variables: List[tk.Variable]) -> int:
+    def _kit_row(self, f, row: tuple, r: int, variables: List[tk.Variable],
+                 controls: Optional[Dict[str, tk.Widget]] = None) -> int:
         kind = row[0]
         if kind == "heading":
             ttk.Label(f, text=row[1], style="Accent.TLabel").grid(row=r, column=0, columnspan=3, sticky="w",
@@ -249,11 +255,26 @@ class TabKit:
                 w = ttk.Spinbox(f, from_=low, to=high, increment=step, textvariable=var, width=8)
         w.grid(row=r, column=1, columnspan=2, sticky="w", pady=(px(5), 0))
         variables.append(var)
+        if controls is not None:
+            controls[str(var)] = w
         if help_text:
             hint(f, help_text, style="Small.TLabel", wrap=560).grid(row=r + 1, column=1, columnspan=2, sticky="w",
                                                                    padx=(px(24), 0) if kind == "check" else 0)
             return r + 2
         return r + 1
+
+    @staticmethod
+    def _kit_trace_with_cleanup(widget: tk.Misc, var: tk.Variable, callback: Callable[[], None]) -> None:
+        """Calls `callback` when `var` changes and removes the trace when `widget` is destroyed."""
+        trace_id = var.trace_add("write", lambda *_: callback())
+
+        def on_destroy(event) -> None:
+            if event.widget is widget:
+                try:
+                    var.trace_remove("write", trace_id)
+                except tk.TclError:
+                    pass
+        widget.bind("<Destroy>", on_destroy, add="+")
 
     def _kit_saved(self) -> dict:
         """The tool's settings as saved (what Undo goes back to)."""
@@ -287,33 +308,59 @@ class TabKit:
                  "built once in the work folder and shared by every game.")
         sdk_room = "" if IS_WINDOWS else ", and the SDK about 1.1 GB when no other game has made it yet"
         sdk_packages = "" if IS_WINDOWS else " and what the ReXGlue SDK needs"
+        next_row = 1
+        if not IS_WINDOWS:
+            vf = ttk.Frame(w)
+            vf.grid(row=next_row, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), 0))
+            ttk.Label(vf, text="Versions:").pack(side="left", padx=(0, px(8)))
+            tip(ttk.Checkbutton(vf, text="as AppImage", variable=self.v_appimage),
+                "One file in the game's folder holding every program of the game (the default), or a plain bin/ "
+                "folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's)."
+                ).pack(side="left")
+            tip(ttk.Checkbutton(vf, text="Windows (.exe)", variable=self.v_windows),
+                "Also make bro.exe for Windows with llvm-mingw. The same setting as Call of Duty 3's.").pack(
+                side="left", padx=(px(14), 0))
+            next_row += 1
         hint(w, f"Version: {'Windows (.exe)' if IS_WINDOWS else 'Linux'}, this PC's own (each system builds its "
                 "own). The steps are Call of Duty 3's: your disc is checked and its files copied; xboxrecomp (the "
                 "recompiler, MIT) and Capstone are downloaded once, after you approve them; default.xbe is turned "
                 f"into C (mostly on one core); then it is {built}").grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
-        self._kit_output_row(w, 2, self._bro_out, "bro/")
+            row=next_row, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
+        self._kit_output_row(w, next_row + 1, self._bro_out, "bro/")
         hint(w, "The game goes into bro/ there: the disc's files (about 4 GB), the port, your saves and a launcher "
                 f"(play.sh). The build takes about 1.5 GB in the work folder while it runs{sdk_room}.").grid(
-            row=3, column=1, columnspan=2, sticky="w")
+            row=next_row + 2, column=1, columnspan=2, sticky="w")
         tip(widgets.autowrap(ttk.Checkbutton(w, text="Install anything that's missing (you approve the list first; "
                                                              "recommended)", variable=self.v_install)),
             "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, SDL2, Vulkan, glslc, "
             f"OpenSSL{sdk_packages}) through your package manager.").grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+            row=next_row + 3, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+        tip(widgets.autowrap(ttk.Checkbutton(w, text="Make HD textures (waifu2x)", variable=self.v_bro_hd_build)),
+            "After the build, every texture on the disc (the levels' and the loose ones), with the few the game "
+            "saved while played (Play's \"Save the textures the game uses\"), is upscaled with waifu2x, with the "
+            "style, noise reduction and scale chosen for Call of Duty 3's upscaling, into bro/hd in the output "
+            "folder. Play's \"HD textures\" uses them.").grid(
+            row=next_row + 4, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
         ok, why = bro.supported()
         if not ok:
-            hint(w, why, style="Warn.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+            hint(w, why, style="Warn.TLabel").grid(row=next_row + 5, column=0, columnspan=3, sticky="w",
+                                                   pady=(px(4), 0))
+        if not hasattr(self, "v_clear_lift_cache"):
+            self.v_clear_lift_cache = tk.BooleanVar(value=False)   # shared by Big Red One's and Finest Hour's tabs
         self._kit_more_options(t, 7, [
             ("Delete temporary files when done", self.v_cleanup,   # [setup-layout] the other tabs' words
              "The same setting as Call of Duty 3's. The recompiled C is the game's code; it stays in the work "
-             "folder only while it is needed.")], "bro_setup")
+             "folder only while it is needed."),
+            ("Clear the lift cache (recompile from scratch)", self.v_clear_lift_cache,
+             "Each disc's recompiled C is kept, compressed, in the work folder's tools/lift-cache (cleanup or not), "
+             "so the next build of the same disc skips the long recompile. Tick this to delete it first: the next "
+             "build recompiles. It unticks itself when that build starts.")], "bro_setup")
         self._kit_footer(t, 10)
 
     def _page_bro_play(self, t) -> None:
         t.columnconfigure(0, weight=1)
         widgets.page_header(t, "Play", "Start Big Red One, and change its settings before it starts.", columns=1)
-        self.pages["bro_play"]["on_show"] = lambda: (self._update_actions(), self._kit_bro.get("refresh", int)())
+        self.pages["bro_play"]["on_show"] = lambda: (self._bro_play_shown(), self._kit_bro.get("refresh", int)())
         self.btn_bro_play_page, self.lbl_bro_play_reason = self._kit_game_box(
             t, "Call of Duty 2: Big Red One", "Play Big Red One", self._play_bro, self.v_bro_play_reason,
             "Keyboard: W A S D move, the mouse looks, the left and right mouse buttons are the triggers, Space is A, "
@@ -348,6 +395,9 @@ class TabKit:
                              ("check", "Fullscreen", self.v_bro_fullscreen, "Fill the screen instead of a window."),
                              ("check", "V-Sync (no tearing)", self.v_bro_vsync, "Wait for the screen's refresh (no tearing).")]),
                 ("Sound", [("check", "Mute", self.v_bro_mute, "No sound.")]),
+                ("Language", [("choice", "Language", self.v_bro_language, [label for _, label in bro.LANGUAGES],
+                               "The game's text and voices: French, Spanish or Italian. Only the European disc has "
+                               "more than one language, so this is greyed out for the others.")]),
                 ("Controls", [("check", "Mouse look", self.v_bro_mouse_look,
                                "The mouse turns the view while the window has the focus."),
                               ("number", "Mouse speed", self.v_bro_mouse_speed,
@@ -361,6 +411,21 @@ class TabKit:
             where="Kept with the setup tool's settings (config/settings.json in the project folder).",
             save=save, undo=undo, defaults=defaults, reason=reason,
             dirty=lambda: self._bro_play_options().to_settings() != saved().to_settings())
+        self.cb_bro_language = self._kit_bro["controls"][str(self.v_bro_language)]
+        h = section(t, "HD textures", 5, columns=1)
+        self._grid_cols(h)
+        boxes = ttk.Frame(h)
+        boxes.grid(row=0, column=0, columnspan=3, sticky="w")
+        tip(ttk.Checkbutton(boxes, text="HD textures", variable=self.v_bro_hd),
+            "The upscaled textures a build made with \"Make HD textures\" on (Set up).").pack(
+            side="left", padx=(0, px(14)))
+        tip(ttk.Checkbutton(boxes, text="Save the textures the game uses", variable=self.v_bro_save_textures),
+            "Each texture the HD pack doesn't have yet is saved into bro/hd/dump the first time the game loads it; "
+            "the next build with \"Make HD textures\" on adds them to the pack. The disc's own textures are read "
+            "from the disc, so only the few the game makes as it starts come this way.").pack(side="left")
+        hint(h, var=self.v_bro_hd_status).grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(6), px(18)))
+        for var in (self.v_bro_hd, self.v_bro_save_textures):
+            self._kit_trace_with_cleanup(h, var, self._kit_bro["refresh"])
 
     # ------------------------------------------------------------------ Finest Hour
     def _page_fh_setup(self, t) -> None:
@@ -391,29 +456,54 @@ class TabKit:
                  "the window, sound, controllers and films of the ReXGlue SDK, which is built once in the work folder "
                  "and shared by every game.")
         sdk_room = "" if IS_WINDOWS else ", and the SDK about 1.1 GB when no other game has made it yet"
+        next_row = 1
+        if not IS_WINDOWS:
+            vf = ttk.Frame(w)
+            vf.grid(row=next_row, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), 0))
+            ttk.Label(vf, text="Versions:").pack(side="left", padx=(0, px(8)))
+            tip(ttk.Checkbutton(vf, text="as AppImage", variable=self.v_appimage),
+                "One file in the game's folder holding every program of the game (the default), or a plain bin/ "
+                "folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's)."
+                ).pack(side="left")
+            tip(ttk.Checkbutton(vf, text="Windows (.exe)", variable=self.v_windows),
+                "Also make fh.exe for Windows with llvm-mingw. The same setting as Call of Duty 3's.").pack(
+                side="left", padx=(px(14), 0))
+            next_row += 1
         hint(w, f"Version: {'Windows (.exe)' if IS_WINDOWS else 'Linux'}, this PC's own (each system builds its "
                 "own). Big Red One's steps: your disc is checked and its files copied; xboxrecomp (the recompiler, "
                 "MIT) and Capstone are downloaded once, after you approve them (Big Red One uses the same ones); "
                 f"default.xbe is turned into C; then it is built with Vulkan graphics and {parts}").grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
-        self._kit_output_row(w, 2, self._fh_out, "fh/")
+            row=next_row, column=0, columnspan=3, sticky="w", padx=(px(26), 0), pady=(px(2), px(4)))
+        self._kit_output_row(w, next_row + 1, self._fh_out, "fh/")
         hint(w, "The game goes into fh/ there: the disc's files (about 4.5 GB), the port, its settings (fh.toml), "
                 f"your saves and a launcher ({'play.bat' if IS_WINDOWS else 'play.sh'}). The build takes about 1.5 GB "
                 f"in the work folder while it runs{sdk_room}.").grid(
-            row=3, column=1, columnspan=2, sticky="w")
+            row=next_row + 2, column=1, columnspan=2, sticky="w")
         tip(widgets.autowrap(ttk.Checkbutton(w, text="Install anything that's missing (you approve the list first; "
                                                              "recommended)", variable=self.v_install)),
             "The same setting as Call of Duty 3's: the build's tools, downloaded into the work folder." if IS_WINDOWS
             else "The same setting as Call of Duty 3's: the build's packages (CMake, a C compiler, Vulkan, glslc, "
                  "OpenSSL and what the ReXGlue SDK needs) through your package manager.").grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+            row=next_row + 3, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+        tip(widgets.autowrap(ttk.Checkbutton(w, text="Make HD textures (waifu2x)", variable=self.v_fh_hd_build)),
+            "After the build, the disc's textures are read and upscaled with waifu2x, with the style, noise "
+            "reduction and scale chosen for Call of Duty 3's upscaling, into fh/hd in the output folder. Takes a "
+            "while the first time; a later build only does new ones. Play's \"HD textures\" uses them.").grid(
+            row=next_row + 4, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
         ok, why = fh.supported()
         if not ok:
-            hint(w, why, style="Warn.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+            hint(w, why, style="Warn.TLabel").grid(row=next_row + 5, column=0, columnspan=3, sticky="w",
+                                                   pady=(px(4), 0))
+        if not hasattr(self, "v_clear_lift_cache"):
+            self.v_clear_lift_cache = tk.BooleanVar(value=False)   # shared by Big Red One's and Finest Hour's tabs
         self._kit_more_options(t, 7, [
             ("Delete temporary files when done", self.v_cleanup,   # [setup-layout] the other tabs' words
              "The same setting as Call of Duty 3's. The recompiled C is the game's code; it stays in the work "
-             "folder only while it is needed.")], "fh_setup")
+             "folder only while it is needed."),
+            ("Clear the lift cache (recompile from scratch)", self.v_clear_lift_cache,
+             "Each disc's recompiled C is kept, compressed, in the work folder's tools/lift-cache (cleanup or not), "
+             "so the next build of the same disc skips the long recompile. Tick this to delete it first: the next "
+             "build recompiles. It unticks itself when that build starts.")], "fh_setup")
         self._kit_footer(t, 10)
 
     def _page_fh_play(self, t) -> None:
@@ -466,6 +556,13 @@ class TabKit:
             where="Kept with the setup tool's settings (config/settings.json in the project folder).",
             save=save, undo=undo, defaults=defaults, reason=reason,
             dirty=lambda: self._fh_play_options().to_settings() != saved().to_settings())
+        h = section(t, "HD textures", 5, columns=1)
+        self._grid_cols(h)
+        tip(ttk.Checkbutton(h, text="HD textures", variable=self.v_fh_hd),
+            "The upscaled textures a build made with \"Make HD textures\" on (Set up).").grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        hint(h, var=self.v_fh_hd_status).grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(6), px(18)))
+        self._kit_trace_with_cleanup(h, self.v_fh_hd, self._kit_fh["refresh"])
 
     # ------------------------------------------------------------------ World at War, Call of Duty 2 and 4, Black Ops
     def _page_port_setup(self, t, pid: str) -> None:
@@ -503,11 +600,21 @@ class TabKit:
             "The same setting as Call of Duty 3's." + (" On Windows this game's Linux version isn't made: build it "
                                                        "on Linux." if IS_WINDOWS else "")).pack(side="left")
         # [pkg-1215] 2026-12-15 (owner: "each game we decomp will need exe, appimage, or bin options")
-        tip(ttk.Checkbutton(vf, text="as AppImage", variable=self.v_appimage),
-            "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).").pack(side="left", padx=(px(6), 0))
+        cb_appimage = ttk.Checkbutton(vf, text="as AppImage", variable=self.v_appimage)
+        cb_appimage.pack(side="left", padx=(px(6), 0))
+        tip(cb_appimage,
+            "One file in the game's folder holding every program of the game (the default), or a plain bin/ folder. "
+            "The same setting on every tab (More options' \"plain bin/ folder\" on Call of Duty 3's).",
+            reason=lambda: ("Not used for Windows builds." if IS_WINDOWS
+                            else ("" if self.v_linux.get() else "Tick \"Linux\" first.")))
         tip(ttk.Checkbutton(vf, text="Windows (.exe)", variable=self.v_windows),
             "The same setting as Call of Duty 3's." + ("" if IS_WINDOWS else " Made here with llvm-mingw.")).pack(
             side="left", padx=(px(14), 0))
+
+        def appimage_state() -> None:
+            cb_appimage.configure(state="normal" if (self.v_linux.get() and not IS_WINDOWS) else "disabled")
+        self._kit_trace_with_cleanup(cb_appimage, self.v_linux, appimage_state)
+        appimage_state()
         hint(w, f"The same steps as Call of Duty 3: your disc is checked and its files copied; the ReXGlue SDK is "
                 f"built (or reused) with the project's patches; the game's programs, {progs}, are translated to C++ "
                 f"and compiled. Graphics: {p.graphics}." + (f" {p.known_limits}" if p.known_limits else "") +
@@ -519,11 +626,21 @@ class TabKit:
         tip(widgets.autowrap(ttk.Checkbutton(w, text="Install anything that's missing (you approve the list first; "
                                                              "recommended)", variable=self.v_install)), "The same setting as Call of Duty 3's.").grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
-        self._kit_more_options(t, 7, [
+        more_checks = self._kit_more_options(t, 7, [
             ("Delete temporary files when done", self.v_cleanup, "The same setting as Call of Duty 3's."),
             ("Keep the built SDK for faster rebuilds of every game", self.v_keep_sdk,
              "The same setting as Call of Duty 3's: one SDK serves every game.")], key,
             sdk_note="The SDK built there serves every game.")
+        cb_keep = more_checks.get(str(self.v_keep_sdk))
+        if cb_keep is not None:
+            tip(cb_keep, "Downloaded tools are always kept. Only with \"Delete temporary files\": the temporary files "
+                         "are all kept otherwise.",
+                reason=lambda: "" if self.v_cleanup.get() else "Nothing is deleted: \"Delete temporary files\" is off.")
+
+            def keep_state() -> None:
+                cb_keep.configure(state="normal" if self.v_cleanup.get() else "disabled")
+            self._kit_trace_with_cleanup(cb_keep, self.v_cleanup, keep_state)
+            keep_state()
         self._kit_footer(t, 10)
 
     def _page_port_play(self, t, pid: str) -> None:

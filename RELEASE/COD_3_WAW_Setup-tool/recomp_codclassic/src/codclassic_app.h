@@ -28,7 +28,14 @@ class CodClassicApp : public rex::ReXApp {
   void OnPreSetup(rex::RuntimeConfig& config) override;
   // The guest vblank's rate (game/port_defaults.h), once the GPU plugin's settings exist.
   void OnPostSetup() override;
+  void MountCacheDrive();  // cache: (campaign checkpoints) as a folder in the user's data
+  // [f2-function] 2026-12-08 the F2 settings window (codclassic_f2.h): saves what changed at shutdown.
+  void OnShutdown() override;
+  void OnConfigureFonts(ImFontAtlas* atlas) override;
+  void OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style) override;
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override;
 
  private:
   std::filesystem::path userdata_dir_;
+  std::filesystem::path root_dir_;  // [f2-function] the game folder: assets/, userdata/, <program>.toml
 };

@@ -19,7 +19,7 @@
  * wobbled against the view 60 times a second, and a view turned past the arc or faster than 300 deg/s was drawn past
  * the gun until the next step pulled it back.
  *
- * What (BRO_TURRET_VIEW=1; unset or 0: the game's code alone, for the A/B runs, until runs prove it):
+ * What (BRO_TURRET_VIEW, on by default since 2026-12-15; "0": the game's code alone, for A/B runs):
  *  (A-draw)+(B) after CG_PredictPlayerState has built this frame's view, while the player is on a turret (the ps
  *     field the server sets, ps +0x464 = 0x009729B4 nonzero, and ps +0x468 = 0x009729B8 the handle of an entity of
  *     type 0xA, the type G_RunFrame poses turrets for), the gun's aim for this frame is worked out exactly as
@@ -80,8 +80,14 @@ void sub_0028ACC0_lifted(void);     /* CG_PredictPlayerState */
 #define PS_PM_FLAGS             0x00972610u /* ps +0xC0 */
 #define REFDEF_ANGLES           0x00972BF0u /* the camera's angles (cg.refdefViewAngles) */
 #define PS_TURRET_HANDLE        0x009729B8u /* ps +0x468: the turret's handle (turret +0x224) */
+#if defined(BRO_MP)         /* [bro1-native1] 2026-12-15 multiplayer's player state has 0x14 bytes more before these two
+                             * (11269 paired functions compared; the fields of the entity and the gun are the same) */
+#define CLIENT_TURRET_USE       0x478u
+#define CLIENT_TURRET_HANDLE    0x47Cu
+#else
 #define CLIENT_TURRET_USE       0x464u
 #define CLIENT_TURRET_HANDLE    0x468u
+#endif
 
 #define FRAME_COUNT             0x008DDA98u /* +1 a Com_Frame */
 #define FRAME_SECONDS           0x008DDAA0u /* in a step: the step's seconds; at drawing: the frame's real seconds */
@@ -146,7 +152,13 @@ static void read_settings(void)
     if (setting.read)
         return;
     setting.read = 1;
-    setting.view = env_on("BRO_TURRET_VIEW");
+    {
+        /* [bro1-native1] 2026-12-15 on by default: proven mounted at 20/30/60/144/uncapped on Linux and Wine (ntm11,
+         * wtm11: the player's clamp 60 a second at every cap, the drawn view held at the arc). "0" = the game alone. */
+        const char *value = getenv("BRO_TURRET_VIEW");
+
+        setting.view = !(value && value[0] == '0');
+    }
     setting.bones = setting.view && env_on("BRO_TURRET_VIEW_BONES");
     {
         const char *value = getenv("BRO_TURRET_VIEW_GUN");
@@ -473,6 +485,89 @@ void bro_turret_g_run_frame(void)
     }
 }
 
+/* [bro1-native1] 2026-12-15 BRO_TURRET_TRACE: each turret in the level once, so a test can find one the player can use:
+ * where it is, its user, Turret_IsUsableBy 0x00258A10's first test (turretInfo +3 & 0x10) and how far the player is. */
+static void list_turret_once(uint32_t turret)
+{
+    static uint32_t seen[32];
+    static int seen_count;
+    uint32_t player, info;
+    float dx = 0, dy = 0, dz = 0;
+
+    for (int i = 0; i < seen_count; i++)
+        if (seen[i] == turret)
+            return;
+    if (seen_count == 32)
+        return;
+    seen[seen_count++] = turret;
+    player = MEM32(CG_PLAYER) ? MEM32(MEM32(CG_PLAYER) + 4u) : 0;
+    info = MEM32(turret + TURRET_INFO);
+    if (player) {
+        dx = MEMF(turret + ENT_ORIGIN) - MEMF(player + ENT_ORIGIN);
+        dy = MEMF(turret + ENT_ORIGIN + 4u) - MEMF(player + ENT_ORIGIN + 4u);
+        dz = MEMF(turret + ENT_ORIGIN + 8u) - MEMF(player + ENT_ORIGIN + 8u);
+    }
+    fprintf(stderr, "[turret] in level: 0x%08X at %.0f %.0f %.0f, user handle 0x%X, usable flag %u, from the player %.0f %.0f %.0f\n",
+            turret, MEMF(turret + ENT_ORIGIN), MEMF(turret + ENT_ORIGIN + 4u), MEMF(turret + ENT_ORIGIN + 8u),
+            MEM32(turret + ENT_OWNER_HANDLE), info ? (MEM8(info + 3u) & 0x10u) != 0 : 0u, dx, dy, dz);
+}
+
+/* [bro1-native1] 2026-12-15 BRO_TEST_MOUNT=SECONDS (test runs only, unset by default): after that much game time
+ * the player mounts the nearest free usable turret within 1000 units, the way the level scripts' UseBy does it
+ * (GScr_UseBy 0x002FF320: the turret's use function from the table at 0x008DA840 by turret +0x33C, called with
+ * (turret, player, player); for a misc_turret that is turret_use 0x0025C3D0). Everything after it is the game's own
+ * mounted-gun path, so a run can test that path at every frame cap without walking to a gun. Runs inside G_RunFrame's
+ * pass over the turrets, where the script's UseBy also runs. Game time is the sum of the steps' seconds. */
+#define TURRET_USE_INDEX        0x33Cu
+#define ENT_USE_TABLE           0x008DA840u
+
+static void test_mount_step(uint32_t turret)
+{
+    static int state = -1;                  /* -1 unread, 0 off or done, 1 waiting */
+    static double wait_seconds, game_seconds;
+    static uint32_t clock_turret, best;
+    static float best_distance;
+    uint32_t player, fn, arguments[3];
+    float d[3], distance;
+
+    if (state < 0) {
+        const char *s = getenv("BRO_TEST_MOUNT");
+        wait_seconds = s ? atof(s) : 0.0;
+        state = wait_seconds > 0.0 ? 1 : 0;
+    }
+    if (state != 1)
+        return;
+    player = MEM32(CG_PLAYER) ? MEM32(MEM32(CG_PLAYER) + 4u) : 0;
+    if (!player)
+        return;
+    if (!clock_turret)
+        clock_turret = turret;
+    if (MEM32(turret + TURRET_INFO) && (MEM8(MEM32(turret + TURRET_INFO) + 3u) & 0x10u) && !MEM32(turret + ENT_OWNER_HANDLE)) {
+        for (int i = 0; i < 3; i++)
+            d[i] = MEMF(turret + ENT_ORIGIN + 4u * i) - MEMF(player + ENT_ORIGIN + 4u * i);
+        distance = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (distance < 1000.0f && (!best || distance < best_distance)) {
+            best = turret;
+            best_distance = distance;
+        }
+    }
+    if (turret != clock_turret)
+        return;
+    game_seconds += MEMF(FRAME_SECONDS);
+    if (game_seconds < wait_seconds || !best)
+        return;
+    state = 0;
+    fn = MEM32(ENT_USE_TABLE + 4u * MEM32(best + TURRET_USE_INDEX));
+    fprintf(stderr, "[turret] BRO_TEST_MOUNT: at %.1f s game time the player uses turret 0x%08X (%.0f units away) "
+            "through 0x%08X\n", game_seconds, best, best_distance, fn);
+    if (!fn)
+        return;
+    arguments[0] = best;
+    arguments[1] = player;
+    arguments[2] = player;
+    ngl_call_game_args(fn, 3, arguments);
+}
+
 /* Turret_UpdateTurnFxAndBones 0x00288DF0: edi = the turret, dl = 1 from the player's clamp, 0 from G_RunFrame. */
 void bro_turret_update_turn_fx_and_bones(void)
 {
@@ -481,6 +576,10 @@ void bro_turret_update_turn_fx_and_bones(void)
     int local, keep_pose;
 
     read_settings();
+    if (setting.trace && !from_clamp)
+        list_turret_once(turret);
+    if (!from_clamp)
+        test_mount_step(turret);
     local = (setting.view || setting.trace) && is_local_players_turret(turret);
     keep_pose = setting.bones && local && posing_call(turret, from_clamp);
     pose_calls++;

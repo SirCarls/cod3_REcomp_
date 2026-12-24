@@ -9,6 +9,9 @@
 #include <algorithm>  // [f2-menus] std::min, the frame rate limit
 #include <atomic>
 #include <chrono>
+#include <cmath>    // [acct2-main] 2026-11-28 cod4_stick_turn_subms
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>  // [f2-menus] the frame rate limit's wait
@@ -19,6 +22,7 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/thread.h>  // [acct2-main] 2026-11-28 the frame limit's sleep (a high-resolution timer on Windows)
 #include <rex/ui/style.h>
 
 #include "cod4_mouse.h"
@@ -54,6 +58,20 @@ REXCVAR_DEFINE_STRING(cod4_f2_test_script, "", "cod4",
                       "Debug: F2 window steps for test runs, \"<seconds>:<step>|...\" from the first drawn frame; a "
                       "step is open, close, page <LABEL>, set <setting> <value> (as a row would, then unsaved), "
                       "save, or console <command> (as typed on the CONSOLE page)");
+// [acct2-main] 2026-11-28 (owner 14:26 "you should be able to run any of these at any framerate without problems"): the
+// stick's turn by each frame's real time, as Call of Duty 3's cod3_server_client_subms_dt and World at War's
+// waw_stick_turn_subms. The game's frame time is whole milliseconds (Com_Frame's msec), so at 144 fps its frames are
+// 7, 7, 7, 6 ms and the right stick's turn (CL_GamepadMove gives AimAssist_UpdateGamePadInput deltaTime = msec x
+// 0.001) jolts by a seventh from frame to frame while the pictures come evenly: a quarter at 240 fps, a third at 300.
+REXCVAR_DEFINE_BOOL(cod4_stick_turn_subms, true, "cod4",
+                    "The right stick's turn (and the aim assist's pull) by each frame's real time to a fraction of a "
+                    "millisecond, so the view turns evenly at any frame rate; over time it adds up to the game's own "
+                    "milliseconds. Every player's stick in split screen. Off: the game's whole milliseconds (up to a "
+                    "third more or less from one frame to the next above 144 fps)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(cod4_debug_stick_time, 0, "cod4",
+                     "Debug: every this many seconds, how far the stick's frame time was from each frame's real time "
+                     "with the game's whole milliseconds and with cod4_stick_turn_subms (0: off)");
 
 namespace cod4::f2ui {
 
@@ -116,9 +134,14 @@ using f2::Section;
 // its console takes it in a local match (runs c4mp-map, c4mp-devmap), where every row here was set and given back.
 // [f2-menus] 2026-11-11 01:20: 8 (the name under the crosshair, cg_drawCrosshairNames): in multiplayer's list too
 // (cheat flagged, which a local match doesn't mind: run c4mp3-map).
-const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+// [menus-native] 2026-12-07 portcheat: not 0, 1, 4, 5, 6, 8, 9, 17 (cheat protected in
+// multiplayer's program: cg_drawCrosshair, cg_crosshairEnemyColor, aim assist, cg_drawCrosshairNames, cg_drawGun,
+// sm_sunEnable; COD4_MP_DVARS.md).
+const int kGameOptionRows[] = {2, 3, 7, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22};
 #else
-const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+// [menus-native] 2026-12-07 portcheat: not 1, 4, 5, 6, 9, 17 (cheat protected in the
+// campaign's program: cg_crosshairEnemyColor, aim assist, cg_drawGun, sm_sunEnable; COD4_SP_DVARS.md).
+const int kGameOptionRows[] = {0, 2, 3, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22};
 #endif
 constexpr int kGameOptionRowCount = int(sizeof(kGameOptionRows) / sizeof(kGameOptionRows[0]));
 
@@ -128,23 +151,33 @@ f2::PortSpec Spec() {
   s.pad_shortcut_setting = "cod4_f2_pad_shortcut";
   s.game_options = kGameOptionRows;
   s.game_option_count = kGameOptionRowCount;
+#ifdef COD4_MP
+  s.game_corpses = false;  // [f2-function] 2026-12-08 shared-gamerows: no ai_corpseCount in multiplayer
+#endif
   // ---------------------------------------------------------------------------------------------- VIDEO
-  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "cod4_graphics_api"); };
+  // [waw-decomp] 2026-12-07 Graphics API row dropped: Vulkan only (2026-12-01); the setup tool passes it on Windows.
   s.resolution = [](PageContext& c) { f2::DrawGameDrawSizeRows(c); };  // the 3D scene's own size (IW3 games)
   s.frame_rate = [](PageContext& c) {
     // [f2-menus] 2026-11-11 05:47 the slider ended at 60: this port's game stopped at 60 frames a second by itself (run
     // fpsiw0428: a limit of 120 gave 60). [menus-native] 2026-11-24 up to 1000 again, as the other games' (owner
     // 12:37 "every game needs to be able to function propery regardless of FPS. This is a project wide rule."): the
     // game's own 60 is the CoD4 port's to lift, and a limit above it then applies as set.
-    c.dirty |= f2::SliderInt("Frame rate limit", "cod4_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart);
+    {  // [menus-native] 2026-12-07 portlayout: Call of Duty 3's list, in this port's numbers
+      const char* v[] = {"0", "30", "60", "75", "85", "120", "144", "165", "200", "240", "300", "360", "500", "1000"};
+      const char* n[] = {"No limit", "30", "60", "75", "85", "120", "144", "165", "200", "240", "300", "360", "500",
+                         "1000"};
+      if (f2::Choice("Frame rate limit", "cod4_max_fps", v, n, 14, Applies::kAtOnce, &c.restart)) {
+        c.dirty = true;
+      }
+    }
     // [acct2-main] 2026-11-28 "With V-Sync on" was the old row's name for the console's display signal (below)
-    Help("The most frames a second the game draws, by a wait at the start of each frame; 0 is no limit of this "
-         "window's. The mouse turns the same at any frame rate. With \"Hold the game to the console's display "
+    Help("The most frames a second the game draws, by a wait at the start of each frame. The mouse turns the "
+         "same at any frame rate. With \"Hold the game to the console's display "
          "signal\" on (below), that signal's rate is the limit when it is lower.");
-    c.dirty |= f2::Check("Show the frame rate", "cod4_show_fps", Applies::kAtOnce, &c.restart);
+    c.dirty |= f2::Check("Show FPS", "cod4_show_fps", Applies::kAtOnce, &c.restart);
     Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
   };
-  s.video_settings = {"cod4_show_fps", "cod4_max_fps", "cod4_graphics_api", f2::kGameDrawSizeSettings[0],
+  s.video_settings = {"cod4_show_fps", "cod4_max_fps", f2::kGameDrawSizeSettings[0],
                       f2::kGameDrawSizeSettings[1]};
   // ---------------------------------------------------------------------------------------------- GAME
   s.view = [](PageContext& c) {
@@ -204,18 +237,25 @@ f2::PortSpec Spec() {
   s.mouse_look_setting = "cod4_mouse_look";
   s.mouse = [](PageContext& c) {
     Help("Call of Duty 4's own PC mouse code: its sensitivity in Options, as on the PC.");
-    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates".
-    c.dirty |= f2::Check("Even turning at high frame rates", "cod4_mouse_resample", Applies::kAtOnce, &c.restart);
-    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-         "Applies at once.");
+    // [menus-native] 2026-12-08 cod4_mouse_resample has no row (owner: "the f2 menu shouldn't even mention
+    // it"): always on, its default; Reset keeps it on.
     // [acct2-main] 2026-11-28 input-port's ADS turn (cod4_ads.cpp) had no row
     f2::DrawAdsRows(c, "cod4_ads_model", "cod4_ads_coefficient", "cod4_ads_percent");
   };
   // [acct2-main] 2026-11-28 input-port's cod4_rumble_with_keys (cod4_rumble.cpp) had no row: Call of Duty 3's row
-  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "cod4_rumble_with_keys"); };
+  s.controller = [](PageContext& c) {
+    f2::DrawRumbleWithKeysRow(c, "cod4_rumble_with_keys");
+    // [acct2-main] 2026-11-28 cod4_stick_turn_subms (cod4_f2.cpp): the stick's turn by each frame's real time
+    c.dirty |= f2::Check("Even stick turning at high frame rates", "cod4_stick_turn_subms", Applies::kAtOnce,
+                         &c.restart);
+    Help("On (the default): the right stick turns the view, and the aim assist pulls it, by each frame's real "
+         "time, so it turns evenly at any frame rate. Off: by the game's whole milliseconds, which make the turn "
+         "jolt from frame to frame (a seventh at 144 fps, a third at 300). Every player's stick in split screen. "
+         "Applies at once.");
+  };
   s.controls_settings = {"cod4_mouse_look", "cod4_mouse_resample", "cod4_ads_model", "cod4_ads_coefficient",
-                         "cod4_ads_percent", "cod4_rumble_with_keys"};
+                         "cod4_ads_percent", "cod4_rumble_with_keys",
+                         "cod4_stick_turn_subms"};  // [acct2-main] 2026-11-28
   // ---------------------------------------------------------------------------------------------- CONSOLE
   // [menus-native] 2026-11-25 sub-tabs Console, Problems and Logs, as Call of Duty 3's CONSOLE (f2_console.h)
   s.console_page = &g_console_page;
@@ -305,13 +345,105 @@ bool GameGetsInput() { return !g_overlay || g_overlay->GameGetsInput(); }
 
 void NoteConsoleLine(int channel, std::string_view line) { f2::ConsoleLog::Get().Add(channel, line); }
 
+// [acct2-main] 2026-11-28 cod4_stick_turn_subms (see its definition). Each frame's real time is from one frame start
+// to the next (LimitFrameRate, right after the frame limit's wait, so it is the limiter's even spacing); the stick's
+// deltaTime is scaled from the game's whole milliseconds to it. The difference between the two clocks is carried from
+// frame to frame and kept within a millisecond either way, so over any stretch the stick turns as far as the game's
+// own milliseconds would have turned it. A frame after one without a stick update (a menu, a load) or after a hitch
+// longer than 250 ms takes the game's own time. Every local player's update in one frame gets the same factor (split
+// screen). Only the main thread runs these. (World at War's waw_hooks.cpp has the same.)
+namespace {
+namespace stick_time {
+using Clock = std::chrono::steady_clock;
+Clock::time_point g_start{}, g_prev_start{};  // this frame's start and the last one's
+uint64_t g_frame = 0;                         // frames started
+uint64_t g_scaled_frame = ~0ull;              // the frame g_factor was worked out for
+uint64_t g_used_frame = ~0ull;                // the last frame that asked for the stick's time
+double g_carry_ms = 0.0;                      // the real time less the game's, carried (within +-1 ms)
+double g_factor = 1.0;
+struct Window {                               // cod4_debug_stick_time
+  Clock::time_point since{};
+  uint64_t frames = 0;
+  double game_ms = 0.0, ours_ms = 0.0, real_ms = 0.0, game_off = 0.0, ours_off = 0.0;
+} g_window;
+
+void FrameStart(Clock::time_point now) {
+  g_prev_start = g_start;
+  g_start = now;
+  ++g_frame;
+}
+
+void Note(double game_ms, double ours_ms, double real_ms) {
+  const int32_t every = REXCVAR_GET(cod4_debug_stick_time);
+  if (every <= 0) return;
+  Window& w = g_window;
+  if (w.since == Clock::time_point{}) w.since = g_start;
+  ++w.frames;
+  w.game_ms += game_ms;
+  w.ours_ms += ours_ms;
+  w.real_ms += real_ms;
+  w.game_off = std::max(w.game_off, std::fabs(game_ms - real_ms));
+  w.ours_off = std::max(w.ours_off, std::fabs(ours_ms - real_ms));
+  if (g_start - w.since < std::chrono::seconds(every)) return;
+  const double mean = w.real_ms / double(w.frames);
+  REXLOG_INFO("cod4: stick time: {} frames, {:.2f} ms a frame; the game's ms {:.0f}, ours {:.1f}, real {:.1f}; a "
+              "frame's time off its real time by up to {:.2f} ms ({:.0f} %) with the game's, {:.2f} ms ({:.0f} %) "
+              "with cod4_stick_turn_subms {}",
+              w.frames, mean, w.game_ms, w.ours_ms, w.real_ms, w.game_off, 100.0 * w.game_off / mean, w.ours_off,
+              100.0 * w.ours_off / mean, REXCVAR_GET(cod4_stick_turn_subms) ? "on" : "off");
+  w = Window{};
+  w.since = g_start;
+}
+
+// The stick's deltaTime (seconds; the game's msec x 0.001) for this frame
+float Scaled(float delta_time) {
+  const double game_ms = double(delta_time) * 1000.0;
+  const double msec = std::round(game_ms);
+  if (msec < 1.0 || msec > 250.0 || std::fabs(game_ms - msec) > 0.01) return delta_time;  // not whole ms: as it is
+  if (g_scaled_frame != g_frame) {  // the frame's first stick update
+    const double real_ms = std::chrono::duration<double, std::milli>(g_start - g_prev_start).count();
+    double frame_ms = msec;
+    if (g_used_frame + 1 != g_frame || g_prev_start == Clock::time_point{} || real_ms <= 0.0 || real_ms > 250.0) {
+      g_carry_ms = 0.0;  // the first frame after a pause in the stick's updates, a load or a hitch: the game's time
+    } else {
+      const double before = g_carry_ms;
+      g_carry_ms = std::clamp(g_carry_ms + real_ms - msec, -0.999, 0.999);
+      frame_ms = msec + (g_carry_ms - before);  // the real time, unless the carry is at its limit
+    }
+    g_factor = (REXCVAR_GET(cod4_stick_turn_subms) && frame_ms > 0.0) ? frame_ms / msec : 1.0;
+    g_scaled_frame = g_frame;
+    Note(msec, msec * g_factor, real_ms);
+  }
+  g_used_frame = g_frame;
+  return float(double(delta_time) * g_factor);
+}
+
+// The input's deltaTime (its first float, guest memory, big-endian) by Scaled
+void ScaleInput(uint8_t* base, uint32_t input) {
+  uint32_t bits;
+  std::memcpy(&bits, base + input, sizeof(bits));
+  bits = __builtin_bswap32(bits);
+  float delta_time;
+  std::memcpy(&delta_time, &bits, sizeof(delta_time));
+  const float scaled = Scaled(delta_time);
+  if (scaled == delta_time) return;
+  std::memcpy(&bits, &scaled, sizeof(bits));
+  bits = __builtin_bswap32(bits);
+  std::memcpy(base + input, &bits, sizeof(bits));
+}
+}  // namespace stick_time
+}  // namespace
+
 // [f2-menus] 2026-11-11 04:22 cod4_max_fps: wait here, at the frame's start, until this frame's time on the host's clock.
 // Most of the wait sleeps; the last millisecond yields, so the limit holds to well under a millisecond. A frame that
 // ran late moves the schedule on instead of running the next ones fast to catch up. (World at War's waw_frame_start.)
 void LimitFrameRate() {
   using clock = std::chrono::steady_clock;
   const int32_t max_fps = REXCVAR_GET(cod4_max_fps);
-  if (max_fps <= 0) return;
+  if (max_fps <= 0) {
+    stick_time::FrameStart(clock::now());  // [acct2-main] 2026-11-28 cod4_stick_turn_subms: the frame's real time
+    return;
+  }
   static clock::time_point next_frame = clock::now();
   const auto period = std::chrono::nanoseconds(1000000000LL / std::min(max_fps, 1000));
   auto waiting = clock::now();
@@ -319,13 +451,18 @@ void LimitFrameRate() {
   while (waiting < next_frame) {
     const auto left = next_frame - waiting;
     if (left > std::chrono::microseconds(1500)) {
-      std::this_thread::sleep_for(left - std::chrono::milliseconds(1));
+      // [acct2-main] 2026-11-28 the SDK's sleep: on Windows a high-resolution waitable timer, which wakes within a
+      // fraction of a millisecond whatever the system tick is; std::this_thread::sleep_for is Sleep(ceil(ms)) in
+      // llvm-mingw's libc++ (up to ~2 ms late at the 1 ms tick, 15.6 ms when Windows drops the 1 ms request).
+      // Linux: nanosleep, as before.
+      rex::thread::Sleep(left - std::chrono::milliseconds(1));
     } else {
       std::this_thread::yield();
     }
     waiting = clock::now();
   }
   next_frame += period;
+  stick_time::FrameStart(waiting);  // [acct2-main] 2026-11-28 cod4_stick_turn_subms: the frame's real time
 }
 
 bool HasCommands() { return g_commands.Has(); }
@@ -483,5 +620,24 @@ REX_HOOK_RAW(sub_8231F548) {  // the HUD's vehicle reticle (an owner draw: the p
 REX_EXTERN(__imp__sub_822FB7F8);
 REX_HOOK_RAW(sub_822FB7F8) {  // CG_DrawAdsOverlay: a scope's overlay, also a scoped turret's
   f2::crosshair::RunSpecial(f2::xhair::kSpecialScope, [&] { __imp__sub_822FB7F8(ctx, base); });
+}
+#endif
+
+// [acct2-main] 2026-11-28 cod4_stick_turn_subms: AimAssist_UpdateGamePadInput(input r3, output r4), called once a
+// usercmd for each local player by CL_GamepadMove (campaign 0x822CDA50, multiplayer 0x822D5510; its only caller,
+// right after CL_MouseMove in CL_CreateCmd). The input's first float is deltaTime (CL_GamepadMove stores
+// cls.frametime x 0.001 there); the update turns the view by the stick (pitch +4, yaw +16 copied to the output first)
+// and the aim assist's pulls by it.
+#ifdef COD4_MP
+REX_EXTERN(__imp__sub_82341778);
+REX_HOOK_RAW(sub_82341778) {
+  cod4::f2ui::stick_time::ScaleInput(base, ctx.r3.u32);
+  __imp__sub_82341778(ctx, base);
+}
+#else
+REX_EXTERN(__imp__sub_8230AEB8);
+REX_HOOK_RAW(sub_8230AEB8) {
+  cod4::f2ui::stick_time::ScaleInput(base, ctx.r3.u32);
+  __imp__sub_8230AEB8(ctx, base);
 }
 #endif

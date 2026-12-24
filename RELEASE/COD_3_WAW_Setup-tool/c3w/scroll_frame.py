@@ -78,11 +78,14 @@ class ScrollFrame(ttk.Frame):
         self._busy = False
         self._last_width = 0
         self._last_need: Tuple[int, int] = (0, 0)
+        self._layout_pending: Optional[str] = None
+        self._needs_layout = True
         self._settling: Optional[str] = None
         self._watching: Optional[str] = None
         self.page_height = 1
-        self.inner.bind("<Configure>", lambda _event: self._layout())
-        self.bind("<Configure>", lambda _event: self._layout())
+        self.inner.bind("<Configure>", lambda _event: self._schedule_layout())
+        self.bind("<Configure>", lambda _event: self._schedule_layout())
+        self.bind("<Map>", lambda _event: self._needs_layout and self._schedule_layout())
         WindowScrolling.of(self).add_page(self.canvas, self)
         self.bind("<Destroy>", self._gone)
         self._watch()
@@ -97,13 +100,35 @@ class ScrollFrame(ttk.Frame):
 
     def _gone(self, event) -> None:
         if event.widget is self:
-            for waiting in (self._watching, self._settling):
+            for waiting in (self._watching, self._settling, self._layout_pending):
                 if waiting:
-                    self.after_cancel(waiting)
+                    try:
+                        self.after_cancel(waiting)
+                    except tk.TclError:
+                        pass
+
+    def invalidate_look(self) -> None:
+        """Fonts, theme or scaling changed: remeasure cached widget paddings and text widths."""
+        self._fit.measure_again()
+        self._needs_layout = True
+        if self.winfo_ismapped():
+            self.relayout()
 
     def relayout(self) -> None:
         """After its content changed. (Its own frame doesn't report that: the canvas sets its size.)"""
-        self.after_idle(self._layout)
+        self._needs_layout = True
+        self._schedule_layout()
+
+    def _schedule_layout(self) -> None:
+        if not self.winfo_ismapped():
+            self._needs_layout = True
+            return
+        if self._layout_pending is None:
+            self._layout_pending = self.after_idle(self._run_scheduled_layout)
+
+    def _run_scheduled_layout(self) -> None:
+        self._layout_pending = None
+        self._layout()
 
     def height_at(self, width: int) -> int:
         """How tall the content is in a frame this wide, for a window that opens at its content's size."""
@@ -139,16 +164,19 @@ class ScrollFrame(ttk.Frame):
         self._watching = self.after(self.WATCH_EVERY, self._watch)
 
     def _layout(self) -> None:
-        if self._busy:
+        if self._busy or not self.winfo_ismapped():
+            self._needs_layout = True
             return               # update_idletasks() below delivers this frame's own <Configure>; the loop sees the new size
         self._busy = True
         try:
             done = None
             while done != (size := (self.winfo_width(), self.winfo_height())):
                 if min(size) <= 1:
+                    self._needs_layout = True
                     return       # not drawn yet
                 self._layout_in(*size)
                 done = size
+            self._needs_layout = False
         finally:
             self._busy = False
 
@@ -157,8 +185,8 @@ class ScrollFrame(ttk.Frame):
             self._last_width = width
             self._place.keep()
             self._settle_later()
-        else:
-            self._fit.measure_again()
+        # Reuse cached Look measurements across same-width updates; only invalidate_look() clears them
+        # on font/theme/scale changes so widget edits never recreate temporary sample Tk widgets.
         # The bar's room is always kept free, so that the texts don't wrap anew when it comes or goes.
         if self._fit.fit(width - self.vbar.winfo_reqwidth()):
             self.update_idletasks()      # passes the new sizes up from the texts through their frames
@@ -198,6 +226,6 @@ class ScrollFrame(ttk.Frame):
 
     def _settled(self) -> None:
         self._settling = None
-        self._fit.measure_again()
-        self._place.restore()
+        if self.winfo_ismapped():
+            self._place.restore()
         self._place.forget()

@@ -1,0 +1,33 @@
+{
+  "about": [
+    "Packs that were gone through and tried in the game, for the page Camos & gloves and docs/CONVERTERS.md.",
+    "The player opens the links; the tool loads nothing from there. An address that moved is changed here only.",
+    "file, bytes and sha256 are of the copy that was tested. A newer one differs and is still read by what it holds."
+  ],
+  "packs": [
+    {
+      "name": "BO1 custom camo mega pack, 1000 camos for weapons, maps, skins and more",
+      "by": "its author on the Plutonium forum",
+      "page": "https://forum.plutonium.pw/topic/21640/zm-bo1-custom-camo-mega-pack-1000-camos-for-weapons-maps-skins-more",
+      "download": "https://drive.google.com/drive/folders/1RQs3K-U3BJEers0xq8x3TxwkO794sAC0",
+      "file": "Camo Megapack.rar",
+      "bytes": 12560341874,
+      "sha256": "88ab25ddfd8e1752419e9f7d61df7074544ebccf22e7e7c16f32a30678d728b6",
+      "tested_on": "2026-12-22",
+      "result": "698 of its 700 camos became camos here, 10 of them moving, and 262 glove skins were made for the arms of Black Ops. 14 camos and 7 glove skins were looked at in the game, on Linux and with the Windows program under Wine.",
+      "needs": "For the glove skins add Black Ops to the list too."
+    },
+    {
+      "name": "My almost complete BO2 pack, usable camos for all guns (MP)",
+      "by": "its author on the Plutonium forum",
+      "page": "https://forum.plutonium.pw/topic/32218/my-almost-complete-bo2-pack-new-update-usable-camos-for-all-guns-mp/2",
+      "download": "https://mega.nz/file/bjwx3BbA#K-CYms-8ChxmHy8hqQi74Ysw4A9X_VLNxV-mDBO5dYc",
+      "file": "my Custom BO2 Pack.iwd",
+      "bytes": 114104528,
+      "sha256": "710056198c8e7f45c9a50804e8660c11b3fd75ecc0ce6793b2ab8f2b9cd0af95",
+      "tested_on": "2026-12-22",
+      "result": "61 camos were made of it; 5 more are in it twice and were taken once, and 48 pictures for the menus were left out. The camos have not been looked at in the game yet.",
+      "needs": "It needs nothing else in the list."
+    }
+  ]
+}

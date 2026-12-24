@@ -11,6 +11,7 @@ from .picture import Picture
 
 
 class FlipBookCutter:
+    """Cuts a sheet with a grid of frames into its frames, each a picture of its own."""
     MOST_GRID_CELLS = 64          # columns or rows of a sheet
 
     def cut(self, sheet: Picture, columns: int, rows: int, frame_count: int = 0) -> List[Picture]:

@@ -8,6 +8,8 @@ from ...errors import ConversionError
 
 
 class SharedPart:
+    """Something a zone writes out only once, however many models have it."""
+
     def __init__(self, block: int, kind: Hashable, what: str, value: object = None, step: Optional[int] = None,
                  offset: int = 0, points_at: Optional[int] = None) -> None:
         self.block = block            # the block of the game's memory that it is in

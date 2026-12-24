@@ -39,10 +39,15 @@ to the table makes the next build recompile the game's code.
 
 Your own copy of the game: the Xbox disc image (full or trimmed) or a folder copied from the disc. The port's tables
 name addresses in one program, the `default.xbe` with MD5 `3b50372b121dc4e51b2b3dbda7cba19d`; the build checks it
-first. Everything game-specific is made on your machine from your disc; the repository holds tools and patches only.
+first. Multiplayer is the disc's second program, `codmp_xboxf.xbe`. The setup tool builds it from the Collector's
+Edition and from the World, European and German discs. Its tables (`config/mp/`) name the Collector's Edition's
+addresses (MD5 `ed0650ab9ba646b4db0fdfde7e536fbb`), which the World disc's program shares; the European and German
+programs' are moved by `moves_europe.tsv`. From any other disc the tool builds the campaign alone and says so. The
+game compares `default.xbe` and `codmp_xboxf.xbe` in its folder with the ones it was built from, and says so when they
+are another edition's ("Is the game folder from the right disc?" in `../xplat/README.md`). Everything game-specific is made on your machine from your disc; the repository holds tools and patches only.
 
-To build: CMake 3.20 or newer, a C compiler, git, Python 3 with venv, SDL3 (see below), OpenSSL, the Vulkan headers
-and loader, and glslc.
+To build: CMake 3.20 or newer, a C compiler, git, Python 3 with venv, OpenSSL, the Vulkan headers and loader, and
+glslc, and what the ReXGlue SDK needs (its SDL3 is used, see below).
 
 ## Building with the setup tool
 
@@ -67,8 +72,12 @@ The build:
    (3 to 8 minutes with `patches/xboxrecomp-speed.patch`, mostly the disassembly, on one core; it runs again when the
    disc, xboxrecomp, `patches/`, the seeds or the stand-in table change);
 5. builds this folder with CMake against the generated C;
-6. installs `output/bro/bin/bro`, `output/bro/play.sh` and `output/bro/saves/`, and deletes the work folder's build
-   files (xboxrecomp and its Python stay for the next build).
+6. installs `output/bro/bin/bro`, `output/bro/play.sh` and `output/bro/saves/`;
+7. does steps 3 to 5 again for `codmp_xboxf.xbe` and installs `output/bro/bin/bromp` beside `bro`, which starts it from
+   the menu's Multiplayer. The port's C names the campaign's addresses, so `tools/bro_decomp/mp_tree.py` first writes
+   a copy with the multiplayer program's. It also fetches libsodium, which encrypts the matches. If this step fails, the
+   campaign is still installed and the log says why;
+8. deletes the work folder's build files (xboxrecomp and its Python stay for the next build).
 
 A build that stops goes on where it stopped: the copied files and each finished recompiler step are kept.
 
@@ -91,13 +100,15 @@ A build that stops goes on where it stopped: the copied files and each finished 
 
    ```
    cmake -S bro -B bro/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DCMAKE_BUILD_TYPE=Release \
-       -DBRO_SDL3_INCLUDE_DIR=<folder holding SDL3/SDL.h> -DBRO_SDL3_LIBRARY=<libSDL3.a>
+       -DSDL3_DIR=<work folder>/rexglue-sdk/out/install/linux-amd64/lib/cmake/SDL3
    cmake --build bro/out -j
    ```
 
-   SDL3: the static library Call of Duty 3's SDK builds (`rexglue-sdk/thirdparty/sdl3`; its headers are in that
-   folder's `include/`), or leave both settings out to use an SDL3 installed on the system. Without any SDL3 the game
-   still builds, but draws offscreen, with no sound out and no pads.
+   SDL3 gives the game its window, sound and gamepads. It is always the static one of the project's ReXGlue SDK, which
+   the setup tool builds in the work folder for whichever game comes first. An SDL3 installed on the PC is never used:
+   it lacks the project's fixes, and the game would then need it on every PC. Without the SDK's copy configuring stops
+   and says what to pass (`../xplat/cmake/XplatSdl3.cmake`; `-DBRO_SDL3_INCLUDE_DIR=<folder holding SDL3/SDL.h>` with
+   `-DBRO_SDL3_LIBRARY=<libSDL3.a>` name it just as well).
 4. `BRO_VK=1 bro/out/bro <folder with the game's files> <a folder for saves>`.
 
 ### For Windows
@@ -106,7 +117,8 @@ Cross-compiled on Linux with llvm-mingw (the toolchain the setup tool fetches fo
 
 - a CMake toolchain file for `x86_64-w64-mingw32-clang`, with `CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER` so the
   build machine's `glslc` is found;
-- SDL3 built by the SDK for Windows (`-DBRO_SDL3_LIBRARY=<the Windows libSDL3.a>`);
+- SDL3 built for Windows, by the SDK or from its commit as the setup tool does (`-DBRO_SDL3_INCLUDE_DIR` and
+  `-DBRO_SDL3_LIBRARY=<the Windows libSDL3.a>`);
 - `-DVulkan_INCLUDE_DIR=<the SDK's thirdparty/vulkan-headers/include>`,
   `-DVulkan_LIBRARY=<libvulkan-1.a>` (made with
   `x86_64-w64-mingw32-dlltool -d <the SDK's thirdparty/vulkan-loader/loader/vulkan-1.def> -D vulkan-1.dll -l libvulkan-1.a`)

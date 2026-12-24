@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from c3w import bro, profiles  # noqa: E402
+from c3w import bro, common, profiles  # noqa: E402
 from c3w.common import Log, SetupError  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
@@ -315,15 +315,18 @@ class StepTests(unittest.TestCase):
     def test_downloads_say_where_they_go(self):
         x, c = bro.xboxrecomp_install(self.lay), bro.capstone_install(self.lay)
         self.assertEqual((x.source, x.where), ("github.com", str(self.lay.xboxrecomp_cache)))
-        self.assertEqual((c.source, c.where), ("pypi.org", str(self.lay.python_env)))
+        self.assertEqual((c.source, c.where), (bro.PinnedCapstone().sites_text(), str(self.lay.python_env)))
+        self.assertIn("files.pythonhosted.org", c.source)
         self.assertRegex(bro.XBOXRECOMP_COMMIT, r"^[0-9a-f]{40}$")
-        self.assertRegex(bro.CAPSTONE, r"^capstone==\d+\.\d+\.\d+$")
+        self.assertRegex(c.what, r"^Capstone \d+\.\d+\.\d+ ")
 
     def test_capstone_is_installed_only_with_a_known_hash(self):
         """[portable-1221] 2026-12-22 The version alone isn't a check of what arrives."""
         ran = []
 
         class Pip:
+            cancel = threading.Event()
+
             @staticmethod
             def capture(cmd, **kw):
                 return 1, ""
@@ -332,16 +335,22 @@ class StepTests(unittest.TestCase):
             def run(cmd):
                 ran.append([str(part) for part in cmd])
                 if "venv" in ran[-1]:
-                    Path(ran[-1][-1]).mkdir(parents=True)
+                    Path(ran[-1][-1]).mkdir(parents=True, exist_ok=True)
 
-        with mock.patch.object(bro.APPROVAL, "require"), self.assertRaises(bro.SetupError):
-            bro.ensure_python(self.lay, Pip(), None)   # nothing was really installed: it says so
-        pip = ran[-1]
-        self.assertIn("--require-hashes", pip)
-        self.assertNotIn(bro.CAPSTONE, pip)
+        capstone = bro.PinnedCapstone()
+        for answer in (Path("the wheel"), bro.SetupError("no place had it")):
+            # (nothing is really installed here, so it says that Python can't load it)
+            with mock.patch.object(bro.APPROVAL, "require"), self.assertRaises(bro.SetupError), \
+                    mock.patch.object(bro.PinnedDownloader, "fetch", side_effect=[answer]):
+                bro.ensure_python(self.lay, Pip(), common.Log(sinks=[]))
+            pip = ran[-1]
+            self.assertIn("--require-hashes", pip)
+            self.assertNotIn(f"capstone=={capstone.version}", pip)
+            # with the wheel here pip asks nobody; without it pip looks itself, and still checks what it gets
+            self.assertEqual("--no-index" in pip, isinstance(answer, Path))
         words = Path(pip[pip.index("-r") + 1]).read_bytes().replace(b"\\\n", b" ").decode().split()
-        self.assertEqual(words[0], bro.CAPSTONE)
-        self.assertEqual(len(words) - 1, len(bro.CAPSTONE_WHEELS))
+        self.assertEqual(words[0], f"capstone=={capstone.version}")
+        self.assertEqual(len(words) - 1, len(capstone.release.systems))
         for word in words[1:]:
             self.assertRegex(word, r"^--hash=sha256:[0-9a-f]{64}$")
 

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 2545-2646 of the one-file version): the render passes of the picture's two halves. */
+/* Part of ngl_vk.cpp (included there, in order; lines 2545-2646 of the one-file version): the render passes of the picture's two halves. */
 
 /* The render pass leaves the target ready to be copied out. */
 /* [rexglue-native] 2026-11-09: the subpass dependencies of the main pass, its two halves and the overlay pass. Render
@@ -76,7 +76,7 @@ static int make_half_pass(int second, VkRenderPass *pass)
     pass_info.pSubpasses = &subpass;
     pass_info.dependencyCount = 2;
     pass_info.pDependencies = dependencies;
-    CHECK(vkCreateRenderPass(vk.device, &pass_info, NULL, pass));
+    CHECK(vkCreateRenderPass(renderer.gpu.device(), &pass_info, NULL, pass));
     return 0;
 }
 
@@ -96,8 +96,6 @@ static int make_half_pass(int second, VkRenderPass *pass)
  * (msaa_swap_pipelines); with the fabric's sets the twins use mesh.frag's coverage build (rn113b: a cut-out's edge
  * takes its share of the pixel's samples). Nothing of this is made unless MSAA is asked for: with 1 (the default)
  * every pass, pipeline and frame is as before. */
-static void depth_barrier(VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags from_access,
-                          VkAccessFlags to_access, VkPipelineStageFlags from_stage, VkPipelineStageFlags to_stage);
 static int draw_grass(void);
 static void mesh_viewport(const VkViewport *view);  /* [acct2-bro] 2026-11-28 proven1128 (5) */
 static int draw_grass_floored(float *floor_now);     /* [acct2-bro] 2026-11-28 proven1128 (5) */

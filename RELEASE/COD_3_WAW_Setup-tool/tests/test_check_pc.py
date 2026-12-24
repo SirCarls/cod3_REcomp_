@@ -137,7 +137,7 @@ class ApprovalTests(unittest.TestCase):
     def test_refused_download_never_starts(self):
         common.APPROVAL.ask = lambda items: False
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(common.urllib.request, "urlopen") as fetch:
+            with mock.patch.object(common.HttpsOnlyRedirects, "open") as fetch:
                 with self.assertRaises(common.SetupError):
                     common.download("https://example.invalid/tool.zip", Path(tmp) / "tool.zip", Log(sinks=[]),
                                     threading.Event())
@@ -157,16 +157,17 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(keys["cmake-linux"].where, str(tools / "cmake-linux"))
         self.assertEqual(keys["rust"].where, str(tools / "rust"))   # in the project folder, not ~/.cargo
 
-    def test_local_rust_sets_its_homes(self):
+    def test_the_projects_own_rust_is_used_with_its_own_compiler(self):
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp)
-            cargo = deps.rust_dir(tools) / "cargo" / "bin" / ("cargo.exe" if common.IS_WINDOWS else "cargo")
-            cargo.parent.mkdir(parents=True)
-            cargo.write_text("")
+            rust = deps.own_rust(tools)
+            rust.cargo.parent.mkdir(parents=True)
+            rust.cargo.write_text("")
+            common.write_json(rust.record, {part: rust.release.file(part).sha256 for part in rust.wanted()})
             with mock.patch.dict("os.environ", {}, clear=False):
-                self.assertEqual(deps.find_cargo(tools), cargo)
+                self.assertEqual(deps.find_cargo(tools), rust.cargo)
                 import os
-                self.assertEqual(os.environ["RUSTUP_HOME"], str(deps.rust_dir(tools) / "rustup"))
+                self.assertEqual(os.environ["RUSTC"], str(rust.rustc))
 
     def test_settings_in_the_project_folder(self):
         with tempfile.TemporaryDirectory() as tmp:

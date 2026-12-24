@@ -22,6 +22,8 @@ from .usual_places import UsualPlaces
 
 
 class FirstPersonJoints:
+    """Puts the joints of a first-person model where they belong, with the help of an animation."""
+
     def __init__(self, usual_places: UsualPlaces) -> None:
         self._usual_places = usual_places
 

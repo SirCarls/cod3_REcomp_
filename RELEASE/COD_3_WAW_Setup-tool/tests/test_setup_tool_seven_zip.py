@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from c3w import setup_tool_seven_zip
-from c3w.setup_tool_seven_zip import SetupToolSevenZip
+from c3w.setup_tool_seven_zip import SetupToolSevenZip, SevenZipError
 
 
 class SetupToolSevenZipTest(unittest.TestCase):
@@ -44,6 +44,14 @@ class SetupToolSevenZipTest(unittest.TestCase):
         own = SimpleNamespace(unpacks_rar=False)
         self.assertEqual(self.get(own), (own, []))
         self.assertEqual(self.get(None), (None, []))
+
+    def test_one_that_does_not_start_is_as_good_as_none(self):
+        class Broken:
+            @property
+            def unpacks_rar(self):
+                raise SevenZipError("7z can't be started")
+
+        self.assertEqual(self.get(Broken(), is_linux=True)[1], ["7zip-linux"])
 
 
 if __name__ == "__main__":

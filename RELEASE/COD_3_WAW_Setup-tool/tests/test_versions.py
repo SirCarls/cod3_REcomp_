@@ -104,7 +104,7 @@ class ReviewFixTests(unittest.TestCase):
             self.assertFalse(deps._portable_ok(tools, key))            # half unpacked
             (tools / key / ".verified").write_text("0" * 64)
             self.assertFalse(deps._portable_ok(tools, key))            # an older pin
-            (tools / key / ".verified").write_text(deps.PORTABLE[key][2])
+            (tools / key / ".verified").write_text(deps.PORTABLE[key].file.sha256)
             self.assertTrue(deps._portable_ok(tools, key))
 
     def test_package_manager_from_os_release(self):
@@ -150,12 +150,6 @@ class WslHelperTests(unittest.TestCase):
               "c3w-builder\r\n".encode("utf-16-le").decode("utf-8", "replace")
         self.assertEqual(wsl.parse_distro_list(raw), ["Ubuntu", "c3w-builder"])
         self.assertEqual(wsl.parse_distro_list("Ubuntu\nc3w-builder\n"), ["Ubuntu", "c3w-builder"])
-
-    def test_checksum_list(self):
-        text = ("a" * 64 + " *ubuntu-24.04.5-live-server-amd64.iso\n" +
-                "B" * 64 + " *ubuntu-24.04.5-wsl-amd64.wsl\n")
-        self.assertEqual(deps.sha256_from_list(text, "ubuntu-24.04.5-wsl-amd64.wsl"), "b" * 64)
-        self.assertIsNone(deps.sha256_from_list(text, "missing.wsl"))
 
 
 class DistroTests(unittest.TestCase):

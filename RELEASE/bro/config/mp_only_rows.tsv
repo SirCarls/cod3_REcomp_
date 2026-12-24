@@ -1,0 +1,36 @@
+address	name	group	stack_bytes	register_args	returns	stand_in_return	params	size	problems
+002AA91B	XNetStartup	online	4		DWORD	typed bro_xnet_startup u:s0 -> u	PXNETSTARTUPPARAMS params	0	
+002AAA20	XNetCleanup	online	0		DWORD	typed bro_xnet_cleanup -> u	void	0	
+002AAA2D	WSACleanup	online	0		DWORD	typed bro_xnet_wsa_cleanup -> u	void	0	
+002AAABD	WSAGetLastError	online	0		DWORD	typed bro_xnet_last_error -> u	void	0	
+002AA5CD	socket	online	12		DWORD	typed bro_xnet_socket u:s0 u:s1 u:s2 -> u	int family, int type, int protocol	0	
+002AA5D8	closesocket	online	4		DWORD	typed bro_xnet_closesocket u:s0 -> u	SOCKET s	0	
+002AA5EE	ioctlsocket	online	12		DWORD	typed bro_xnet_ioctlsocket u:s0 u:s1 u:s2 -> u	SOCKET s, long command, u_long * value	0	
+002AA5F9	setsockopt	online	20		DWORD	typed bro_xnet_setsockopt u:s0 u:s1 u:s2 u:s3 u:s4 -> u	SOCKET s, int level, int option, const char * value, int size	0	
+002AA608	bind	online	12		DWORD	typed bro_xnet_bind u:s0 u:s1 u:s2 -> u	SOCKET s, const sockaddr * address, int size	0	
+002AA656	recvfrom	online	24		DWORD	typed bro_xnet_recvfrom u:s0 u:s1 u:s2 u:s3 u:s4 u:s5 -> u	SOCKET s, char * data, int size, int flags, sockaddr * address, int * address_size	0	
+002AA674	sendto	online	24		DWORD	typed bro_xnet_sendto u:s0 u:s1 u:s2 u:s3 u:s4 u:s5 -> u	SOCKET s, const char * data, int size, int flags, const sockaddr * address, int address_size	0	
+002AA505	XNetRandom	online	8		DWORD	typed bro_xnet_random u:s0 u:s1 -> u	BYTE * out, UINT size	0	
+002AA510	XNetCreateKey	online	8		DWORD	typed bro_xnet_create_key u:s0 u:s1 -> u	XNKID * id, XNKEY * key	0	
+002AA51B	XNetRegisterKey	online	8		DWORD	typed bro_xnet_register_key u:s0 u:s1 -> u	const XNKID * id, const XNKEY * key	0	
+002AA526	XNetUnregisterKey	online	4		DWORD	typed bro_xnet_unregister_key u:s0 -> u	const XNKID * id	0	
+002AA531	XNetXnAddrToInAddr	online	12		DWORD	typed bro_xnet_xnaddr_to_inaddr u:s0 u:s1 u:s2 -> u	const XNADDR * xnaddr, const XNKID * id, IN_ADDR * out	0	
+002AA548	XNetTsAddrToInAddr	online	16		DWORD	typed bro_xnet_tsaddr_to_inaddr u:s0 u:s1 u:s2 u:s3 -> u	const TSADDR * tsaddr, DWORD service, const XNKID * id, IN_ADDR * out	0	
+002AA55F	XNetInAddrToString	online	12		DWORD	typed bro_xnet_inaddr_to_string u:s0 u:s1 u:s2 -> u	IN_ADDR address, char * out, int size	0	
+002AA58C	XNetQosListen	online	20		DWORD	typed bro_xnet_qos_listen u:s0 u:s1 u:s2 u:s3 u:s4 -> u	const XNKID * id, const BYTE * data, UINT size, DWORD bits_per_second, DWORD flags	0	
+002AA59B	XNetQosLookup	online	48		DWORD	typed bro_xnet_qos_lookup u:s11 -> u	12 arguments, the last XNQOS ** out	0	
+002AA5B7	XNetQosRelease	online	4		DWORD	typed bro_xnet_qos_release u:s0 -> u	XNQOS * result	0	
+002AA5C2	XNetGetTitleXnAddr	online	4		DWORD	typed bro_xnet_get_title_xnaddr u:s0 -> u	XNADDR * out	0	
+002AA6DD	XNetInAddrToXnAddr	online	12		DWORD	typed bro_xnet_inaddr_to_xnaddr u:s0 u:s1 u:s2 -> u	IN_ADDR address, XNADDR * xnaddr, XNKID * id	0	
+002AA6F4	XNetUnregisterInAddr	online	4		DWORD	typed bro_xnet_unregister_inaddr u:s0 -> u	IN_ADDR address	0	
+002AA6FF	XNetConnect	online	4		DWORD	typed bro_xnet_connect u:s0 -> u	IN_ADDR address	0	
+002AA70A	XNetGetConnectStatus	online	4		DWORD	typed bro_xnet_connect_status u:s0 -> u	IN_ADDR address	0	
+002AA932	WSAStartup	online	8		DWORD	typed bro_xnet_wsa_startup u:s0 u:s1 -> u	WORD version, LPWSADATA wsa_data	0	
+000F78F0	XNetGetEthernetLinkStatus	online	0		DWORD	typed bro_xnet_link_status -> u	void	0	
+0021BB80	MSG_ReadString	online	0	edi	u32	native bro_mp_read_string	msg_t * msg (edi)	112	
+0021BB10	MSG_ReadStringLine	online	0	edi	u32	native bro_mp_read_string_line	msg_t * msg (edi)	112	
+0021BC40	MSG_ReadLong	online	0	eax	u32	native bro_mp_read_long	msg_t * msg (eax)	72	
+000D52B0	bdLogMessage	online	0		void	native bro_mp_demonware_log	place, channel, format, ...	269	
+0016ECB0	MPPeer::onMessage	online	4	ecx	bool	native bro_mp_peer_message	MPPeer * this (ecx), bdReceivedMessage * received	136	
+000D4130	bdBitBuffer::readBits	online	8	ecx	bool	native bro_mp_read_bits	bdBitBuffer * this (ecx), void * out, unsigned bits	233	
+00189AF0	MPLevelLoader::run	online	4	ecx	unsigned	native bro_mp_level_pump	MPLevelLoader * this (ecx), void * unused	100	

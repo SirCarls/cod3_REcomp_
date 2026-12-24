@@ -1,6 +1,7 @@
 # Big Red One port: the build.
 #
-#   cmake -S bro -B bro/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DBRO_GEN_DIR=<recompiler output>
+#   cmake -S bro -B bro/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DBRO_GEN_DIR=<recompiler output> \
+#         -DSDL3_DIR=<work folder>/rexglue-sdk/out/install/linux-amd64/lib/cmake/SDL3
 #   cmake --build bro/out -j
 #
 # XBOXRECOMP_DIR: a checkout of xboxrecomp (its kernel replacement, platform, USB and input libraries are used;
@@ -32,6 +33,12 @@ endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+# [bro1-native1] 2026-12-15 BRO_MP: the multiplayer program (codmp_xboxf.xbe), from the sources and tables
+# tools/bro_decomp/mkmp.sh translates (mp_translate.py); the parts that only the campaign has are left out
+option(BRO_MP "Build the multiplayer program (translated sources and its own recompiled C)" OFF)
+if(BRO_MP)
+    add_compile_definitions(BRO_MP=1)
+endif()
 set(XR "${XBOXRECOMP_DIR}/src")
 
 # xboxrecomp's host libraries, as it builds them
@@ -88,10 +95,19 @@ add_executable(bro
     src/runtime/bro_server_step.c       # [waw-decomp/bro1] the game's update in fixed steps (0x002F2E40)
     src/runtime/bro_relaunch.c          # [acct2-bro] 2026-11-28 the game's reboot: the program starts again
     src/runtime/bro_chop_wrappers.c     # [waw-decomp/bro1] chop rounding where the game needs it; Sys_Milliseconds
+    src/runtime/bro_sys_time.c          # [waw-decomp/bro1] 2026-12-01 the game's clock, exact (jitter)
+    src/runtime/bro_disc_program.c      # [portable-1221] 2026-12-22 is the game folder from the disc this was made from?
+    src/runtime/bro_path.c              # UTF-8 paths; one-step replace [waw-decomp/bro1] 2026-12-07
     src/runtime/bro_xapi_files.c        # [bro1-native1] WS1: XAPI files and saves, natively
     src/runtime/bro_no_online.c         # [bro1-native1] WS4: no USB stack, no network, natively
     src/runtime/bro_file_io_immediate.c # [bro1-native1] item M: read completions run when issued
     src/runtime/bro_turret_view.c       # [bro1-native1] a mounted gun drawn per frame (BRO_TURRET_VIEW)
+    src/runtime/bro_push_apart.c        # [bro1-native1] out of a character sideways only (G_PushAwayFromEntities)
+    src/runtime/bro_pm_capsule_push.c   # [bro1-native1] standing still never creeps (G_PushCapsuleOutOfSolids)
+    src/runtime/bro_player_held.c       # [bro1-native1] a player stuck beside a squadmate gets free at any frame rate
+    src/runtime/bro_script_globals.c     # [bro1-native1] the level scripts' globals outside the 32-bit memory
+    src/runtime/bro_log.c                # [bro1-native1] the log's own thread, when it goes to a file
+    src/runtime/bro_native_data.c        # [bro1-native1] the game's plain variables outside the 32-bit memory
     src/runtime/bro_fx_mesh.c           # [bro1-native1] B1: the effects' models (FxOp31) drawn natively
     src/settings/bro_video_mode.c       # [bro1-native1] WS4: video settings from the port's display settings
     src/settings/bro_language.c         # [waw-decomp/bro1] game.language: the language on a disc with several
@@ -104,23 +120,40 @@ add_executable(bro
     src/settings/bro_settings.c
     src/settings/bro_view.c
     src/settings/bro_game_cvars.c       # [f2-menus] the game's own cvars, for the F2 window
+    src/settings/bro_game_options.c     # [menus-native] 2026-11-30 the game's own Options page's settings
     src/ngl/ngl_scene.c
     src/ngl/ngl_font.c
     src/ngl/ngl_texture.c
     src/ngl/ngl_present.c
     src/ngl/ngl_quad.c
+    src/ngl/ngl_screen_item.c
     src/ngl/ngl_texture_load.c
     src/ngl/ngl_mesh.c
     src/ngl/ngl_quad_batch.c
     src/input/bro_pad.c
+    src/input/bro_rumble.c              # [bro1-native1] the pad's motors (XInputSetState -> SDL_RumbleGamepad)
     src/input/bro_binds.c
     src/input/bro_menu_mouse.c          # [waw-decomp/bro1] the mouse in the game's menus (input.menu_mouse)
+    src/input/bro_key_prompts.c         # [waw-decomp/bro1] 2026-12-01 prompts show the keys (input.key_prompts)
     src/audio/bro_media.c
     src/audio/bro_sound.c
     src/script/bro_script_threads.c
     src/debug/bro_debug.c
     "${BRO_STAND_INS_C}"
     ${BRO_GEN_SOURCES})
+if(BRO_MP)
+    set_target_properties(bro PROPERTIES OUTPUT_NAME bromp)     # next to bro: bro_relaunch.c's other_program
+    # the game's network over the project's shared UDP layer (xplat/xnet_udp.h), with libsodium built from source
+    target_sources(bro PRIVATE src/runtime/bro_xnet.c src/debug/bro_mp_trace.c src/runtime/bro_mp_messages.c
+        src/runtime/bro_mp_peer.c src/runtime/bro_mp_level_pump.c
+        "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/src/xnet_udp.c" "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/src/xnet_udp_lan.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../xplat/src/xnet_udp_crypto.c")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../xplat/cmake/Libsodium.cmake")
+    target_link_libraries(bro PRIVATE xplat::sodium)
+    if(WIN32)
+        target_link_libraries(bro PRIVATE ws2_32)
+    endif()
+endif()
 target_include_directories(bro PRIVATE src/ngl src/input src/audio src/script src/debug src/settings src/runtime "${CMAKE_BINARY_DIR}" "${BRO_GEN_DIR}" "${XBOXRECOMP_DIR}/include")
 # [waw-decomp/bro1-native1] 2026-12-01 xplat (next to bro/), the project's shared platform layer: header-only pieces
 # Big Red One and Finest Hour share, first xplat/rz_float.h (exact chop float math, no rounding-mode switch)
@@ -132,34 +165,12 @@ else()
     target_link_libraries(bro PRIVATE xbox_kernel xbox_usb xbox_input platform)
 endif()
 # The window, the sound output and the pads through SDL3 (src/ngl/ngl_present.c, src/audio/bro_sound.c,
-# src/input/bro_pad.c): the static SDL3 CoD3's SDK builds (rexglue-sdk/thirdparty/sdl3), named by
-# BRO_SDL3_INCLUDE_DIR (the folder holding SDL3/SDL.h) and BRO_SDL3_LIBRARY (libSDL3.a), else an SDL3 CMake finds.
-# Without SDL3 there is no window (frames are drawn offscreen), no sound out (the clock moves the sounds on) and no pad
-# but BRO_PAD_SCRIPT.
-set(BRO_SDL3_INCLUDE_DIR "" CACHE PATH "SDL3's include folder (the one holding SDL3/SDL.h)")
-set(BRO_SDL3_LIBRARY "" CACHE FILEPATH "SDL3's static library (libSDL3.a)")
-if(BRO_SDL3_INCLUDE_DIR AND BRO_SDL3_LIBRARY)
-    add_library(bro_sdl3 STATIC IMPORTED)
-    set_target_properties(bro_sdl3 PROPERTIES IMPORTED_LOCATION "${BRO_SDL3_LIBRARY}"
-                          INTERFACE_INCLUDE_DIRECTORIES "${BRO_SDL3_INCLUDE_DIR}")
-    if(WIN32)
-        # the system libraries SDL3's own static target names on Windows
-        set_property(TARGET bro_sdl3 PROPERTY INTERFACE_LINK_LIBRARIES kernel32 user32 gdi32 winmm imm32 ole32 oleaut32
-                     version uuid advapi32 setupapi shell32 hid dinput8)
-    else()
-        set_property(TARGET bro_sdl3 PROPERTY INTERFACE_LINK_LIBRARIES m ${CMAKE_DL_LIBS} Threads::Threads)
-    endif()
-    target_link_libraries(bro PRIVATE bro_sdl3)
-    target_compile_definitions(bro PRIVATE BRO_HAVE_SDL3=1)
-else()
-    find_package(SDL3 CONFIG QUIET)
-    if(TARGET SDL3::SDL3)
-        target_link_libraries(bro PRIVATE SDL3::SDL3)
-        target_compile_definitions(bro PRIVATE BRO_HAVE_SDL3=1)
-    else()
-        message(WARNING "SDL3 not found (BRO_SDL3_INCLUDE_DIR, BRO_SDL3_LIBRARY): no window, sound output or pads")
-    endif()
-endif()
+# src/input/bro_pad.c): always the static SDL3 of CoD3's SDK, named by SDL3_DIR or by BRO_SDL3_INCLUDE_DIR and
+# BRO_SDL3_LIBRARY. Without it the build stops here (xplat/cmake/XplatSdl3.cmake has the reasons).
+include("${BRO_REPO_DIR}/xplat/cmake/XplatSdl3.cmake")
+xplat_find_sdl3(BRO)
+target_link_libraries(bro PRIVATE xplat::sdl3)
+target_compile_definitions(bro PRIVATE BRO_HAVE_SDL3=1)
 if(NOT WIN32)
     # xboxrecomp's input library links SDL2 for a keyboard path this port doesn't use (bro_pad.c reads the keyboard
     # through SDL3), so only one SDL ends up in the program
@@ -184,6 +195,24 @@ endif()
 include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 inputkit_add_library()
 inputkit_link_c(bro)
+# [waw-decomp/bro1] 2026-12-01 glyphkit (the project's glyphkit/ folder: the button glyphs every game shares), optional:
+# next to bro/ unless GLYPHKIT_DIR names it. Found: built in, with BRO_HAVE_GLYPHKIT (input.glyphkit, off by default,
+# draws the prompts with it: src/ngl/ngl_font.c). Missing: nothing changes, the tree builds as before.
+if(NOT GLYPHKIT_DIR)
+    get_filename_component(_bro_glyphkit_dir "${BRO_REPO_DIR}/glyphkit" ABSOLUTE)
+else()
+    set(_bro_glyphkit_dir "${GLYPHKIT_DIR}")
+endif()
+if(EXISTS "${_bro_glyphkit_dir}/cmake/Glyphkit.cmake")
+    include("${_bro_glyphkit_dir}/cmake/Glyphkit.cmake")
+    glyphkit_add_library()
+    glyphkit_link_c(bro)
+    target_compile_definitions(bro PRIVATE BRO_HAVE_GLYPHKIT=1)
+    message(STATUS "glyphkit: on (${_bro_glyphkit_dir}; input.glyphkit turns it on in the game)")
+else()
+    message(STATUS "glyphkit: left out (no glyphkit/ next to bro/, and GLYPHKIT_DIR not given)")
+endif()
+unset(_bro_glyphkit_dir)
 find_package(Threads REQUIRED)
 # dladdr and a timer thread, for src/debug/bro_debug.c's crash and where-is-it reports
 target_link_libraries(bro PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
@@ -210,6 +239,8 @@ if(Vulkan_FOUND AND BRO_GLSLC)
     # on (11-09)
     if(WIN32 AND TARGET Vulkan::Vulkan)                    # [acct2-ocr]
         target_link_libraries(bro PRIVATE Vulkan::Vulkan)  # [acct2-ocr]
+        # [missing-deps] a PC without a graphics driver gets the game's own message, not Windows'
+        xplat_load_vulkan_on_first_call(bro)
     endif()                                                # [acct2-ocr]
 else()
     message(WARNING "Vulkan or a shader compiler (glslc or glslang) not found: building without ngl_vk, so frames are not drawn")
@@ -217,8 +248,8 @@ endif()
 
 # [f2-menus] The F2 settings window (src/f2/, dev/agents/f2-menus/bro/BRO-F2.md): Call of Duty 3's window, shared with
 # the other games' ports (BRO_F2_SHARED_DIR: COD_3_WAW_Setup-tool/recomp/src), drawn with Dear ImGui (BRO_IMGUI_DIR:
-# the rexglue SDK's thirdparty/imgui) over ngl_vk's picture. Left out without ngl_vk, SDL3, a C++ compiler or those
-# two folders.
+# the rexglue SDK's thirdparty/imgui) over ngl_vk's picture. Left out without ngl_vk, a C++ compiler or those two
+# folders.
 set(BRO_IMGUI_DIR "" CACHE PATH "Dear ImGui (the rexglue SDK's thirdparty/imgui), for the F2 window")
 set(BRO_F2_SHARED_DIR "${BRO_REPO_DIR}/COD_3_WAW_Setup-tool/recomp/src" CACHE PATH "The shared F2 window's f2/ and ui/")
 # BRO_IMGUI_DIR not given: Call of Duty 3's SDK, when the SDL3 in use is the one it built (the setup tool passes
@@ -232,7 +263,7 @@ if(NOT BRO_IMGUI_DIR AND SDL3_DIR AND NOT WIN32)
 endif()
 include(CheckLanguage)
 check_language(CXX)
-if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPILER
+if(TARGET ngl_vk AND CMAKE_CXX_COMPILER
    AND EXISTS "${BRO_IMGUI_DIR}/imgui.h" AND EXISTS "${BRO_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp"
    AND EXISTS "${BRO_F2_SHARED_DIR}/f2/f2_rows.cpp" AND EXISTS "${BRO_F2_SHARED_DIR}/menukit/menukit_nav.cpp")
     enable_language(CXX)
@@ -241,6 +272,9 @@ if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPIL
         "${BRO_F2_SHARED_DIR}/f2/f2_rows.cpp" "${BRO_F2_SHARED_DIR}/f2/f2_theme.cpp"
         "${BRO_F2_SHARED_DIR}/f2/f2_pad.cpp" "${BRO_F2_SHARED_DIR}/f2/f2_console.cpp"
         "${BRO_F2_SHARED_DIR}/f2/f2_accel.cpp"   # [f2-menus] 2026-11-11 in-game mouse acceleration, randomizer, scales
+        # [waw-decomp/bro1] 2026-12-07 add23: the shared crosshair (the CROSSHAIR page) and BRO's hooks for it
+        src/f2/bro_xhair.cpp "${BRO_F2_SHARED_DIR}/f2/f2_crosshair_cs2.cpp"     # [waw-decomp/bro1] 2026-12-07
+        "${BRO_F2_SHARED_DIR}/f2/crosshair_cs2_code.cpp"                        # [waw-decomp/bro1] 2026-12-07
         # [menus-native] 2026-11-30 the native in-game Options (src/menus/bro_menus.h), Finest Hour's, on
         # menukit (the core every port shares: BRO_F2_SHARED_DIR/menukit)
         src/menus/bro_menus.cpp src/menus/bro_menus_draw.cpp
@@ -253,11 +287,7 @@ if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPIL
     target_compile_definitions(bro_f2 PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES VK_NO_PROTOTYPES)
     target_include_directories(bro_f2 PRIVATE src/f2/shim src/f2 src/settings "${BRO_F2_SHARED_DIR}" "${BRO_IMGUI_DIR}"
                                "${BRO_IMGUI_DIR}/backends" "${BRO_REPO_DIR}/ngl_vk/include")
-    if(TARGET bro_sdl3)
-        target_link_libraries(bro_f2 PRIVATE bro_sdl3 ngl_vk)
-    else()
-        target_link_libraries(bro_f2 PRIVATE SDL3::SDL3 ngl_vk)
-    endif()
+    target_link_libraries(bro_f2 PRIVATE xplat::sdl3 ngl_vk)
     target_compile_definitions(bro_f2 PRIVATE BRO_HAVE_SDL3=1)
     # [menus-native] 2026-11-30 the native Options' files (bro/menus/, made by
     # dev/agents/acct2-fh/menus/genmenus2.py), as Finest Hour's: built in (bro_menus_data.inc, for when the copies
@@ -284,7 +314,7 @@ if(TARGET ngl_vk AND (TARGET bro_sdl3 OR TARGET SDL3::SDL3) AND CMAKE_CXX_COMPIL
     target_compile_definitions(bro PRIVATE BRO_HAVE_F2=1)
     message(STATUS "F2 settings window: on (Dear ImGui from ${BRO_IMGUI_DIR})")
 else()
-    message(STATUS "F2 settings window: left out (needs ngl_vk, SDL3, a C++ compiler, BRO_IMGUI_DIR and BRO_F2_SHARED_DIR)")
+    message(STATUS "F2 settings window: left out (needs ngl_vk, a C++ compiler, BRO_IMGUI_DIR and BRO_F2_SHARED_DIR)")
 endif()
 # Registers the lifted code can name that user code never really uses (src/x86_privileged.h)
 set(BRO_PRIVILEGED_H "${CMAKE_CURRENT_SOURCE_DIR}/src/x86_privileged.h")

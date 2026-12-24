@@ -7,3 +7,57 @@
 # ---------------------------------------------------------------------------
 [functions]
 0x87055F00 = {}  # b from 0x870560C4
+# [codclassic] 2026-12-08 engine-call stubs (lis r11 / li r3,N / lwz r11 / mtctr / bctr), each right after the previous
+# stub's bctr, reached only through tables (campaign run r5 hit cgame_sp's). Found by W/codclassic/scripts/stub_starts.py.
+0x8704BAC8 = {}
+0x8704BAF8 = {}
+0x8704BB50 = {}
+0x8704BBC8 = {}
+0x8704BE60 = {}
+0x8704C018 = {}
+0x8704C048 = {}
+0x8704C2F8 = {}
+0x8704C328 = {}
+0x8704C340 = {}
+0x8704C358 = {}
+0x8704C370 = {}
+0x8704C3A0 = {}
+0x8704C3B8 = {}
+0x8704C468 = {}
+0x8704C480 = {}
+0x8704C498 = {}
+0x8704C528 = {}
+0x8704CDA0 = {}
+0x8704CDB8 = {}
+0x87052258 = {}
+0x87052268 = {}
+0x87052278 = {}
+0x87052288 = {}
+0x87052298 = {}
+0x870522A8 = {}
+0x870522B8 = {}
+0x870522C8 = {}
+0x870522D8 = {}
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x87034DA0 = {}  # in data at 0x87006834
+0x87034EA8 = {}  # in data at 0x87006848
+0x87034FB0 = {}  # in data at 0x8700685C
+0x87054718 = {}  # in data at 0x8700D388
+0x87054B00 = {}  # in data at 0x8700F278
+0x87054B50 = {}  # in data at 0x8700F280
+0x870555CC = {}  # in data at 0x8700F2B0
+0x87061E44 = {}  # in data at 0x8700D400
+0x87069FB0 = {}  # in data at 0x8700D4E0
+0x8706A204 = {}  # in data at 0x8700D508
+0x8706D0AC = {}  # in data at 0x8700D610
+0x8706D0BC = {}  # in data at 0x8700D618
+0x8706EDC8 = {}  # in data at 0x8700D640
+0x870704BC = {}  # in data at 0x8700D670
+0x87070AAC = {}  # in data at 0x8700D6B0
+0x870711F4 = {}  # in data at 0x8700D6D8
+0x8707136C = {}  # in data at 0x8700D6E8
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x870522E8 = {}

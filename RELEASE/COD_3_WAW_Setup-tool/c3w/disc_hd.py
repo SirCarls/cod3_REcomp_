@@ -173,7 +173,8 @@ def _ripper(output_root: Path, tool_root: Path, tools_dir: Path, target_dir: Pat
     cargo = deps.find_cargo(tools_dir)   # only used when no prebuilt ripper fits
     if rippers.needs_build(tool_root, runner) and cargo is None:
         raise SetupError("the ripper must be built and this PC has no Rust (Call of Duty 3's Build installs it)")
-    return rippers.install_copy(rippers.get_rip(tool_root, target_dir, cargo, jobs, runner, log), output_root)
+    return rippers.install_copy(rippers.get_rip(tool_root, target_dir, tools_dir, cargo, jobs, runner, log),
+                                output_root)
 
 
 def build(game: str, game_out: Path, tool_root: Path, tools_dir: Path, scratch: Path, settings: "upscale.Settings",

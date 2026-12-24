@@ -21,8 +21,15 @@ moves the pin.
         working tree is never touched. --hold NNNN: only the patch files
         numbered up to NNNN (the default is every file in patches/).
 
-    python3 tools/sdk_fork.py pin --repo PATH --commit SHA [--hold all|NNNN] [--fork-url URL]
+    python3 tools/sdk_fork.py pin --repo PATH --commit SHA [--hold all|NNNN] [--fork-url URL] [--branch NAME]
         verify, then rewrite patches/fork.json for that commit.
+
+    python3 tools/sdk_fork.py renew --repo PATH --branch NAME
+        Makes a new branch in PATH (a clone of the fork) with all patch files
+        as they are now: one commit for each, on top of the official commit,
+        then the shader edit. Verifies it and prints the push and pin commands
+        for the owner. Older branches stay as they are, so older releases of
+        the project keep finding their commits.
 
     python3 tools/sdk_fork.py export --repo PATH --commit SHA --name NNNN-short-name
         Writes one fork commit as patches/NNNN-short-name.patch, so the
@@ -69,6 +76,13 @@ def held_patches(hold: str, patches_dir: Path = PATCHES):
     return [p for p in files if p.name[:4] <= hold]
 
 
+def apply_patch(tree: Path, patch: Path, scratch: Path) -> None:
+    """All of the patch but what it changes inside submodules: git keeps those files in repositories of their own, so
+    no commit of the fork can hold them. The setup tool applies that part from the patch file."""
+    left_out = [f"--exclude={name}" for name in pipeline.files_in_submodules(patch)]
+    git(tree, "apply", "--whitespace=nowarn", *left_out, str(pipeline.lf_patch(patch, scratch)))
+
+
 def tree_of(repo: Path, patches, commit_base: str) -> str:
     """The tree id of the official commit with `patches` applied and the
     resolve shaders edited, made in a temporary worktree."""
@@ -78,7 +92,7 @@ def tree_of(repo: Path, patches, commit_base: str) -> str:
         git(repo, "worktree", "add", "-q", "--detach", str(wt), commit_base)
         scratch = tmp / "lf"
         for p in patches:
-            git(wt, "apply", "--whitespace=nowarn", str(pipeline.lf_patch(p, scratch)))
+            apply_patch(wt, p, scratch)
         sdk_shaders.edit_sdk(wt)
         git(wt, "add", "-A")
         return git(wt, "write-tree", capture=True)
@@ -100,6 +114,52 @@ def verify(repo: Path, commit: str, hold: str) -> bool:
     print(f"DIFFERENT: official + patch files gives tree {got[:9]}, fork {commit[:9]} has {want[:9]}. Files:")
     print("  " + "\n  ".join(names.splitlines()[:50]))
     return False
+
+
+class ForkBranch:
+    """A new branch of the fork: the official commit, one commit for each patch file, then the resolve shader edit."""
+
+    def __init__(self, repo: Path, name: str, author_of: str) -> None:
+        self.repo = repo
+        self.name = name
+        self.author, self.address = git(repo, "log", "-1", "--format=%an%n%ae", author_of, capture=True).splitlines()
+        if not self.address.endswith("@users.noreply.github.com"):
+            raise SystemExit(f"{author_of[:9]} was made with a real mail address; commits here use GitHub's noreply one")
+
+    def make(self, patches) -> str:
+        """The branch's last commit. Refuses a name that is in use, so nothing that was pushed is ever replaced."""
+        if subprocess.run(["git", "-C", str(self.repo), "rev-parse", "-q", "--verify", f"refs/heads/{self.name}"],
+                          stdout=subprocess.DEVNULL).returncode == 0:
+            raise SystemExit(f"There is a branch {self.name} already; take another name.")
+        with tempfile.TemporaryDirectory(prefix="sdk-fork-") as folder:
+            tree = Path(folder) / "tree"
+            git(self.repo, "worktree", "add", "-q", "--detach", str(tree), pipeline.SDK_COMMIT)
+            try:
+                for patch in patches:
+                    apply_patch(tree, patch, Path(folder) / "lf")
+                    git(tree, "add", "-A")
+                    self._commit(tree, f"cod3 {patch.stem[:4]}: {patch.stem[5:].replace('-', ' ')}")
+                sdk_shaders.edit_sdk(tree)
+                git(tree, "add", "-A")
+                self._commit(tree, "cod3: Vulkan resolve shaders edited for the 4096-tile EDRAM")
+                git(tree, "branch", self.name)
+                return git(tree, "rev-parse", "HEAD", capture=True)
+            finally:
+                git(self.repo, "worktree", "remove", "--force", str(tree))
+
+    def _commit(self, tree: Path, subject: str) -> None:
+        git(tree, "-c", f"user.name={self.author}", "-c", f"user.email={self.address}", "-c", "commit.gpgsign=false",
+            "commit", "-q", "--allow-empty", "-m", subject)
+
+
+def cmd_renew(args) -> int:
+    repo = Path(args.repo)
+    commit = ForkBranch(repo, args.branch, pipeline.read_fork_file(PATCHES)["commit"]).make(held_patches("all"))
+    if not verify(repo, commit, "all"):
+        return 1
+    print(f"Push it:  git -C {repo} push {DEFAULT_FORK_URL} {args.branch}")
+    print(f"Then pin: python3 tools/sdk_fork.py pin --repo {repo} --commit {commit} --branch {args.branch}")
+    return 0
 
 
 def cmd_status(_args) -> int:
@@ -127,7 +187,7 @@ def cmd_pin(args) -> int:
         return 1
     data = {
         "repo": args.fork_url,
-        "branch": "cod3",
+        "branch": args.branch,
         "commit": commit,
         "base": pipeline.SDK_COMMIT,
         "shaders": sdk_shaders.version(),
@@ -167,12 +227,16 @@ def main(argv=None) -> int:
         s.add_argument("--hold", default="all")
         if name == "pin":
             s.add_argument("--fork-url", default=DEFAULT_FORK_URL)
+            s.add_argument("--branch", default="cod3")
+    s = sub.add_parser("renew")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--branch", required=True)
     s = sub.add_parser("export")
     s.add_argument("--repo", required=True)
     s.add_argument("--commit", required=True)
     s.add_argument("--name", required=True)
     args = ap.parse_args(argv)
-    return {"status": cmd_status, "verify": cmd_verify, "pin": cmd_pin, "export": cmd_export}[args.cmd](args)
+    return {"status": cmd_status, "verify": cmd_verify, "pin": cmd_pin, "renew": cmd_renew, "export": cmd_export}[args.cmd](args)
 
 
 if __name__ == "__main__":

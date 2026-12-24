@@ -131,10 +131,11 @@ class DependencyTests(unittest.TestCase):
     def test_every_download_is_pinned(self):
         from c3w import deps
         for table in (deps.PORTABLE, deps.WINDOWS_FALLBACK):
-            for key, (url, sub, sha) in table.items():
-                self.assertTrue(url.startswith("https://"), key)
-                self.assertRegex(sha, r"^[0-9a-f]{64}$", key)
-                self.assertFalse(Path(sub).is_absolute() or ".." in Path(sub).parts, key)
+            for key, tool in table.items():
+                self.assertTrue(tool.file.addresses, key)
+                self.assertTrue(all(address.startswith("https://") for address in tool.file.addresses), key)
+                self.assertRegex(tool.file.sha256, r"^[0-9a-f]{64}$", key)
+                self.assertFalse(Path(tool.folder).is_absolute() or ".." in Path(tool.folder).parts, key)
 
     def test_a_runtime_not_every_windows_pc_has_is_no_part_of_windows(self):
         """Such a DLL is packed with the game, or packing it stops (cross.is_windows_system_dll)."""

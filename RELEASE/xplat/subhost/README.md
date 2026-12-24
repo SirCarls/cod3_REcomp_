@@ -1,6 +1,8 @@
 # xplat/subhost: the sub-process system
 
-Made on 2026-11-29, so that no game has to open its window again when the level changes. It is meant for every title.
+[acct2-bro] 2026-11-29. Owner 04:05: "a sub-process system so we don't have to re-load the windows on level change";
+04:07: "every title should adhere to this sub-process system". The design, the measurements and each title's adapter
+are in the claude.ai project's `claude/acct2-bro/SUBPROCESS-2026-11-29.md`.
 
 A game that restarts its program (CoD3 at every mission and at the campaign/multiplayer switch, Big Red One and
 Finest Hour at every level) closes its window and opens a new one each time. Started by the host instead, it keeps

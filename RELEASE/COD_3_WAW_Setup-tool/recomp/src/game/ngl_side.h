@@ -95,6 +95,11 @@ void OnLevelLoaded();
 // keys and names that forget in the log.
 void OnLevelLoaded(const std::string& map);
 
+// The game has loaded a texture and will keep it (texture_announcements.cpp; the game's own thread): its HD picture, if
+// there is one, is made ready before anything shows it. And: the game is about to give the texture's memory back.
+void OnTextureArrived(uint8_t* base, uint32_t texture);
+void OnTextureLeaves(uint32_t texture);
+
 // [rexglue-native thread2] 2026-12-01 stuck0fix (AUDIT32 S1): the game is about to leave its level (`why` names the
 // exit, for the log). On the game's main thread, before the game frees the level: waits for the native worker's frame,
 // drops a held list, and forgets every native texture, mesh and cache keyed by a guest address. Called by the level

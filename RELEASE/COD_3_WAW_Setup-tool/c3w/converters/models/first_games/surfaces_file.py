@@ -21,17 +21,20 @@ class Tie(NamedTuple):
 
 
 class Corner(NamedTuple):
+    """One corner of a triangle, as seen from the joints that move it."""
     ties: List[Tie]                                   # the first joint's comes first
     normal: Vector                                    # as the first joint sees it
     uv: Tuple[float, float]
 
 
 class Surface(NamedTuple):
+    """The corners and triangles that one material is on."""
     corners: List[Corner]
     triangles: List[Tuple[int, int, int]]
 
 
 class SurfacesFile:
+    """Reads xmodelsurfs/<skin>: the triangles of a model."""
     MANY_JOINTS = 0xFFFF                              # in place of a joint's number: each corner names its own
     FIRST_SHARE, OTHER_SHARE = 256.0, 65536.0         # what a whole share is in Call of Duty 2
 

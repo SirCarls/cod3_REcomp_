@@ -9,6 +9,7 @@ separators both work.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import http.client   # [acct2-decomp] 2026-11-21 download(): HTTPException isn't an OSError
 import json
@@ -75,6 +76,10 @@ class Cancelled(Exception):
 
 class SetupError(Exception):
     """A step failed in a way the user can act on (message is shown as-is)."""
+
+
+class NotApproved(SetupError):
+    """The user said no to a download or an installation, so nothing else is tried in its place."""
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +566,22 @@ KEEP_SESSION_LOGS = 20
 SESSION_LOGS = "logs"            # under config_dir()
 SESSION_PREFIX = "tool-"
 _SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "API_KEY", "CREDENTIAL", "AUTH")
-_session: dict = {"file": None, "fd": None, "lock": threading.Lock(), "last_progress": 0.0}
+_session: dict = {"file": None, "fd": None, "writer": None, "writer_path": None, "lock": threading.Lock(),
+                   "last_progress": 0.0}
+
+
+def _close_session_writer() -> None:
+    writer = _session.get("writer")
+    if writer is not None:
+        try:
+            writer.close()
+        except OSError:
+            pass
+    _session["writer"] = None
+    _session["writer_path"] = None
+
+
+atexit.register(_close_session_writer)
 _verbose = {"on": os.environ.get(VERBOSE_ENV, "").strip() not in ("", "0", "false", "no", "off")}
 
 
@@ -595,8 +615,18 @@ def _session_write(kind: str, text: str, skip: Optional[Path] = None) -> None:
         _session["last_progress"] = now
     with _session["lock"]:
         try:
-            with open(path, "a", encoding="utf-8", errors="replace") as f:
-                f.write(f"{log_stamp()} [{kind}] {text}\n")
+            writer = _session.get("writer")
+            if writer is None or _session.get("writer_path") != path or getattr(writer, "closed", True):
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except OSError:
+                        pass
+                # Keep one line-buffered handle open instead of reopening the log on every message (slow on NTFS).
+                writer = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+                _session["writer"] = writer
+                _session["writer_path"] = path
+            writer.write(f"{log_stamp()} [{kind}] {text}\n")
         except OSError:
             pass
 
@@ -610,16 +640,42 @@ class Log:
     sinks: list = field(default_factory=list)          # callables(kind, text, frac)
     file: Optional[Path] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _writer: Optional[object] = field(default=None, init=False, repr=False, compare=False)
+    _writer_path: Optional[Path] = field(default=None, init=False, repr=False, compare=False)
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def __del__(self) -> None:
+        writer = getattr(self, "_writer", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def _close_locked(self) -> None:
+        if self._writer is not None:
+            try:
+                self._writer.close()
+            except OSError:
+                pass
+            self._writer = None
+            self._writer_path = None
 
     def _emit(self, kind: str, text: str, frac: Optional[float] = None) -> None:
         with self._lock:
             if self.file and text:
                 try:
-                    self.file.parent.mkdir(parents=True, exist_ok=True)
-                    with open(self.file, "a", encoding="utf-8", errors="replace") as f:
-                        f.write(f"{log_stamp()} [{kind}] {text}\n")
+                    if self._writer is None or self._writer_path != self.file or getattr(self._writer, "closed", True):
+                        self._close_locked()
+                        self.file.parent.mkdir(parents=True, exist_ok=True)
+                        self._writer = open(self.file, "a", encoding="utf-8", errors="replace", buffering=1)
+                        self._writer_path = self.file
+                    self._writer.write(f"{log_stamp()} [{kind}] {text}\n")
                 except OSError:
-                    pass
+                    self._close_locked()
             _session_write(kind, text, skip=self.file)
             for sink in list(self.sinks):
                 try:
@@ -759,6 +815,11 @@ def stop_session_log() -> None:
         if before[2] is not None:
             import warnings
             warnings.showwarning = before[2]
+    if _session.get("writer") is not None:
+        try:
+            _session["writer"].close()
+        except OSError:
+            pass
     if _session.get("fd") is not None:
         try:
             import faulthandler
@@ -769,7 +830,7 @@ def stop_session_log() -> None:
             _session["fd"].close()
         except OSError:
             pass
-    _session.update(file=None, fd=None, hooks=False, last_progress=0.0)
+    _session.update(file=None, fd=None, writer=None, writer_path=None, hooks=False, last_progress=0.0)
 
 
 def session_info(text: str) -> None:
@@ -1027,7 +1088,7 @@ class Approval:
             return key in self._approved
 
     def require(self, items: Sequence[Install], log: "Log") -> None:
-        """Returns once every item is approved; raises SetupError if the user
+        """Returns once every item is approved; raises NotApproved if the user
         says no (nothing is downloaded then)."""
         with self._lock:
             todo = [i for i in items if i.key not in self._approved]
@@ -1036,8 +1097,8 @@ class Approval:
         if not todo:
             return
         if self.ask is None or not self.ask(todo):
-            raise SetupError("Not approved, so nothing was downloaded or installed:\n  - " +
-                             "\n  - ".join(f"{i.what} -> {i.where}" for i in todo))
+            raise NotApproved("Not approved, so nothing was downloaded or installed:\n  - " +
+                              "\n  - ".join(f"{i.what} -> {i.where}" for i in todo))
         with self._lock:
             self._approved.update(i.key for i in todo)
         for i in todo:
@@ -1054,11 +1115,28 @@ def url_host(url: str) -> str:
 # ---------------------------------------------------------------------------
 # Downloads and archives
 # ---------------------------------------------------------------------------
+class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A download that started on https stays on https: a redirect to anything else is refused before that address is
+    asked. Looking only at where it ended would let a plain http step in between pass."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.lower().startswith("https://") and not newurl.lower().startswith("https://"):
+            raise ValueError(f"passed on to an address without https: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    @classmethod
+    def open(cls, request: urllib.request.Request, timeout: float):
+        """urllib.request.urlopen with these redirects."""
+        return urllib.request.build_opener(cls()).open(request, timeout=timeout)
+
+
 def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Optional[str] = None,
-             approval: Optional[Install] = None) -> Path:
-    """Downloads `url` to `dest`, checking `sha256`. Asks first (APPROVAL)
-    unless `approval`, or this URL, was approved already; a file downloaded
-    earlier that matches is used without asking."""
+             approval: Optional[Install] = None, size: Optional[int] = None) -> Path:
+    """Downloads `url` to `dest`, checking `sha256` and, when it is known,
+    the size. Asks first (APPROVAL) unless `approval`, or this URL, was
+    approved already; a file downloaded earlier that matches is used without
+    asking. The build's own files have several addresses: see
+    pinned_download.PinnedDownloader."""
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
         if not sha256 or sha256_file(dest) == sha256.lower():
@@ -1079,9 +1157,11 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
     done = 0
     finished = False
     try:
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        with HttpsOnlyRedirects.open(req, timeout=60) as r, open(tmp, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
             final = r.geturl() if hasattr(r, "geturl") else url
+            if size and total and total != size:
+                raise ValueError(f"offers another file: {total} bytes instead of {size}")
             log.debug(f"answer: HTTP {getattr(r, 'status', '?')}, {human(total) if total else 'size not given'}"
                       f"{f', from {final}' if final != url else ''}")
             last = 0.0
@@ -1094,6 +1174,8 @@ def download(url: str, dest: Path, log: Log, cancel: threading.Event, sha256: Op
                 f.write(chunk)
                 h.update(chunk)
                 done += len(chunk)
+                if size and done > size:
+                    raise ValueError(f"sends more than the file's {size} bytes")
                 now = time.time()
                 if now - last > 0.25:
                     last = now
@@ -1151,7 +1233,7 @@ def extract_archive(archive: Path, dest: Path, log: Log) -> Path:
                     mode = (m.external_attr >> 16) & 0o777
                     if mode & 0o111:
                         os.chmod(dest / m.filename, mode)
-    elif ".tar" in name:
+    elif ".tar" in name or name.endswith(".crate"):   # a Rust library: a .tar.gz under its own name
         with tarfile.open(archive) as t:
             for m in t.getmembers():
                 _check_member(dest, m.name)

@@ -22,8 +22,12 @@ const DvarRow kRows[] = {
     // [menus-native] 2026-12-07 f2cheat: only the game's own player options, none of them a cheat (Call of Duty 3's
     // rule; dev/agents/menus-native/f2study/F2-STUDY.md). Cheat, gameplay and tuning cvars have no row.
     // ---------------------------------------------------------------------------------------------------- VIDEO
-    {"VIDEO/Resolution", "The game's own picture", "cg_widescreen", "Widescreen picture", Kind::kCheck, 0, 1,
-     "The game's own 16:9 picture, as the console's widescreen option set it. Turn it on for a wide screen."},
+    // [waw-decomp/bro1] 2026-12-08 f2live: no cg_widescreen row, as Call of Duty 3 has none (its waw_dvars.cpp: the
+    // picture's shape is the port's). cg_widescreen only picks the game's own 4:3 or 16:9 world aspect and HUD
+    // layout (R_RenderView 0x00247350, HudManager_Update 0x00319DF0); with display.widescreen the port sets it itself
+    // for the picture (ngl_present.c hor_plus_layout), so the row was overwritten, and without it, it squeezed a 16:9
+    // world into the 4:3 picture. VIDEO > Resolution's Widescreen / Aspect ratio rows (display.widescreen,
+    // display.aspect) are the widescreen setting.
     {"VIDEO/Resolution", "The game's own picture", "cg_viewsize", "Picture size", Kind::kInt, 30, 100,
      "How much of the screen the game's 3D picture fills, in percent. 100 fills it."},
     // [waw-decomp/bro1] 2026-11-25 1 to 16: G_TrimCorpseQueue (0x0024FE60) keeps the count to 1-16 itself
@@ -36,12 +40,9 @@ const DvarRow kRows[] = {
     {"GAME/Options", "The game", "cg_altTankCam", "Other tank camera", Kind::kCheck, 0, 1,
      "Uses the game's second camera position while you drive a tank."},
     // ------------------------------------------------------------------------------------------------- CONTROLS
-    {"CONTROLS/Mouse", "The game's own mouse settings", "cl_freelook", "Free look", Kind::kCheck, 0, 1,
-     "The mouse moves the view up and down as well as side to side."},
-    {"CONTROLS/Mouse", "The game's own mouse settings", "m_yaw", "Side-to-side factor", Kind::kFloat, -1, 1,
-     "The game's own multiplier under the mouse sensitivity. 0.7 is the game's default; below 0 turns it over."},
-    {"CONTROLS/Mouse", "The game's own mouse settings", "m_pitch", "Up-and-down factor", Kind::kFloat, -1, 1,
-     "The game's own multiplier under the mouse sensitivity. 0.7 is the game's default; below 0 inverts it."},
+    // [waw-decomp/bro1] 2026-12-08 f2live: no cl_freelook row: only the game's own mouse path reads it and the port
+    // never feeds that path (bro_pad.c writes the view itself or moves the right stick); Call of Duty 3's F2 has no
+    // free-look row either. m_yaw / m_pitch are the port's input.m_yaw / input.m_pitch (CONTROLS > Mouse > Advanced).
     {"CONTROLS/Controller", "The game's own controller settings", "sensitivityX", "Look speed, side to side",
      Kind::kFloat, 0.1, 5, "The game's own stick look speed. 1 is the game's default."},
     {"CONTROLS/Controller", "The game's own controller settings", "sensitivityY", "Look speed, up and down",
@@ -50,33 +51,32 @@ const DvarRow kRows[] = {
      Kind::kFloat, 0, 400, "Degrees a second. 140 is the game's default."},
     {"CONTROLS/Controller", "The game's own controller settings", "cl_pitchspeed", "Turn speed at full stick, up and down",
      Kind::kFloat, 0, 400, "Degrees a second. 140 is the game's default."},
-    {"CONTROLS/Controller", "The game's own controller settings", "joy_threshold", "The game's own dead zone",
-     Kind::kInt, 0, 100,
-     "Used after the Stick dead zone above. Leave it at the game's default unless the stick drifts."},
     {"CONTROLS/Controller", "The game's own controller settings", "cl_analogStickLean", "Lean with the stick",
      Kind::kCheck, 0, 1, "Lean by pushing the stick instead of with a button."},
     {"CONTROLS/Controller", "The game's own controller settings", "cg_weaponCycleDelay", "Weapon switch delay",
      Kind::kInt, 0, 1000, "Milliseconds between weapon changes while the button is held. 0 is the game's default."},
-    {"CONTROLS/Controller", "Use: hold or press", "g_useholdtime", "Hold time to use", Kind::kInt, 0, 100,
-     "How long Use is held before it counts. 10 is the game's default."},
+    // Milliseconds of the game's level time (the check at 0x002509AE, multiplayer 0x001BCAFE). The same words and the
+    // same second at most as Call of Duty 3's "Hold or press".
+    {"CONTROLS/Controller", "Hold or press", "g_useholdtime", "Use button", Kind::kInt, 0, 1000,
+     "How long Use is held to take a weapon or man a gun, in milliseconds. The game's own is 10, which is a press."},
     // ------------------------------------------------------------------------------------------------ INTERFACE
-    {"INTERFACE/On screen", "The game's HUD", "cg_draw2D", "Show the HUD", Kind::kCheck, 0, 1,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_draw2D", "Show the HUD", Kind::kCheck, 0, 1,
      "Turn it off to hide everything drawn over the picture, for screenshots."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_subtitles", "Subtitles", Kind::kCheck, 0, 1,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_subtitles", "Subtitles", Kind::kCheck, 0, 1,
      "Shows what is said in the game's scenes and radio messages."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_drawStatus", "Health and ammunition", Kind::kCheck, 0, 1,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_drawStatus", "Health and ammunition", Kind::kCheck, 0, 1,
      "Shows the health and ammunition counters."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_hudAlpha", "HUD opacity", Kind::kFloat, 0, 1,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_hudAlpha", "HUD opacity", Kind::kFloat, 0, 1,
      "How solid the HUD is drawn. 1 is the game's default."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_hudCompassSize", "Compass size", Kind::kFloat, 0.25, 2,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_hudCompassSize", "Compass size", Kind::kFloat, 0.25, 2,
      "1 is the game's default."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_hudCompassSpringyPointers", "Springy compass pointers", Kind::kCheck,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_hudCompassSpringyPointers", "Springy compass pointers", Kind::kCheck,
      0, 1, "The compass pointers swing into place instead of jumping."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_hudDamageIconInScope", "Damage arrows while using a scope",
+    {"INTERFACE/On screen", "The game's own HUD", "cg_hudDamageIconInScope", "Damage arrows while using a scope",
      Kind::kCheck, 0, 1, "Shows where hits come from while you look through a scope."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_cursorHints", "Use hints", Kind::kInt, 0, 4,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_cursorHints", "Use hints", Kind::kInt, 0, 4,
      "How the \"press to use\" hints are drawn. 0 hides them; 3 is the game's default."},
-    {"INTERFACE/On screen", "The game's HUD", "cg_drawpaused", "Show \"Paused\"", Kind::kCheck, 0, 1,
+    {"INTERFACE/On screen", "The game's own HUD", "cg_drawpaused", "Show \"Paused\"", Kind::kCheck, 0, 1,
      "Shows the word while the game is paused."},
     {"INTERFACE/On screen", "The game's crosshair", "cg_drawCrosshair", "Crosshair", Kind::kCheck, 0, 1,
      "Shows the game's own crosshair."},

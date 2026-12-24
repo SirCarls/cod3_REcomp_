@@ -50,7 +50,7 @@
 // AddSkyBox). Not yet drawn: effects, decals' own blends, the film (only logged: LogFilm), 2D (logged at frame 4200:
 // LogSkyAnd2D). A build without ngl_vk (no Vulkan headers or glslc) only counts.
 //
-// [waw-decomp-waw] 2026-11-11 round 5: the native picture as the game's own (waw_native_vulkan, off by default;
+// [waw-decomp-waw] 2026-11-11 round 5: the native picture as the game's own (waw_native_vulkan, on by default;
 // waw_native_window.h). With it on, the GPU emulation is off and every frame is drawn here (DrawnFrame), on the
 // window's Vulkan device when ngl_vk can use it, and handed to the window through the game's gamma table
 // (ShownColors): on the GPU, read back only for a saved frame; else through the CPU. What is logged or checked for the
@@ -71,6 +71,10 @@
 // waw_native_device_alpha, waw_native_fog_start) to size it against the game's own picture.
 
 #include "waw_native_side.h"
+#include "f2/f2_render_size.h"  // [split-detail] 2026-12-22: the size the game draws its 3D scene at
+#include "split_screen/view_places.h"  // [split-detail] 2026-12-22: each view's place in the picture
+#include "split_screen/view_clip.h"  // [split-detail] 2026-12-23: each view's HUD and fades
+#include "waw_view_films.h"  // [split-detail] 2026-12-23: each player's film over that view
 
 #include <algorithm>
 #include <array>
@@ -97,14 +101,29 @@
 #include <rex/logging.h>
 #include <rex/ui/presenter.h>
 
+#include "waw_lighting.h"  // [waw-lighting-1215] 2026-12-15 waw_lighting: console or PC lighting
+#include "waw_light_passes.h"
+#include "waw_display_ramp.h"
+#include "waw_lamp_light.h"
+#include "waw_lamp_shadow_maps.h"
+#include "waw_draw_data.h"
+#include "waw_draw_writes.h"
 #include "waw_native_layout.h"
 #include "waw_native_textures.h"
+#include "waw_skinned_vertices.h"
+#include "waw_stencil_use.h"
 #include "waw_native_window.h"  // [waw-decomp-waw] 2026-11-11 round 5: waw_native_vulkan
+#if defined(WAW_NGL_VK)
+#include "waw_cut_outs.h"
+#include "waw_sea_water.h"
+#endif
 
 #if defined(WAW_NGL_VK)
 extern "C" {
 #include "ngl_vk.h"
 }
+#include "waw_dropped_side.h"
+#include "waw_lamp_frame.h"
 #endif
 
 REXCVAR_DEFINE_BOOL(waw_debug_native_side, false, "waw",
@@ -115,6 +134,11 @@ REXCVAR_DEFINE_BOOL(waw_debug_native_depth_skips, false, "waw",
                     "Debug: count the native picture's 3D draws whose depth is left as the game gave it (their "
                     "projection's z column isn't the infinite one UsualDepth expects), every 600 frames, and log each "
                     "such material and technique once");
+// [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the decals' order on their walls (DecalOrder)
+REXCVAR_DEFINE_BOOL(waw_debug_native_decal_order, false, "waw",
+                    "Debug: every 600 frames, test the native picture's offset decals against the walls they lie on "
+                    "(coplanar opaque world triangles): how many would be drawn behind their wall with and without "
+                    "the game's polygon offset");
 REXCVAR_DEFINE_INT32(waw_debug_native_side_from, 0, "waw",
                      "Debug: with waw_debug_native_side, the eight saved frames start this many frames later (frames "
                      "N+600 to N+4800, every 600)");
@@ -142,11 +166,58 @@ REXCVAR_DEFINE_BOOL(waw_native_device_alpha, true, "waw",
 REXCVAR_DEFINE_BOOL(waw_native_fog_start, true, "waw",
                     "The native picture's fog as the game makes it (exponential from where it starts), when this "
                     "build's ngl_vk can draw that; off: round 4's linear stand-in");
+REXCVAR_DEFINE_BOOL(waw_native_lamps, true, "waw",
+                    "The native picture's lamps: the light of a level's lamps on what they shine on, with their "
+                    "shadows, and the spot lights that come and go; off: left out, as before");
+REXCVAR_DEFINE_BOOL(waw_native_one_side, true, "waw",
+                    "The native picture's triangles from the side the game draws them from (thatch, leaves and cloth "
+                    "are there twice, a sheet for each side); off: from both sides, as before");
+REXCVAR_DEFINE_BOOL(waw_native_cut_outs, true, "waw",
+                    "The native picture keeps the sea out of the closed shapes that the game marks for it (the boxes "
+                    "in the landing craft); off: the sea is drawn over them, as before");
+// [waw-decomp] 2026-12-08 stale W-1 (waw-decomp-stale/AUDIT.md): the film read at the game's own film draw
+// [waw-decomp] 2026-12-14 movies (owner 12-15 01:25Z "it has no playing movies"): with waw_native_vulkan the GPU
+// emulation is off, and the 2D's "cinematic" quad (the intro films and the loading screens' movies) was left out as
+// what the game's GPU made (11-11 round 5), so a movie was black. Now its picture is made here from the planes the
+// game's Bink decoder writes (MovieTexture).
+REXCVAR_DEFINE_BOOL(waw_native_movies, true, "waw",
+                    "With the native Vulkan renderer: draw the movies (intro films, loading screens) from the "
+                    "game's own decoded Bink pictures; off: left out (black), as before");
+
+REXCVAR_DEFINE_BOOL(waw_native_film_at_draw, false, "waw",
+                    "The native film from the game's own film pass as it draws it (its pixel constants, each split-"
+                    "screen view's in its own rectangle; needs ngl_vk's per-view post effects); off: the front end's "
+                    "current view at the swap, over the whole picture");
+// [waw-decomp] 2026-12-08 stale W-2 (waw-decomp-stale/AUDIT.md): a sky model with no view of its own, its own view's
+REXCVAR_DEFINE_BOOL(waw_native_sky_view_per_view, false, "waw",
+                    "A sky model drawn without its own view-projection takes the first world draw's of its own "
+                    "viewport (split screen: each player's camera); off: the frame's first world draw's");
+// [waw-decomp] 2026-12-08 stale W-5 (waw-decomp-stale/AUDIT.md): the placed models' light never from the device's c8
+REXCVAR_DEFINE_BOOL(waw_native_model_light_strict, false, "waw",
+                    "A model placed by the command stream takes its light place only from there (the device's c8 is "
+                    "the last other model's then); off: the device's c8 as a fallback");
 // [waw-decomp/waw2] 2026-11-24 round 9 (owner 07:48: every native renderer draws at the requested output resolution,
 // nothing up- or downscaled; RESOLUTION-WAW-2026-11-24.md)
 REXCVAR_DEFINE_STRING(waw_native_size, "", "waw",
                       "The native picture's size: empty or 0, the window's (fitted to 16:9); or WxH (1920x1080), "
                       "720p, 1080p, 1440p or 2160p. From 640x360 to 7680x4320");
+// [acct2-bro] 2026-11-28 iw3fix1128 (A2): the 2D refusal path forced on purpose, to see the 3D go on without it
+REXCVAR_DEFINE_INT32(waw_debug_native_2d_cap, 0, "waw",
+                     "Debug: a frame's 2D corners past which ngl_vk_draw_quads is taken as refusing the 2D (as it does "
+                     "past 49,152): that frame is drawn without its 2D, the way a real refusal is; 0 off");
+// [acct2-bro] 2026-11-28 pools1128 (2D, on iw3fix1128 b2): the 2D made to pass ngl_vk's 8192 quads for real, for a
+// while, to see each such frame drawn and the 2D come back after
+REXCVAR_DEFINE_INT32(waw_debug_native_2d_overflow, 0, "waw",
+                     "Debug: invisible 2D added past ngl_vk's 8192 quads: 1 cut back as a frame's 2D is, 2 handed to "
+                     "ngl_vk as it is, which refuses it (the frame drawn without its 2D); 0 off");
+REXCVAR_DEFINE_INT32(waw_debug_native_2d_overflow_from, 0, "waw",
+                     "Debug: the first native frame waw_debug_native_2d_overflow pads");
+REXCVAR_DEFINE_INT32(waw_debug_native_2d_overflow_frames, 0, "waw",
+                     "Debug: how many native frames waw_debug_native_2d_overflow pads (0: to the end)");
+
+namespace waw {
+uint64_t BinkPicturesSoFar();  // [waw-decomp] 2026-12-14 movies: waw_hooks.cpp, Bink pictures decoded so far
+}  // namespace waw
 
 namespace waw::native {
 namespace {
@@ -162,6 +233,7 @@ constexpr uint32_t kSkinnedSurfaceType = 4;     // skinned models, from the cach
 constexpr uint32_t kWorldStride = 44;
 constexpr uint32_t kModelStride = 32;
 constexpr uint32_t kFirstLitType = 8;  // technique types 8 and up light a surface (0-7: depth, shadow, unlit ones)
+constexpr uint32_t kShadowMapDepthType = 2;  // "build shadowmap depth": the sun's and the lamps' shadow casters
 constexpr uint32_t kLastLitType = 49;
 // Where the model functions call R_DrawIndexedPrimitive after writing the placement's registers (c4-c7) for the GPU
 // themselves through 0x8245E1E0 (which leaves Direct3D's own copy of the registers as it was): the return addresses
@@ -198,6 +270,7 @@ constexpr uint32_t kWorldPointer = 0x84A84C20u;
 constexpr uint32_t kWorldSurfaces = 0x30Cu, kWorldSurfaceBytes = 0x4Cu, kMaxWorldSurfaces = 65536u;
 constexpr uint32_t kWorldIndexBuffer = 0x18u;  // the world's own index buffer record (run r2c1: all its lit draws)
 constexpr size_t kMaxMeshDraws = 16000;           // a kept frame's (ngl_vk takes 16384)
+constexpr uint32_t kLargestLampMap = 1024;       // a side in texels (ngl_vk's NGL_VK_LAMP_MAP_SIZE)
 constexpr uint32_t kMaxMeshTriangles = 0x20000u;  // one draw's; more is taken as a misread
 constexpr uint32_t kPictureWidth = 1280, kPictureHeight = 720;  // the screen the game's picture is shown on
 constexpr float kFarDistance = 65536.0f;  // the far plane given to ngl_vk in place of the game's infinite one
@@ -230,6 +303,8 @@ bool SavedFrame(uint64_t frame) { return REXCVAR_GET(waw_debug_native_side) && K
 bool DrawnFrame(uint64_t frame) { return SavedFrame(frame) || NativeVulkanOn(); }
 
 // One 3D draw kept for ngl_vk.
+// [acct2-bro] 2026-11-28 iw3fix1128 b2 (D2): the state's viewport, x, y, width, height (SplitView's proof)
+constexpr uint32_t kStateViewport = 0x116Cu;
 struct MeshDraw {
   uint32_t surface_type = 0, technique_type = 0;
   uint32_t vertices = 0;       // the physical address of the draw's vertex 0
@@ -237,8 +312,17 @@ struct MeshDraw {
   std::vector<uint32_t> used;  // the vertices its triangles use, three a triangle
   uint64_t key = 0;            // its geometry's fingerprint: the vertices' address and those indices
   uint64_t shape_key = 0;      // [waw-decomp-waw] 2026-11-11 round 5: the stride and the indices alone (SkinnedMeshFor)
+  SkinnedVertices skinned;     // a skinned model's own copy of its vertices (VertexWord)
   uint32_t material = 0, pass = 0;
   uint32_t state_bits = 0;     // the pass's first state word (IW3's GFXS0: blend, alpha test, cull)
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): its second (GFXS1: depth write, test and function, polygon offset,
+  // stencil; GameDepthState), and how much ngl_vk's depth moves for one of the console's (UsualDepth's scale; 0: the
+  // depth was left as the game's, so no offset is placed)
+  uint32_t state_bits1 = 0;
+  float depth_scale = 0.0f;
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D2): the draw's viewport (state + kStateViewport: x, y, width, height in
+  // the game's 3D pixels; SplitView)
+  std::array<int32_t, 4> viewport{};
   // [waw-decomp/waw2] 2026-11-23 round 7: the alpha test as the Direct3D device has it at the draw (AlphaTestOf):
   // RB_COLORCONTROL (bits 0-2 the function, bit 3 on) and RB_ALPHA_REF (0 to 1); device_alpha false when not read
   bool device_alpha = false;
@@ -269,6 +353,9 @@ struct MeshDraw {
   // FogOf), when the pass takes them
   bool fogged = false;
   float fog_consts[4] = {};
+  LightPass light_pass;  // the one light this draw adds, when it is an added light pass (waw_light_passes.h)
+  LampLight lamp;        // the lamp worked into this draw, or the one an added spot light pass adds
+  uint32_t lamp_map = LampShadowMaps::kNone;  // a caster's: the lamp's shadow map it is drawn into
   // [waw-decomp-waw] 2026-11-11 round 4: the sky's model (a "sky" technique: pel1a's "sky_noncubemap_m", surface type
   // 3, technique type 10, run waw-decomp-waw-r4b1), drawn unlit; its farthest corner from its middle (its own units),
   // and whether its pass names no view-projection (then the first world draw's is taken)
@@ -278,9 +365,9 @@ struct MeshDraw {
   // sky vertex shaders: uv + uvScroll.xy x gameTime.w, mod tools shader_bin), kept to 0..1; 0 0: none
   // (SkyScrollMeshFor)
   float uv_scroll[2] = {0.0f, 0.0f};
-  // [waw-decomp/waw2] 2026-11-24 round 10 (owner 04:02Z: the water drawn pink): a water technique's draw ("water" in
-  // the technique's name, technique type 8: pel1/pby "water_dynamic_far_w"), drawn unlit in water_rgb (WaterColorOf)
-  // in place of its color map, which is the water's foam texture (wc/water_dynamic_pby: colorMap water_foam_pby)
+  // [waw-decomp/waw2] 2026-11-24 round 10 (owner 04:02Z: the water drawn pink): still water ("water" in the technique's
+  // name, technique type 8: ponds and flooded rooms, "water_l_sun"), drawn unlit in water_rgb (WaterColorOf) in place
+  // of its color map. The sea isn't among the meshes: it has a shader of its own (Frame::sea)
   bool water = false;
   float water_rgb[3] = {0.0f, 0.0f, 0.0f};
   // [waw-decomp/waw2] 2026-11-24 round 8 (draft): a "transition" sky (pby_fly): its second map and the share of it,
@@ -294,6 +381,7 @@ struct MeshDraw {
 struct ModelLightCounts {
   uint32_t from_stream = 0, from_device = 0;  // where the place in the texture was read
   uint32_t no_sampler = 0, no_texture = 0, not_volume = 0, outside = 0;
+  uint32_t strict_unlit = 0;  // [waw-decomp] 2026-12-08 stale W-5: placed, no place in the stream, device's c8 left
   uint32_t found_by_search = 0;  // the sampler or the place found by the fallbacks (ModelLightAt), not by number
   uint32_t layered = 0;  // the world's draws of declaration types 3, 4 and 7 (two color maps; LogLayer)
   // [waw-decomp-waw] 2026-11-11 round 4: of those, with a second layer found (LayerOf), with a tint not 1 1 1 1, and
@@ -326,12 +414,27 @@ struct Draw2D {
   uint32_t material = 0;
   std::array<uint32_t, 6> fetch{};  // its color map's fetch constant (first word 0: none)
   bool opaque = false;              // its pass doesn't blend (source blend off): the texture's alpha isn't used
+  // [waw-decomp] 2026-12-14 movies: the "cinematic" quad's planes (Y, Cr, Cb, A; a first word 0: none)
+  bool movie = false;
+  std::array<std::array<uint32_t, 6>, 4> planes{};
+};
+
+// [waw-decomp] 2026-12-08 stale W-1: a film as the game's film pass (postfx_color) drew it: its three pixel constants
+// as the device held them at that draw, and the quad's rectangle in the 2D screen's units (Keep2D)
+struct DrawnFilm {
+  float color_bias[4] = {}, tint_base[3] = {}, tint_delta[3] = {};
+  float rect[4] = {};  // left, top, right, bottom
 };
 
 struct Frame {
   std::vector<MeshDraw> meshes;
+  std::vector<MeshDraw> cut_out_draws;  // closed shapes, not seen, that the sea stays out of (StencilUse)
+  // the lamps' shadow maps, and what the game drew into them (never part of the picture)
+  LampShadowMaps lamp_shadow_maps;
+  std::vector<MeshDraw> lamp_casters;
   uint32_t dropped = 0;      // draws not kept (too many, or a misread)
   uint32_t no_matrices = 0;  // draws whose pass names no view-projection or placement
+  uint32_t writes_nothing = 0;  // draws that write nothing (DrawWrites) and aren't cut-outs
   uint32_t direct = 0;       // model draws whose placement was read where their function wrote it
   uint32_t stale = 0;        // static and rigid model draws from another caller: no placement known, left out
   std::map<uint32_t, uint32_t> stale_callers;  // those draws by their return address [waw-decomp-waw] 2026-11-11
@@ -339,6 +442,7 @@ struct Frame {
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::pair<uint32_t, uint64_t>> kinds;
   WorldCheckCounts world_check;  // [waw-decomp-waw] 2026-11-11 11:00
   ModelLightCounts model_light;  // [waw-decomp-waw] 2026-11-11 round 3
+  LightPassCounts light_passes;
   // [waw-decomp-waw] 2026-11-11 round 4: the sky's cube (KeepSky): its color map's fetch constant, when it is a cube
   bool sky = false;
   std::array<uint32_t, 6> sky_fetch{};
@@ -348,22 +452,39 @@ struct Frame {
   std::vector<Corner2D> corners_2d;
   std::vector<Draw2D> draws_2d;
   float screen_width = 0.0f, screen_height = 0.0f;
+  float movie_width = 0.0f, movie_height = 0.0f;  // [waw-decomp] 2026-12-14 movies: the movie's quad, the whole screen
   float blur = 0.0f;
   uint32_t left_gpu_made = 0, left_additive = 0, left_no_color = 0, left_unread = 0;
+  uint32_t left_over_cap = 0;  // [acct2-bro] 2026-11-28 iw3fix1128 (A2): past kMax2DCorners
+  std::vector<DrawnFilm> films;  // [waw-decomp] 2026-12-08 stale W-1: the film pass's draws (one per view)
+#if defined(WAW_NGL_VK)
+  SeaWater sea;  // the far sea and its moving tiles (waw_sea_water.h)
+  CutOuts cut_outs;  // what it stays out of (waw_cut_outs.h)
+#endif
 
   void Clear() {
     meshes.clear();
-    dropped = no_matrices = direct = stale = 0;
+    cut_out_draws.clear();
+    lamp_shadow_maps.Clear();
+    lamp_casters.clear();
+    films.clear();  // [waw-decomp] 2026-12-08 stale W-1
+#if defined(WAW_NGL_VK)
+    sea.Clear();
+#endif
+    dropped = no_matrices = writes_nothing = direct = stale = 0;
     stale_callers.clear();
     kinds.clear();
     world_check = WorldCheckCounts{};
     model_light = ModelLightCounts{};
+    light_passes = LightPassCounts{};
     sky = false;
     sky_fetch.fill(0);
     corners_2d.clear();  // [waw-decomp-waw] 2026-11-11 round 5
     draws_2d.clear();
     screen_width = screen_height = blur = 0.0f;
+    movie_width = movie_height = 0.0f;
     left_gpu_made = left_additive = left_no_color = left_unread = 0;
+    left_over_cap = 0;  // [acct2-bro] 2026-11-28 iw3fix1128 (A2)
   }
 };
 
@@ -388,30 +509,6 @@ Frame g_frame;
 uint64_t g_frames = 0;         // swaps so far
 std::thread::id g_swap_thread;  // the thread of the last swap
 int g_samples[kSurfaceTypes] = {};  // draws logged whole, by surface type
-
-// The texture in a sampler slot as the device has it: its six-word fetch constant (device + 0x480 + 24 x slot, where
-// Direct3D's own 0x823615A8 sends them to the GPU from); false when the slot holds no texture.
-bool DeviceTexture(const uint8_t* base, uint32_t device, uint32_t slot, std::array<uint32_t, 6>& fetch) {
-  for (uint32_t w = 0; w < 6; ++w) fetch[w] = Load32(base, device + kDeviceFetchConstants + 24u * slot + 4u * w);
-  if ((fetch[0] & 3u) != 2u || (fetch[1] & 0x1FFFF000u) == 0) {
-    fetch.fill(0);
-    return false;
-  }
-  return true;
-}
-
-// A pass's arguments: `visit(type, destination, second word)` for each.
-template <typename Visit>
-void ForEachArgument(const uint8_t* base, uint32_t pass, Visit visit) {
-  const uint32_t args = Load32(base, pass + kPassArgs);
-  const uint32_t count = uint32_t(Load8(base, pass + kPassPerPrimArgs)) + Load8(base, pass + kPassPerPrimArgs + 1) +
-                         Load8(base, pass + kPassPerPrimArgs + 2);
-  if (!Readable(args)) return;
-  for (uint32_t i = 0; i < count && i < 96; ++i) {
-    const uint32_t word0 = Load32(base, args + 8u * i);
-    visit(word0 >> 16, word0 & 0xFFFFu, Load32(base, args + 8u * i + 4u));
-  }
-}
 
 // The register a pass's arguments give a code constant (type 3: a vertex shader's, 5: a pixel shader's), or -1.
 int RegisterOf(const uint8_t* base, uint32_t pass, uint32_t type, uint32_t code_constant) {
@@ -441,10 +538,12 @@ int ColorMapSlot(const uint8_t* base, uint32_t material, uint32_t pass) {
   return named >= 0 ? named : by_semantic;
 }
 
-// Four vertex shader registers at a guest address as Direct3D's row-vector matrix: entry [i][r] = c(r)[i].
-void MatrixFrom(const uint8_t* base, uint32_t registers, float out[16]) {
-  for (uint32_t r = 0; r < 4; ++r)
-    for (uint32_t i = 0; i < 4; ++i) out[4 * i + r] = LoadF32(base, registers + 16u * r + 4u * i);
+// Whether a pass reads a picture that the game's own GPU made (the scene, its depth, particles drawn small, a movie):
+// such a picture comes from a code sampler, never from the material.
+bool ReadsTheGamesPictures(const uint8_t* base, uint32_t pass) {
+  bool found = false;
+  ForEachArgument(base, pass, [&](uint32_t arg_type, uint32_t, uint32_t) { found = found || arg_type == kArgCodeSampler; });
+  return found;
 }
 
 // The game's infinite, turned-over depth made a usual one (see the top of the file): when the z column is a constant
@@ -519,17 +618,6 @@ bool SanePlacement(const float m[16]) {
     if (!(length > 0.01f && length < 100.0f) || m[4 * row + 3] != 0.0f) return false;
   }
   return m[15] == 1.0f;
-}
-
-// [waw-decomp-waw] 2026-11-11 11:05: where a draw's first index is. An index buffer's address word (+0x18) is the
-// indices' physical address itself, and 16-bit indices need only be 2-byte aligned. Run waw-decomp-waw-r2c1 (pel1a,
-// frames 4200 and 4800) found the world's own index buffer (world + 0x18; 84E4AB28, address word AD19F362) in all
-// 295 of its lit draws, the models' buffers 4-byte aligned in all 1,779 of theirs. Until then the low two bits were
-// taken for a byte order and dropped, so the world's draws began one index early and every triangle took the one
-// before's last corner (as read: 11482 0 1 | 2 0 2 ...; from the right address: 0 1 2 | 0 2 3 ...): the long
-// stretched triangles and the holes of run cand3. The indices themselves are big-endian, as before.
-uint32_t FirstIndexAddress(uint32_t address_word, bool wide, uint32_t first_index) {
-  return (address_word & (wide ? 0x1FFFFFFCu : 0x1FFFFFFEu)) + (wide ? 4u : 2u) * first_index;
 }
 
 // The world's surfaces' first vertex by their first index (WorldCheck), made once for each world record. The array's
@@ -716,6 +804,12 @@ bool ModelLightAt(const uint8_t* base, uint32_t device, uint32_t pass, uint32_t 
     device_place[k] = LoadF32(base, device + kDeviceVertexConstants + 16u * uint32_t(place_register) + 4u * k);
   }
   const bool by_stream = have_stream && inside(stream_place);
+  // [waw-decomp] 2026-12-08 stale W-5: a placed caller (stream_registers set) writes c8 into the command stream and
+  // leaves the device's copy to whichever model wrote it last (CoD4 does the same: unlit, cod4_native_side.cpp)
+  if (!by_stream && stream_registers != 0 && REXCVAR_GET(waw_native_model_light_strict)) {
+    ++counts.strict_unlit;
+    return false;
+  }
   const float* place = by_stream ? stream_place : device_place;
   if (!by_stream && !inside(device_place)) {
     ++counts.outside;
@@ -826,30 +920,14 @@ void LogLayer(const uint8_t* base, uint32_t state, const MeshDraw& m) {
 // material has none of that name or its numbers are not plausible (outside -64..64).
 bool MaterialConstant(const uint8_t* base, uint32_t material, const char* name, float out[4]);
 
-// [waw-decomp/waw2] 2026-11-24 round 10: the water's color for the native picture, with no refraction and no ripples
-// yet (ngl_vk has no water shader). Worked out from the PC's water pixel shader (mod tools raw/shader_bin
-// ps_3_0_5e0c6e9f, one of the three "water" ones that take waterSkyColor, envMapParms and oceanFoamValues,
-// disassembled with d3d9dis.py):
-//   - the body: the refracted scene (refractSampler = resolvedPostSun, s7) tinted by the corner color v0:
-//     body = refr x v0.rgb + v0.a x v0.rgb x (1 - refr);
-//   - the reflection: waterSkyColor (c24) + the lights' share (lightsSampler s6 x c3.y) + the sun's highlight
-//     (sunDiffuse c18 x waterSunValues c25.x x exp(...));
-//   - mixed by the fresnel f = saturate(exp(|N . V| x envMapParms.z) x envMapParms.y + envMapParms.x) (c7);
-//   - the color map (the foam, s0) only adds foam where oceanFoamValues (c9) asks; then the fog (c0).
-// Here, per material: the body from the material's waterColor (the same tint the artist sets; the corners' color in
-// the shader), the reflection waterSkyColor, mixed by the fresnel at |N . V| = 0.35 (water seen at a low angle, as
-// across a level); the scene behind isn't read. Material constant names are kept in 12 bytes (MaterialConstant), so
-// "waterSkyColor" is looked up as "waterSkyColo". False (drawn as before) when the constants aren't there.
-bool WaterColorOf(const uint8_t* base, uint32_t material, uint32_t technique, bool dynamic, uint32_t corner,
-                  float out[3]) {
+// [waw-decomp/waw2] 2026-11-24 round 10: a stand-in for still water ("water_l_sun"), whose own shader ngl_vk doesn't
+// have yet: one color for a material, without the scene behind it and without ripples. The material's waterColor and
+// waterSkyColor are mixed by its fresnel (envMapParms) for water seen at a low angle, |N . V| = 0.35. Material constant
+// names are kept in 12 bytes (MaterialConstant), so "waterSkyColor" is looked up as "waterSkyColo". False (drawn as any
+// other surface) when the constants aren't there.
+bool WaterColorOf(const uint8_t* base, uint32_t material, uint32_t technique, float out[3]) {
   float body[4], sky[4], env[4];
   bool has_body = MaterialConstant(base, material, "waterColor", body);
-  if (dynamic) {  // the corners' color x (refraction + alpha x (1 - refraction)): the refraction unknown, its alpha share
-    const float alpha = float(corner >> 24) / 255.0f;
-    for (int k = 0; k < 3; ++k) body[k] = float((corner >> (16 - 8 * k)) & 0xFFu) / 255.0f * alpha;
-    body[3] = alpha;
-    has_body = corner != 0;
-  }
   const bool has_sky = MaterialConstant(base, material, "waterSkyColo", sky);
   const bool has_env = MaterialConstant(base, material, "envMapParms", env);
   if (!has_body && !has_sky) return false;
@@ -861,10 +939,10 @@ bool WaterColorOf(const uint8_t* base, uint32_t material, uint32_t technique, bo
   static int logged = 0;
   if (logged < 8) {
     ++logged;
-    REXLOG_INFO("waw: native side: water \"{}\" ({}): {} {} {:.3f} {:.3f} {:.3f} {:.3f}, waterSkyColor {} "
+    REXLOG_INFO("waw: native side: still water \"{}\" ({}): waterColor {} {:.3f} {:.3f} {:.3f} {:.3f}, waterSkyColor {} "
                 "{:.3f} {:.3f} {:.3f}, envMapParms {} {:.3f} {:.3f} {:.3f} {:.3f} -> fresnel {:.3f}, drawn as "
                 "{:.3f} {:.3f} {:.3f}", NameOf(base, material), NameOf(base, technique),
-                dynamic ? "corner color" : "waterColor", has_body ? "" : "(none)",
+                has_body ? "" : "(none)",
                 body[0], body[1], body[2], body[3], has_sky ? "" : "(none)", sky[0], sky[1], sky[2],
                 has_env ? "" : "(none)", env[0], env[1], env[2], env[3], fresnel, out[0], out[1], out[2]);
   }
@@ -941,6 +1019,17 @@ bool LayerOf(const uint8_t* base, uint32_t state, uint32_t device, MeshDraw& m) 
   return true;
 }
 
+// A pass's arguments for the log: type/register/word of each.
+std::string ArgumentsText(const uint8_t* base, uint32_t pass) {
+  std::string arguments;
+  ForEachArgument(base, pass, [&](uint32_t type, uint32_t destination, uint32_t word) {
+    char text[32];
+    std::snprintf(text, sizeof text, " %u/%u/%08X", type, destination, word);
+    arguments += text;
+  });
+  return arguments;
+}
+
 // [waw-decomp-waw] 2026-11-11 round 4: record only, once: the sky pass's arguments (type/destination/its word), to
 // see which matrices its vertex shader ("sky_noncubemap.hlsl*packed" in pel1a) takes.
 void LogSkyArguments(const uint8_t* base, uint32_t pass) {
@@ -952,14 +1041,25 @@ void LogSkyArguments(const uint8_t* base, uint32_t pass) {
     if (seen[i] == pass) return;
   if (count >= 6) return;
   seen[count++] = pass;
-  std::string arguments;
-  ForEachArgument(base, pass, [&](uint32_t type, uint32_t destination, uint32_t word) {
-    char text[32];
-    std::snprintf(text, sizeof text, " %u/%u/%08X", type, destination, word);
-    arguments += text;
-  });
   REXLOG_INFO("waw: native side: the sky's pass arguments (type/register/word), ps \"{}\":{}",
-              NameOf(base, Load32(base, pass + kPassPixelShader)), arguments);
+              NameOf(base, Load32(base, pass + kPassPixelShader)), ArgumentsText(base, pass));
+}
+
+// Whether a pass reads one of the game's own pictures, by its number (kArgCodeSampler's, in the low half of its word).
+bool SamplesPicture(const uint8_t* base, uint32_t pass, uint32_t code_texture) {
+  bool found = false;
+  ForEachArgument(base, pass, [&](uint32_t type, uint32_t, uint32_t word) {
+    found = found || (type == kArgCodeSampler && (word & 0xFFFFu) == code_texture);
+  });
+  return found;
+}
+
+// The first few passes of a lamp's shadow casters that name no matrix this file knows: what they do name.
+void LogCasterWithoutMatrices(const uint8_t* base, uint32_t pass) {
+  static int logged = 0;
+  if (logged++ < 3)
+    REXLOG_INFO("waw: native side: a lamp's shadow caster without matrices; its pass's arguments (type/register/word):{}",
+                ArgumentsText(base, pass));
 }
 
 // [waw-decomp-waw] 2026-11-11 round 6: the meshes' fingerprints (KeepMesh), a 32-bit word at a time: FNV-1a's step
@@ -975,6 +1075,20 @@ inline uint64_t FinishKey(uint64_t key) {
   return key ^ (key >> 31);
 }
 
+// The word `offset` bytes into a draw's vertex: from the draw's own copy when it has one (a skinned model's vertices
+// change in the game's cache before the frame ends), else from the GPU's memory.
+uint32_t VertexWord(const uint8_t* base, const MeshDraw& m, uint32_t vertex, uint32_t offset) {
+  return m.skinned.Copied() ? m.skinned.Word(vertex, offset) : GpuU32(base, m.vertices + vertex * m.stride + offset);
+}
+
+// The same as a float.
+float VertexFloat(const uint8_t* base, const MeshDraw& m, uint32_t vertex, uint32_t offset) {
+  const uint32_t word = VertexWord(base, m, vertex, offset);
+  float value;
+  std::memcpy(&value, &word, sizeof value);
+  return value;
+}
+
 // A skinned draw's fingerprint with its corners' positions: the game's skinning writes them into its cache each frame
 // at the same place, so a mesh made from them is only good while they stay. For MeshFor (the check's pictures, and the
 // window's when the frame has no more room for corners: SkinnedMeshFor).
@@ -982,7 +1096,7 @@ uint64_t PositionsKey(const uint8_t* base, const MeshDraw& m) {
   uint64_t key = MixWord(MixWord(kFingerprintStart, m.vertices), m.stride);
   for (const uint32_t index : m.used) {
     key = MixWord(key, index);
-    for (uint32_t k = 0; k < 3; ++k) key = MixWord(key, GpuU32(base, m.vertices + index * m.stride + 4u * k));
+    for (uint32_t k = 0; k < 3; ++k) key = MixWord(key, VertexWord(base, m, index, 4u * k));
   }
   return FinishKey(key);
 }
@@ -1013,13 +1127,52 @@ bool NameHolds(const uint8_t* base, uint32_t record, const char* part) {
 constexpr uint32_t kDeviceColorControl = 0x293Cu;
 constexpr uint32_t kDeviceAlphaRef = 0x2904u;
 
+// Whether a pass's state adds its color to the picture: whole (ONE, ONE), or where no nearer layer has covered it yet
+// (one less the picture's alpha, ONE). The mod tools' additive.sm gives the second to every added light pass; the
+// console's files hold both. No material asks for the second by itself.
+bool AddsToThePicture(uint32_t state_bits) {
+  constexpr uint32_t kOne = 2, kInverseDestinationAlpha = 8, kAdd = 1;
+  const uint32_t source = state_bits & 0xFu, destination = (state_bits >> 4) & 0xFu;
+  return (source == kOne || source == kInverseDestinationAlpha) && destination == kOne &&
+         ((state_bits >> 8) & 7u) == kAdd;
+}
+
+// The first few added light passes, whole.
+void LogLightPass(const uint8_t* base, uint32_t state, const LightPass& pass) {
+  static int logged[2] = {};
+  int& so_far = logged[pass.kind() == LightPass::Kind::kSpot];
+  if (so_far >= 3) return;
+  ++so_far;
+  REXLOG_INFO("waw: native side: an added light pass: technique type {} \"{}\", {} light at {:.1f} {:.1f} {:.1f} from "
+              "the eye, reach {:.1f}, color {:.3f} {:.3f} {:.3f}", Load32(base, state + kStateTechniqueType),
+              NameOf(base, Load32(base, state + kStateTechnique)),
+              pass.kind() == LightPass::Kind::kSpot ? "a spot" : "an omni", pass.place()[0], pass.place()[1],
+              pass.place()[2], pass.inverse_reach() > 0.0f ? 1.0f / pass.inverse_reach() : 0.0f, pass.color()[0],
+              pass.color()[1], pass.color()[2]);
+}
+
+// Names the first few draws that leave nothing in the picture (KeepMesh).
+void LogWritesNothing(const uint8_t* base, uint32_t state, uint32_t material) {
+  static int so_far = 0;
+  if (so_far >= 3) return;
+  ++so_far;
+  REXLOG_INFO("waw: native side: a draw that writes no color, alpha or depth isn't drawn: \"{}\", technique "
+              "\"{}\", state {:08X} {:08X}", NameOf(base, material),
+              NameOf(base, Load32(base, state + kStateTechnique)), Load32(base, state + kStateBits),
+              Load32(base, state + kStateBits + 4u));
+}
+
 // Keeps one lit draw of a kept frame: the world's (44-byte vertices) or a model's (32-byte packed ones).
 // direct_world: where the caller wrote the placement's four registers itself (static and rigid models), or 0.
 // stream_registers: the same when it is in the command stream (kPlacedModelDrawReturns), for ModelLightAt, or 0.
 // saved: a saved frame's draw (SavedFrame), whose record-only check (WorldCheck) is done. [waw-decomp-waw] round 5
-void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t surface_type,
-              uint32_t technique_type, uint32_t direct_world, uint32_t stream_registers, bool saved, Frame& f) {
-  if (f.meshes.size() >= kMaxMeshDraws) {
+// source: the source state, or 0. lamp_map: the lamp's shadow map the draw goes into, or LampShadowMaps::kNone for a
+// draw of the picture; of a caster only its shape, its place and the holes in it are kept.
+void KeepMesh(const uint8_t* base, uint32_t source, uint32_t state, uint32_t arguments, uint32_t surface_type,
+              uint32_t technique_type, uint32_t direct_world, uint32_t stream_registers, bool saved, uint32_t lamp_map,
+              Frame& f) {
+  const bool caster = lamp_map != LampShadowMaps::kNone;
+  if ((caster ? f.lamp_casters : f.meshes).size() >= kMaxMeshDraws) {
     ++f.dropped;
     return;
   }
@@ -1035,6 +1188,15 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
     ++f.dropped;
     return;
   }
+  const bool writes_nothing =
+      DrawWrites(Load32(base, state + kStateBits), Load32(base, state + kStateBits + 4u)).Nothing();
+  const bool cuts_out = writes_nothing && REXCVAR_GET(waw_native_cut_outs) &&
+                        StencilUse(Load32(base, state + kStateBits + 4u)).MarksInside();
+  if (writes_nothing && !cuts_out) {
+    LogWritesNothing(base, state, material);
+    ++f.writes_nothing;
+    return;
+  }
   const uint32_t vertex_fetch = Load32(base, buffer + kVertexBufferFetch);
   if ((vertex_fetch & 3u) != 3u) {  // not a vertex buffer's fetch constant
     ++f.dropped;
@@ -1042,7 +1204,7 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   }
   // the world's draws checked (record only) [waw-decomp-waw] 2026-11-11 11:00; on the saved frames only (round 5: it
   // reads every triangle's indices twice)
-  if (saved && stride == kWorldStride &&
+  if (saved && !caster && stride == kWorldStride &&
       (surface_type == kWorldSurfaceType || surface_type == kBrushModelSurfaceType))
     WorldCheck(base, prim, index_buffer, offset, first_index, triangles, surface_type, f);
   const int view_register = RegisterOf(base, pass, kArgCodeVertexConst, kCodeViewProjection);
@@ -1052,6 +1214,7 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   const bool sky = NameHolds(base, Load32(base, state + kStateTechnique), "sky");  // round 6: without a copy
   if (sky) LogSkyArguments(base, pass);
   if (!sky && (view_register < 0 || world_register < 0)) {
+    if (caster) LogCasterWithoutMatrices(base, pass);
     ++f.no_matrices;
     return;
   }
@@ -1063,17 +1226,36 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   m.material = material;
   m.pass = pass;
   m.state_bits = Load32(base, state + kStateBits);
+  const auto register_of = [&](uint32_t code_constant) {
+    return RegisterOf(base, pass, kArgCodePixelConst, code_constant);
+  };
+  const auto register_value = [&](int pixel_register, int part) {
+    return LoadF32(base, device + kDevicePixelConstants + 16u * uint32_t(pixel_register) + 4u * uint32_t(part));
+  };
+  m.light_pass = LightPass::Read(AddsToThePicture(m.state_bits), register_of, register_value,
+                                 NameHolds(base, Load32(base, state + kStateTechnique), "_r0"));
+  if (!sky && !caster && m.light_pass.kind() != LightPass::Kind::kOmni && REXCVAR_GET(waw_native_lamps))
+    m.lamp = LampLight::Read(base, source, SamplesPicture(base, pass, kCodeTextureSpotShadowMap), register_of,
+                             register_value);
+  if (m.light_pass.IsOne()) {
+    LogLightPass(base, state, m.light_pass);
+    const bool spot = m.light_pass.kind() == LightPass::Kind::kSpot;
+    if (spot ? !m.lamp.Drawable() : !m.light_pass.Drawable()) {
+      ++(spot ? f.light_passes.spot_left_out : f.light_passes.unreadable);
+      return;
+    }
+    ++(spot ? f.light_passes.spot : f.light_passes.omni);
+  }
+  m.state_bits1 = Load32(base, state + kStateBits + 4u);  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): GFXS1
+  for (uint32_t k = 0; k < 4; ++k)  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D2): the viewport (SplitView)
+    m.viewport[k] = static_cast<int32_t>(Load32(base, state + kStateViewport + 4u * k));
   m.color_control = Load32(base, device + kDeviceColorControl);  // [waw-decomp/waw2] 2026-11-23 round 7
   m.alpha_ref = LoadF32(base, device + kDeviceAlphaRef);
   m.device_alpha = true;
   m.sky = sky;
   m.sky_view_missing = view_register < 0;
   if (!sky && NameHolds(base, Load32(base, state + kStateTechnique), "water")) {  // round 10
-    // the dynamic water's body is its corners' color (the PC's water_dynamic_far: v0), not waterColor (1 0 0 0.5 in
-    // pel1's wc/water_dynamic, unused by that shader); the corner color is 0xAARRGGBB at +0x10 of a world vertex
-    const bool dynamic = NameHolds(base, Load32(base, state + kStateTechnique), "dynamic");
-    const uint32_t corner = dynamic && stride == kWorldStride ? GpuU32(base, m.vertices + 0x10u) : 0u;
-    m.water = WaterColorOf(base, material, Load32(base, state + kStateTechnique), dynamic, corner, m.water_rgb);
+    m.water = WaterColorOf(base, material, Load32(base, state + kStateTechnique), m.water_rgb);
   }
   if (sky) {
     // [waw-decomp/waw2] 2026-11-24 round 8 (draft): the material's uvScroll and the pass's gameTime (code constant
@@ -1163,7 +1345,10 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   for (const uint32_t index : m.used) shape = MixWord(shape, index);
   m.shape_key = FinishKey(shape);
   m.key = FinishKey(MixWord(shape, m.vertices));
-  if (surface_type == kSkinnedSurfaceType && !NativeVulkanOn()) m.key = PositionsKey(base, m);
+  if (surface_type == kSkinnedSurfaceType) {
+    m.skinned.Copy(base, m.vertices, stride, m.used);
+    if (!NativeVulkanOn()) m.key = PositionsKey(base, m);
+  }
   if (sky) {  // [waw-decomp-waw] 2026-11-11 round 4: how far its corners reach (SetMeshes scales it out)
     for (const uint32_t vertex_index : m.used) {
       float d2 = 0.0f;
@@ -1176,6 +1361,12 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   }
   const int color_slot = ColorMapSlot(base, material, pass);
   if (color_slot >= 0) DeviceTexture(base, device, uint32_t(color_slot), m.color_fetch);
+  if (caster) {
+    m.lamp_map = lamp_map;
+    f.lamp_shadow_maps[lamp_map].NoteCaster(m.key, m.world);
+    f.lamp_casters.push_back(std::move(m));
+    return;
+  }
   const uint32_t custom = Load8(base, pass + kPassCustomSamplers);
   const bool world = stride == kWorldStride;
   if (world && (custom & 2u)) DeviceTexture(base, device, 2, m.sun_map_fetch);
@@ -1193,8 +1384,9 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   for (uint32_t k = 0; k < 3 && fog_color >= 0; ++k)
     m.fog_color[k] = LoadF32(base, device + kDevicePixelConstants + 16u * uint32_t(fog_color) + 4u * k);
   // [waw-decomp-waw] 2026-11-11 round 4: the fog's numbers for the vertex shader (FogOf)
-  if (const int fog = RegisterOf(base, pass, kArgCodeVertexConst, kCodeFogConsts); fog >= 0 && fog_color >= 0) {
-    m.fogged = true;
+  if (const int fog = RegisterOf(base, pass, kArgCodeVertexConst, kCodeFogConsts);
+      fog >= 0 && (fog_color >= 0 || m.light_pass.IsOne())) {
+    m.fogged = true;  // an added light pass fades to black in the fog (its fogColor is the literal 0 0 0 0)
     for (uint32_t k = 0; k < 4; ++k)
       m.fog_consts[k] = LoadF32(base, device + kDeviceVertexConstants + 16u * uint32_t(fog) + 4u * k);
     static int logged_fog = 0;
@@ -1207,7 +1399,8 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   }
   // [waw-decomp-waw] 2026-11-11 round 3: a model's own light (read now: the game fills the texture for this frame), and
   // the world's layered draws counted and the first few logged
-  if (!world) m.model_light = ModelLightAt(base, device, pass, stream_registers, m, f.model_light);
+  if (!world && !m.light_pass.IsOne())
+    m.model_light = ModelLightAt(base, device, pass, stream_registers, m, f.model_light);
   if (const uint32_t layer_type = Load32(base, prim + kPrimDeclType);
       world && (layer_type == 3 || layer_type == 4 || layer_type == 7)) {
     ++f.model_light.layered;
@@ -1265,11 +1458,15 @@ void KeepMesh(const uint8_t* base, uint32_t state, uint32_t arguments, uint32_t 
   if (!m.sky_view_missing) {
     const float near_distance = m.view_projection[14];
     const DepthKind depth = UsualDepth(m.view_projection);
+    // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): ngl_vk's z = scale x (1 - the console's), so one of the console's
+    // depth steps is `scale` of ngl_vk's (GameDepthState)
+    if (depth == DepthKind::kScene || depth == DepthKind::kViewModel)
+      m.depth_scale = kFarDistance / (kFarDistance - near_distance) / (depth == DepthKind::kViewModel ? 64.0f : 1.0f);
     if ((depth == DepthKind::kNotInfinite || depth == DepthKind::kNearOutOfRange) &&
         REXCVAR_GET(waw_debug_native_depth_skips))
       CountDepthSkip(base, material, Load32(base, state + kStateTechnique), depth, near_distance);
   }
-  f.meshes.push_back(std::move(m));
+  (cuts_out ? f.cut_out_draws : f.meshes).push_back(std::move(m));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1465,7 +1662,13 @@ std::map<std::string, int> g_failed;                     // why textures weren't
 constexpr size_t kMaxTextures = 1500;                    // ngl_vk has room for 2048
 std::unordered_map<uint64_t, uint32_t> g_meshes;         // the meshes made so far, by MeshDraw::key
 // the world's lightmaps as ngl_vk takes them, by the addresses of the two textures they are made from
-std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_lightmaps;
+// [acct2-bro] 2026-11-28 iw3fix1128 (A3): with both fetch constants, so other texels at the same addresses (another
+// level's lightmaps) are made again (SameTexture), not drawn with the old ones
+struct CachedLightmap {
+  std::array<uint32_t, 6> fetch{}, sun_fetch{};
+  uint32_t id = 0;
+};
+std::map<std::pair<uint32_t, uint32_t>, CachedLightmap> g_lightmaps;
 // [waw-decomp-waw] 2026-11-11 round 4: the layers' color maps with their tint and cut (BakedTextureFor), by a
 // fingerprint of the fetch constant, the tint and the cut
 std::unordered_map<uint64_t, uint32_t> g_baked;
@@ -1474,6 +1677,7 @@ std::unordered_map<uint64_t, uint32_t> g_baked;
 struct SkyBox {
   std::array<uint32_t, 6> meshes{}, faces{};
   bool made = false;
+  std::array<uint32_t, 6> fetch{};  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): the cube's, to know it again
 };
 std::unordered_map<uint32_t, SkyBox> g_sky_boxes;
 // [waw-decomp-waw] 2026-11-11 round 5: the skinned models' triangles kept by their shape (SkinnedMeshFor), by
@@ -1490,6 +1694,481 @@ uint32_t g_white = 0;   // a 1 x 1 white texture (WhiteTexture)
 std::map<uint32_t, uint32_t> g_solid;  // [waw-decomp/waw2] round 10: one-color textures by color (SolidTexture)
 bool g_logged_lightmap = false;
 
+// [acct2-bro] 2026-11-28 iw3fix1128 (A1, A3): why everything is forgotten, and what the 600-frame "iw3fix" line
+// reports: ngl_vk's textures in use and the most seen, textures made again under the same address (each leaks its
+// old ngl_vk texture until the next forget: ngl_vk has no per-texture free), the forgets by cause, and the frames
+// whose 2D was left out in part (the cap) or whole (refused).
+struct IwFixCount {
+  uint64_t frames = 0, remade = 0, forget_world = 0, forget_textures = 0, forget_other = 0;
+  uint64_t frames_2d_capped = 0, frames_2d_dropped = 0;
+  uint32_t textures_most = 0;
+};
+IwFixCount g_iwfix;
+uint32_t g_2d_failures = 0;  // frames whose 2D failed to draw (the first 8 logged)
+// [acct2-bro] 2026-11-28 iw3fix1128 (C8): the blended draws by how they went on (BlendFor), and the "less than"
+// alpha tests drawn over a turned copy (AlphaTestOf), since the last 600-frame line
+struct IwFixDraws {
+  uint64_t alpha = 0, add = 0, one_one = 0, multiply = 0, premultiplied = 0, subtract = 0, turned = 0;
+};
+IwFixDraws g_iwfix_draws;
+constexpr float kNoTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+// [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the pass's depth state, GFXS1 (state + kStateBits + 4), as R_SetState
+// (0x82432E68) hands it to the device: bit 0 depth write (0x82356A58), bit 1 no depth test (0x82356A18 takes its
+// complement), bits 2-3 the depth function (by the table at 0x820AD1B4, the device's compare numbers: 0x82356A88),
+// bits 4-5 the polygon offset n (R_SetPolygonOffset 0x82432DC8), bit 6 the stencil (0x824326F0). For n 1 and 2 the
+// console's depth bias is -n x r_polygonOffsetBias x 2^-16 (0x82431440: twice that and no slope part when the byte
+// at 0x84A84E99 is 0; else that and a slope part of -n x r_polygonOffsetScale), toward the eye as its depth is turned
+// over. ngl_vk's z is the console's turned over and scaled (UsualDepth: z' = depth_scale x (1 - z)), so its move is
+// n x bias x 2^-16 x (1 or 2) x depth_scale (negative: toward the eye), placed in the z column (z += move x w: exact,
+// as SkyAtFarDepth), and the slope part is the decal pipelines' (ngl_vk_set_decal_depth_bias: one for every draw on
+// them, so n 2's is n 1's). n 3 is the shadow maps' (the sm_ dvars), not drawn here: counted. A draw with an offset
+// that writes no depth goes on as a decal (NGL_VK_BLEND_DECAL: in the game's order after the opaque world, not
+// writing depth; an alpha-blended one NGL_VK_BLEND_DECAL_ALPHA); one that writes depth stays opaque (its offset
+// alone keeps it in front of its wall, in any order). No depth test (bit 1, or the function ALWAYS): a draw that
+// writes no depth in ngl_vk gets z = 0, which passes ngl_vk's LESS_OR_EQUAL everywhere; an opaque one keeps its
+// depth (counted: it would hide everything after it). LESS and EQUAL are drawn as LESS_OR_EQUAL (counted).
+constexpr uint32_t kGfxs1DepthWrite = DrawWrites::kDepth, kGfxs1NoDepthTest = 0x2u, kGfxs1DepthFunction = 0xCu;
+constexpr uint32_t kGfxs1PolygonOffset = 0x30u, kGfxs1Stencil = 0x40u;
+constexpr uint32_t kPolygonOffsetBiasDvar = 0x84E4B078u, kPolygonOffsetScaleDvar = 0x84E4B050u;  // dvar_s pointers
+constexpr uint32_t kDvarCurrent = 0xCu;                // dvar_s: name +0, current +0xC (t4sp_types_x360.h)
+constexpr uint32_t kPolygonOffsetSlope = 0x84A84E99u;  // 0: the bias doubled and no slope part (0x82431440)
+constexpr uint32_t kDepthFunctions = 0x820AD1B4u;      // GFXS1 bits 2-3 -> the device's compare function
+// the device's compare numbers (Xenos ZFUNC); IW3's own order of bits 2-3 when the table can't be read
+enum : uint32_t { kCmpNever = 0, kCmpLess, kCmpEqual, kCmpLessEqual, kCmpGreater, kCmpNotEqual, kCmpGreaterEqual,
+                  kCmpAlways };
+constexpr uint32_t kIw3DepthFunctions[4] = {kCmpAlways, kCmpLess, kCmpEqual, kCmpLessEqual};
+
+struct GameOffset {
+  bool known = false;  // both dvars found under their names
+  float bias = 0.0f, scale = 0.0f;
+  bool slope = false;
+  uint32_t functions[4] = {};
+};
+
+GameOffset ReadGameOffset(const uint8_t* base) {
+  GameOffset g;
+  const uint32_t bias = Load32(base, kPolygonOffsetBiasDvar), scale = Load32(base, kPolygonOffsetScaleDvar);
+  if (Readable(bias) && Readable(scale) && GuestText(base, Load32(base, bias)) == "r_polygonOffsetBias" &&
+      GuestText(base, Load32(base, scale)) == "r_polygonOffsetScale") {
+    g.bias = LoadF32(base, bias + kDvarCurrent);
+    g.scale = LoadF32(base, scale + kDvarCurrent);
+    g.known = std::isfinite(g.bias) && std::isfinite(g.scale) && std::fabs(g.bias) <= 64.0f &&
+              std::fabs(g.scale) <= 64.0f;
+  }
+  g.slope = Load8(base, kPolygonOffsetSlope) != 0;
+  for (uint32_t k = 0; k < 4; ++k) {
+    g.functions[k] = Load32(base, kDepthFunctions + 4u * k);
+    if (g.functions[k] > kCmpAlways) g.functions[k] = kIw3DepthFunctions[k];
+  }
+  static std::string logged;  // once, and again when any of it changes
+  char text[200];
+  std::snprintf(text, sizeof text, "%s, r_polygonOffsetBias %.3f, r_polygonOffsetScale %.3f, the slope byte %u, depth "
+                "functions %u %u %u %u", g.known ? "found" : "not found", g.bias, g.scale, g.slope ? 1u : 0u,
+                g.functions[0], g.functions[1], g.functions[2], g.functions[3]);
+  if (logged != text) {
+    logged = text;
+    REXLOG_INFO("waw: native side: iw3fix: the polygon offset's dvars {}", text);
+  }
+  return g;
+}
+
+// [acct2-bro] 2026-11-28 iw3fix1128 b2 (D2): split screen's 3D, Call of Duty 4's SplitView (cod4_native_side.cpp,
+// [cod4-r19]) on World at War's viewport. The viewport is at state + 0x116C (x, y, width, height): 0x82430000.c's
+// R_SetViewport-like function compares the four words there with the ones asked (lines 1727-1728) and stores them
+// (1731-1734); the state's setup sets 0, 0 and the target's size there (860-863), and the device's SetViewport
+// (0x82431170) is handed state + 0x116C (line 1390): the same place as Call of Duty 4's state + 0xA5C by the same
+// layout. split_screen::ViewPlaces moves each draw
+// into its view's place and cuts it to that. Not here yet: Call of Duty
+// 4's SplitJoin / SplitKeep (its 360 draws one player a frame; whether World at War does is logged by SplitCensus).
+extern uint32_t g_target_width, g_target_height;               // ngl_vk's target (below)
+
+// The places of the frame's views, which are the viewports of its world draws. [split-detail] 2026-12-22: from the size
+// the game draws its scene at now, 1280 x 720 or the console's 1024 x 600 (game_draw_size).
+split_screen::ViewPlaces PlacesOfViews(const std::vector<MeshDraw>& meshes) {
+  const f2::DrawSizes game = f2::DrawSizesNow();
+  split_screen::ViewPlaces places({game.scene_width, game.scene_height},
+                                  {static_cast<int32_t>(g_target_width), static_cast<int32_t>(g_target_height)});
+  for (const MeshDraw& m : meshes)
+    if (m.stride == kWorldStride) places.Add(m.viewport);
+  return places;
+}
+
+// The frame's viewports (logged when the set changes) and how many draws were placed since the last 600-frame
+// line
+struct SplitCensus {
+  std::string last;
+  uint64_t frames_split = 0, placed = 0;
+};
+SplitCensus g_split;
+
+// the draws by their depth state since the last 600-frame line
+struct DecalCensus {
+  uint64_t by_offset[4] = {}, moved = 0, to_decal = 0, to_decal_alpha = 0, kept_opaque = 0, kept_blend = 0;
+  uint64_t unplaced = 0;         // n 1 or 2 with the game's own depth (no depth_scale) or the dvars not found
+  uint64_t opaque_no_write = 0;  // opaque, no offset, writing no depth on the console: drawn as decals (b2 run 2)
+  uint64_t no_test = 0, no_test_honored = 0, always = 0, always_honored = 0, less = 0, equal = 0, never = 0;
+  uint64_t stencil = 0;
+  float most_move = 0.0f;
+};
+DecalCensus g_decals;
+
+// d's depth as the game's pass has it (above); the move given (0: none)
+float GameDepthState(const MeshDraw& m, const GameOffset& g, ngl_vk_mesh_draw& d) {
+  DecalCensus& c = g_decals;
+  const uint32_t s1 = m.state_bits1;
+  const uint32_t n = (s1 & kGfxs1PolygonOffset) >> 4;
+  const bool writes = (s1 & kGfxs1DepthWrite) != 0, opaque = d.alpha != NGL_VK_ALPHA_BLEND;
+  const uint32_t function = g.functions[(s1 & kGfxs1DepthFunction) >> 2];
+  const bool untested = (s1 & kGfxs1NoDepthTest) != 0;
+  ++c.by_offset[n];
+  c.stencil += (s1 & kGfxs1Stencil) != 0;
+  if (untested) ++c.no_test;
+  else if (function == kCmpAlways) ++c.always;
+  else if (function == kCmpEqual) ++c.equal;
+  else if (function == kCmpLess || function == kCmpGreater) ++c.less;
+  else if (function == kCmpNever) ++c.never;
+  float move = 0.0f;
+  if (n == 1 || n == 2) {
+    if (!g.known || !(m.depth_scale > 0.0f)) {
+      ++c.unplaced;
+    } else {
+      move = float(n) * g.bias * (1.0f / 65536.0f) * (g.slope ? 1.0f : 2.0f) * m.depth_scale;
+      for (int i = 0; i < 4; ++i) d.view_projection[4 * i + 2] += move * d.view_projection[4 * i + 3];
+      ++c.moved;
+      c.most_move = std::max(c.most_move, std::fabs(move));
+      if (opaque && !writes) {
+        d.decal_alpha = d.alpha;  // opaque or alpha-tested (its cut kept: MESH_ALPHA_TEST)
+        d.alpha = NGL_VK_ALPHA_BLEND;
+        d.blend = NGL_VK_BLEND_DECAL;
+        ++c.to_decal;
+      } else if (!opaque && d.blend == NGL_VK_BLEND_ALPHA) {
+        d.blend = NGL_VK_BLEND_DECAL_ALPHA;
+        ++c.to_decal_alpha;
+      } else {
+        ++(opaque ? c.kept_opaque : c.kept_blend);
+      }
+    }
+  } else if (opaque && !writes && n == 0) {
+    // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1, run 2): runs w-chain and k-chain found no draw with an offset in
+    // World at War (pel1a, see1, ber1) or Call of Duty 4 (killhouse, bog_a), and about 13 opaque draws a frame in
+    // World at War that write no depth (none in Call of Duty 4): drawn as the game draws them, not writing depth,
+    // after the opaque world in the game's order (NGL_VK_BLEND_DECAL), not over it in any order writing depth
+    ++c.opaque_no_write;
+    d.decal_alpha = d.alpha;
+    d.alpha = NGL_VK_ALPHA_BLEND;
+    d.blend = NGL_VK_BLEND_DECAL;
+  }
+  if ((untested || function == kCmpAlways) && d.alpha == NGL_VK_ALPHA_BLEND) {
+    for (int i = 0; i < 4; ++i) d.view_projection[4 * i + 2] = 0.0f;
+    ++(untested ? c.no_test_honored : c.always_honored);
+  }
+  return move;
+}
+
+// waw_debug_native_decal_order: the wrong-order counter. The opaque world triangles that write depth and have no
+// offset (the walls) are kept by their plane (in the world draws' eye-relative space, through their world matrix);
+// each offset world triangle (a decal, at most 4096) whose middle lies on a wall triangle of the same plane (normals
+// within 0.26 degrees, 0.02 units off it at most, inside its edges) is compared there: clip z over w in float, as the
+// GPU takes it, for the decal (its view-projection without and with the move) and for the wall (at the point of its
+// plane under the decal's middle). Behind: the decal's z over the wall's, which LESS_OR_EQUAL drops; tied: equal (a
+// pixel the order decides). A model of the GPU's sums, not its interpolation: it shows the rounding the move clears.
+struct OrderDraw {
+  const MeshDraw* m = nullptr;
+  float world[16] = {}, before[16] = {}, after[16] = {};
+  bool wall = false;
+  float move = 0.0f;
+};
+
+void DecalOrder(const uint8_t* base, const std::vector<OrderDraw>& draws, uint64_t frame) {
+  struct Triangle {
+    float e[3][3];
+    double n[3], d;
+    const OrderDraw* o;
+  };
+  auto corner = [&](const OrderDraw& o, uint32_t index, float out[3]) {
+    const uint32_t v = o.m->vertices + index * o.m->stride;
+    const float p[3] = {GpuF32(base, v), GpuF32(base, v + 4u), GpuF32(base, v + 8u)};
+    for (int k = 0; k < 3; ++k)
+      out[k] = p[0] * o.world[k] + p[1] * o.world[4 + k] + p[2] * o.world[8 + k] + o.world[12 + k];
+  };
+  auto make = [&](const OrderDraw& o, size_t t, Triangle& tri) {
+    for (int k = 0; k < 3; ++k) corner(o, o.m->used[3 * t + k], tri.e[k]);
+    double a[3], b[3];
+    for (int k = 0; k < 3; ++k) a[k] = double(tri.e[1][k]) - tri.e[0][k], b[k] = double(tri.e[2][k]) - tri.e[0][k];
+    tri.n[0] = a[1] * b[2] - a[2] * b[1], tri.n[1] = a[2] * b[0] - a[0] * b[2], tri.n[2] = a[0] * b[1] - a[1] * b[0];
+    const double length = std::sqrt(tri.n[0] * tri.n[0] + tri.n[1] * tri.n[1] + tri.n[2] * tri.n[2]);
+    if (!(length > 1e-6) || !std::isfinite(length)) return false;
+    int big = 0;  // the plane turned so that its largest part is positive (a decal and its wall may wind apart)
+    for (int k = 1; k < 3; ++k) big = std::fabs(tri.n[k]) > std::fabs(tri.n[big]) ? k : big;
+    const double sign = tri.n[big] < 0.0 ? -1.0 : 1.0;
+    for (int k = 0; k < 3; ++k) tri.n[k] *= sign / length;
+    tri.d = tri.n[0] * tri.e[0][0] + tri.n[1] * tri.e[0][1] + tri.n[2] * tri.e[0][2];
+    tri.o = &o;
+    return true;
+  };
+  auto key = [](const Triangle& t, int64_t step) {
+    uint64_t k = static_cast<uint64_t>(std::llround(t.d / 2.0) + step) & 0xFFFFFu;
+    for (int i = 0; i < 3; ++i) k = k << 12 | (static_cast<uint64_t>(std::llround(t.n[i] * 64.0) + 2048) & 0xFFFu);
+    return k;
+  };
+  auto zw = [](const float vp[16], const float p[3]) {
+    const float z = p[0] * vp[2] + p[1] * vp[6] + p[2] * vp[10] + vp[14];
+    const float w = p[0] * vp[3] + p[1] * vp[7] + p[2] * vp[11] + vp[15];
+    return z / w;
+  };
+  std::unordered_map<uint64_t, std::vector<Triangle>> walls;
+  size_t wall_count = 0, decal_count = 0, on_wall = 0, behind_before = 0, tied_before = 0, behind_after = 0;
+  size_t tied_after = 0;
+  double least_margin = 1e30;  // the smallest (wall - decal) with the move, in moves
+  for (const OrderDraw& o : draws) {
+    if (!o.wall) continue;
+    for (size_t t = 0; 3 * t + 2 < o.m->used.size() && wall_count < 300000; ++t) {
+      Triangle tri;
+      if (make(o, t, tri)) walls[key(tri, 0)].push_back(tri), ++wall_count;
+    }
+  }
+  for (const OrderDraw& o : draws) {
+    if (o.wall) continue;  // run 2: also the no-depth-write draws drawn as decals (no move)
+    for (size_t t = 0; 3 * t + 2 < o.m->used.size() && decal_count < 4096; ++t) {
+      Triangle tri;
+      if (!make(o, t, tri)) continue;
+      ++decal_count;
+      float middle[3];
+      for (int k = 0; k < 3; ++k) middle[k] = (tri.e[0][k] + tri.e[1][k] + tri.e[2][k]) / 3.0f;
+      const Triangle* found = nullptr;
+      for (int64_t step = -1; step <= 1 && found == nullptr; ++step) {
+        const auto bucket = walls.find(key(tri, step));
+        if (bucket == walls.end()) continue;
+        for (const Triangle& w : bucket->second) {
+          const double along = w.n[0] * tri.n[0] + w.n[1] * tri.n[1] + w.n[2] * tri.n[2];
+          const double off = w.n[0] * middle[0] + w.n[1] * middle[1] + w.n[2] * middle[2] - w.d;
+          if (along < 0.99999 || std::fabs(off) > 0.02) continue;
+          bool inside = true;  // the middle inside the wall triangle's three edges (in its plane)
+          for (int k = 0; k < 3 && inside; ++k) {
+            const float* p = w.e[k];
+            const float* q = w.e[(k + 1) % 3];
+            const double e[3] = {double(q[0]) - p[0], double(q[1]) - p[1], double(q[2]) - p[2]};
+            const double r[3] = {middle[0] - double(p[0]), middle[1] - double(p[1]), middle[2] - double(p[2])};
+            const double c[3] = {e[1] * r[2] - e[2] * r[1], e[2] * r[0] - e[0] * r[2], e[0] * r[1] - e[1] * r[0]};
+            inside = c[0] * w.n[0] + c[1] * w.n[1] + c[2] * w.n[2] >= 0.0;
+          }
+          if (!inside) {  // the other winding
+            inside = true;
+            for (int k = 0; k < 3 && inside; ++k) {
+              const float* p = w.e[k];
+              const float* q = w.e[(k + 1) % 3];
+              const double e[3] = {double(q[0]) - p[0], double(q[1]) - p[1], double(q[2]) - p[2]};
+              const double r[3] = {middle[0] - double(p[0]), middle[1] - double(p[1]), middle[2] - double(p[2])};
+              const double c[3] = {e[1] * r[2] - e[2] * r[1], e[2] * r[0] - e[0] * r[2], e[0] * r[1] - e[1] * r[0]};
+              inside = c[0] * w.n[0] + c[1] * w.n[1] + c[2] * w.n[2] <= 0.0;
+            }
+          }
+          if (inside) {
+            found = &w;
+            break;
+          }
+        }
+      }
+      if (found == nullptr) continue;
+      ++on_wall;
+      const double off = found->n[0] * middle[0] + found->n[1] * middle[1] + found->n[2] * middle[2] - found->d;
+      float under[3];
+      for (int k = 0; k < 3; ++k) under[k] = static_cast<float>(middle[k] - off * found->n[k]);
+      const float wall_z = zw(found->o->after, under);
+      const float before = zw(o.before, middle), after = zw(o.after, middle);
+      behind_before += before > wall_z;
+      tied_before += before == wall_z;
+      behind_after += after > wall_z;
+      tied_after += after == wall_z;
+      if (o.move != 0.0f) least_margin = std::min(least_margin, (double(wall_z) - after) / std::fabs(double(o.move)));
+    }
+  }
+  REXLOG_INFO("waw: native side: frame {}: iw3fix decal order: {} wall triangles, {} decal triangles (offset or no "
+              "depth write), {} of them on a coplanar wall triangle; behind their wall without the offset {} (tied "
+              "{}), with it {} (tied {}); the smallest margin {:.3f} of the move", frame, wall_count, decal_count,
+              on_wall, behind_before, tied_before, behind_after, tied_after, on_wall ? least_margin : 0.0);
+}
+
+// [acct2-bro] 2026-11-28 iw3fix1128 (A3): the world the game has loaded, as SideFrameEnd sees it at every swap (any
+// thread). R_LoadWorld (0x82419D48) sets 0x84A84C20 = DB_FindXAssetHeader(GfxWorld, name) and 0x823F9370 sets it to
+// 0 when the world is let go; a GfxWorld asset starts with its name ("maps/pel1a.d3dbsp"). A world seen with
+// another name, at another address, or again after a swap that saw none is a new world: everything ngl_vk holds is
+// forgotten before the next drawn frame, because every cache here is keyed by guest addresses, which the next
+// level's assets reuse (the lightmaps by address alone until this round).
+struct WorldSeen {
+  bool known = false;   // a world was seen since the start
+  bool absent = false;  // a swap saw none since then
+  bool changed = false; // forget before the next drawn frame
+  uint32_t address = 0;
+  std::string name, was;
+  uint64_t changes = 0;
+};
+WorldSeen g_world;
+
+// The two fetch constants name the same texels as the decoders read them (DecodeFetch, DecodeLevelsFetch read word 0
+// bits 0-1 and 22-31, word 1 bits 0-7 and 12-28, word 2, word 3 bits 1-12, word 4 bits 6-9, word 5 bits 11-28, all
+// inside these masks), so one ngl_vk texture serves both: what differs is how it is sampled (clamps, filters, LOD
+// bias, anisotropy, border), which ngl_vk's one sampler doesn't honor, and the address's top three bits (0x00000000
+// and 0xA0000000 mirror the same physical memory). Call of Duty 4's SameTexture (its rounds 14 and 16: one texture
+// bound with two sampler states, made again at each change, filled ngl_vk's 2048), the masks unchanged.
+bool SameTexture(const std::array<uint32_t, 6>& a, const std::array<uint32_t, 6>& b) {
+  constexpr uint32_t kWord0 = 0xFFC003FFu;  // tiled, pitch, signs, type (not the clamps 10-18 or rf mode 19-21)
+  constexpr uint32_t kWord1 = 0x1FFFFFFFu;  // format, endian, request size, stacked, clamp policy, base address
+  constexpr uint32_t kWord3 = 0x00001FFEu;  // the swizzle (not the filters or exp adjust)
+  constexpr uint32_t kWord4 = 0x000003FCu;  // the first and last level (not the LOD bias or anisotropy)
+  constexpr uint32_t kWord5 = 0x1FFFFE00u;  // the mip address, packed mips, dimension (not the border or aniso bias)
+  return (a[0] & kWord0) == (b[0] & kWord0) && (a[1] & kWord1) == (b[1] & kWord1) && a[2] == b[2] &&
+         (a[3] & kWord3) == (b[3] & kWord3) && (a[4] & kWord4) == (b[4] & kWord4) && (a[5] & kWord5) == (b[5] & kWord5);
+}
+
+// [waw-decomp] 2026-12-14 movies: the movie's picture. The "cinematic" pass samples the Bink decoder's planes as
+// code textures (its sampler arguments of type 4, the code texture's number in the low half of the second word): Y,
+// Cr, Cb and A, numbered in that order (as the engine's code textures are), so sorted by number they are the planes.
+// Checked: three or four found, Cr and Cb the same size and none larger than Y. The pass's arguments
+// and the planes' formats and sizes are logged once.
+bool MoviePlanes(const uint8_t* base, uint32_t device, uint32_t pass, std::array<std::array<uint32_t, 6>, 4>& planes) {
+  if (!Readable(device)) return false;
+  std::vector<std::pair<uint32_t, uint32_t>> samplers;  // (code texture number, slot)
+  ForEachArgument(base, pass, [&](uint32_t arg_type, uint32_t destination, uint32_t word1) {
+    if (arg_type == kArgCodeSampler && destination < 16) samplers.emplace_back(word1 & 0xFFFFu, destination);
+  });
+  std::sort(samplers.begin(), samplers.end());
+  planes = {};
+  uint32_t found = 0;
+  for (const auto& s : samplers) {
+    if (found < 4 && DeviceTexture(base, device, s.second, planes[found])) ++found;
+  }
+  auto width = [](const std::array<uint32_t, 6>& f) { return (f[2] & 0x1FFFu) + 1u; };
+  auto height = [](const std::array<uint32_t, 6>& f) { return ((f[2] >> 13) & 0x1FFFu) + 1u; };
+  const bool ok = found >= 3 && width(planes[1]) == width(planes[2]) && height(planes[1]) == height(planes[2]) &&
+                  width(planes[1]) <= width(planes[0]) && height(planes[1]) <= height(planes[0]);
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    std::string list, sizes;
+    ForEachArgument(base, pass, [&](uint32_t arg_type, uint32_t destination, uint32_t word1) {
+      char text[32];
+      std::snprintf(text, sizeof text, " %u/%u/%08X", arg_type, destination, word1);
+      list += text;
+    });
+    for (uint32_t i = 0; i < found; ++i) {
+      char text[64];
+      std::snprintf(text, sizeof text, " [format %u, %ux%u, swizzle %03X]", planes[i][1] & 0x3Fu, width(planes[i]),
+                    height(planes[i]), (planes[i][3] >> 1) & 0xFFFu);
+      sizes += text;
+    }
+    REXLOG_INFO("waw: native side: movie: the cinematic pass's arguments (type/destination/second word):{}; planes "
+                "found {}:{}; {}", list.empty() ? " none" : list, found, sizes.empty() ? " none" : sizes,
+                ok ? "drawn" : "not drawn (not Y, Cr, Cb)");
+  }
+  if (!ok) planes = {};
+  return ok;
+}
+
+// The decoded channel a one-byte plane's value lands in: the fetch constant's swizzle picks the source channel 0
+// (the byte) for some of x, y, z, w; DecodeFetch writes them as blue, green, red, alpha.
+int PlaneChannel(const std::array<uint32_t, 6>& fetch) {
+  const uint32_t swizzle = (fetch[3] >> 1) & 0xFFFu;
+  static constexpr int kOut[4] = {2, 1, 0, 3};
+  for (int k = 0; k < 4; ++k)
+    if (((swizzle >> (3 * k)) & 7u) == 0) return kOut[k];
+  return 2;
+}
+
+struct Movie {
+  uint32_t id = 0, width = 0, height = 0;
+  std::array<uint32_t, 6> y{};
+  uint64_t pictures = ~uint64_t{0};
+  uint64_t converted = 0, failed = 0;
+  double ms = 0.0, upload_ms = 0.0;
+  std::vector<uint8_t> planes[4], bgra;  // kept, so a picture allocates nothing
+};
+Movie g_movie;
+
+// ngl_vk's texture of the movie's picture: the planes made one BGRA picture (ITU-R BT.601, video range: Bink's), made
+// again only when the decoder has made a new picture or the planes moved; one texture, rewritten (ngl_vk_texture_rewrite).
+uint32_t MovieTexture(const uint8_t* base, const std::array<std::array<uint32_t, 6>, 4>& planes) {
+  const uint64_t pictures = waw::BinkPicturesSoFar();
+  if (g_movie.id && g_movie.y == planes[0] && g_movie.pictures == pictures) return g_movie.id;
+  const auto start = std::chrono::steady_clock::now();
+  std::vector<uint8_t>(&pix)[4] = g_movie.planes;
+  uint32_t w[4] = {}, h[4] = {}, stride[4] = {};
+  std::string why;
+  for (int i = 0; i < 4; ++i) {
+    if (planes[i][0] == 0) continue;
+    if (ReadBytePlane(base, planes[i], pix[i], w[i], h[i], stride[i])) continue;
+    std::vector<uint8_t> bgra;  // not a plain one-byte plane: the general way, then its one channel
+    w[i] = h[i] = 0;
+    if (!DecodeFetch(base, planes[i], bgra, w[i], h[i], why)) {
+      w[i] = h[i] = 0;
+      if (i == 3) continue;  // no alpha: opaque
+      if (g_movie.failed++ == 0) REXLOG_INFO("waw: native side: movie: plane {} not read ({})", i, why);
+      return g_movie.id;  // the last picture, or none
+    }
+    stride[i] = w[i];
+    pix[i].resize(size_t(w[i]) * h[i]);
+    const int channel = PlaneChannel(planes[i]);
+    for (size_t k = 0; k < pix[i].size(); ++k) pix[i][k] = bgra[4 * k + channel];
+  }
+  const uint32_t width = w[0], height = h[0];
+  if (width == 0 || height == 0 || w[1] == 0 || h[1] == 0) return g_movie.id;
+  const bool alpha = w[3] == width && h[3] == height;
+  std::vector<uint8_t>& bgra = g_movie.bgra;
+  bgra.resize(size_t(width) * height * 4u);
+  std::vector<int> row_cr(width), row_cb(width);  // the chroma of a row, each value for the columns it covers
+  uint32_t have = ~0u;
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint32_t yc = uint32_t(uint64_t(y) * h[1] / height);
+    if (yc != have) {
+      have = yc;
+      const uint8_t *cr = &pix[1][size_t(yc) * stride[1]], *cb = &pix[2][size_t(yc) * stride[2]];
+      for (uint32_t x = 0; x < width; ++x) {
+        const uint32_t xc = uint32_t(uint64_t(x) * w[1] / width);
+        row_cr[x] = int(cr[xc]) - 128;
+        row_cb[x] = int(cb[xc]) - 128;
+      }
+    }
+    const uint8_t* luma = &pix[0][size_t(y) * stride[0]];
+    const uint8_t* a = alpha ? &pix[3][size_t(y) * stride[3]] : nullptr;
+    uint8_t* out = &bgra[size_t(y) * width * 4u];
+    const int *cr = row_cr.data(), *cb = row_cb.data();
+    for (uint32_t x = 0; x < width; ++x) {
+      const int c = 298 * (int(luma[x]) - 16) + 128;
+      const int blue = (c + 516 * cb[x]) >> 8, green = (c - 100 * cb[x] - 208 * cr[x]) >> 8,
+                red = (c + 409 * cr[x]) >> 8;
+      out[4 * x + 0] = static_cast<uint8_t>(std::min(std::max(blue, 0), 255));
+      out[4 * x + 1] = static_cast<uint8_t>(std::min(std::max(green, 0), 255));
+      out[4 * x + 2] = static_cast<uint8_t>(std::min(std::max(red, 0), 255));
+      out[4 * x + 3] = 255;
+    }
+    if (a)
+      for (uint32_t x = 0; x < width; ++x) out[4 * x + 3] = a[x];
+  }
+  const double made_ms = MillisecondsSince(start);
+  if (g_movie.id && g_movie.width == width && g_movie.height == height &&
+      ngl_vk_texture_rewrite(g_movie.id, bgra.data(), width, height) == 0) {
+  } else {
+    if (g_movie.id) ngl_vk_texture_free(g_movie.id);
+    g_movie.id = ngl_vk_texture(bgra.data(), width, height);
+    g_movie.width = width, g_movie.height = height;
+    if (g_movie.id == 0 && NativeVulkanOn()) g_forget = true;  // no room: everything forgotten before the next frame
+  }
+  g_movie.y = planes[0];
+  g_movie.pictures = pictures;
+  g_movie.ms += made_ms;
+  g_movie.upload_ms += MillisecondsSince(start) - made_ms;
+  if (g_movie.converted > 0 && g_movie.converted % 300 == 0) {
+    REXLOG_INFO("waw: native side: movie: {} pictures so far, {:.2f} ms each over the last 300 to make, {:.2f} ms to "
+                "hand to ngl_vk", g_movie.converted, g_movie.ms / 300.0, g_movie.upload_ms / 300.0);
+    g_movie.ms = g_movie.upload_ms = 0.0;
+  }
+  if (g_movie.converted++ == 0)
+    REXLOG_INFO("waw: native side: movie: the first picture, {}x{} (Cr/Cb {}x{}, alpha {}), texture {}", width,
+                height, w[1], h[1], alpha ? "yes" : "no", g_movie.id);
+  return g_movie.id;
+}
+
 void ForgetAll() {
   ngl_vk_forget();
   g_textures.clear();
@@ -1500,6 +2179,8 @@ void ForgetAll() {
   g_shapes.clear();  // [waw-decomp-waw] 2026-11-11 round 5
   g_white = 0;
   g_solid.clear();  // round 10
+  g_frame.sea.ForgetMeshes();
+  g_movie.id = 0;  // [waw-decomp] 2026-12-14 movies
   g_forget = false;
 }
 
@@ -1516,9 +2197,7 @@ TextureCount g_texture_count;
 // (filters, level bias). With the window's picture every frame is drawn, and run r5c1 ran out of texture room every
 // ~200 frames in the level (3 forgets in 600); the likely cause, a texture sampled two ways made again at each change
 // of the constant, is what this takes away (counted in the cost line).
-bool SamePicture(const std::array<uint32_t, 6>& a, const std::array<uint32_t, 6>& b) {
-  return a[1] == b[1] && a[2] == b[2] && a[5] == b[5] && (a[0] & 0xFFC00003u) == (b[0] & 0xFFC00003u);
-}
+// [acct2-bro] 2026-11-28 iw3fix1128 (A1): SamePicture is now SameTexture (above), Call of Duty 4's masks.
 
 // ngl_vk's texture for a fetch constant, decoded once (again when the constant changes); 0 when it can't be.
 uint32_t TextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch) {
@@ -1527,10 +2206,14 @@ uint32_t TextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch) {
   auto found = g_textures.find(address);
   if (found != g_textures.end() && found->second.fetch == fetch) return found->second.id;
   // round 5: with the window's picture, the same picture sampled another way is the texture made already
-  if (found != g_textures.end() && NativeVulkanOn() && SamePicture(found->second.fetch, fetch)) {
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A1): by SameTexture, in the check pictures too (SamePicture compared word 1
+  // whole, so a texture bound through the 0xA0000000 mirror was made again each time, and it didn't compare the
+  // swizzle or the levels, which the decoders read)
+  if (found != g_textures.end() && SameTexture(found->second.fetch, fetch)) {
     ++g_texture_count.reused;
     return found->second.id;
   }
+  if (found != g_textures.end()) ++g_iwfix.remade;  // its old ngl_vk texture stays until the next forget
   ++g_texture_count.decoded;
   if (g_textures.size() >= kMaxTextures) g_forget = true;  // forgotten before the next frame (meshes would go too)
   CachedTexture& cached = g_textures[address];
@@ -1564,8 +2247,12 @@ uint32_t TextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch) {
 // (the shader compares the filtered alpha x the corner's red: here each texel before filtering, the red taken as 1:
 // every layered corner logged in r3c1 had red 0xFF, and LayerMeshFor counts those that don't). The plain texture
 // (TextureFor) when the tint is 1 1 1 1 and nothing is cut. Made once for each texture, tint and cut.
-uint32_t BakedTextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch, const float tint[4], bool cut) {
-  if (!cut && tint[0] == 1.0f && tint[1] == 1.0f && tint[2] == 1.0f && tint[3] == 1.0f)
+// [acct2-bro] 2026-11-28 iw3fix1128 (C8): two more copies: `opaque`, every texel's alpha 1 (a ONE + ONE blend, which
+// adds the color whatever its alpha, drawn with ngl_vk's add, behind + color x alpha; Call of Duty 2's 4z9), and
+// `turned`, every texel's alpha 1 - alpha (a "less than" alpha test drawn as ngl_vk's "at or above": AlphaTestOf).
+uint32_t BakedTextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch, const float tint[4], bool cut,
+                         bool opaque = false, bool turned = false) {
+  if (!cut && !opaque && !turned && tint[0] == 1.0f && tint[1] == 1.0f && tint[2] == 1.0f && tint[3] == 1.0f)
     return TextureFor(base, fetch);
   if (fetch[0] == 0) return 0;
   uint64_t key = 14695981039346656037ull;  // FNV-1a over the fetch constant, the tint and the cut
@@ -1579,6 +2266,7 @@ uint32_t BakedTextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fet
     mix(bits);
   }
   mix(cut ? 1u : 0u);
+  mix((opaque ? 2u : 0u) | (turned ? 4u : 0u));  // [acct2-bro] 2026-11-28 iw3fix1128 (C8)
   if (auto found = g_baked.find(key); found != g_baked.end()) return found->second;
   uint32_t& id = g_baked[key];
   id = 0;
@@ -1600,7 +2288,8 @@ uint32_t BakedTextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fet
         pixels[i + 1] = 0;
         pixels[i + 2] = 0;
       }
-      pixels[i + 3] = cut ? 255 : static_cast<uint8_t>(std::clamp(alpha * 255.0f + 0.5f, 0.0f, 255.0f));
+      pixels[i + 3] = cut || opaque ? 255 : static_cast<uint8_t>(std::clamp(alpha * 255.0f + 0.5f, 0.0f, 255.0f));
+      if (turned) pixels[i + 3] = static_cast<uint8_t>(255 - pixels[i + 3]);  // [acct2-bro] 2026-11-28 iw3fix1128
       texels += count;
       cut_texels += count && hidden;
     }
@@ -1612,7 +2301,7 @@ uint32_t BakedTextureFor(const uint8_t* base, const std::array<uint32_t, 6>& fet
   id = ngl_vk_texture_levels(pictures.data(), static_cast<uint32_t>(pictures.size()), width, height);
   if (id == 0) g_forget = true;
   static int logged = 0;
-  if (logged < 6) {
+  if (logged < 6 && !opaque && !turned) {
     ++logged;
     REXLOG_INFO("waw: native side: a layer's color map made with its tint {:.3f} {:.3f} {:.3f} {:.3f}{}: {}x{}, {} "
                 "of {} texels cut", tint[0], tint[1], tint[2], tint[3], cut ? " and cut" : "", width, height,
@@ -1647,8 +2336,13 @@ double AverageAlpha(const uint8_t* base, const std::array<uint32_t, 6>& fetch) {
 // [waw-decomp/waw2] 2026-11-23 round 7: with those lines in ngl_vk (NGL_VK_FOG_START: a start below 0 is exponential
 // fog from the distance in fog[1] on), the curve is the game's: 1 - kept = 1 - 2^(c21.w - rate x distance)
 // = 1 - 2^(-rate x (distance - c21.w / rate)), so fog[0] = -rate, fog[1] = c21.w / rate (below 0: some fog at the eye
-// already) and fog[2] = 1 (all fog far away). The height is still left out (F = ln 2). waw_native_fog_start off, or an
-// ngl_vk without those lines: the linear stand-in above.
+// already) and fog[2] = 1 (all fog far away). waw_native_fog_start off, or an ngl_vk without those lines: the linear
+// stand-in above.
+// With NGL_VK_FOG_HEIGHT the height is the game's too: ngl_vk multiplies the distance by F corner by corner (c21.x
+// its thinning, the eye at height 0 of the world matrix, which is placed from the eye), so fog[0] is the rate
+// without ln 2. The 360's own shaders do the same (dumped from the running game). Its sky_noncubemap vertex shader
+// takes every corner as 7,700 units (its literal c254.w) away in its direction, wherever the sky's model ends, and
+// leaves the sky unfogged when c21.x is 0.
 void FogOf(const MeshDraw& m, ngl_vk_mesh_draw& d) {
   // the rate in halvings a unit of distance
   const float rate = m.fog_consts[1] * m.fog_consts[2] * (m.fog_consts[0] > 0.0f ? 0.693147f : 1.0f);
@@ -1658,8 +2352,19 @@ void FogOf(const MeshDraw& m, ngl_vk_mesh_draw& d) {
   const uint32_t color = byte(m.fog_color[0]) | byte(m.fog_color[1]) << 8 | byte(m.fog_color[2]) << 16;
 #if defined(NGL_VK_FOG_START)
   if (REXCVAR_GET(waw_native_fog_start) && std::isfinite(offset / rate)) {  // [waw-decomp/waw2] round 7
+#if defined(NGL_VK_FOG_HEIGHT)
+    constexpr float kSkyFogDistance = 7700.0f;  // the sky's vertex shader (above)
+    if (m.sky && m.fog_consts[0] == 0.0f) return;
+    const float whole_rate = m.fog_consts[1] * m.fog_consts[2];  // F comes corner by corner
+    d.fog_thinning = std::max(m.fog_consts[0], 0.0f);
+    d.fog_eye_height = 0.0f;
+    d.fog_distance = m.sky ? kSkyFogDistance : 0.0f;
+    d.fog[0] = -whole_rate;
+    d.fog[1] = offset / whole_rate;
+#else
     d.fog[0] = -rate;
     d.fog[1] = offset / rate;
+#endif
     d.fog[2] = 1.0f;
     d.fog_color = color;  // the amount before the start is the linear fog's alone
     return;
@@ -1708,9 +2413,15 @@ bool BlockOf(uint32_t format, uint32_t& block, uint32_t& bytes) {
 // The sky box for a cube's fetch constant, made once; null when its faces can't be read.
 const SkyBox* SkyBoxFor(const uint8_t* base, const std::array<uint32_t, 6>& fetch) {
   const uint32_t physical = fetch[1] & 0x1FFFF000u;
-  if (auto found = g_sky_boxes.find(physical); found != g_sky_boxes.end())
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): the same cube by its fetch constant too (SameTexture); another one at the
+  // address is made again (the old box's textures and meshes stay until the next forget)
+  if (auto found = g_sky_boxes.find(physical);
+      found != g_sky_boxes.end() && SameTexture(found->second.fetch, fetch))
     return found->second.made ? &found->second : nullptr;
+  if (g_sky_boxes.count(physical) != 0) ++g_iwfix.remade;
   SkyBox& made = g_sky_boxes[physical];
+  made = SkyBox{};
+  made.fetch = fetch;
   uint32_t block = 0, bytes = 0;
   if (((fetch[5] >> 9) & 3u) != 3u || !BlockOf(fetch[1] & 0x3Fu, block, bytes)) {
     REXLOG_INFO("waw: native side: the sky's cube (format {}) can't be read: no sky box", fetch[1] & 0x3Fu);
@@ -1765,6 +2476,23 @@ const SkyBox* SkyBoxFor(const uint8_t* base, const std::array<uint32_t, 6>& fetc
 // fog): the box (corners at -1 to 1) scaled to kSkyRadius around the eye (the world's draws' view-projection is
 // relative to the eye, so the box is not moved), inside the far plane UsualDepth gives ngl_vk.
 constexpr float kSkyRadius = 16384.0f;  // its corners 28,378 from the eye, inside kFarDistance
+
+// [acct2-bro] 2026-11-28 iw3fix1128 (C8): the sky at the far depth. At kSkyRadius and written into the depth buffer,
+// the sky hid everything farther than 16,384 units in its direction; the game draws its sky at infinity (no depth
+// write, its projection infinite). Here its z column is its w column x kSkyDepth, so every sky pixel's depth is
+// z / w = kSkyDepth (a few ulps of rounding at most), past every scene depth UsualDepth gives (s (1 - 4 / w) reaches
+// kSkyDepth only at w = 65,281, the far plane being 65,536), short of the cleared 1 (LESS_OR_EQUAL passes) and inside
+// Vulkan's clip volume (z <= w). Its place and size stay (the fog and texture coordinates are unchanged).
+constexpr float kSkyDepth = 1.0f - 1.0f / 4194304.0f;  // 1 - 2^-22: 4 ulps of D32F below 1
+// The game's sky is layers drawn over each other without writing depth: a dome, then the moon, the clouds and the
+// moon's glow blended over it. Here the dome writes kSkyDepth. A layer tested at that same depth ties with it, and
+// the few ulps of rounding decided pixel by pixel (stripes through Makin's clouds, a notch under its moon), so the
+// blended layers, which write no depth, are tested a little nearer.
+constexpr float kSkyLayerDepth = 1.0f - 1.0f / 524288.0f;  // 1 - 2^-19: 28 ulps nearer than the dome
+void SkyAtFarDepth(float view_projection[16], float depth = kSkyDepth) {
+  for (int i = 0; i < 4; ++i) view_projection[4 * i + 2] = view_projection[4 * i + 3] * depth;
+}
+
 void AddSkyBox(const SkyBox& box, const float view_projection[16], std::vector<ngl_vk_mesh_draw>& out) {
   for (uint32_t face = 0; face < 6; ++face) {
     ngl_vk_mesh_draw d{};
@@ -1777,6 +2505,7 @@ void AddSkyBox(const SkyBox& box, const float view_projection[16], std::vector<n
     const float world[16] = {r, 0, 0, 0, 0, r, 0, 0, 0, 0, r, 0, 0, 0, 0, 1};
     std::memcpy(d.world, world, sizeof d.world);
     std::memcpy(d.view_projection, view_projection, sizeof d.view_projection);
+    SkyAtFarDepth(d.view_projection);  // [acct2-bro] 2026-11-28 iw3fix1128 (C8)
     out.push_back(d);
   }
 }
@@ -1813,7 +2542,8 @@ uint32_t WhiteTexture() {
 //   - the secondary lightmap (slot 3, 8-8-8-8, 512 x 2048) is two maps stacked, as Call of Duty 4's is: P at
 //     (u, v / 2), its top half, and S at (u, v / 2 + 1/2), its bottom half;
 //   - light = P.rgb + S.rgb x saturate(0.6 x 2^-(a^2 + b^2) + 0.4), a = 4.08 P.a - 2.08, b = 4.06452 S.a - 2.06452
-//     (the PC shader's literals; the 360's scales both alphas by one literal pair that its dump doesn't print);
+//     (the PC shader's literals; the 360's are 4.015748 / -2.015748 for both alphas: waw_lighting.h, which now
+//     gives the numbers for the copy waw_lighting names);
 //   - the "lm_sun" passes add the sun: sunDiffuse (pixel c18) x saturate(N . sunPosition (c17)) x the primary
 //     lightmap's x (slot 2, 8-bit, 1024 x 2048: twice a half's size each way), read at (u, v), the share of the sun
 //     that reaches the place. The "lm" passes (no sun) don't read the primary lightmap;
@@ -1825,9 +2555,27 @@ uint32_t WhiteTexture() {
 // the sun's shadow) and its color map x the corners' color. Made once for each pair of textures.
 uint32_t LightmapFor(const uint8_t* base, const MeshDraw& m) {
   if (m.lightmap_fetch[0] == 0) return 0;
+  // [waw-lighting-1215] 2026-12-15 the decode as the chosen copy's shaders do it (waw_lighting.h); a change of the
+  // setting makes every lightmap again
+  const waw::lighting::LightingProfile& profile = waw::lighting::LightingProfile::Current();
+  static waw::lighting::Mode made_for = profile.mode();
+  if (profile.mode() != made_for) {
+    made_for = profile.mode();
+    for (auto& [made_key, made] : g_lightmaps)
+      if (made.id != 0) ngl_vk_texture_free(made.id);
+    g_lightmaps.clear();
+  }
   const std::pair<uint32_t, uint32_t> key{m.lightmap_fetch[1] & 0x1FFFF000u, m.sun_map_fetch[1] & 0x1FFFF000u};
-  if (auto found = g_lightmaps.find(key); found != g_lightmaps.end()) return found->second;
-  uint32_t& id = g_lightmaps[key];
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): the same two textures by their fetch constants too (SameTexture)
+  auto found = g_lightmaps.find(key);
+  if (found != g_lightmaps.end() && SameTexture(found->second.fetch, m.lightmap_fetch) &&
+      SameTexture(found->second.sun_fetch, m.sun_map_fetch))
+    return found->second.id;
+  if (found != g_lightmaps.end()) ++g_iwfix.remade;
+  CachedLightmap& cached = g_lightmaps[key];
+  cached.fetch = m.lightmap_fetch;
+  cached.sun_fetch = m.sun_map_fetch;
+  uint32_t& id = cached.id;
   id = 0;
   std::vector<uint8_t> stacked, share;
   uint32_t width = 0, height = 0, share_width = 0, share_height = 0;
@@ -1842,11 +2590,9 @@ uint32_t LightmapFor(const uint8_t* base, const MeshDraw& m) {
     for (uint32_t x = 0; x < width; ++x) {
       const uint8_t* p = &stacked[(size_t(y) * width + x) * 4];
       const uint8_t* s = &stacked[(size_t(y + half) * width + x) * 4];
-      const float a = 4.08f * (p[3] / 255.0f) - 2.08f;
-      const float b = 4.06452f * (s[3] / 255.0f) - 2.06452f;
-      const float facing = std::clamp(0.6f * std::exp2(-(a * a + b * b)) + 0.4f, 0.0f, 1.0f);
+      const float facing = profile.Facing(p[3], s[3]);  // [waw-lighting-1215] 2026-12-15 (was the PC's literals)
       float* out = &light[(size_t(y) * width + x) * 3];
-      for (int k = 0; k < 3; ++k) out[k] = (p[k] + s[k] * facing) / 255.0f;
+      for (int k = 0; k < 3; ++k) out[k] = waw::lighting::LightingProfile::Light(p[k], s[k], facing);
     }
   }
   // the texture, the light read bilinearly at each of its texels' middles (clamped at the edges)
@@ -1887,15 +2633,6 @@ uint32_t LightmapFor(const uint8_t* base, const MeshDraw& m) {
   return id;
 }
 
-// A packed unit vector (Direct3D's DEC3N: three signed 10-bit parts, x lowest) as floats.
-void UnpackNormal(uint32_t word, float out[3]) {
-  for (int k = 0; k < 3; ++k) {
-    int32_t part = static_cast<int32_t>((word >> (10 * k)) & 0x3FFu);
-    if (part & 0x200) part -= 0x400;
-    out[k] = std::clamp(static_cast<float>(part) / 511.0f, -1.0f, 1.0f);
-  }
-}
-
 // A 16-bit float (the models' texture coordinates) as a float.
 float HalfToFloat(uint32_t half) {
   const uint32_t exponent = (half >> 10) & 0x1Fu, mantissa = half & 0x3FFu;
@@ -1923,24 +2660,25 @@ float HalfToFloat(uint32_t half) {
 // [waw-decomp-waw] 2026-11-11 round 5: taken out of MeshFor unchanged, for SkinnedMeshFor too.
 void CornerAt(const uint8_t* base, const MeshDraw& m, uint32_t vertex_index, float out[NGL_VK_CORNER_FLOATS]) {
   const bool world = m.stride == kWorldStride;
-  const uint32_t v = m.vertices + vertex_index * m.stride;
   const uint32_t color = 0xFFFFFFFFu;  // the corners' own colors are not used yet
   float color_bits;
   std::memcpy(&color_bits, &color, 4);
   float normal[3], u, v_coordinate, lightmap_u = 0.0f, lightmap_v = 0.0f;
   if (world) {
-    u = GpuF32(base, v + 0x14u);
-    v_coordinate = GpuF32(base, v + 0x18u);
-    lightmap_u = GpuF32(base, v + 0x1Cu);
-    lightmap_v = GpuF32(base, v + 0x20u);
-    UnpackNormal(GpuU32(base, v + 0x24u), normal);
+    u = VertexFloat(base, m, vertex_index, 0x14u);
+    v_coordinate = VertexFloat(base, m, vertex_index, 0x18u);
+    lightmap_u = VertexFloat(base, m, vertex_index, 0x1Cu);
+    lightmap_v = VertexFloat(base, m, vertex_index, 0x20u);
+    UnpackNormal(VertexWord(base, m, vertex_index, 0x24u), normal);
   } else {
-    const uint32_t packed = GpuU32(base, v + 0x14u);
+    const uint32_t packed = VertexWord(base, m, vertex_index, 0x14u);
     u = HalfToFloat(packed >> 16);
     v_coordinate = HalfToFloat(packed & 0xFFFFu);
-    UnpackNormal(GpuU32(base, v + 0x18u), normal);
+    UnpackNormal(VertexWord(base, m, vertex_index, 0x18u), normal);
   }
-  const float corner[NGL_VK_CORNER_FLOATS] = {GpuF32(base, v), GpuF32(base, v + 4u), GpuF32(base, v + 8u),
+  const float corner[NGL_VK_CORNER_FLOATS] = {VertexFloat(base, m, vertex_index, 0u),
+                                              VertexFloat(base, m, vertex_index, 4u),
+                                              VertexFloat(base, m, vertex_index, 8u),
                                               u, v_coordinate, lightmap_u, lightmap_v, color_bits,
                                               normal[0], normal[1], normal[2]};
   std::memcpy(out, corner, sizeof(corner));
@@ -2070,6 +2808,7 @@ bool SkyTransitionDraw(const uint8_t* base, const MeshDraw& m, const ngl_vk_mesh
   out.alpha = NGL_VK_ALPHA_BLEND;
   out.blend = NGL_VK_BLEND_ALPHA;
   out.corner_alpha = 1;
+  SkyAtFarDepth(out.view_projection, kSkyLayerDepth);  // over the first map, as a layer
   return true;
 }
 
@@ -2123,11 +2862,11 @@ uint32_t LayerMeshFor(const uint8_t* base, const MeshDraw& m, uint32_t& built) {
 // (arguments + 0), the triangle count (arguments + 4), the 16-bit indices at *(state + 0x114C) and the vertices at
 // *(state + 0x1150), 32 bytes each: +0x00 x, y, z (the screen's pixels for 2D), +0x10 the color (a D3DCOLOR), +0x14
 // the texture coordinates (two floats: round 6, below). Each kept draw's corners are copied
-// at the draw, with its color map's fetch constant from the device (the slot its pass's "colorMap" names, else slot
-// 0). Left out: what reads the game's own GPU pictures (round 4's list: "glow_*", "filter_*", "postfx_*" (the film),
-// "feedback*"; and "cinematic", the loading movie), the additive draws ngl_vk's quads can't blend (destination blend
-// one: "$additive*", "light_corona"), and those that write no color. "feedbackblend" and "feedbackfilmblend" (the
-// world blurred behind a menu) become ngl_vk's blur blanket by their corners' alpha, as Call of Duty 2's 4z60
+// at the draw, with its color map's fetch constant from the device (the slot its pass's "colorMap" names). Left out:
+// what reads the game's own GPU pictures (ReadsTheGamesPictures: the glow, the film, the particles drawn small and laid
+// over the scene, the loading movie), the additive draws ngl_vk's quads can't blend (destination blend one:
+// "$additive*", "light_corona"), and those that write no color. "feedbackblend" and "feedbackfilmblend" (the world
+// blurred behind a menu) become ngl_vk's blur blanket by their corners' alpha, as Call of Duty 2's 4z60
 // (IsBlurredScreen). The screen's size is the largest whole-screen quad's (any 2D draw from 0, 0, kept or not), else
 // 1280 x 720 (run r5b1: 1280 x 720, the loading screen's movie quad).
 // [waw-decomp-waw] 2026-11-11 round 6: the tess vertex is not the models' packed one. The 2D's quads are written so
@@ -2138,14 +2877,106 @@ uint32_t LayerMeshFor(const uint8_t* base, const MeshDraw& m, uint32_t& built) {
 // the flamethrower's icon from one corner of its texture (crop waw-decomp-waw-r5c1-auto4-hud.png).
 constexpr uint32_t kTechniqueType2D = 4;
 constexpr uint32_t kTessStride = 32;
-constexpr size_t kMax2DCorners = 98304;          // a frame's (ngl_vk_draw_quads draws them all)
-constexpr uint32_t kWritesColor = 0x08000000u;   // GFXS0's color write bit (as Call of Duty 2's 4z19, WritesColor)
+// [acct2-bro] 2026-11-28 iw3fix1128 (A2): a frame's, at most what one ngl_vk_draw_quads takes (MAX_VERTICES, 8192
+// quads of 6 corners: ngl_vk.c refuses the whole call above it, before drawing anything). Was 98,304, so one frame of
+// more than 8,192 2D quads (a text-heavy menu, the console, the credits) was refused and DrawFrame stopped the native
+// picture for the rest of the session. Call of Duty 4's cap (its round 8b, cod4_native_side.cpp kMax2DCorners).
+constexpr size_t kMax2DCorners = 8192u * 6u;
 constexpr uint32_t kBlendOne = 2;                // GFXS0's blend factor "one"
 
 uint32_t Load16(const uint8_t* base, uint32_t address) {
   uint16_t value;
   std::memcpy(&value, At(base, address), sizeof(value));  // [waw-decomp/waw2] round 8: At
   return __builtin_bswap16(value);
+}
+
+// [waw-decomp] 2026-12-08 stale W-1: the film pass's numbers at its own draw. postfx_color takes colorBias,
+// colorTintBase and colorTintDelta as code pixel constants (LogFilm's comment); which code constants those are is
+// learned once, by value, from the first draw whose constants equal the front end's current view's film (FilmOf's
+// numbers), and logged. Until then (or with no ngl_vk per-view post effects) nothing is kept and the swap's film
+// stands.
+struct FilmCodes {
+  int bias = -1, base = -1, delta = -1;  // code constant numbers
+  bool logged = false;
+};
+FilmCodes g_film_codes;
+// [waw-decomp] 2026-12-08 stale W-1: frames whose film came from the film pass's draw (whole picture) and views given
+// their own (split screen), for the A/B
+struct FilmAtDrawCounts {
+  uint64_t whole = 0, views = 0;
+  uint64_t misfit = 0;  // views whose film rect misses every world viewport by over 1% (thread2's review)
+  int logged = 0;
+};
+FilmAtDrawCounts g_film_at_draw;
+bool FilmFromFrontEnd(const uint8_t* base, float bias[4], float tint_base[3], float tint_delta[3]);
+
+void KeepDrawnFilm(const uint8_t* base, uint32_t state, uint32_t pass, float left, float top, float right,
+                   float bottom, Frame& f) {
+  const uint32_t device = Load32(base, state + kStatePrim + kPrimDevice);
+  if (!Readable(device) || !Readable(pass)) return;
+  struct Code {
+    uint32_t code;
+    float v[4];
+  };
+  std::vector<Code> codes;
+  ForEachArgument(base, pass, [&](uint32_t arg_type, uint32_t destination, uint32_t word1) {
+    if (arg_type != kArgCodePixelConst || destination >= 252) return;
+    Code c{word1 >> 16, {}};
+    for (uint32_t k = 0; k < 4; ++k)
+      c.v[k] = LoadF32(base, device + kDevicePixelConstants + 16u * destination + 4u * k);
+    codes.push_back(c);
+  });
+  if (g_film_codes.bias < 0) {
+    float bias[4], tint_base[3], tint_delta[3];
+    if (!FilmFromFrontEnd(base, bias, tint_base, tint_delta)) return;
+    auto same = [](const float* a, const float* b, int n) {
+      for (int k = 0; k < n; ++k)
+        if (!(std::fabs(a[k] - b[k]) <= 1e-6f * std::max(1.0f, std::fabs(b[k])))) return false;
+      return true;
+    };
+    FilmCodes found;
+    for (const Code& c : codes) {
+      if (found.bias < 0 && same(c.v, bias, 4)) found.bias = int(c.code);
+      else if (found.base < 0 && same(c.v, tint_base, 3)) found.base = int(c.code);
+      else if (found.delta < 0 && same(c.v, tint_delta, 3)) found.delta = int(c.code);
+    }
+    if (found.bias < 0 || found.base < 0 || found.delta < 0) return;
+    g_film_codes = found;
+    REXLOG_INFO("waw: native side: the film pass's code constants learned: colorBias {:#x}, colorTintBase {:#x}, "
+                "colorTintDelta {:#x} ({} code pixel constants in the pass)", found.bias, found.base, found.delta,
+                codes.size());
+  }
+  DrawnFilm film;
+  int got = 0;
+  for (const Code& c : codes) {
+    if (int(c.code) == g_film_codes.bias) std::copy(c.v, c.v + 4, film.color_bias), got |= 1;
+    if (int(c.code) == g_film_codes.base) std::copy(c.v, c.v + 3, film.tint_base), got |= 2;
+    if (int(c.code) == g_film_codes.delta) std::copy(c.v, c.v + 3, film.tint_delta), got |= 4;
+  }
+  if (got != 7) return;
+  film.rect[0] = left, film.rect[1] = top, film.rect[2] = right, film.rect[3] = bottom;
+  f.films.push_back(film);
+}
+
+// [split-detail] 2026-12-23: in split screen the game draws each view's 2D (HUD, fades) in the view's own pixels, with
+// the device's viewport at that view (state + kStateViewport). Direct3D moves it there and cuts it off at the view's
+// edges. None: the 2D is for the whole screen.
+std::optional<split_screen::ViewClip> ViewOf2D(const uint8_t* base, uint32_t state) {
+  const f2::DrawSizes game = f2::DrawSizesNow();
+  std::array<int32_t, 4> viewport{};
+  for (uint32_t k = 0; k < 4; ++k) viewport[k] = static_cast<int32_t>(Load32(base, state + kStateViewport + 4u * k));
+  return split_screen::ViewClip::OfViewport(viewport, game.screen_width, game.screen_height);
+}
+
+// Moves the corners from `start` on into their view and cuts them to it.
+void PutInView(const split_screen::ViewClip& view, size_t start, std::vector<Corner2D>& corners) {
+  const std::vector<Corner2D> drawn(corners.begin() + static_cast<std::ptrdiff_t>(start), corners.end());
+  corners.resize(start);
+  for (size_t i = 0; i + 2 < drawn.size(); i += 3) view.Add(drawn[i], drawn[i + 1], drawn[i + 2], corners);
+  static std::set<std::array<float, 4>> logged;   // each view once
+  if (logged.size() < 8 && logged.insert({view.Left(), view.Top(), view.Width(), view.Height()}).second)
+    REXLOG_INFO("waw: native side: 2D of a view at {:.0f} {:.0f}, {:.0f}x{:.0f}: moved there and cut to it",
+                view.Left(), view.Top(), view.Width(), view.Height());
 }
 
 void Keep2D(const uint8_t* base, uint32_t state, uint32_t arguments, Frame& f) {
@@ -2156,8 +2987,14 @@ void Keep2D(const uint8_t* base, uint32_t state, uint32_t arguments, Frame& f) {
   const uint32_t vertex_count = Readable(arguments) ? Load32(base, arguments) : 0;
   const uint32_t triangles = Readable(arguments) ? Load32(base, arguments + 4u) : 0;
   if (!Readable(material) || !Readable(pass) || !Readable(indices) || !Readable(vertices) || triangles == 0 ||
-      vertex_count == 0 || vertex_count > 0x10000u || f.corners_2d.size() + 3u * triangles > kMax2DCorners) {
+      vertex_count == 0 || vertex_count > 0x10000u) {
     ++f.left_unread;
+    return;
+  }
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A2): a draw that would take the frame's 2D past what ngl_vk draws in one call
+  // is left out whole (counted), the draws before it kept: the frame's corners never pass kMax2DCorners
+  if (f.corners_2d.size() + 3u * triangles > kMax2DCorners) {
+    ++f.left_over_cap;
     return;
   }
   // the corners first: a whole-screen quad says how large the screen is, kept or not
@@ -2180,8 +3017,22 @@ void Keep2D(const uint8_t* base, uint32_t state, uint32_t arguments, Frame& f) {
     left = std::min(left, c.x), right = std::max(right, c.x), top = std::min(top, c.y), bottom = std::max(bottom, c.y);
     f.corners_2d.push_back(c);
   }
-  if (left <= 1.0f && top <= 1.0f && right * bottom > f.screen_width * f.screen_height && right < 8192.0f &&
-      bottom < 8192.0f) {
+  // [split-detail] 2026-12-23: a view's 2D goes to its view
+  if (const std::optional<split_screen::ViewClip> view = ViewOf2D(base, state)) {
+    PutInView(*view, start, f.corners_2d);
+    if (f.corners_2d.size() > kMax2DCorners) {   // cutting can make more triangles
+      f.corners_2d.resize(start);
+      ++f.left_over_cap;
+    }
+    if (f.corners_2d.size() == start) return;
+    left = 1e30f, top = 1e30f, right = -1e30f, bottom = -1e30f;
+    for (size_t i = start; i < f.corners_2d.size(); ++i) {
+      const Corner2D& c = f.corners_2d[i];
+      left = std::min(left, c.x), right = std::max(right, c.x);
+      top = std::min(top, c.y), bottom = std::max(bottom, c.y);
+    }
+  } else if (left <= 1.0f && top <= 1.0f && right * bottom > f.screen_width * f.screen_height && right < 8192.0f &&
+             bottom < 8192.0f) {
     f.screen_width = right;
     f.screen_height = bottom;
   }
@@ -2191,22 +3042,59 @@ void Keep2D(const uint8_t* base, uint32_t state, uint32_t arguments, Frame& f) {
     f.blur = std::max(f.blur, static_cast<float>(f.corners_2d[start].color >> 24) / 255.0f);
   // "cinematic": the loading screen's movie, a new picture each frame in the video's own planes (run r5b1 decoded them
   // as textures until ngl_vk's room was full); left out, as what the game's GPU made
-  const bool gpu_made = name.rfind("glow_", 0) == 0 || name.rfind("filter_", 0) == 0 ||
-                        name.rfind("postfx", 0) == 0 || name.rfind("feedback", 0) == 0 || name == "cinematic";
+  if (name.rfind("postfx_color", 0) == 0 && REXCVAR_GET(waw_native_film_at_draw))  // stale W-1
+    KeepDrawnFilm(base, state, pass, left, top, right, bottom, f);
+  // [waw-decomp] 2026-12-14 movies: "cinematic" kept when its planes are found (MoviePlanes)
+  std::array<std::array<uint32_t, 6>, 4> planes{};
+  const bool movie = name == "cinematic" && REXCVAR_GET(waw_native_movies) &&
+                     MoviePlanes(base, Load32(base, state + kStatePrim + kPrimDevice), pass, planes);
+  const bool gpu_made = !movie && ReadsTheGamesPictures(base, pass);
   const bool additive = ((bits >> 4) & 0xFu) == kBlendOne;
-  if (gpu_made || additive || (bits & kWritesColor) == 0) {
+  if (gpu_made || additive || (bits & DrawWrites::kColor) == 0) {
     f.corners_2d.resize(start);
     ++(gpu_made ? f.left_gpu_made : additive ? f.left_additive : f.left_no_color);
     return;
   }
   Draw2D& d = f.draws_2d.emplace_back();
   d.first_corner = static_cast<uint32_t>(start);
-  d.corner_count = 3u * triangles;
+  d.corner_count = static_cast<uint32_t>(f.corners_2d.size() - start);
   d.material = material;
   d.opaque = (bits & 0xFu) == 0;
   const uint32_t device = Load32(base, state + kStatePrim + kPrimDevice);
+  if (movie) {  // [waw-decomp] 2026-12-14 movies
+    d.movie = true;
+    d.planes = planes;
+    // the movie covers the screen exactly; the title's overlays drift past its right edge (1342 to 2302 wide, runs
+    // waw-l60mv / w60mv), and the largest quad's size then pressed the whole 2D to the left
+    if (left <= 1.0f && top <= 1.0f && right >= 320.0f && bottom >= 200.0f) {
+      f.movie_width = right;
+      f.movie_height = bottom;
+    }
+    return;
+  }
   const int slot = ColorMapSlot(base, material, pass);
-  if (Readable(device)) DeviceTexture(base, device, slot >= 0 ? uint32_t(slot) : 0u, d.fetch);
+  if (slot >= 0 && Readable(device)) DeviceTexture(base, device, uint32_t(slot), d.fetch);  // else its color alone
+}
+
+// [split-detail] 2026-12-23: black where no view shows, as on the consoles. The 3D picture starts from the level's fog
+// color (ngl_vk_set_clear_color) and split screen's views don't cover it all. Put before the 2D, which goes on top.
+void PaintBars(const split_screen::ViewPlaces& places, float screen_width, float screen_height,
+               std::vector<ngl_vk_vertex>& quads) {
+  std::vector<ngl_vk_vertex> bars;
+  for (const std::array<float, 4>& part : places.BarFractions()) {
+    const float left = part[0] * screen_width, top = part[1] * screen_height;
+    const float right = part[2] * screen_width, bottom = part[3] * screen_height;
+    const std::array<std::pair<float, float>, 6> corners{{{left, top}, {right, top}, {left, bottom},
+                                                          {left, bottom}, {right, top}, {right, bottom}}};
+    for (const auto& [x, y] : corners) {
+      ngl_vk_vertex v{};
+      v.x = x;
+      v.y = y;
+      v.color = 0xFF000000u;
+      bars.push_back(v);
+    }
+  }
+  if (quads.size() + bars.size() <= kMax2DCorners) quads.insert(quads.begin(), bars.begin(), bars.end());
 }
 
 // The kept 2D as ngl_vk's quads (Keep2D), and on a saved frame one line of what they are.
@@ -2214,7 +3102,7 @@ void Quads2D(const uint8_t* base, uint64_t frame, bool saved, const Frame& kept,
   std::string names;
   for (size_t k = 0; k < kept.draws_2d.size(); ++k) {
     const Draw2D& d = kept.draws_2d[k];
-    const uint32_t texture = TextureFor(base, d.fetch);
+    const uint32_t texture = d.movie ? MovieTexture(base, d.planes) : TextureFor(base, d.fetch);  // 12-14 movies
     for (uint32_t i = 0; i < d.corner_count; ++i) {
       const Corner2D& c = kept.corners_2d[d.first_corner + i];
       ngl_vk_vertex v{};
@@ -2246,9 +3134,10 @@ void Quads2D(const uint8_t* base, uint64_t frame, bool saved, const Frame& kept,
   }
   if (saved) {
     REXLOG_INFO("waw: native Vulkan: frame {}: 2D: {} draws kept ({} corners); left out: {} reading the game's GPU "
-                "pictures, {} additive, {} writing no color, {} unread; the screen {:.0f}x{:.0f} from its whole-screen "
-                "quads (0: none, 1280x720 taken); blur {:.2f}; the first: {}", frame, kept.draws_2d.size(), out.size(),
-                kept.left_gpu_made, kept.left_additive, kept.left_no_color, kept.left_unread, kept.screen_width,
+                "pictures, {} additive, {} writing no color, {} unread, {} past the cap; the screen {:.0f}x{:.0f} from "
+                "its whole-screen quads (0: none, 1280x720 taken); blur {:.2f}; the first: {}", frame,
+                kept.draws_2d.size(), out.size(), kept.left_gpu_made, kept.left_additive, kept.left_no_color,
+                kept.left_unread, kept.left_over_cap, kept.screen_width,
                 kept.screen_height, kept.blur, names.empty() ? std::string("none") : names);
   }
 }
@@ -2257,8 +3146,36 @@ void Quads2D(const uint8_t* base, uint64_t frame, bool saved, const Frame& kept,
 // word: destination ONE (2) is added (the PC zones' "mc_sky_noncubemap_add" skies, Makin's and Nacht der Untoten's
 // moon glow, read in the Steam copy's zone names: every campaign level's sky is a skybox model, none a cube), else by
 // its alpha. ngl_vk's add is behind + color x alpha: source ONE draws with an opaque alpha come out the same.
-uint32_t BlendOf(uint32_t state_bits) {
-  return ((state_bits >> 4) & 0xFu) == 2u ? NGL_VK_BLEND_ADD : NGL_VK_BLEND_ALPHA;
+// [acct2-bro] 2026-11-28 iw3fix1128 (C8): BlendOf is now BlendFor, for every blended 3D draw (it was the sky's alone:
+// the world's and the models' blended draws were all drawn by alpha). GFXS0's factors (bits 0-3 source, 4-7
+// destination: 1 zero, 2 one, 3 source color, 5 source alpha, 6 one less source alpha, 8 one less destination alpha,
+// 9 destination color) and its operation (bits 8-10: 1 add, 2 subtract, 3 reverse subtract, 4 min, 5 max), as the mod
+// tools' statemaps write them (KisakCOD's r_state.h has the same fields):
+//   - multiply.sm (zero, source color) and (destination color, zero): behind x color, NGL_VK_BLEND_MULTIPLY (behind x
+//     color + behind x (1 - alpha)) over a copy of the map with alpha 1 (Call of Duty 2's 1,3 / 9,1);
+//   - premulalpha.sm (one, one less source alpha): color + behind x (1 - alpha), NGL_VK_BLEND_PREMULTIPLIED;
+//   - one, one: behind + color, NGL_VK_BLEND_ADD (behind + color x alpha) over a copy with alpha 1 (CoD2's 4z9);
+//   - any other destination one (source alpha, one less destination alpha): NGL_VK_BLEND_ADD, as the sky's before;
+//   - reverse subtract onto destination one: behind - color x alpha, NGL_VK_BLEND_SUBTRACT;
+//   - the rest (source alpha, one less source alpha; and subtract, min, max, which ngl_vk has no pipeline for): by
+//     alpha, as before.
+struct BlendKind {
+  uint32_t blend = NGL_VK_BLEND_ALPHA;
+  bool opaque_map = false;  // drawn over the map's copy with alpha 1 (BakedTextureFor's opaque)
+};
+BlendKind BlendFor(uint32_t state_bits) {
+  const uint32_t source = state_bits & 0xFu, destination = (state_bits >> 4) & 0xFu;
+  const uint32_t operation = (state_bits >> 8) & 7u;
+  constexpr uint32_t kZero = 1, kOne = 2, kSourceColor = 3, kSourceAlpha = 5, kInverseSourceAlpha = 6;
+  constexpr uint32_t kDestinationColor = 9, kReverseSubtract = 3;
+  if (operation > kReverseSubtract || operation == 2) return {};
+  if (operation == kReverseSubtract)
+    return destination == kOne && source == kSourceAlpha ? BlendKind{NGL_VK_BLEND_SUBTRACT, false} : BlendKind{};
+  if ((source == kZero && destination == kSourceColor) || (source == kDestinationColor && destination == kZero))
+    return {NGL_VK_BLEND_MULTIPLY, true};
+  if (source == kOne && destination == kInverseSourceAlpha) return {NGL_VK_BLEND_PREMULTIPLIED, false};
+  if (destination == kOne) return {NGL_VK_BLEND_ADD, source == kOne};
+  return {};
 }
 
 uint32_t AlphaOf(uint32_t state_bits) {
@@ -2273,14 +3190,32 @@ uint32_t AlphaOf(uint32_t state_bits) {
 // (1/255) above it. ngl_vk's cut can't draw the other functions (never, less, equal, less or equal, not equal), so
 // those draws keep the state word's test (AlphaOf). Returns whether the device's test was taken.
 constexpr uint32_t kAlphaGreater = 4, kAlphaGreaterOrEqual = 6, kAlphaAlways = 7;  // RB_COLORCONTROL bits 0-2
+constexpr uint32_t kAlphaLess = 1, kAlphaLessOrEqual = 3;  // [acct2-bro] 2026-11-28 iw3fix1128 (C8)
 
-bool AlphaTestOf(const MeshDraw& m, ngl_vk_mesh_draw& d) {
+// [acct2-bro] 2026-11-28 iw3fix1128 (C8): "less" and "less or equal" (IW3's GFXS0_ATEST_LT_128) were left to the
+// state word's test, at or above one half: exactly the texels the game drops. They are drawn now with `turned` set:
+// the caller gives the draw its map's copy with alpha 1 - alpha (BakedTextureFor), and alpha < r is 1 - alpha >
+// 1 - r, so the cut is 1 - r one step up (less), or 1 - r (less or equal). The filtered alpha turns the same way
+// (1 - x is linear), and an alpha-tested opaque draw uses its alpha for nothing else.
+bool AlphaTestOf(const MeshDraw& m, ngl_vk_mesh_draw& d, bool& turned) {
+  turned = false;
   if (!m.device_alpha || d.alpha == NGL_VK_ALPHA_BLEND || !REXCVAR_GET(waw_native_device_alpha)) return false;
   const uint32_t function = m.color_control & 7u;
   const bool on = (m.color_control & 8u) != 0;
   const float reference = std::isfinite(m.alpha_ref) ? std::clamp(m.alpha_ref, 0.0f, 1.0f) : 0.5f;
   if (!on || function == kAlphaAlways || (function == kAlphaGreaterOrEqual && reference <= 0.0f)) {
     d.alpha = NGL_VK_ALPHA_OPAQUE;
+    return true;
+  }
+  if (function == kAlphaLessOrEqual && reference >= 1.0f) {  // every texel kept
+    d.alpha = NGL_VK_ALPHA_OPAQUE;
+    return true;
+  }
+  if ((function == kAlphaLess || function == kAlphaLessOrEqual) && !m.layer) {
+    turned = true;
+    d.alpha = NGL_VK_ALPHA_TEST;
+    const float cut = 1.0f - reference + (function == kAlphaLess ? 1.0f / 255.0f : 0.0f);
+    d.alpha_cut = std::clamp(cut, 1.0f / 255.0f, 1.0f);
     return true;
   }
   if (function != kAlphaGreater && function != kAlphaGreaterOrEqual) return false;
@@ -2371,26 +3306,116 @@ void ModelLightRows(const MeshDraw& m, bool sun, ngl_vk_mesh_draw& d) {
   for (int k = 0; k < 3; ++k) d.light_color[k] = sun ? d.light_color[k] * std::clamp(share, 0.0f, 1.0f) : 0.0f;
 }
 
+// The share of its lamp that the game worked out for a model beforehand: the alpha of its block of the model lighting
+// texture, read by the normal as the block's colors are (ModelLightRows). The blend of the eight texels by
+// (1 +- t.x)(1 +- t.y)(1 +- t.z) / 8 written out: 1, x, y, z, xy, yz, zx, xyz (ngl_vk.h lamp_baked). All 0 for a model
+// whose block couldn't be read: the lamp then lights it only where its shadow map says so.
+void LampShareOf(const MeshDraw& m, float baked[8]) {
+  std::fill(baked, baked + 8, 0.0f);
+  if (!m.model_light) return;
+  for (int corner = 0; corner < 8; ++corner) {
+    const float x = (corner & 1) ? 1.0f : -1.0f, y = (corner & 2) ? 1.0f : -1.0f, z = (corner & 4) ? 1.0f : -1.0f;
+    const float signs[8] = {1.0f, x, y, z, x * y, y * z, z * x, x * y * z};
+    for (int k = 0; k < 8; ++k) baked[k] += signs[k] * m.light_texels[corner][3] / 8.0f;
+  }
+}
+
+// A draw into a lamp's shadow map: its shape, the holes its alpha test cuts, and the side the game drops (a lampshade
+// is drawn from its outside only, so the lamp in it shines through its inside). False when it has no mesh.
+bool LampCasterDraw(const uint8_t* base, const MeshDraw& m, uint32_t& built, ngl_vk_mesh_draw& d) {
+  d = ngl_vk_mesh_draw{};
+  // as SetMeshes: corners given frame by frame only with the window's picture; a saved frame's mesh has them itself
+  d.mesh = NativeVulkanOn() && m.surface_type == kSkinnedSurfaceType ? SkinnedMeshFor(base, m, built, d.corners)
+                                                                     : MeshFor(base, m, built);
+  if (d.mesh == 0) return false;
+  d.texture = TextureFor(base, m.color_fetch);
+  const uint32_t word_alpha = AlphaOf(m.state_bits) == NGL_VK_ALPHA_TEST ? NGL_VK_ALPHA_TEST : NGL_VK_ALPHA_OPAQUE;
+  d.alpha = word_alpha;
+  bool turned = false;
+  if (AlphaTestOf(m, d, turned) && turned) {  // as SetMeshes: a "less than" test over the map's turned copy
+    const uint32_t map = d.texture != 0 ? BakedTextureFor(base, m.color_fetch, kNoTint, false, false, true) : 0;
+    if (map != 0) {
+      d.texture = map;
+    } else {
+      d.alpha = word_alpha;
+      d.alpha_cut = 0.0f;
+    }
+  }
+  DroppedSide::Give(base, m.state_bits, d);
+  std::memcpy(d.world, m.world, sizeof d.world);
+  std::memcpy(d.view_projection, m.view_projection, sizeof d.view_projection);
+  TurnDepthOver(d.view_projection);
+  return true;
+}
+
+// How far the game moves a shadow caster away from its light (82432DC8, state bits 0x30): sm_polygonOffsetScale and
+// sm_polygonOffsetBias; the dvars' own defaults (2 and 0.5) when they aren't found. slope: GameOffset's (82431440).
+struct ShadowOffset {
+  float scale = 2.0f, bias = 0.5f;
+};
+ShadowOffset ReadShadowOffset(const uint8_t* base, bool slope) {
+  constexpr uint32_t kBiasDvar = 0x84E4B33Cu, kScaleDvar = 0x84E4B038u;  // dvar_s pointers
+  ShadowOffset offset;
+  const uint32_t bias = Load32(base, kBiasDvar), scale = Load32(base, kScaleDvar);
+  if (Readable(bias) && Readable(scale) && GuestText(base, Load32(base, bias)) == "sm_polygonOffsetBias" &&
+      GuestText(base, Load32(base, scale)) == "sm_polygonOffsetScale") {
+    const float read_bias = LoadF32(base, bias + kDvarCurrent), read_scale = LoadF32(base, scale + kDvarCurrent);
+    if (std::isfinite(read_bias) && std::isfinite(read_scale)) offset = {read_scale, read_bias};
+  }
+  if (!slope) offset = {0.0f, 2.0f * offset.bias};
+  return offset;
+}
+
 // Hands the kept frame's draws to ngl_vk; the summary says what was made.
 std::string SetMeshes(const uint8_t* base, const Frame& kept) {
   std::vector<ngl_vk_mesh_draw> draws;
   draws.reserve(kept.meshes.size() + 8);
+  LampFrame lamps(base, kept.lamp_shadow_maps);
+  uint32_t lamp_lit = 0, lamp_not_drawn = 0;  // draws given their lamp, and those whose lamp can't be drawn
+  uint32_t lamp_without_share = 0;  // world draws of a lamp without the lightmap that holds its share
+  uint32_t lamp_other_offset = 0;   // casters whose pass asks for another offset than the shadow maps'
   const int test = REXCVAR_GET(waw_debug_native_light_test);
   // [waw-decomp-waw] 2026-11-11 round 4: the sky box first (KeepSky, SkyBoxFor), with the first world draw's
   // view-projection; not with the light test's 11
   uint32_t sky_faces = 0, sky_draws = 0, water_draws = 0;  // water_draws: round 10
+  uint32_t sky_own_view = 0;  // [waw-decomp] 2026-12-08 stale W-2: sky models through their own viewport's view
   const float* world_view = nullptr;  // the first world draw's view-projection, for a sky pass without its own
   for (const MeshDraw& m : kept.meshes)
     if (m.stride == kWorldStride && !m.sky) {
       world_view = m.view_projection;
       break;
     }
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D2): each view's place and its first world draw (its sky box)
+  const split_screen::ViewPlaces places = PlacesOfViews(kept.meshes);  // [split-detail] 2026-12-22
+  std::map<std::array<int32_t, 4>, const MeshDraw*> views;
+  for (const MeshDraw& m : kept.meshes)
+    if (m.stride == kWorldStride) views.emplace(m.viewport, &m);
+  {
+    const std::string seen = places.Text();
+    if (seen != g_split.last) {
+      g_split.last = seen;
+      REXLOG_INFO("waw: native side: iw3fix: the world draws' viewports now: {}", seen);
+    }
+    g_split.frames_split += places.Split();
+  }
   if (kept.sky && test != 11) {
     const auto world = std::find_if(kept.meshes.begin(), kept.meshes.end(),
                                     [](const MeshDraw& m) { return m.stride == kWorldStride; });
     if (const SkyBox* box = SkyBoxFor(base, kept.sky_fetch); box != nullptr && world != kept.meshes.end()) {
-      AddSkyBox(*box, world->view_projection, draws);
-      sky_faces = 6;
+      if (places.Split()) {  // [acct2-bro] b2 (D2): one box for each view, through its own draws'
+        for (const auto& [v, first] : views) {
+          std::vector<ngl_vk_mesh_draw> faces;
+          AddSkyBox(*box, first->view_projection, faces);
+          for (ngl_vk_mesh_draw& face : faces) {
+            places.MoveInto(v, face.view_projection);
+            places.AddDraw(v, face, draws);
+          }
+          sky_faces += 6;
+        }
+      } else {
+        AddSkyBox(*box, world->view_projection, draws);
+        sky_faces = 6;
+      }
     }
   }
   uint32_t built = 0, failed = 0, textured = 0, lightmapped = 0, blended = 0, models = 0, sunlit = 0;
@@ -2401,6 +3426,13 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
   // the state word's, and alpha-tested draws whose function ngl_vk can't draw
   uint32_t device_tests = 0, device_unlike = 0, device_undrawable = 0;
   const int only_surface = REXCVAR_GET(waw_debug_native_only_surface);
+  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the game's polygon offset this frame (GameDepthState); its slope part
+  // on ngl_vk's decal pipelines (n 1's: -1 x r_polygonOffsetScale turned over, so r_polygonOffsetScale)
+  const GameOffset game_offset = ReadGameOffset(base);
+  ngl_vk_set_decal_depth_bias(0.0f, game_offset.known && game_offset.slope ? game_offset.scale : 0.0f);
+  static uint64_t order_frame = 0;  // waw_debug_native_decal_order: every 600 frames (DecalOrder)
+  const bool order = REXCVAR_GET(waw_debug_native_decal_order) && ++order_frame % 600u == 300u;
+  std::vector<OrderDraw> order_draws;
   for (const MeshDraw& m : kept.meshes) {
     if (only_surface >= 0 && m.surface_type != static_cast<uint32_t>(only_surface)) continue;
     uint32_t frame_corners = 0;  // [waw-decomp-waw] 2026-11-11 round 5: SkinnedMeshFor, with the window's picture
@@ -2425,8 +3457,21 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
     d.tint = 0x7F7F7Fu;  // a draw without a texture: mid grey (not 0x808080: bit 23 is one of ngl_vk's flags)
     d.texture = test == 3 ? WhiteTexture() : TextureFor(base, m.color_fetch);
     d.alpha = AlphaOf(m.state_bits);
+    if (REXCVAR_GET(waw_native_one_side)) DroppedSide::Give(base, m.state_bits, d);
     const uint32_t word_alpha = d.alpha;  // [waw-decomp/waw2] 2026-11-23 round 7: the device's test (AlphaTestOf)
-    if (AlphaTestOf(m, d)) {
+    bool turned = false;                  // [acct2-bro] 2026-11-28 iw3fix1128 (C8): a "less than" test
+    if (AlphaTestOf(m, d, turned)) {
+      // [acct2-bro] 2026-11-28 iw3fix1128 (C8): over the map's copy with alpha 1 - alpha; without one (no map, the
+      // light test's 3, or no room), the state word's test as before
+      const uint32_t turned_map =
+          turned && test != 3 && d.texture != 0 ? BakedTextureFor(base, m.color_fetch, kNoTint, false, false, true) : 0;
+      if (turned && turned_map != 0) {
+        d.texture = turned_map;
+        ++g_iwfix_draws.turned;
+      } else if (turned) {
+        d.alpha = word_alpha;
+        d.alpha_cut = 0.0f;
+      }
       ++device_tests;
       const bool half = d.alpha != NGL_VK_ALPHA_TEST || std::fabs(d.alpha_cut - 0.5f) < 1.5f / 255.0f;
       if (d.alpha != word_alpha || !half) {
@@ -2458,7 +3503,7 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
       d.shading = NGL_VK_SHADE_VERTEX_COLOR;
       d.light_once = 1;
       for (int k = 0; k < 3; ++k) d.light_color[k] = 0.0f;
-      if (d.alpha == NGL_VK_ALPHA_BLEND) d.blend = BlendOf(m.state_bits);  // [waw-decomp/waw2] round 8: add too
+      // [waw-decomp/waw2] round 8: add too; [acct2-bro] 2026-11-28 iw3fix1128 (C8): BlendFor, below, for every draw
       float reach = 0.0f;  // the placement's largest scale x the model's farthest corner
       for (int j = 0; j < 3; ++j)
         reach = std::max(reach, std::sqrt(m.world[4 * j] * m.world[4 * j] + m.world[4 * j + 1] * m.world[4 * j + 1] +
@@ -2468,15 +3513,30 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
       for (int k = 0; k < 15; ++k)
         if (k % 4 != 3) d.world[k] *= scale;  // the three axes and the move from the eye: the same ways, farther
       if (m.sky_view_missing) {
-        if (world_view == nullptr) continue;
-        std::memcpy(d.view_projection, world_view, sizeof(d.view_projection));
+        const float* sky_view = world_view;  // [waw-decomp] 2026-12-08 stale W-2: its own viewport's first world draw
+        if (REXCVAR_GET(waw_native_sky_view_per_view))
+          if (const auto own = views.find(m.viewport); own != views.end()) {
+            sky_view = own->second->view_projection;
+            ++sky_own_view;
+          }
+        if (sky_view == nullptr) continue;
+        std::memcpy(d.view_projection, sky_view, sizeof(d.view_projection));
       }
+      // [acct2-bro] 2026-11-28 iw3fix1128 (C8): behind everything, not at 16,384; a blended layer just before the dome
+      SkyAtFarDepth(d.view_projection, d.alpha == NGL_VK_ALPHA_BLEND ? kSkyLayerDepth : kSkyDepth);
       ++sky_draws;
     } else if (m.water && m.stride == kWorldStride) {
-      // [waw-decomp/waw2] 2026-11-24 round 10: water in its own color, unlit (WaterColorOf), not its foam texture
+      // [waw-decomp/waw2] 2026-11-24 round 10: still water in one color, unlit (WaterColorOf), not its color map
       if (const uint32_t solid = SolidTexture(m.water_rgb)) d.texture = solid;
       d.shading = NGL_VK_SHADE_UNLIT;
       ++water_draws;
+    } else if (m.light_pass.IsOne()) {
+      d.shading = NGL_VK_SHADE_LIGHT;
+      m.light_pass.Light(d);
+      if (m.light_pass.kind() == LightPass::Kind::kSpot && !lamps.Light(m.lamp, NGL_VK_LAMP_SHARE_CONE, d)) {
+        ++lamp_not_drawn;
+        continue;
+      }
     } else if (m.stride == kWorldStride) {
       // the world: the lightmap's color plus the sun's by the share the lightmap's alpha gives it (LightmapFor)
       d.lightmap = test == 2 ? 0 : LightmapFor(base, m);
@@ -2485,6 +3545,9 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
         d.lit = 1;
         d.lightmap_scale = test == 5 ? 1.0f : test == 6 ? 4.0f : kLightmapScale;
         for (int k = 0; k < 3; ++k) d.light_color[k] /= d.lightmap_scale;  // the sun itself is not scaled
+        if (m.lamp.IsOne())
+          ++(lamps.Light(m.lamp, NGL_VK_LAMP_SHARE_LIGHTMAP, d) ? lamp_lit : lamp_not_drawn);
+        lamp_without_share += m.lamp.IsOne() && m.sun_map_fetch[0] == 0;
         ++lightmapped;
       }
     } else {
@@ -2497,6 +3560,10 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
         ++model_lit;
       } else {
         for (int k = 0; k < 3; ++k) d.ambient[k] = kModelAmbient;
+      }
+      if (m.lamp.IsOne()) {
+        LampShareOf(m, d.lamp_baked);
+        ++(lamps.Light(m.lamp, NGL_VK_LAMP_SHARE_NORMAL, d) ? lamp_lit : lamp_not_drawn);
       }
       ++models;
     }
@@ -2511,19 +3578,48 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
       if (baked != 0) d.texture = baked;
       if (baked != 0 && m.layer_cut) d.alpha = NGL_VK_ALPHA_OPAQUE;
     }
+    // [acct2-bro] 2026-11-28 iw3fix1128 (C8): a blended draw goes on as its state word's factors say (BlendFor); a
+    // ONE + ONE or multiply draw over its map's copy with alpha 1 (not water's one color, nor a layered draw's tinted
+    // map, nor the light test's white)
+    if (d.alpha == NGL_VK_ALPHA_BLEND) {
+      const BlendKind kind = BlendFor(m.state_bits);
+      d.blend = kind.blend;
+      const bool opaque_map = m.light_pass.IsOne() ? m.light_pass.covers_its_surface() : kind.opaque_map;
+      if (opaque_map && !m.water && !layered && test != 3 && d.texture != 0) {
+        if (const uint32_t opaque = BakedTextureFor(base, m.color_fetch, kNoTint, false, true)) d.texture = opaque;
+      }
+      ++(d.blend == NGL_VK_BLEND_MULTIPLY        ? g_iwfix_draws.multiply
+         : d.blend == NGL_VK_BLEND_PREMULTIPLIED ? g_iwfix_draws.premultiplied
+         : d.blend == NGL_VK_BLEND_SUBTRACT      ? g_iwfix_draws.subtract
+         : d.blend == NGL_VK_BLEND_ADD           ? (kind.opaque_map ? g_iwfix_draws.one_one : g_iwfix_draws.add)
+                                                 : g_iwfix_draws.alpha);
+    }
+    if (!m.sky) {  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): its depth state (GameDepthState)
+      OrderDraw o;
+      if (order) std::memcpy(o.before, d.view_projection, sizeof o.before);
+      o.move = GameDepthState(m, game_offset, d);
+      if (order && m.stride == kWorldStride && order_draws.size() < 8192) {
+        o.m = &m;
+        std::memcpy(o.world, d.world, sizeof o.world);
+        std::memcpy(o.after, d.view_projection, sizeof o.after);
+        o.wall = d.alpha != NGL_VK_ALPHA_BLEND && (m.state_bits1 & (kGfxs1DepthWrite | kGfxs1PolygonOffset)) == 1u;
+        if (o.wall || o.move != 0.0f || d.blend == NGL_VK_BLEND_DECAL) order_draws.push_back(o);
+      }
+    }
+    places.MoveInto(m.viewport, d.view_projection);  // [acct2-bro] b2 (D2): its player's part
+    g_split.placed += places.IsPart(m.viewport);
     sunlit += sun;
     textured += d.texture != 0;
     blended += d.alpha == NGL_VK_ALPHA_BLEND;
-    draws.push_back(d);
+    places.AddDraw(m.viewport, d, draws);
     if (m.sky) {  // [waw-decomp/waw2] 2026-11-24 round 8 (draft): a transition sky's second map over its first
       ngl_vk_mesh_draw second_map;
-      if (SkyTransitionDraw(base, m, d, second_map)) draws.push_back(second_map);
+      if (SkyTransitionDraw(base, m, d, second_map)) places.AddDraw(m.viewport, second_map, draws);
     }
     // [waw-decomp-waw] 2026-11-11 round 3: a layered world draw's second layer, drawn again over the first, lit the
     // same way, mixed in by its corners' share (LayerOf); not with the light tests 3 (no color maps) and 8
     if (layered) {
       const uint32_t layer_mesh = LayerMeshFor(base, m, built);
-      static constexpr float kNoTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
       const uint32_t layer_texture = BakedTextureFor(base, m.layer_fetch, test == 10 ? kNoTint : m.layer_tint, false);
       static int logged_alpha = 0;  // [waw-decomp-waw] 2026-11-11 round 4: how much the second map's alpha would take
       if (logged_alpha < 6 && layer_texture != 0) {
@@ -2544,14 +3640,52 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
         // times the second map's own alpha (ngl_vk's corner_alpha 2, proposed; a map opaque everywhere: the same)
         second.corner_alpha = NGL_VK_CORNER_TIMES_MAP;
 #endif
-        draws.push_back(second);
+        places.AddDraw(m.viewport, second, draws);
         ++layers;
       }
     }
   }
+  for (const uint32_t map : lamps.maps_in_use()) {
+    lamps.BeginMap();
+    for (const MeshDraw& m : kept.lamp_casters) {
+      ngl_vk_mesh_draw caster;
+      if (m.lamp_map != map || !LampCasterDraw(base, m, built, caster)) continue;
+      lamps.AddCaster(caster);
+      lamp_other_offset += (m.state_bits1 & kGfxs1PolygonOffset) != kGfxs1PolygonOffset;
+    }
+  }
+  if (order) DecalOrder(base, order_draws, order_frame);  // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1)
+  // the closed shapes that the sea stays out of, each in its own view's part of the picture
+  std::vector<ngl_vk_mesh_draw> cut_outs;
+  for (const MeshDraw& m : kept.cut_out_draws) {
+    uint32_t frame_corners = 0;
+    ngl_vk_mesh_draw d{};
+    d.mesh = NativeVulkanOn() && m.surface_type == kSkinnedSurfaceType
+                 ? SkinnedMeshFor(base, m, built, frame_corners)
+                 : MeshFor(base, m, built);
+    if (d.mesh == 0) {
+      ++failed;
+      continue;
+    }
+    d.corners = frame_corners;
+    std::memcpy(d.world, m.world, sizeof(d.world));
+    std::memcpy(d.view_projection, m.view_projection, sizeof(d.view_projection));
+    places.MoveInto(m.viewport, d.view_projection);
+    places.AddDraw(m.viewport, d, cut_outs);
+  }
+  g_frame.cut_outs.Show(cut_outs);  // (kept is g_frame)
   const auto set_start = std::chrono::steady_clock::now();  // [waw-decomp-waw] 2026-11-11 round 6 (WindowCost)
+  const ShadowOffset lamp_offset = ReadShadowOffset(base, game_offset.slope);
+  lamps.GiveToRenderer(lamp_offset.scale, lamp_offset.bias);
   ngl_vk_set_meshes(draws.data(), static_cast<uint32_t>(draws.size()));
   if (NativeVulkanOn()) g_parts.set_meshes_ms += MillisecondsSince(set_start);
+  // the sea, over the opaque scene (it is kept beside the frame's meshes: kept is g_frame)
+  // [split-detail] 2026-12-23: the whole 3D scene, as before. The sea isn't placed view by view yet.
+  const f2::DrawSizes sea_sizes = f2::DrawSizesNow();
+  const SeaWater::Lender lender{[base](const TextureFetch& fetch) { return TextureFor(base, fetch); },
+                                [](float view_projection[16]) { UsualDepth(view_projection); },
+                               float(sea_sizes.scene_width), float(sea_sizes.scene_height)};
+  if (!g_frame.sea.Show(base, lender)) g_forget = true;
   std::string callers;  // the left-out draws' callers (return addresses) and how many each
   for (const auto& [caller, count] : kept.stale_callers) {
     char text[32];
@@ -2559,7 +3693,11 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
     callers += text;
   }
   return std::to_string(draws.size()) + " draws (" + std::to_string(sky_faces) + " sky faces, " +
-         std::to_string(sky_draws) + " of the sky's model, " + std::to_string(water_draws) + " of water, " +
+         std::to_string(sky_draws) + " of the sky's model (" + std::to_string(sky_own_view) +
+         " through its own view; film at the film pass's draw so far: " + std::to_string(g_film_at_draw.whole) +
+         " whole, " + std::to_string(g_film_at_draw.views) + " views, " +
+         std::to_string(g_film_at_draw.misfit) + " misfit), " +
+         std::to_string(water_draws) + " of still water in one color, " + g_frame.sea.Summary() + ", " +
          std::to_string(models) + " of models, " +
          std::to_string(model_lit) + " of them by the model lighting texture, " + std::to_string(layers) +
          " second layers (their corners so far " + std::to_string(g_layer_corners) + ", " +
@@ -2570,7 +3708,19 @@ std::string SetMeshes(const uint8_t* base, const Frame& kept) {
          std::to_string(lightmapped) + " lightmapped, " + std::to_string(sunlit) + " in the sun, " +
          std::to_string(blended) + " blended, " + std::to_string(failed) + " not made, " +
          std::to_string(kept.dropped) + " dropped, " + std::to_string(kept.no_matrices) +
-         " without matrices; " + std::to_string(kept.direct) + " models placed by their own function's registers, " +
+         " without matrices, " + std::to_string(kept.writes_nothing) + " that write nothing, " + std::to_string(cut_outs.size()) +
+         " cut-outs that the sea stays out of; " +
+         std::to_string(lamp_lit) + " lit by " + std::to_string(lamps.lamp_count()) +
+         " lamps (" + std::to_string(lamp_not_drawn) + " whose lamp can't be drawn, " +
+         std::to_string(lamp_without_share) + " without their share; shadow maps: " +
+         std::to_string(lamps.maps_in_use().size()) + " of the game's " + std::to_string(kept.lamp_shadow_maps.count()) +
+         " drawn with " + std::to_string(lamps.caster_count()) + " of its " + std::to_string(kept.lamp_casters.size()) +
+         " casters (" + std::to_string(lamp_other_offset) + " with another offset), " +
+         std::to_string(lamps.lamps_without_their_map()) + " not found); " +
+         std::to_string(kept.light_passes.omni) + " added light passes and " + std::to_string(kept.light_passes.spot) +
+         " of spot lights (left out: " + std::to_string(kept.light_passes.spot_left_out) + " of spot lights, " +
+         std::to_string(kept.light_passes.unreadable) + " without a reach); " + std::to_string(kept.direct) +
+         " models placed by their own function's registers, " +
          std::to_string(kept.stale) + " left out for an unknown placement" + callers + ") drawn";
 }
 
@@ -2636,10 +3786,6 @@ WindowCost g_window_cost;
 // Duty 3's native side hands ngl_vk the game's own post effects each frame (its Tint and Brightness). On when the
 // view's on byte is set and every number is finite, with colorBias.w (the share of the pixel's own color, 1 / the
 // desaturation - 1) not below 0.
-struct Film {
-  bool on = false;
-  float color_bias[4] = {}, tint_base[3] = {}, tint_delta[3] = {};
-};
 Film g_film;  // the drawn frame's (SideFrameEnd), under g_side_mutex
 
 Film FilmOf(const uint8_t* base) {
@@ -2647,22 +3793,18 @@ Film FilmOf(const uint8_t* base) {
   const uint32_t data = Load32(base, kFrontEndDataPointer);
   if (!Readable(data) || !Readable(data + kFrontEndViews + 4u)) return film;
   const uint32_t views = Load32(base, data + kFrontEndViews), index = Load32(base, data + kFrontEndViewIndex);
-  const uint32_t view = views + kViewBytes * index;
-  if (index > 16 || !Readable(views) || !Readable(view + kViewFilmTintDelta + 16u) ||
-      Load8(base, view + kViewFilmEnable) == 0)
-    return film;
-  bool usable = true;
-  for (uint32_t k = 0; k < 4; ++k) {
-    film.color_bias[k] = LoadF32(base, view + kViewFilmColorBias + 4u * k);
-    usable = usable && std::isfinite(film.color_bias[k]);
-  }
-  for (uint32_t k = 0; k < 3; ++k) {
-    film.tint_base[k] = LoadF32(base, view + kViewFilmTintBase + 4u * k);
-    film.tint_delta[k] = LoadF32(base, view + kViewFilmTintDelta + 4u * k);
-    usable = usable && std::isfinite(film.tint_base[k]) && std::isfinite(film.tint_delta[k]);
-  }
-  film.on = usable && film.color_bias[3] >= 0.0f;
-  return film;
+  if (index > 16 || !Readable(views)) return film;
+  return Film::OfView(base, views + kViewBytes * index);  // [split-detail] 2026-12-23
+}
+
+// [waw-decomp] 2026-12-08 stale W-1: the front end's current view's film, for KeepDrawnFilm's one-time learning
+bool FilmFromFrontEnd(const uint8_t* base, float bias[4], float tint_base[3], float tint_delta[3]) {
+  const Film film = FilmOf(base);
+  if (!film.on) return false;
+  std::copy(film.color_bias, film.color_bias + 4, bias);
+  std::copy(film.tint_base, film.tint_base + 3, tint_base);
+  std::copy(film.tint_delta, film.tint_delta + 3, tint_delta);
+  return true;
 }
 
 // The first few times the film comes on or goes off, for the record
@@ -2794,6 +3936,15 @@ void FollowWindowSize(uint64_t frame) {
 
 // The kept frame drawn into a picture and handed to the helper to save. [waw-decomp-waw] 2026-11-11 round 5: with
 // waw_native_vulkan, every frame, handed to the window as the game's picture; saved only on the saved frames.
+// [acct2-bro] 2026-11-28 pools1128: the 2D's way through DrawFrame, counted (its line every 600 frames)
+struct TwoDKept {
+  uint64_t frames = 0, cut = 0, dropped = 0, skipped = 0;  // over 600 frames: cut, drawn without 2D, not drawn
+  uint64_t without = 0;                        // frames in a row drawn without their 2D
+  uint64_t failed_in_a_row = 0;                // frames in a row not drawn at all
+  int back_lines = 0;
+};
+TwoDKept g_2d_kept;
+
 void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   if (g_state < 0) return;
   const bool window = NativeVulkanOn();  // round 5: this picture is the game's (waw_native_window.h)
@@ -2830,7 +3981,25 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   // between frames, on the drawing thread: forgotten when ngl_vk ran out of room, or before a frame could
   uint32_t corners_used = 0, corner_room = 0;
   ngl_vk_room(nullptr, nullptr, &corners_used, &corner_room);
-  if (g_forget || corners_used > corner_room / 2) {
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A1): and when ngl_vk's textures pass three quarters of its room (Call of Duty
+  // 4's cod4r14 guard): a texture made again under the same address leaks its old ngl_vk texture (no per-texture
+  // free), and only g_textures' own count (1,500) was watched, so ngl_vk's 2,048 filled first, a frame was drawn grey
+  // and everything was forgotten then. (A3): and when a new world was seen (NoteWorld).
+  uint32_t textures_used = 0, texture_room = 0;
+  ngl_vk_room(&textures_used, &texture_room, nullptr, nullptr);
+  g_iwfix.textures_most = std::max(g_iwfix.textures_most, textures_used);
+  const bool textures_full = texture_room > 0 && textures_used > texture_room / 4 * 3;
+  if (g_forget || textures_full || g_world.changed || corners_used > corner_room / 2) {
+    if (g_world.changed) {
+      ++g_iwfix.forget_world;
+      REXLOG_INFO("waw: native side: frame {}: a new world, \"{}\" at {:08X} (was {}): everything made is forgotten "
+                  "({} of {} textures in ngl_vk, {} kept here, {} lightmaps, {} of {} mesh corners)", frame,
+                  g_world.name, g_world.address, g_world.was, textures_used, texture_room, g_textures.size(),
+                  g_lightmaps.size(), corners_used, corner_room);
+    } else {
+      ++(textures_full ? g_iwfix.forget_textures : g_iwfix.forget_other);
+    }
+    g_world.changed = false;
     ForgetAll();
     ++g_window_cost.forgets;
   }
@@ -2856,25 +4025,146 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
       screen_width = kept.screen_width;
       screen_height = kept.screen_height;
     }
+    if (kept.movie_width > 0.0f) {  // [waw-decomp] 2026-12-14 movies
+      screen_width = kept.movie_width;
+      screen_height = kept.movie_height;
+    }
     if (kept.blur > 0.0f && !kept.meshes.empty()) ngl_vk_set_depth_of_field(2.0f, 2.0f, 0.0f, kept.blur);
   }
+  // [split-detail] 2026-12-23: split screen's bars are black
+  if (window && !kept.meshes.empty())
+    PaintBars(PlacesOfViews(kept.meshes), screen_width, screen_height, quads);
   // [waw-decomp/waw2] 2026-11-23 round 7: the film over the whole 3D (keep_depth 0: the gun too, as the game's)
-  if (g_film.on && !kept.meshes.empty() && REXCVAR_GET(waw_native_film))
+  // [waw-decomp] 2026-12-08 stale W-1 (waw_native_film_at_draw): the film as the game's film pass drew it this frame:
+  // one draw, over the whole picture; one per split-screen view, each in its own rectangle (ngl_vk_set_post_view)
+  bool film_drawn = false;
+  if (!kept.films.empty() && !kept.meshes.empty() && REXCVAR_GET(waw_native_film) &&
+      REXCVAR_GET(waw_native_film_at_draw)) {
+    auto usable = [](const DrawnFilm& d) { return std::isfinite(d.color_bias[3]) && d.color_bias[3] >= 0.0f; };
+    if (kept.films.size() == 1) {
+      if (usable(kept.films[0]))
+        ngl_vk_set_film_tweak(kept.films[0].color_bias, kept.films[0].tint_base, kept.films[0].tint_delta, 0.0f);
+      film_drawn = true;
+      ++g_film_at_draw.whole;
+    }
+#if defined(NGL_VK_POST_VIEWS)
+    else if (screen_width > 0.0f && screen_height > 0.0f) {
+      int view = 0;
+      // thread2's review: the film quad's 2D screen must match the 3D viewports' extent, or the fractions shift. Each
+      // film rect against the nearest world viewport's (both as fractions); a miss over 1% is counted and logged.
+      const split_screen::ViewPlaces places = PlacesOfViews(kept.meshes);  // [split-detail]
+      const std::vector<split_screen::ViewRect> viewports = places.Views();
+      for (const DrawnFilm& d : kept.films) {
+        if (view >= NGL_VK_POST_VIEWS) break;
+        const float rect[4] = {d.rect[0] / screen_width, d.rect[1] / screen_height, d.rect[2] / screen_width,
+                               d.rect[3] / screen_height};
+        float miss = 1.0f;
+        for (const auto& v : viewports) {
+          const std::array<float, 4> vr = places.Fractions(v);
+          float most = 0.0f;
+          for (int k = 0; k < 4; ++k) most = std::max(most, std::fabs(rect[k] - vr[k]));
+          miss = std::min(miss, most);
+        }
+        if (miss > 0.01f) ++g_film_at_draw.misfit;
+        if (g_film_at_draw.logged < 12) {
+          ++g_film_at_draw.logged;
+          REXLOG_INFO("waw: native side: frame {}: film view {}: 2D screen {:.0f}x{:.0f}, rect {:.3f} {:.3f} {:.3f} "
+                      "{:.3f}; 3D {}, {} viewports, nearest differs by {:.4f}{}", frame, view,
+                      screen_width, screen_height, rect[0], rect[1], rect[2], rect[3], places.Text(),
+                      viewports.size(), miss, miss > 0.01f ? " (MISFIT)" : "");
+        }
+        ngl_vk_set_post_view(view++, rect);
+        if (usable(d)) ngl_vk_set_film_tweak(d.color_bias, d.tint_base, d.tint_delta, 0.0f);
+      }
+      ngl_vk_set_post_view(-1, nullptr);
+      film_drawn = true;
+      g_film_at_draw.views += static_cast<uint64_t>(view);
+    }
+#endif
+  }
+  // [split-detail] 2026-12-23: in split screen each view's own film, only over that view
+  if (!film_drawn && !kept.meshes.empty() && REXCVAR_GET(waw_native_film))
+    film_drawn = ViewFilms::OfThisThread().Draw(PlacesOfViews(kept.meshes));
+  if (!film_drawn && g_film.on && !kept.meshes.empty() && REXCVAR_GET(waw_native_film))
     ngl_vk_set_film_tweak(g_film.color_bias, g_film.tint_base, g_film.tint_delta, 0.0f);
   const ngl_vk_vertex none{};
-  if (ngl_vk_draw_quads(quads.empty() ? &none : quads.data(), static_cast<uint32_t>(quads.size()), screen_width,
-                        screen_height, nullptr, 0, 0, 0) != 0) {
-    REXLOG_WARN("waw: native side: drawing frame {} failed; nothing more is drawn", frame);
-    g_state = -1;
+  // [acct2-bro] 2026-11-28 iw3fix1128 (A2): Call of Duty 4's pattern (its round 8b): the 2D at most what one call
+  // takes (Keep2D keeps no more: this only guards), and when the call fails with 2D the frame is drawn again without
+  // it (ngl_vk_draw_quads refuses a count past MAX_VERTICES before it touches anything: the frame's meshes, film and
+  // blur are still waiting for it), so only a failure with no 2D at all stops the native picture.
+  // waw_debug_native_2d_cap takes the refusal path on purpose.
+  if (kept.left_over_cap) ++g_iwfix.frames_2d_capped;
+  // [acct2-bro] 2026-11-28 pools1128 (debug): waw_debug_native_2d_overflow pads the 2D past ngl_vk's 8192 quads with
+  // corners that draw nothing (zero area, no color), in native frames [from, from + frames); 1 lets the cut below
+  // take them off again, 2 hands them to ngl_vk, which refuses the call as it does for any 2D past MAX_VERTICES
+  const int32_t overflow = REXCVAR_GET(waw_debug_native_2d_overflow);
+  const uint64_t overflow_from = static_cast<uint64_t>(std::max(0, REXCVAR_GET(waw_debug_native_2d_overflow_from)));
+  const int32_t overflow_frames = REXCVAR_GET(waw_debug_native_2d_overflow_frames);
+  const bool padded = overflow > 0 && frame >= overflow_from &&
+                      (overflow_frames <= 0 || frame < overflow_from + static_cast<uint64_t>(overflow_frames));
+  if (padded) quads.resize(kMax2DCorners + 600, ngl_vk_vertex{});
+  if (quads.size() > kMax2DCorners && !(padded && overflow == 2)) {
+    quads.resize(kMax2DCorners);  // whole triangles: 3 x 16,384
+    ++g_2d_kept.cut;  // [acct2-bro] 2026-11-28 pools1128
+  }
+  const int32_t forced_cap = REXCVAR_GET(waw_debug_native_2d_cap);
+  int drawn = forced_cap > 0 && quads.size() > static_cast<size_t>(forced_cap)
+                  ? -1
+                  : ngl_vk_draw_quads(quads.empty() ? &none : quads.data(), static_cast<uint32_t>(quads.size()),
+                                      screen_width, screen_height, nullptr, 0, 0, 0);
+  const size_t kept_2d_corners = quads.size();  // [acct2-bro] 2026-11-28 pools1128: before a failure clears them
+  if (drawn != 0 && !quads.empty()) {
+    ++g_iwfix.frames_2d_dropped;
+    ++g_2d_kept.dropped;  // [acct2-bro] 2026-11-28 pools1128
+    if (g_2d_failures++ < 8)
+      REXLOG_WARN("waw: native side: frame {}: the 2D failed to draw ({} corners, {} draws, screen {:.0f}x{:.0f}{}); "
+                  "drawn without it", frame, quads.size(), kept.draws_2d.size(), screen_width, screen_height,
+                  forced_cap > 0 ? ", forced by waw_debug_native_2d_cap" : "");
+    quads.clear();
+    drawn = ngl_vk_draw_quads(&none, 0, static_cast<float>(kPictureWidth), static_cast<float>(kPictureHeight),
+                              nullptr, 0, 0, 0);
+  }
+  // [acct2-bro] 2026-11-28 pools1128 (on iw3fix1128 b2): with waw_native_vulkan this picture is the game's and
+  // nothing else draws one, so a frame that fails even without its 2D is skipped and the next one tried (the window
+  // keeps the last picture): it never stops the game's picture. Without it (the native side as a check only) a
+  // failure stops the check, as before, with its reason. A 2D drawn again after frames without it says so.
+  if (drawn != 0) {
+    ++g_2d_kept.skipped;
+    if (!window) {
+      REXLOG_WARN("waw: native side: drawing frame {} failed even without its 2D (ngl_vk_draw_quads {}): the native "
+                  "check stops here (the game's own picture is the emulated one and goes on)", frame, drawn);
+      g_state = -1;
+      return;
+    }
+    if (++g_2d_kept.failed_in_a_row == 1 || g_2d_kept.failed_in_a_row % 600 == 0)
+      REXLOG_WARN("waw: native side: frame {} not drawn even without its 2D (ngl_vk_draw_quads {}; {} in a row): "
+                  "skipped, the next frame is tried; the native picture never stops", frame, drawn,
+                  g_2d_kept.failed_in_a_row);
     return;
+  }
+  g_2d_kept.failed_in_a_row = 0;
+  if (!quads.empty() && g_2d_kept.without > 0) {
+    if (g_2d_kept.back_lines++ < 8)
+      REXLOG_INFO("waw: native side: frame {}: the 2D is drawn again ({} corners) after {} frames drawn without it",
+                  frame, quads.size(), g_2d_kept.without);
+    g_2d_kept.without = 0;
+  } else if (quads.empty() && kept_2d_corners > 0) {
+    ++g_2d_kept.without;  // this frame had 2D and was drawn without it
+  }
+  if (++g_2d_kept.frames >= 600) {
+    if (g_2d_kept.cut || g_2d_kept.dropped || g_2d_kept.skipped)
+      REXLOG_INFO("waw: native side: frame {}: 2D over the last 600 frames: cut to 8192 quads in {}, drawn without "
+                  "it in {}, frames skipped {}", frame, g_2d_kept.cut, g_2d_kept.dropped, g_2d_kept.skipped);
+    g_2d_kept.frames = g_2d_kept.cut = g_2d_kept.dropped = g_2d_kept.skipped = 0;
   }
   const double draw_ms = MillisecondsSince(draw_start);
   const auto show_start = std::chrono::steady_clock::now();
   // round 5: with waw_native_vulkan this picture is the game's: to the window through the game's gamma table, on the
   // GPU (no read back) or through the CPU (waw_native_window.h)
   uint8_t shown[3][256];
+  const bool from_device = ShownColors(base, shown);
   if (window) {
-    LogShownColors(frame, ShownColors(base, shown), shown);
+    LogShownColors(frame, from_device, shown);
     if (on_gpu) ShowOnGpu(shown);
   }
   uint32_t out_width = 0, out_height = 0;
@@ -2913,6 +4203,34 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
                   "staged ({} full halves)", frame, g_parts.keep_ms / 600.0, g_parts.skinned_ms / 600.0,
                   g_parts.set_meshes_ms / 600.0, g_parts.quads_ms / 600.0, gpu_wait_ms / 600.0, gpu_waits,
                   batched_textures, texture_flushes, staged_mb / 600.0, staging_flushes);
+      // [acct2-bro] 2026-11-28 iw3fix1128: what this round's fixes did over the same 600 frames (IwFixCount)
+      uint32_t textures_now = 0, texture_room = 0;
+      ngl_vk_room(&textures_now, &texture_room, nullptr, nullptr);
+      const IwFixDraws& b = g_iwfix_draws;
+      REXLOG_INFO("waw: native Vulkan: frame {}: iw3fix: ngl_vk textures {} of {} now, {} at most; {} made again "
+                  "under their address; forgotten for a new world {}, textures past 3/4 {}, else {}; 2D past the cap "
+                  "in {} frames, dropped in {}; blended draws by alpha {}, added {}, one+one {}, multiplied {}, "
+                  "premultiplied {}, subtracted {}; less-than alpha tests {}; worlds seen {} (\"{}\")", frame,
+                  textures_now, texture_room, g_iwfix.textures_most, g_iwfix.remade, g_iwfix.forget_world,
+                  g_iwfix.forget_textures, g_iwfix.forget_other, g_iwfix.frames_2d_capped, g_iwfix.frames_2d_dropped,
+                  b.alpha, b.add, b.one_one, b.multiply, b.premultiplied, b.subtract, b.turned, g_world.changes,
+                  g_world.name);
+      // [acct2-bro] 2026-11-28 iw3fix1128 b2 (D1): the draws by their depth state (GameDepthState)
+      const DecalCensus& e = g_decals;
+      REXLOG_INFO("waw: native Vulkan: frame {}: iw3fix depth: polygon offset 0/1/2/3 in {} {} {} {} draws; moved "
+                  "{} (at most {:.2e}): to decals {}, to alpha decals {}, kept opaque {}, kept on another blend {}; "
+                  "not moved (no depth scale or dvars) {}; opaque without depth write and no offset {}; no depth test "
+                  "{} ({} given z 0), ALWAYS {} ({} given z 0), LESS {}, EQUAL {}, NEVER {}; stencil {}", frame,
+                  e.by_offset[0], e.by_offset[1], e.by_offset[2], e.by_offset[3], e.moved, e.most_move, e.to_decal,
+                  e.to_decal_alpha, e.kept_opaque, e.kept_blend, e.unplaced, e.opaque_no_write, e.no_test,
+                  e.no_test_honored, e.always, e.always_honored, e.less, e.equal, e.never, e.stencil);
+      g_decals = DecalCensus{};
+      REXLOG_INFO("waw: native Vulkan: frame {}: iw3fix split: {} frames with more than one view or a part, {} draws "
+                  "placed in a part; viewports now {}", frame, g_split.frames_split, g_split.placed,
+                  g_split.last.empty() ? "none" : g_split.last);
+      g_split.frames_split = g_split.placed = 0;
+      g_iwfix = IwFixCount{};
+      g_iwfix_draws = IwFixDraws{};
       c = WindowCost{};
       g_texture_count = TextureCount{};
       g_parts = FrameParts{};
@@ -2924,6 +4242,7 @@ void DrawFrame(const uint8_t* base, uint64_t frame, const Frame& kept) {
   job.width = out_width;
   job.height = out_height;
   job.rgba.assign(pixels, pixels + size_t(out_width) * out_height * 4);
+  DisplayRamp(shown).PutOver(job.rgba.data(), size_t(out_width) * out_height);  // as the display shows it
   job.summary = summary;
   HandOver(std::move(job));
 }
@@ -2961,10 +4280,10 @@ void LogFrame(uint64_t frame, const Frame& kept) {
   const ModelLightCounts& l = kept.model_light;
   REXLOG_INFO("waw: native side: frame {}: models' light: place from the command stream {}, from the device {} ({} "
               "found by the fallbacks); not read: no model lighting sampler {}, no texture in it {}, texture not as "
-              "expected {}, place outside the texture {}; layered world draws (declaration types 3, 4, 7) {}, with a "
-              "second layer found {}, tinted {}, first layer cut {}", frame, l.from_stream, l.from_device,
-              l.found_by_search, l.no_sampler, l.no_texture, l.not_volume, l.outside, l.layered, l.layers_found,
-              l.tinted, l.cut);
+              "expected {}, place outside the texture {}, placed and left unlit (strict) {}; layered world draws "
+              "(declaration types 3, 4, 7) {}, with a second layer found {}, tinted {}, first layer cut {}", frame,
+              l.from_stream, l.from_device, l.found_by_search, l.no_sampler, l.no_texture, l.not_volume, l.outside,
+              l.strict_unlit, l.layered, l.layers_found, l.tinted, l.cut);
 }
 
 // [waw-decomp-waw] 2026-11-11 round 3: the frame's film, record only (for a film step in ngl_vk later; WAW-NATIVE.md
@@ -3050,10 +4369,43 @@ void KeepSky(const uint8_t* base, uint32_t state, Frame& f) {
   f.sky = ((f.sky_fetch[5] >> 9) & 3u) == 3u;
 }
 
+#if defined(WAW_NGL_VK)
+// [acct2-bro] 2026-11-28 iw3fix1128 (A3): the world as this swap sees it (WorldSeen, above): a world whose name or
+// address isn't the last one's, or that comes back after a swap saw none, sets `changed` once; the loading screen's
+// swaps (another thread) count too, so a level loaded again in place is seen go and come back
+void NoteWorld(const uint8_t* base) {
+  const uint32_t world = Load32(base, kWorldPointer);
+  const std::string name = Readable(world) ? GuestText(base, Load32(base, world)) : std::string();
+  if (name.empty()) {  // no world now (0, or its name not readable yet)
+    if (g_world.known) g_world.absent = true;
+    return;
+  }
+  if (g_world.known && !g_world.absent && world == g_world.address && name == g_world.name) return;
+  char was[96];
+  std::snprintf(was, sizeof was, "%s%s%s", g_world.known ? "\"" : "", g_world.known ? g_world.name.c_str() : "none",
+                g_world.known ? (g_world.absent ? "\", then none" : "\"") : "");
+  g_world.was = was;
+  g_world.known = true;
+  g_world.absent = false;
+  g_world.changed = true;
+  g_world.address = world;
+  g_world.name = name;
+  ++g_world.changes;
+}
+#endif
+
 }  // namespace
 
 // [waw-decomp-waw] 2026-11-11 round 5: or when the native picture is the game's (waw_native_vulkan)
 bool SideOn() { return REXCVAR_GET(waw_debug_native_side) || NativeVulkanOn(); }
+
+// The first few casters of a lamp's shadow map that are neither the world's nor a model's as this file knows them.
+static void LogUnknownCaster(uint32_t surface_type, uint32_t stride, uint32_t caller) {
+  static int logged = 0;
+  if (logged++ < 4)
+    REXLOG_INFO("waw: native side: a lamp's shadow caster left out: surface type {}, stride {}, from {:08X}",
+                surface_type, stride, caller);
+}
 
 void SideIndexedDraw(const uint8_t* base, uint32_t source, uint32_t state, uint32_t arguments,
                      uint32_t surface_type, uint32_t caller, uint32_t caller_r11) {
@@ -3070,14 +4422,29 @@ void SideIndexedDraw(const uint8_t* base, uint32_t source, uint32_t state, uint3
   }
   KeepSky(base, state, g_frame);
   const bool lit = technique_type >= kFirstLitType && technique_type <= kLastLitType;
+#if defined(WAW_NGL_VK)
+  if (technique_type == SeaWater::kLightsTechniqueType) g_frame.sea.CountLightsDraw();
+#endif
   const uint32_t technique = Load32(base, state + kStateTechnique);
   const bool first_pass = Readable(technique) && Load32(base, state + kStatePass) == technique + kTechniquePasses;
-  if (!lit || !first_pass) return;
+  // (this frame's draws are kept at all only when it is drawn or saved: DrawnFrame above)
+  const bool caster = technique_type == kShadowMapDepthType && REXCVAR_GET(waw_native_lamps) &&
+                      LampShadowMaps::BeingDrawn(base, state);
+  if ((!lit && !caster) || !first_pass) return;
+#if defined(WAW_NGL_VK)
+  const bool sea = lit && (surface_type == SeaWater::kTileSurfaceType ||
+                           NameHolds(base, technique, SeaWater::kTechniqueName));
+  if (sea) {
+    g_frame.sea.Keep(base, state, arguments);
+    return;
+  }
+#endif
   const uint32_t stride = Load32(base, state + kStatePrim + kPrimStreams);
   const bool world = (surface_type == kWorldSurfaceType || surface_type == kBrushModelSurfaceType) &&
                      stride == kWorldStride;
   const bool model = (surface_type == kStaticModelSurfaceType || surface_type == kRigidModelSurfaceType ||
                       surface_type == kSkinnedSurfaceType) && stride == kModelStride;
+  if (caster && !world && !model) LogUnknownCaster(surface_type, stride, caller);
   if (!world && !model) return;
   // a static or a rigid model's placement is where its function wrote it for the GPU (kStaticModelDrawReturn);
   // from any other caller the device's copy of the registers may be an earlier draw's, so the draw is left out
@@ -3103,8 +4470,11 @@ void SideIndexedDraw(const uint8_t* base, uint32_t source, uint32_t state, uint3
   }
   g_frame.direct += direct;
   const auto keep_start = std::chrono::steady_clock::now();  // [waw-decomp-waw] 2026-11-11 round 6 (WindowCost)
-  KeepMesh(base, state, arguments, surface_type, technique_type, by_registers ? caller_r11 : by_source ? source : 0,
-           by_registers ? caller_r11 : 0, saved, g_frame);
+  const uint32_t lamp_map =
+      caster ? g_frame.lamp_shadow_maps.Current(base, source, state, kLargestLampMap) : LampShadowMaps::kNone;
+  if (caster && lamp_map == LampShadowMaps::kNone) return;
+  KeepMesh(base, source, state, arguments, surface_type, technique_type,
+           by_registers ? caller_r11 : by_source ? source : 0, by_registers ? caller_r11 : 0, saved, lamp_map, g_frame);
   if (NativeVulkanOn()) g_parts.keep_ms += MillisecondsSince(keep_start);
 }
 
@@ -3120,6 +4490,7 @@ void SideTessDraw(const uint8_t* base, uint32_t source, uint32_t state, uint32_t
   }
   KeepSky(base, state, g_frame);
 #if defined(WAW_NGL_VK)
+  if (Load32(base, state + kStateTechniqueType) == SeaWater::kLightsTechniqueType) g_frame.sea.CountLightsDraw();
   if (NativeVulkanOn()) Keep2D(base, state, arguments, g_frame);  // [waw-decomp-waw] 2026-11-11 round 5
 #endif
 }
@@ -3128,6 +4499,9 @@ void SideFrameEnd(const uint8_t* base) {
   if (!SideOn()) return;
   std::lock_guard<std::mutex> lock(g_side_mutex);
   const uint64_t frame = ++g_frames;
+#if defined(WAW_NGL_VK)
+  NoteWorld(base);  // [acct2-bro] 2026-11-28 iw3fix1128 (A3): at every swap, whichever thread
+#endif
   const std::thread::id self = std::this_thread::get_id();
   if (self != g_swap_thread) {  // another thread's frame: what was kept belongs to no frame
     g_swap_thread = self;

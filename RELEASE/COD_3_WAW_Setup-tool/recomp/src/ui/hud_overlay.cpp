@@ -4415,10 +4415,10 @@ void SettingsWindow::DrawGame() {
                         scale_range.max);
     ImGui::Text("Effective FOV: %.1f (kept within %.0f to %.0f)", engine.fov() * engine.fov_scale(),
                 fov::kMinEffective, fov::kMaxEffective);
-    Help("The field of view times the FOV scale. It never goes below 65 or above 165 (170 with the vehicle FOV "
-         "scale in a vehicle), from here, the game's Options or the console. Vehicles, turrets and scripted moments may change the view "
-         "while they last (aiming down the sights narrows it too); your values come back after them "
-         "and at every level start, and only your own changes are saved.");
+    Help("The field of view times the FOV scale. It never goes below 65 or above 165, from here, the "
+         "game's Options or the console, and the vehicle FOV scale stops at 165 too. Vehicles, turrets and "
+         "scripted moments may change the view while they last (aiming down the sights narrows it too); your "
+         "values come back after them and at every level start, and only your own changes are saved.");
     if (fov::ScriptedViewActive())
       ImGui::TextDisabled("A scripted view has the FOV right now; yours comes back after it.");
     // [acct2-ocr] 2026-11-07 split screen: players 2 to 4's own (game/fov.h; owner 22:24 "account for

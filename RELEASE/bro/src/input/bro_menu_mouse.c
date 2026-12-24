@@ -30,6 +30,9 @@
  * For test runs: BRO_MENU_MOUSE_TEST="<ms>:<x>:<y>[:click|rclick|up|down],..." puts the pointer at (x, y) in the
  * 640 x 480 screen that many ms after the first menu took it (instead of the real mouse), with a left or right click
  * or a wheel notch there; what the pointer does is logged ([menu mouse]). */
+/* [bro1-native1] 2026-12-15 the multiplayer program's menus have other classes (their vtables aren't mapped yet), so
+ * there the pointer isn't offered and the screens read the pad as the game does. */
+#if !defined(BRO_MP)
 #include "bro_menu_mouse.h"
 
 #include <math.h>
@@ -572,3 +575,20 @@ void bro_ui_handle_input(void)
     }
     sub_0031FC10_lifted();
 }
+#else /* BRO_MP */
+#include "recomp_types.h"
+#include "bro_menu_mouse.h"
+
+void sub_0031FC10_lifted(void);         /* UIScreenMgr_HandleInput */
+
+int bro_menu_mouse_on(void) { return 0; }
+int bro_menu_mouse_pointing(void) { return 0; }
+int bro_ui_paused(void) { return 0; }
+void bro_menu_mouse_frame(void) { }
+void bro_menu_mouse_event(int button, float notches) { (void)button; (void)notches; }
+void bro_menu_mouse_pad(uint16_t *digital, uint8_t *analog, uint8_t analog_values[8])
+{
+    (void)digital; (void)analog; (void)analog_values;
+}
+void bro_ui_handle_input(void) { sub_0031FC10_lifted(); }
+#endif /* BRO_MP */

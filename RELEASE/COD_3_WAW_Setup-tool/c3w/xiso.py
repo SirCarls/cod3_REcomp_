@@ -29,6 +29,7 @@ MAX_DEPTH = 32   # folder levels (game discs use a handful)
 # [acct2-decomp] 2026-11-21 The most of one folder's table read (real ones are a few KB). A damaged image's size
 # (up to 4 GB) was asked for whole; a MemoryError there isn't caught when the input folder is scanned at start.
 MAX_DIR_BYTES = 16 * 1024 * 1024
+MAX_ENTRIES = 200_000   # files and folders of one disc (game discs have a few thousand)
 
 
 @dataclass
@@ -45,11 +46,12 @@ class XisoImage:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._f: BinaryIO = self._open()
+        self._entries_read = 0
         try:
             self.kind, self.base, root_sector, root_size = self._find_partition()
             self.entries: List[Entry] = list(self._walk(root_sector, root_size, ""))
         except BaseException:
-            self._f.close()   # [acct2-decomp] 2026-11-21 not left open (on Windows an open file can't be moved)
+            self.close()   # [acct2-decomp] 2026-11-21 not left open (on Windows an open file can't be moved)
             raise
 
     def _open(self) -> BinaryIO:
@@ -88,6 +90,11 @@ class XisoImage:
             left, right, start, fsize, attrs, nlen = struct.unpack_from("<HHIIBB", data, off)
             if left == 0xFFFF and right == 0xFFFF:
                 continue  # sector padding
+            if off + 14 + nlen > len(data):
+                continue  # damaged: its name isn't in the folder's table
+            self._entries_read += 1
+            if self._entries_read > MAX_ENTRIES:
+                raise SetupError(f"{self.path.name} is damaged: it lists more files than a disc can hold.")
             name = data[off + 14:off + 14 + nlen].decode("latin-1")
             yield name, attrs, start, fsize
             for child in (left, right):

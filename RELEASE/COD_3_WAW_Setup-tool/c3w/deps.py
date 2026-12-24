@@ -2,9 +2,9 @@
 
 Two groups of tools:
 
-- **The ripper** (always): Rust. If it's missing or too old, rustup installs
-  one into the project's work/tools/rust (no admin rights), from the official
-  static.rust-lang.org download. The PC's own Rust is never changed.
+- **The ripper** (always): Rust. If it's missing or too old, one pinned
+  release is unpacked into the project's work/tools/rust (c3w/pinned_rust.py,
+  no admin rights). The PC's own Rust is never changed.
 - **The recomp** (only when it is built): Git, CMake, Ninja and a C++ compiler:
   on Linux clang 19+ with the -dev libraries, on Windows llvm-mingw.
 
@@ -33,15 +33,19 @@ import subprocess
 import sys
 import tempfile
 import threading
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import cross
-from .common import (IS_LINUX, IS_WINDOWS, APPROVAL, Install, Log, Runner, SetupError, console_python, download,
-                     extract_archive, is_within, safe_rmtree, url_host)
+from .common import (IS_LINUX, IS_WINDOWS, APPROVAL, Install, Log, Runner, SetupError, console_python,
+                     extract_archive, is_within, safe_rmtree)
 from .linux_libraries import LINUX_LIBRARIES, VULKAN_HEADERS
+from .pinned_download import PinnedDownloader
+from .dependency_table import Dependency, DependencyTable
+from .pinned_files import PinnedFile
+from .user_downloads import UserDownloads
+from .pinned_rust import LINUX as LINUX_RUST, WINDOWS as WINDOWS_RUST_TARGET, PinnedRust
 from .project_paths import BuildCaches
 
 # The SDK's own check accepts clang 18, but clang 18 can't build it against
@@ -57,66 +61,59 @@ MIN_CMAKE = (3, 25)
 # core.longpaths. An older one is replaced by the pinned MinGit.
 MIN_GIT_WINDOWS = (2, 31)
 
-# Rust: the ripper's minimum (engine/Cargo.toml rust-version), the release the
-# project's own Rust is, and rustup's official installer.
+# Rust: the ripper's minimum (engine/Cargo.toml rust-version). The release the
+# project's own Rust is: pinned_rust.py. The Windows ripper is built for
+# WINDOWS_RUST_TARGET: on Linux as a target, on Windows as the whole Rust,
+# because this one brings its own linker.
 MIN_RUST = (1, 80)
-RUST_VERSION = "1.92.0"
-# What the Windows ripper is built for: on Linux as a target, on Windows as
-# the whole Rust, because this one brings its own linker (the other kind,
-# x86_64-pc-windows-msvc, links with Visual Studio's).
-WINDOWS_RUST_TARGET = "x86_64-pc-windows-gnu"
-RUSTUP_INIT = {
-    "linux": "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
-    "win": "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe",
-}
 
-# Portable tools, each pinned to one release and checked against its SHA-256
-# before use (a download that doesn't match is deleted and the build stops).
-# Where the hashes come from: CMake's own cmake-3.31.6-SHA-256.txt; LLVM's
-# signed release attestation (LLVM-20.1.8-Linux-X64.tar.xz.jsonl); for the
-# others (no published hash), the files as downloaded from the projects'
-# GitHub releases on 2026-10-07.
-PORTABLE: Dict[str, Tuple[str, str, str]] = {
-    "cmake-linux": ("https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz",
-                    "cmake-3.31.6-linux-x86_64/bin",
-                    "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf"),
-    "cmake-win": ("https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip",
-                  "cmake-3.31.6-windows-x86_64/bin",
-                  "d163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836"),
-    "ninja-linux": ("https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip", ".",
-                    "6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255"),
-    "ninja-win": ("https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip", ".",
-                  "f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a"),
-    # The official 7-Zip build (7zz); it also opens RAR archives.
-    "7zip-linux": ("https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz", ".",
-                   "914c7e20ad5ef8e4d3cf08620ff8894b28fe11b7eb99809d6930870fbe48a281"),
-    "innoextract-win": ("https://github.com/dscharrer/innoextract/releases/download/1.9/innoextract-1.9-windows.zip",
-                        ".", "6989342c9b026a00a72a38f23b62a8e6a22cc5de69805cf47d68ac2fec993065"),
-    "llvm-linux": ("https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz",
-                   "LLVM-20.1.8-Linux-X64/bin",
-                   "1ead36b3dfcb774b57be530df42bec70ab2d239fbce9889447c7a29a4ddc1ae6"),
-    # The compiler of every Windows program (clang + mingw-w64 + libc++), as it
-    # runs on Linux and on Windows. Hashes: the Linux file as downloaded on
-    # 2026-10-07, the Windows one as GitHub publishes it with the release.
-    "llvm-mingw-linux": ("https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/"
-                         "llvm-mingw-20260908-ucrt-ubuntu-22.04-x86_64.tar.xz",
-                         "llvm-mingw-20260908-ucrt-ubuntu-22.04-x86_64/bin",
-                         "2258c745e3155870c80793f3e8c80b28fbde11b9ff73c4c78783635b3440b092"),
-    "llvm-mingw-win": ("https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/"
-                       "llvm-mingw-20260908-ucrt-x86_64.zip", "llvm-mingw-20260908-ucrt-x86_64/bin",
-                       "1bcf74d06b724aeecaa6412ca85f5b26fb1da770e7cdcefa9263c9c5c3ad34b6"),
-    "appimagetool": ("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage",
-                     ".", "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"),
-    # waifu2x-ncnn-vulkan (MIT), for the optional texture upscaling
-    # (c3w/upscale.py). Hashes: the files as downloaded on 2026-10-10.
-    "waifu2x-linux": ("https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20220728/"
-                      "waifu2x-ncnn-vulkan-20220728-ubuntu.zip",
-                      "waifu2x-ncnn-vulkan-20220728-ubuntu",
-                      "f2244412aeaf474d58e262f636737abca24ee24cd632d86eb8f0a4c4f9649aaa"),
-    "waifu2x-win": ("https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20220728/"
-                    "waifu2x-ncnn-vulkan-20220728-windows.zip",
-                    "waifu2x-ncnn-vulkan-20220728-windows",
-                    "3f60ba0b26763c602cb75178c2051bf0c46f3cc9d13975a052a902773988a34b"),
+
+@dataclass(frozen=True)
+class PortableTool:
+    """A program the tool downloads and unpacks into work/tools/<key>/: which one of the table's programs
+    (data/dependencies.json), for which system."""
+    program: str
+    system: str
+
+    @property
+    def release(self) -> Dependency:
+        return DependencyTable.of_this_tool().programs[self.program]
+
+    @property
+    def file(self) -> PinnedFile:
+        return self.release.file(self.system)
+
+    @property
+    def folder(self) -> str:
+        """Inside the unpacked archive; "." when the programs are at its top."""
+        return self.release.folder(self.system)
+
+    def install(self, key: str, tools_dir: Path) -> Install:
+        """The approval entry: what it is, where it goes, how big it is and where it comes from."""
+        where_from = "your own download in the input folder" if UserDownloads().find(self.file) \
+            else self.file.sites_text()
+        return Install(key, self.release.what(self.system), str(Path(tools_dir) / key),
+                       self.release.size_text(self.system), where_from)
+
+
+LINUX = "linux x86_64"
+WINDOWS = "windows x86_64"
+
+# The portable tools a build may use, by the name of their folder in work/tools/.
+PORTABLE: Dict[str, PortableTool] = {
+    "cmake-linux": PortableTool("cmake", LINUX),
+    "cmake-win": PortableTool("cmake", WINDOWS),
+    "ninja-linux": PortableTool("ninja", LINUX),
+    "ninja-win": PortableTool("ninja", WINDOWS),
+    "7zip-linux": PortableTool("7zip", LINUX),   # the official build (7zz); it also opens RAR archives
+    "innoextract-win": PortableTool("innoextract", WINDOWS),
+    "llvm-linux": PortableTool("llvm", LINUX),
+    # The compiler of every Windows program (clang + mingw-w64 + libc++), as it runs on each system
+    "llvm-mingw-linux": PortableTool("llvm-mingw", LINUX),
+    "llvm-mingw-win": PortableTool("llvm-mingw", WINDOWS),
+    "appimagetool": PortableTool("appimagetool", LINUX),
+    "waifu2x-linux": PortableTool("waifu2x", LINUX),
+    "waifu2x-win": PortableTool("waifu2x", WINDOWS),
 }
 
 # [rexglue-native-settings] 2026-11-11 (coordinator 08:54, P1): "libs" also brings glslc, which compiles the native
@@ -224,13 +221,6 @@ CONTAINER_HINT = (
     "and start `sh setup.sh` from this folder inside it (your home folder is shared, so the output lands "
     "in the same place). On Fedora Atomic, `toolbox create` / `toolbox enter` works the same way.")
 
-# Ubuntu 24.04 for the Linux build inside WSL 2 on Windows (c3w/wsl.py):
-# Canonical's official WSL image, checked against the SHA256SUMS list
-# Canonical publishes in the same folder. The second address is where the
-# image moves once a newer point release replaces it.
-WSL_IMAGE_NAME = "ubuntu-24.04.5-wsl-amd64.wsl"
-WSL_IMAGE_DIRS = ["https://releases.ubuntu.com/noble/", "https://old-releases.ubuntu.com/releases/noble/"]
-
 # The Windows compiler, always called by its full path and never put on PATH:
 # its folder also holds a plain clang and gcc.
 CROSS_TOOLCHAINS = {"llvm-mingw-linux", "llvm-mingw-win"}
@@ -243,50 +233,25 @@ STEP_ONLY = CROSS_TOOLCHAINS | {"waifu2x-linux", "waifu2x-win"}
 # their SHA-256 like the ones above. Nothing in them is run to install:
 # 7zr.exe (7-Zip's standalone console program) unpacks the full 7-Zip from
 # its installer.
-# Hashes: Git for Windows' own published SHA-256; 7-Zip publishes none, so the
-# files as downloaded on 2026-10-09.
-WINDOWS_FALLBACK: Dict[str, Tuple[str, str, str]] = {
-    # key: (url, folder with the program, sha256)
-    "7zr-win": ("https://github.com/ip7z/7zip/releases/download/24.09/7zr.exe", ".",
-                "d2c0045523cf053a6b43f9315e9672fc2535f06aeadd4ffa53c729cd8b2b6dfe"),
-    "7zip-win": ("https://github.com/ip7z/7zip/releases/download/24.09/7z2409-x64.exe", ".",
-                 "bdd1a33de78618d16ee4ce148b849932c05d0015491c34887846d431d29f308e"),
-    "git-win": ("https://github.com/git-for-windows/git/releases/download/v2.48.1.windows.1/"
-                "MinGit-2.48.1-64-bit.zip", "cmd",
-                "11e8f462726827acccc7ecdad541f2544cbe5506d70fef4fa1ffac7c16288709"),
+WINDOWS_FALLBACK: Dict[str, PortableTool] = {
+    "7zr-win": PortableTool("7zip", WINDOWS + ", unpacker"),
+    "7zip-win": PortableTool("7zip", WINDOWS),
+    "git-win": PortableTool("git", WINDOWS),
 }
 
-# What each pinned download is, as the approval list shows it (name, size).
-TOOL_INFO: Dict[str, Tuple[str, str]] = {
-    "cmake-linux": ("CMake 3.31.6 (build tool)", "about 55 MB"),
-    "cmake-win": ("CMake 3.31.6 (build tool)", "about 45 MB"),
-    "ninja-linux": ("Ninja 1.12.1 (build tool)", "under 1 MB"),
-    "ninja-win": ("Ninja 1.12.1 (build tool)", "under 1 MB"),
-    "7zip-linux": ("7-Zip 24.09 (opens discs and archives)", "about 2 MB"),
-    "7zr-win": ("7-Zip 24.09 unpacker (7zr)", "under 1 MB"),
-    "7zip-win": ("7-Zip 24.09 (opens discs and archives)", "about 2 MB"),
-    "innoextract-win": ("innoextract 1.9 (opens map pack installers; optional)", "about 2 MB"),
-    "git-win": ("MinGit 2.48.1 (downloads the SDK source)", "about 40 MB"),
-    "llvm-linux": ("LLVM/clang 20.1.8 (C++ compiler)", "about 2 GB unpacked"),
-    "llvm-mingw-linux": ("llvm-mingw 20260908 (compiles the Windows version on Linux)", "about 150 MB, 1 GB unpacked"),
-    "llvm-mingw-win": ("llvm-mingw 20260908 (C++ compiler with the Windows headers and libraries)",
-                       "about 180 MB, 750 MB unpacked"),
-    "appimagetool": ("appimagetool 1.9.1 (makes the Linux AppImage)", "about 20 MB"),
-    "waifu2x-linux": ("waifu2x-ncnn-vulkan 20220728 (texture upscaling)", "about 35 MB"),
-    "waifu2x-win": ("waifu2x-ncnn-vulkan 20220728 (texture upscaling)", "about 35 MB"),
-}
+
+def portable_tool(key: str) -> PortableTool:
+    return PORTABLE[key] if key in PORTABLE else WINDOWS_FALLBACK[key]
 
 
 def tool_install(key: str, tools_dir: Path) -> Install:
     """The approval entry for one pinned download (PORTABLE or WINDOWS_FALLBACK)."""
-    url = (PORTABLE.get(key) or WINDOWS_FALLBACK[key])[0]
-    what, size = TOOL_INFO.get(key, (url.rsplit("/", 1)[-1], ""))
-    return Install(key, what, str(tools_dir / key), size, url_host(url))
+    return portable_tool(key).install(key, tools_dir)
 
 
 def rust_install(tools_dir: Path) -> Install:
-    return Install("rust", "Rust (compiles the ripper), with rustup", str(rust_dir(tools_dir)), "about 300 MB",
-                   "static.rust-lang.org")
+    return Install("rust", "Rust (compiles the ripper)", str(rust_dir(tools_dir)),
+                   "about 150 MB, 600 MB unpacked", "static.rust-lang.org")
 
 
 def llvm_mingw_key() -> str:
@@ -340,11 +305,12 @@ class Toolchain:
         return IS_WINDOWS and self.rust_host.endswith("-msvc")
 
     def needs_own_rust(self, windows_exe: bool = False) -> bool:
-        """The PC has no Rust that can do the job, so the project gets its own in tools/rust. The PC's Rust is never
-        updated and gets no Windows target added: other programs of the user's may count on it as it is."""
+        """The PC has no Rust that can do the job, so the project gets its own in tools/rust, or its own gets the
+        part it lacks. The PC's Rust is never updated and gets no Windows target added: other programs of the user's
+        may count on it as it is."""
         if not self.cargo or self.rust_version < MIN_RUST or self.links_with_visual_studio():
             return True
-        return windows_exe and not self.rust_is_ours and not self.rust_windows_target
+        return windows_exe and not self.rust_windows_target
 
     def shader_compiler_missing(self) -> bool:
         """[setup-layout] 2026-12-01 Linux: neither glslc nor glslang, so Call of Duty 3's build (which stops without
@@ -519,18 +485,16 @@ def _version(runner: Runner, exe: Path, pattern: str) -> Tuple[int, ...]:
 
 
 def _portable_bin(tools_dir: Path, key: str) -> Path:
-    url, sub, _ = PORTABLE[key] if key in PORTABLE else WINDOWS_FALLBACK[key]
-    return tools_dir / key / sub
+    return tools_dir / key / portable_tool(key).folder
 
 
 def _portable_ok(tools_dir: Path, key: str) -> bool:
     """A portable download finished unpacking and is the currently pinned
     one: its `.verified` marker (written last) holds the pinned SHA-256. A
     half-unpacked folder or one from an older pin doesn't count."""
-    _, _, sha = PORTABLE[key] if key in PORTABLE else WINDOWS_FALLBACK[key]
     marker = tools_dir / key / ".verified"
     try:
-        return marker.read_text(encoding="ascii").strip().lower() == sha.lower()
+        return marker.read_text(encoding="ascii").strip().lower() == portable_tool(key).file.sha256
     except OSError:
         return False
 
@@ -746,28 +710,31 @@ def has_own_rust(tools_dir: Path) -> bool:
     return own_cargo(tools_dir).is_file()
 
 
+def own_rust(tools_dir: Path) -> PinnedRust:
+    """The project's own Rust, for this system."""
+    return PinnedRust(rust_dir(tools_dir), WINDOWS_RUST_TARGET if IS_WINDOWS else LINUX_RUST)
+
+
 def own_cargo(tools_dir: Path) -> Path:
-    return rust_dir(tools_dir) / "cargo" / "bin" / ("cargo.exe" if IS_WINDOWS else "cargo")
+    return own_rust(tools_dir).cargo
 
 
 def rust_dir(tools_dir: Path) -> Path:
     """Where this tool installs Rust when the PC has none: tools/rust in the
-    work folder (cargo/ and rustup/), so it stays in the project folder and
-    nothing goes into the user's home (owner, 2026-10-10)."""
+    work folder, so it stays in the project folder and nothing goes into the
+    user's home (owner, 2026-10-10). The libraries cargo keeps are there too
+    (cargo/)."""
     return tools_dir / "rust"
 
 
 def use_local_rust(tools_dir: Path) -> Optional[Path]:
-    """The Rust in tools/rust, if there is one: its cargo, with CARGO_HOME
-    and RUSTUP_HOME pointed there for everything started from now on (rustup's
-    cargo needs them to find its toolchain)."""
-    home = rust_dir(tools_dir)
-    cargo = own_cargo(tools_dir)
-    if not cargo.is_file():
+    """The Rust in tools/rust, if there is one: its cargo, which from now on
+    starts the compiler that belongs to it (RUSTC) whatever else is on PATH."""
+    rust = own_rust(tools_dir)
+    if not rust.is_ready():
         return None
-    os.environ["CARGO_HOME"] = str(home / "cargo")
-    os.environ["RUSTUP_HOME"] = str(home / "rustup")
-    return cargo
+    os.environ["RUSTC"] = str(rust.rustc)
+    return rust.cargo
 
 
 def find_cargo(tools_dir: Optional[Path] = None) -> Optional[Path]:
@@ -779,101 +746,50 @@ def find_cargo(tools_dir: Optional[Path] = None) -> Optional[Path]:
 # ---------------------------------------------------------------------------
 # Installation
 # ---------------------------------------------------------------------------
-def install_rust(tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event) -> None:
-    """Installs Rust with rustup into tools/rust (rust_dir). A Rust the PC
-    already has is never updated or changed: when it can't do the job, the
-    project gets its own beside it (docs/PORTABLE.md).
+def install_rust(tools_dir: Path, log: Log, cancel: threading.Event, windows_exe: bool = False) -> None:
+    """Puts the project's own Rust into tools/rust (rust_dir), or the part it
+    lacks; `windows_exe`: on Linux, with what it takes to build the Windows
+    ripper. A Rust the PC already has is never updated or changed: when it
+    can't do the job, the project gets its own beside it (docs/PORTABLE.md).
 
-    Nothing needs admin rights. Neither the shell profile nor PATH nor the
-    registry is touched (--no-modify-path); the tool finds its cargo by itself.
-    On Windows it is the kind that brings its own linker."""
-    key = "win" if IS_WINDOWS else "linux"
-    url = RUSTUP_INIT[key]
-    approval = rust_install(tools_dir)
-    APPROVAL.require([approval], log)
-    home = rust_dir(tools_dir)
-    log.info(f"Installing Rust with rustup into {home} (about 300 MB, no admin rights)...")
-    init = download(url, tools_dir / "downloads" / url.rsplit("/", 1)[1], log, cancel,
-                    sha256=_published_sha256(url + ".sha256", log), approval=approval)
-    if not IS_WINDOWS:
-        init.chmod(0o755)
-    env = dict(os.environ, CARGO_HOME=str(home / "cargo"), RUSTUP_HOME=str(home / "rustup"),
-               RUSTUP_INIT_SKIP_PATH_CHECK="yes")   # a Rust elsewhere on this PC doesn't matter
-    cmd = [init, "-y", "--profile", "minimal", "--default-toolchain", RUST_VERSION, "--no-modify-path"]
-    if IS_WINDOWS:
-        cmd += ["--default-host", WINDOWS_RUST_TARGET]
-    runner.run(cmd, env=env)
+    Nothing is installed: no admin rights, and neither the shell profile nor
+    PATH nor the registry is touched. On Windows it is the kind that brings
+    its own linker."""
+    log.info(f"Getting Rust into {rust_dir(tools_dir)} (no admin rights)...")
+    own_rust(tools_dir).install(tools_dir / "downloads", PinnedDownloader(log, cancel), rust_install(tools_dir), log,
+                                builds_for=[WINDOWS_RUST_TARGET] if windows_exe else [])
     use_local_rust(tools_dir)
 
 
-
-def _install_needed_rust(tc: Toolchain, tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event) -> None:
+def _install_needed_rust(tc: Toolchain, tools_dir: Path, log: Log, cancel: threading.Event,
+                         windows_exe: bool) -> None:
     """install_rust; a failure only stops the build when the PC's Rust can't build the ripper either (the Windows
     copy of the ripper is optional)."""
     try:
-        install_rust(tools_dir, runner, log, cancel)
+        install_rust(tools_dir, log, cancel, windows_exe=windows_exe and IS_LINUX)
     except SetupError as e:
         if tc.needs_own_rust():
             raise
         log.warn(f"The project's own Rust wasn't installed, so the Windows ripper won't be made: {e}")
 
 
-def _published_sha256(url: str, log: Log) -> str:
-    """The SHA-256 a project publishes next to a download (`<file>.sha256`)."""
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cod3-waw-setup"}),
-                                    timeout=60) as r:
-            text = r.read(4096).decode("ascii", "replace")
-    except OSError as e:
-        raise SetupError(f"Couldn't get the checksum {url} ({e}); not running an unchecked download.")
-    m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
-    if not m:
-        raise SetupError(f"No checksum in {url}; not running an unchecked download.")
-    return m.group(1)
-
-
-def published_sha256_in_list(sums_url: str, filename: str) -> str:
-    """The SHA-256 for `filename` in a published `SHA256SUMS` list
-    ("<hash> *<name>" or "<hash>  <name>" per line)."""
-    try:
-        with urllib.request.urlopen(urllib.request.Request(sums_url, headers={"User-Agent": "cod3-waw-setup"}),
-                                    timeout=60) as r:
-            text = r.read(1 << 20).decode("utf-8", "replace")
-    except OSError as e:
-        raise SetupError(f"Couldn't get the checksum list {sums_url} ({e}); not using an unchecked download.")
-    sha = sha256_from_list(text, filename)
-    if not sha:
-        raise SetupError(f"{filename} isn't in {sums_url}; not using an unchecked download.")
-    return sha
-
-
-def sha256_from_list(text: str, filename: str) -> Optional[str]:
-    for line in text.splitlines():
-        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$", line)
-        if m and m.group(2) == filename:
-            return m.group(1).lower()
-    return None
+def wsl_image() -> PortableTool:
+    """Canonical's own Ubuntu image for WSL 2, which the Linux version is built in on Windows (c3w/wsl.py)."""
+    return PortableTool("ubuntu", WINDOWS)
 
 
 def wsl_install(work: Path) -> Install:
     """The approval entry for the build Ubuntu, kept in <work>/wsl (pipeline: ensure_distro(self.work / "wsl"))."""
-    return Install("wsl-ubuntu", "Ubuntu 24.04 for WSL: a private build system for the Linux version, with its "
-                   "own build packages and SDK inside; removed again afterwards", str(work / "wsl"),
-                   "about 350 MB download, 8-12 GB while building", "releases.ubuntu.com")
+    image = wsl_image()
+    return Install("wsl-ubuntu", f"Ubuntu {image.release.version} for WSL: a private build system for the Linux "
+                   "version, with its own build packages and SDK inside; removed again afterwards", str(work / "wsl"),
+                   f"{image.file.size_text()} download, 8-12 GB while building", image.file.sites_text())
 
 
 def fetch_wsl_image(downloads: Path, store: Path, log: Log, cancel: threading.Event) -> Path:
-    """Canonical's Ubuntu 24.04 WSL image (about 350 MB), checked. store: the folder WSL will keep this Ubuntu in
+    """The Ubuntu image for WSL, checked. store: the folder WSL will keep this Ubuntu in
     (<work>/wsl), which is what the approval names."""
-    errors = []
-    for base in WSL_IMAGE_DIRS:
-        try:
-            sha = published_sha256_in_list(base + "SHA256SUMS", WSL_IMAGE_NAME)
-            return download(base + WSL_IMAGE_NAME, downloads / WSL_IMAGE_NAME, log, cancel, sha256=sha,
-                            approval=wsl_install(store.parent))
-        except (SetupError, OSError) as e:
-            errors.append(str(e))
-    raise SetupError("Couldn't download the Ubuntu image for WSL:\n  " + "\n  ".join(errors))
+    return PinnedDownloader(log, cancel).fetch(wsl_image().file, downloads, wsl_install(store.parent))
 
 
 _PM_EXE = {"apt": "apt-get", "dnf": "dnf", "pacman": "pacman", "zypper": "zypper", "xbps": "xbps-install"}
@@ -1071,13 +987,12 @@ def fetch_windows_fallback(key: str, tools_dir: Path, runner: Runner, log: Log, 
     """One of the WINDOWS_FALLBACK tools: downloaded, checked against its
     SHA-256 and unpacked into tools/<key>. 7-Zip's installer is unpacked,
     never run."""
-    url, sub, sha256 = WINDOWS_FALLBACK[key]
+    file, sub = WINDOWS_FALLBACK[key].file, WINDOWS_FALLBACK[key].folder
     dest = tools_dir / key
     bindir = dest / sub
     if bindir.exists() and any(bindir.iterdir()) and _portable_ok(tools_dir, key):
         return bindir
-    archive = download(url, tools_dir / "downloads" / url.rsplit("/", 1)[1], log, cancel, sha256=sha256,
-                       approval=tool_install(key, tools_dir))
+    archive = PinnedDownloader(log, cancel).fetch(file, tools_dir / "downloads", tool_install(key, tools_dir))
     if key == "7zr-win":
         dest.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(archive, dest / "7zr.exe")
@@ -1090,7 +1005,7 @@ def fetch_windows_fallback(key: str, tools_dir: Path, runner: Runner, log: Log, 
     else:
         _unpack_fresh(archive, dest, tools_dir, log)
     _check_unpacked(archive, bindir, sub)
-    (dest / ".verified").write_text(sha256, encoding="ascii")
+    (dest / ".verified").write_text(file.sha256, encoding="ascii")
     return bindir
 
 
@@ -1108,19 +1023,18 @@ def _check_unpacked(archive: Path, bindir: Path, sub: str) -> None:
 
 
 def fetch_portable(key: str, tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event) -> Path:
-    url, sub, sha256 = PORTABLE[key]
+    file, sub = PORTABLE[key].file, PORTABLE[key].folder
     dest = tools_dir / key
     bindir = dest / sub
     if bindir.exists() and any(bindir.iterdir()) and _portable_ok(tools_dir, key):
         return bindir
-    archive = download(url, tools_dir / "downloads" / url.rsplit("/", 1)[1], log, cancel, sha256=sha256,
-                       approval=tool_install(key, tools_dir))
+    archive = PinnedDownloader(log, cancel).fetch(file, tools_dir / "downloads", tool_install(key, tools_dir))
     if archive.suffix.lower() == ".appimage":
         dest.mkdir(parents=True, exist_ok=True)
         target = dest / archive.name
         shutil.copyfile(archive, target)
         target.chmod(0o755)
-        (dest / ".verified").write_text(sha256, encoding="ascii")
+        (dest / ".verified").write_text(file.sha256, encoding="ascii")
         return dest
     _unpack_fresh(archive, dest, tools_dir, log)
     _check_unpacked(archive, bindir, sub)
@@ -1128,7 +1042,7 @@ def fetch_portable(key: str, tools_dir: Path, runner: Runner, log: Log, cancel: 
         for p in bindir.iterdir():
             if p.is_file():
                 p.chmod(p.stat().st_mode | 0o111)
-    (dest / ".verified").write_text(sha256, encoding="ascii")
+    (dest / ".verified").write_text(file.sha256, encoding="ascii")
     return bindir
 
 
@@ -1228,7 +1142,7 @@ def ensure(tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event,
                 log.warn(str(e))
             tc = detect(tools_dir, runner)
         if allow_install and tc.needs_own_rust(windows_exe and rust):
-            _install_needed_rust(tc, tools_dir, runner, log, cancel)
+            _install_needed_rust(tc, tools_dir, log, cancel, windows_exe)
         if not tc.sevenzip and archives:
             if IS_LINUX:
                 fetch_portable("7zip-linux", tools_dir, runner, log, cancel)
@@ -1268,7 +1182,7 @@ def ensure(tools_dir: Path, runner: Runner, log: Log, cancel: threading.Event,
         fetch_portable("llvm-linux", tools_dir, runner, log, cancel)
     tc = detect(tools_dir, runner)
     if rust and allow_install and tc.needs_own_rust(windows_exe):
-        _install_needed_rust(tc, tools_dir, runner, log, cancel)
+        _install_needed_rust(tc, tools_dir, log, cancel, windows_exe)
         tc = detect(tools_dir, runner)
     log.info("Toolchain:\n" + tc.summary())
     if IS_LINUX and 0 < tc.clang_version < PREFERRED_CLANG:

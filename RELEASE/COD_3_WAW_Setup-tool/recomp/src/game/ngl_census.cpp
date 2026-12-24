@@ -50,7 +50,7 @@
 #include <rex/logging.h>
 
 #include "game/addresses.h"  // [acct2-bro] side224: the render job's group
-#include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 root: the menus' blur arms
+#include "game/menu_blur.h"  // the menus' blurs, given to each list's job
 #include "game/game_api.h"   // [acct2-bro] side224: WaitJobGroup
 #include "game/guest.h"
 #include "game/ngl_side.h"
@@ -382,13 +382,10 @@ REX_HOOK_RAW(sub_8213DAA0) {
   // nglListSend waits for the same group before queuing the next job).
   // side225: kRenderJobGroup is the variable that holds the group, so pass the group it holds, as the game does
   // (it reads kRenderJobGroup before the wait); side224 passed the variable's address, which never finished.
-  // [rexglue-native thread2] 2026-12-01 P16 root: and whenever a menu's blur arm is held (post_effects.h): the last
-  // list's render job must be done before the arm goes back, so only this list's job sees it (the game's own send
-  // waits for the same job right after, so this moves the wait, it adds none)
-  if (cod3::ngl_side::WaitForRenderJobFirst() || cod3::post_effects::MenuBlurArmsHeld()) {
-    cod3::RenderJob::Shared().WaitUntilDone(ctx, base);
-  }
-  cod3::post_effects::ReleaseMenuBlurArms(base);  // P16 root: before this list's render job is queued
+  // [menu-flicker] 2026-12-23: always, for the menus' blurs too (menu_blur.h). The game's own send waits for the same job
+  // first thing (campaign and cod3mp alike), so this moves the wait and adds none.
+  cod3::RenderJob::Shared().WaitBeforeSend(ctx, base);
+  cod3::MenuBlur::Shared().GiveToNextJob(base);  // before this list's render job is queued
   cod3::ngl_side::OnListSend(base);  // [acct2-bro] the 2D side-by-side check (ngl_side.cpp), off by default
   __imp__sub_8213DAA0(ctx, base);
   // [rexglue-native thread2 clocksweep] 2026-12-08 batch 2 (cod3_native_effects_same_list): the list just queued is

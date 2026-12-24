@@ -33,10 +33,14 @@
 // GPU multiplies it: 1080p = 960x540 x2 with MSAA.
 //
 // Nothing is drawn bigger than the window and then shrunk: a choice larger
-// than the window or screen is drawn at the window's size. A resolution
-// percentage below 100 (cod3_render_percent) draws fewer pixels and the
-// presenter stretches them to the window, for speed; that is the only case
-// where the picture is scaled, and F2 and the log say so.
+// than the window or screen is drawn at the window's size.
+//
+// The Resolution scale (cod3_render_percent, 25 to 200) is the size the 3D
+// world is drawn at, in percent of the picture. The native renderer draws the
+// world at that size and scales it into the picture, and draws the HUD, the
+// menus and the text over it at the picture's full size (game/ngl_side,
+// SceneScale; ngl_vk_set_scene_scale). The plan below then stays at 100.
+// Only without the native renderer does the percentage shape the plan.
 
 #pragma once
 
@@ -113,12 +117,14 @@ inline constexpr uint32_t kMinCustomWidth = 640;
 inline constexpr uint32_t kMinCustomHeight = 360;
 inline constexpr uint32_t kMaxCustomWidth = 15360;
 inline constexpr uint32_t kMaxCustomHeight = 4320;
-// cod3_render_percent: the share of the resolution drawn (100 = all of it).
+// cod3_render_percent: the share of the picture's width and height the 3D world is drawn at (100 = all of it).
+// RenderPercentSetting is the setting as it is asked for, kept within these two limits.
 inline constexpr uint32_t kMinRenderPercent = 25;
 // [claude-9b] 2026-10-27 Above 100 the game draws more pixels than the window shows and the presenter shrinks
 // the picture to fit (supersampling: smoother edges and textures; owner 2026-10-27 06:41: "perhaps allow for a
 // higher rendering resolution than 100% perhaps 200% should be an option"). 200 is 4x the pixels.
 inline constexpr uint32_t kMaxRenderPercent = 200;
+uint32_t RenderPercentSetting();
 
 // Tiles one 32-bit surface takes (2x MSAA doubles the rows).
 uint32_t SurfaceTiles(uint32_t width, uint32_t height, bool msaa);
@@ -201,8 +207,12 @@ bool NativeTargetLimit(uint32_t* width, uint32_t* height);
 // device). The app calls it on the UI thread at its start, before the runtime (OnCreateDialogs, ApplyRenderResolution);
 // once is enough, later calls do nothing. In game/ngl_side.cpp.
 void LearnNativeTargetLimit(rex::system::IGraphicsSystem* graphics);
-// The size the native picture is drawn at now (ngl_side's target); false before it is chosen. In game/ngl_side.cpp.
+// The size of the native picture now: what the HUD, the menus and the text are drawn at. False before it is chosen. In
+// game/ngl_side.cpp.
 bool NativeDrawnSize(uint32_t* width, uint32_t* height);
+// The size the 3D world in that picture is really drawn at now, after the Resolution scale (cod3_render_percent) and
+// this card's limit; the picture's own size at 100%. False before it is chosen. In game/ngl_side.cpp.
+bool NativeSceneSize(uint32_t* width, uint32_t* height);
 // A chosen size the native renderer can draw on this card. False, with *why in plain words, when it is larger
 // than NativeTargetLimit: such a size is refused (the window and the screen's mode stay as they are; F2 says why),
 // never drawn smaller and stretched. True when the native renderer is off or its limit isn't known yet.

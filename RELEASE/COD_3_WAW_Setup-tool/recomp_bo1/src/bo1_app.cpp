@@ -3,6 +3,7 @@
 // log, the GPU plugin, the keyboard pad's defaults and the scripted test pad. Nothing game-specific yet.
 
 #include "bo1_app.h"
+#include <xplat/game_title.h>  // [pkg-1215] 2026-12-15 the window title every game shares
 
 #include <cstdlib>
 #include <functional>  // [menus-native] the F2 window's deferred calls
@@ -25,6 +26,7 @@
 #include "generated/default/bo1_init.h"
 #endif
 #include "bo1_f2.h"  // [menus-native] the F2 settings window
+#include "bo1_mouse.h"  // [bo1-mouse] 2026-12-08 the game's own PC mouse look
 #include "bo1_shots.h"
 #include "f2/f2_screenshot.h"  // [menus-native] 2026-11-25 F2 > CONSOLE > Logs > Take a screenshot
 #include "test_input.h"  // Call of Duty 3's scripted test pad (../recomp/src), built here as well
@@ -37,6 +39,9 @@ REXCVAR_DEFINE_STRING(bo1_graphics_api, "auto", "bo1",
 REXCVAR_DEFINE_STRING(bo1_test_input, "", "bo1",
                       "Debug: scripted controller input for tests, a synthetic pad on player 1, for example "
                       "\"20:START;24:A\" (the format: ../recomp/src/test_input.h)");
+
+// [bo1-mouse] 2026-12-08 The window's mouse for the game's own mouse look (bo1_mouse.h).
+static bo1::mouse::Listener g_mouse_listener;
 
 namespace {
 
@@ -57,7 +62,7 @@ struct InputDefault {
 };
 constexpr InputDefault kInputDefaults[] = {
     {"mnk_mode", "true"},
-    {"mnk_mouse", "true"},                    // look and turn
+    {"mnk_mouse", "true"},                    // the menus' right stick; in play bo1_mouse_look takes the motion
     {"keybind_right_trigger", "LMB"},         // fire
     {"keybind_left_trigger", "RMB"},          // aim down the sights
     {"keybind_a", "Space"},                   // jump; select in menus
@@ -193,6 +198,13 @@ void Bo1App::OnPostSetup() {
     return presenter && presenter->CaptureGuestOutput(image);
   });
 
+  // [bo1-mouse] 2026-12-08 The game's own mouse look (bo1_mouse.h): above the SDK's keyboard/mouse driver (z 0), as
+  // World at War's (waw_app.cpp), so the driver never turns the right stick with the same motion.
+  if (auto* win = window()) {
+    g_mouse_listener.window = win;
+    win->AddInputListener(&g_mouse_listener, 199);
+  }
+
   // [menus-native] While the F2 settings window is open the game gets no input: no keys, mouse or controller.
   if (auto* input = static_cast<rex::input::InputSystem*>(runtime() ? runtime()->input_system() : nullptr))
     input->SetActiveCallback([]() { return bo1::f2ui::GameGetsInput(); });
@@ -206,12 +218,17 @@ void Bo1App::OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style)
 }
 
 void Bo1App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  // [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game. This
+  // includes launching MP"): the SDK titles the window "<program> <build stamp>" when it makes it; from here on it
+  // is only the game's title (xplat/game_title.h), the same for the campaign and multiplayer.
+  if (auto* win = window()) win->SetTitle(xplat_game_title(kProgram));
   // The window is made and closed after the frame that asks for it, outside the drawer's loop over its windows.
   bo1::f2ui::Attach(drawer, window(), root_dir_ / (std::string(kProgram) + ".toml"),
                     [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); });
 }
 
 void Bo1App::OnShutdown() {
+  if (auto* win = window()) win->RemoveInputListener(&g_mouse_listener);  // [bo1-mouse]
   bo1::f2ui::Detach();  // [menus-native] saves what changed; before the ImGui drawer goes
   f2::shot::Stop();  // [menus-native] before the presenter goes
   bo1::shots::Stop();  // before the GPU emulation's presenter goes

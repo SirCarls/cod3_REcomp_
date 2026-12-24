@@ -36,6 +36,8 @@ set(COD4_SOURCES
     src/cod4_ads.cpp  # [input-port] 2026-11-24 the turn while aiming down the sights (monitor distance, a percentage)
     src/cod4_profile.cpp
     src/cod4_native_side.cpp  # [waw-decomp-cod4] 2026-11-11 the native renderer's side check (cod4_debug_native_side)
+    ${COD3_RECOMP_SRC}/split_screen/view_places.cpp  # [split-detail] 2026-12-22 each view's place in the picture
+    ${COD3_RECOMP_SRC}/split_screen/view_log.cpp  # [split-detail] 2026-12-22 each view's place in the picture
     src/cod4_native_window.cpp  # [waw-decomp-cod4] 2026-11-11 round 6: the native picture as the game's
     ${COD3_RECOMP_SRC}/test_input.cpp
     src/cod4_f2.cpp  # [f2-menus] the F2 settings window: Call of Duty 4's pages and colors
@@ -52,6 +54,15 @@ set(COD4_SOURCES
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp
     ${COD3_RECOMP_SRC}/f2/f2_window.cpp
+    # [x360-native-gpu-mem] Shared Xbox 360 native GPU commands & Xenos decoders (../recomp/src/x360_native/gpu/).
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_no_hardware.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_gamma.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_queries.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_skip_draws.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_texture.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_vertex.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/native_arena64.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/handle_table64.cpp
 )
 
 # [acct2-decomp] 2026-11-12: the game's memory past the Xbox 360's 512 MB: the zone report and the move test, both
@@ -94,6 +105,13 @@ if(NOT EXISTS "${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 endif()
 include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 inputkit_add_library()
+# [pkg-1215] 2026-12-15 xplat's headers (the project's xplat/, next to inputkit/): xplat/game_title.h, the window
+# title every game shares
+get_filename_component(_xplat_include "${INPUTKIT_DIR}/../xplat/include" ABSOLUTE)
+if(NOT EXISTS "${_xplat_include}/xplat/game_title.h")
+    message(FATAL_ERROR "cod4: the project's xplat/ folder wasn't found next to inputkit/ (${_xplat_include}).")
+endif()
+target_include_directories(cod4 PRIVATE "${_xplat_include}")
 target_link_libraries(cod4 PRIVATE inputkit::inputkit)
 
 # [waw-decomp-cod4] 2026-11-11: ngl_vk (the project's ngl_vk/ folder, the Vulkan library Call of Duty 3's, Big Red

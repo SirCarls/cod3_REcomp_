@@ -91,6 +91,10 @@ class XenosTexture {
   static void DecodeMipLevels(const PhysicalSpan& phys, const std::array<uint32_t, 6>& fetch,
                               std::vector<std::vector<uint8_t>>& levels);
 
+  // The bytes from one face of a cube texture to the next: the six faces follow one another in memory, each rounded up
+  // to 4 KB. 0 when the format isn't one the decoder reads.
+  static uint32_t CubeFaceBytes(const std::array<uint32_t, 6>& fetch);
+
   // Fast path for single-channel k_8 byte planes (e.g., Bink Y/Cb/Cr/A planes), 8 bytes at a time.
   static bool ReadBytePlane(const PhysicalSpan& phys, const std::array<uint32_t, 6>& fetch,
                             std::vector<uint8_t>& bytes, uint32_t& width, uint32_t& height,

@@ -3,17 +3,16 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
+from ...format_tables import FormatTables
 from ..material import Material
 
 
 class PictureRowName:
+    """Tells what a picture of a material is for from the hash of its row's name."""
     # World at War, and most of Black Ops, use the first word; the rest of Black Ops the second. (A material can have
     # other pictures of the same kind, such as the weave of its cloth close up, so the kind alone doesn't do.)
-    WORDS: Dict[str, Tuple[str, str]] = {
-        Material.COLOUR: ("colorMap", "Diffuse_MapSampler"),
-        Material.NORMAL: ("normalMap", "Normal_Map"),
-        Material.SPECULAR: ("specularMap", "Specular_Map"),
-    }
+    WORDS: Dict[str, Tuple[str, ...]] = {use: tuple(FormatTables.read("names")["materials"][use])
+                                         for use in (Material.COLOUR, Material.NORMAL, Material.SPECULAR)}
 
     @staticmethod
     def hash_of(word: str) -> int:

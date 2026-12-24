@@ -1,6 +1,7 @@
 // cod4 / cod4mp - Call of Duty 4: Modern Warfare (Xbox 360) static recompilation, host application. [acct2-cod4]
 
 #include "cod4_app.h"
+#include <xplat/game_title.h>  // [pkg-1215] 2026-12-15 the window title every game shares
 
 #include <cstdlib>
 #include <memory>
@@ -84,6 +85,13 @@ void ApplyInputDefaults() {
   for (const auto& d : kInputDefaults) {
     if (rex::cvar::GetFlagInfo(d.flag) && rex::cvar::GetFlagSource(d.flag) == rex::cvar::Source::kDefault)
       rex::cvar::SetFlagByName(d.flag, d.value);
+  }
+  // [menus-native] 2026-12-08 portnohz: cod4_mouse_resample is always on (F2 has no row for it): a settings
+  // file that saved it off (an older F2 had the row) loads as on.
+  if (rex::cvar::GetFlagInfo("cod4_mouse_resample") &&
+      std::string(rex::cvar::GetFlagByName("cod4_mouse_resample")) != "true") {
+    rex::cvar::SetFlagByName("cod4_mouse_resample", "true");
+    REXLOG_INFO("cod4: cod4_mouse_resample was off (saved by an older version); on, as always now");
   }
   REXLOG_INFO("cod4: keyboard pad {}, mouse look {}, fire {}, aim {}, START {}",
               rex::cvar::GetFlagByName("mnk_mode"), rex::cvar::GetFlagByName("mnk_mouse"),
@@ -240,6 +248,10 @@ void Cod4App::OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style
 }
 
 void Cod4App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  // [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game. This
+  // includes launching MP"): the SDK titles the window "<program> <build stamp>" when it makes it; from here on it
+  // is only the game's title (xplat/game_title.h), the same for the campaign and multiplayer.
+  if (auto* win = window()) win->SetTitle(xplat_game_title(kProgram));
   // The window is made and closed after the frame that asks for it, outside the drawer's loop over its windows.
   cod4::f2ui::Attach(drawer, window(), root_dir_ / (std::string(kProgram) + ".toml"),
                      [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); });

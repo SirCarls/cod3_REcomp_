@@ -1,7 +1,7 @@
 """Reads .iwi pictures: the texture format of Call of Duty 2 up to Black Ops II.
 
-One layout per file version. Each row: header bytes, where the format byte, the size fields and the "file size per
-quality step" table are, and how many entries that table has. The table's first entry is the whole file's size.
+Each file version has a layout, listed in tables/pictures.json: the header's bytes, and where the format byte, the size
+fields and the "file size per quality step" table are. The table's first entry is the whole file's size.
 
     version 5   Call of Duty 2                        28 bytes
     version 6   Call of Duty 4, World at War          28 bytes
@@ -14,20 +14,21 @@ Where each layout was checked is in docs/formats/camos_and_arms.md ("What each r
 """
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, List, Optional
 
-from .. import pixel_format
 from ...errors import ConversionError
 from ..picture import Picture, check_side
 from ..pixel_format import full_level_count
-from ..stored_pixels import KeptBlocks, PlainChannels, StoredPixels, TwoChannelBlocks
+from ..stored_pixels import StoredPixels
 from ...byte_cursor import ByteCursor
+from ...format_tables import FormatTables
 
 
 class IwiLayout:
-    """Where things are in one version's header."""
+    """Where things are in the header of the versions that share it."""
 
-    def __init__(self, header_bytes: int, format_at: int, size_at: int, table_at: int) -> None:
+    def __init__(self, versions: List[int], header_bytes: int, format_at: int, size_at: int, table_at: int) -> None:
+        self.versions = versions
         self.header_bytes = header_bytes
         self.format_at = format_at
         self.size_at = size_at      # three 16-bit numbers: width, height, depth
@@ -35,39 +36,50 @@ class IwiLayout:
 
 
 class IwiReader:
+    """Reads an .iwi picture, the texture format of Call of Duty 2 up to Black Ops II."""
     MAGIC = b"IWi"
 
-    LAYOUTS: Dict[int, IwiLayout] = {
-        5: IwiLayout(header_bytes=28, format_at=4, size_at=6, table_at=12),
-        6: IwiLayout(header_bytes=28, format_at=4, size_at=6, table_at=12),
-        8: IwiLayout(header_bytes=32, format_at=8, size_at=10, table_at=16),
-        13: IwiLayout(header_bytes=48, format_at=4, size_at=6, table_at=16),
-        27: IwiLayout(header_bytes=64, format_at=4, size_at=6, table_at=32),
-    }
-
-    # format number -> how the pixels are kept
-    FORMATS: Dict[int, StoredPixels] = {
-        1: PlainChannels("BGRA"), 2: PlainChannels("BGR"), 3: PlainChannels("LA"), 4: PlainChannels("L"),
-        5: PlainChannels("A"), 11: KeptBlocks(pixel_format.BC1), 12: KeptBlocks(pixel_format.BC2),
-        13: KeptBlocks(pixel_format.BC3), 14: TwoChannelBlocks(),
-    }
+    LAYOUTS = [IwiLayout(**row) for row in FormatTables.read("pictures")["iwi"]["layouts"]]
 
     def __init__(self, normal_maps: bool = False) -> None:
         """normal_maps: also take a picture that can only be a normal map. As a colour picture it would be nonsense."""
         self._takes_normal_maps = normal_maps
+        self._formats: Dict[int, StoredPixels] = {          # format number -> how the pixels are kept
+            int(number): StoredPixels.named(name)
+            for number, name in FormatTables.read("pictures")["iwi"]["formats"].items()}
 
     @classmethod
     def can_read(cls, data: bytes) -> bool:
         return data[:3] == cls.MAGIC
 
     def read(self, data: bytes) -> Picture:
-        cursor = ByteCursor(data, "its .iwi header")
         if not self.can_read(data) or len(data) < 4:
             raise ConversionError("not an .iwi file")
         version = data[3]
-        layout = self.LAYOUTS.get(version)
+        layout = next((layout for layout in self.LAYOUTS if version in layout.versions), None)
+        if layout is not None:
+            return self._read_as(layout, data)
+        layout = self._layout_that_fits(data)
         if layout is None:
-            raise ConversionError(f".iwi version {version} is not known")
+            raise ConversionError(f".iwi version {version} is not known, and it isn't laid out like the known ones; "
+                                  "export the picture as .dds or .png")
+        return self._read_as(layout, data)
+
+    @classmethod
+    def _layout_that_fits(cls, data: bytes) -> Optional[IwiLayout]:
+        """For a file of a version nobody has seen: the one layout that all its numbers fit, which are its own size, its
+        format, and as many bytes as its picture needs. A wrong layout doesn't get through all of that."""
+        reader, fitting = cls(normal_maps=True), []
+        for layout in cls.LAYOUTS:
+            try:
+                reader._read_as(layout, data)
+            except ConversionError:
+                continue
+            fitting.append(layout)
+        return fitting[0] if len(fitting) == 1 else None
+
+    def _read_as(self, layout: IwiLayout, data: bytes) -> Picture:
+        cursor = ByteCursor(data, "its .iwi header")
         if len(data) < layout.header_bytes:
             raise ConversionError("cut off in its .iwi header")
         if cursor.unpack("<I", layout.table_at)[0] != len(data):
@@ -77,7 +89,7 @@ class IwiReader:
         check_side(width, height)
         if depth != 1:
             raise ConversionError("a volume picture, not a flat one")
-        stored = self.FORMATS.get(format_number)
+        stored = self._formats.get(format_number)
         if stored is None:
             raise ConversionError(f".iwi format {format_number} is not known")
         if stored.is_normal_map and not self._takes_normal_maps:
@@ -98,7 +110,7 @@ class IwiReader:
             end -= size
             level_width, level_height = max(1, width >> level), max(1, height >> level)
             levels.append(stored.level(chunk, level_width, level_height))
-        return Picture(stored.becomes, width, height, levels, read_as=f"iwi {version}, format {format_number}")
+        return Picture(stored.becomes, width, height, levels, read_as=f"iwi {data[3]}, format {format_number}")
 
     @staticmethod
     def _levels_held(level_sizes, body_bytes: int) -> int:

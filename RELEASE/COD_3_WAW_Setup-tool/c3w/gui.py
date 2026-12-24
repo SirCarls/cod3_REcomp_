@@ -267,6 +267,8 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         theme.listeners.append(self._on_theme)
 
         self._build_shell()
+        # Measure the tab bar before all 36 pages are built so update_idletasks() doesn't lay them all out yet.
+        self._tabs_init()   # [acct2-ocr] 2026-11-22 the game tabs fit any width (_fit_tabs)
         self.pages: Dict[str, dict] = {}
         builders = {"setup": self._page_setup, "play": self._page_play, "textures": self._page_textures,
                     "camos_gloves": self._page_camos_gloves, "maps": self._page_maps, "tools": self._page_tools,
@@ -289,7 +291,6 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         for key in dict.fromkeys(k for gid in games.GAME_ORDER for k in self.page_lists[gid]):
             self._add_page(key, builders[key])
         self._kit_after_pages()   # [acct2-ocr] 2026-11-22 each Tools page its own profile list
-        self._tabs_init()   # [acct2-ocr] 2026-11-22 the game tabs fit any width (_fit_tabs)
         self._initial_size()
 
         self.v_iso.trace_add("write", lambda *a: (self._validate_iso(), self._update_build_state()))
@@ -454,10 +455,22 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
                     frame.columnconfigure(0, minsize=px(LABEL_COMPACT_W if compact else LABEL_W))
                 except tk.TclError:
                     pass
-        self._fit_tabs(event.width)   # [acct2-ocr] 2026-11-22 the game tabs' labels and rows
+        self._pending_resize = (event.width, event.height)
+        if getattr(self, "_resize_after", None) is not None:
+            try:
+                self.root.after_cancel(self._resize_after)
+            except tk.TclError:
+                pass
+        self._resize_after = self.root.after(25, self._apply_root_resize)
+
+    def _apply_root_resize(self) -> None:
+        self._resize_after = None
+        width, height = getattr(self, "_pending_resize", (self.root.winfo_width(), self.root.winfo_height()))
+        compact = self._compact
+        self._fit_tabs(width)   # [acct2-ocr] 2026-11-22 the game tabs' labels and rows
         # The header follows the window's height; a low window gives its
         # room to the page (and the bottom bar's buttons get the usual size).
-        self._fit_hero(event.height)
+        self._fit_hero(height)
         self._fit_page_list()
         low = not self._hero_h
         if low != self._low or getattr(self, "_actions_compact", None) != (compact or low):
@@ -545,10 +558,10 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         """Open at the size the window had last time; the first time, big
         enough for the Set up page without scrolling. Never bigger than the
         screen (then the scrollbars take over)."""
-        self.root.update_idletasks()
         w, h = WindowSize.saved(self._saved_ui) or (0, 0)
         smallest = SmallestWindow.on(Screens.under_the_pointer(self.root))
         if w < smallest[0] or h < smallest[1]:
+            self.root.update_idletasks()
             pages = [p["scroll"] for p in self.pages.values()]
             setup = self.pages["setup"]["scroll"]
             w = (px(SIDEBAR_W) + 1 + max(p.inner.winfo_reqwidth() for p in pages) +
@@ -687,6 +700,10 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         self._theme_log(c)
         self._theme_pages(c)
         self._theme_games(c)
+        for p in getattr(self, "pages", {}).values():
+            scroll = p.get("scroll")
+            if scroll is not None and hasattr(scroll, "invalidate_look"):
+                scroll.invalidate_look()
         if getattr(self, "page", None):
             self._letter_page_title()
             self._fit_page_list()
@@ -1117,6 +1134,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
             keep.configure(state="normal" if self.v_cleanup.get() else "disabled")
         self.v_cleanup.trace_add("write", keep_state)   # a click, or a profile loaded
         keep_state()
+        self.cb_bin_folder = boxes[str(self.v_bin_folder)]
+        self.v_linux.trace_add("write", lambda *_: self._update_versions())
+        self._update_versions()
         self._toggle_options(show=False)
         self._watch_needs()   # [acct2-decomp]
 
@@ -1148,6 +1168,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         state = "normal" if self.v_recomp.get() else "disabled"
         for cb in (self.cb_linux, self.cb_windows):
             cb.configure(state=state)
+        if hasattr(self, "cb_bin_folder"):
+            self.cb_bin_folder.configure(
+                state="normal" if (self.v_recomp.get() and self.v_linux.get()) else "disabled")
 
     def _toggle_options(self, show: Optional[bool] = None) -> None:
         if show is None:
@@ -1190,6 +1213,8 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
                                     "Use Browse to pick its folder, or use the Xbox 360 or PC disc.")
 
     def _validate_iso(self) -> None:
+        self._iso_gen = getattr(self, "_iso_gen", 0) + 1
+        gen = self._iso_gen
         p = clean_path_text(self.v_iso.get())   # [acct2-decomp] ~ and pasted quotes
         if not p:
             self.v_iso_status.set("Choose the .iso, or a folder you already extracted it to.")
@@ -1229,7 +1254,7 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
             except Exception as e:  # noqa: BLE001 [acct2-decomp] a damaged image: say so, never keep an old status
                 self.log.exception(e, f"reading the disc {p}")   # [acct2-ocr] 2026-11-22 where
                 msg = f"Can't read it: {type(e).__name__}: {e}"
-            if clean_path_text(self.v_iso.get()) == p:   # still the same disc
+            if gen == self._iso_gen:   # still the same disc (never read Tk vars on a worker thread)
                 self.q.put(("iso_status", msg, ok))
         threading.Thread(target=work, daemon=True).start()
 
@@ -1463,10 +1488,14 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         elif kind == "warn":
             self.v_status.set(f"Canceled after {took}.")
             self._show_banner("warn", f"Canceled after {took}.", text, [])
+            if getattr(self, "page", "") == "camos_gloves" and hasattr(self, "_camos_gloves"):
+                self._camos_gloves.refresh()
         else:
             self.v_status.set(text.splitlines()[0] if text else "Stopped.")
             self._show_banner("bad", f"{what} stopped after {took}.", text,
                               [("Show log", lambda: self.show_page("log"))])
+            if getattr(self, "page", "") == "camos_gloves" and hasattr(self, "_camos_gloves"):
+                self._camos_gloves.refresh()
 
     def _cancel(self) -> None:
         self.cancel.set()
@@ -1588,6 +1617,9 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         if self._in_poll:
             return
         self._in_poll = True
+        pending_logs: List[tuple] = []
+        last_progress_frac = None
+        last_status_text: Optional[str] = None
         try:
             for _ in range(500):
                 msg = self.q.get_nowait()
@@ -1596,17 +1628,21 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
                     _, k, text, frac = msg
                     if k == "progress":
                         if frac is not None:
-                            self.v_progress.set(frac)
+                            last_progress_frac = frac
                         if text:
-                            self.v_status.set(text)
+                            last_status_text = text
                     else:
-                        self._append(k, text)
+                        pending_logs.append((k, text))
                         if k in ("step", "warn", "error"):   # [acct2-ocr] 2026-11-22 the first line (not a traceback)
-                            self.v_status.set((text.strip().splitlines() or [""])[0])
-                elif kind == "step":
+                            last_status_text = (text.strip().splitlines() or [""])[0]
+                    continue
+                if pending_logs:
+                    self._append_batch(pending_logs)
+                    pending_logs.clear()
+                if kind == "step":
                     _, i, n, title = msg
                     self.root.title(f"{common.APP_NAME} - [{i + 1}/{n}] {title}")
-                    self.v_progress.set(0)
+                    last_progress_frac = 0
                 elif kind == "done":
                     self._build_done(msg[1], msg[2])
                 elif kind == "set":
@@ -1624,9 +1660,11 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
                 elif kind == "checked":
                     self._show_check(*msg[1:])
                 elif kind == "info":
+                    last_status_text = None
                     self.v_status.set("Ready.")
                     self._info(msg[1], msg[2])
                 elif kind == "error":
+                    last_status_text = None
                     self.v_status.set("Ready.")
                     self._info("Error", msg[1], kind="error")
                 elif kind == "refresh":
@@ -1636,6 +1674,12 @@ class App(TabKit, Pages, LogPage, Games, FhPages, Ports, Updates):   # [waw-deco
         except queue.Empty:
             pass
         finally:
+            if pending_logs:
+                self._append_batch(pending_logs)
+            if last_progress_frac is not None:
+                self.v_progress.set(last_progress_frac)
+            if last_status_text is not None:
+                self.v_status.set(last_status_text)
             self._in_poll = False
 
     # ------------------------------------------------------------------ settings

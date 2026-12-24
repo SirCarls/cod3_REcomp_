@@ -1,0 +1,61 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -4414,6 +4414,19 @@
+             n++;
+         }
+         host[n] = 0;
++#if defined(_WIN32)                                                                  /* [waw-decomp/bro1] 2026-12-07 */
++        /* UTF-8, as xbox_VideoPlayFile reads it (video_player.c widens with [waw-decomp/bro1] 2026-12-07
++         * CP_UTF8): the copy above keeps each character's low byte, so a [waw-decomp/bro1] 2026-12-07
++         * game folder named outside ASCII gave a file that isn't there. */          /* [waw-decomp/bro1] 2026-12-07 */
++        {                                                                            /* [waw-decomp/bro1] 2026-12-07 */
++            char utf8[sizeof(host)];                                                 /* [waw-decomp/bro1] 2026-12-07 */
++            if (WideCharToMultiByte(CP_UTF8, 0, w, -1, utf8, (int)sizeof(utf8),      /* [waw-decomp/bro1] 2026-12-07 */
++                                    NULL, NULL) > 0) {                               /* [waw-decomp/bro1] 2026-12-07 */
++                memcpy(host, utf8, sizeof(host));                                    /* [waw-decomp/bro1] 2026-12-07 */
++                n = strlen(host);                                                    /* [waw-decomp/bro1] 2026-12-07 */
++            }                                                                        /* [waw-decomp/bro1] 2026-12-07 */
++        }                                                                            /* [waw-decomp/bro1] 2026-12-07 */
++#endif                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+         if (n > 4 && _stricmp(host + n - 4, ".wmv") == 0
+                 && !xbox_VideoIsPlaying())
+             xbox_VideoPlayFile(host);
+diff --git a/src/kernel/kernel_missing.c b/src/kernel/kernel_missing.c
+--- a/src/kernel/kernel_missing.c
++++ b/src/kernel/kernel_missing.c
+@@ -237,6 +237,16 @@
+                 n++;
+             }
+             host[n] = '\0';
++#if defined(_WIN32)                                                                  /* [waw-decomp/bro1] 2026-12-07 */
++            /* the report's host path as UTF-8, as the rest of the log: the [waw-decomp/bro1] 2026-12-07
++             * copy above keeps only each character's low byte */                    /* [waw-decomp/bro1] 2026-12-07 */
++            {                                                                        /* [waw-decomp/bro1] 2026-12-07 */
++                char utf8[sizeof host];                                              /* [waw-decomp/bro1] 2026-12-07 */
++                if (WideCharToMultiByte(CP_UTF8, 0, w, -1, utf8, (int)sizeof utf8,   /* [waw-decomp/bro1] 2026-12-07 */
++                                        NULL, NULL) > 0)                             /* [waw-decomp/bro1] 2026-12-07 */
++                    memcpy(host, utf8, sizeof host);                                 /* [waw-decomp/bro1] 2026-12-07 */
++            }                                                                        /* [waw-decomp/bro1] 2026-12-07 */
++#endif                                                                               /* [waw-decomp/bro1] 2026-12-07 */
+         }
+         if (is_probe)
+             cls = CLASS_PROBE;
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -517,8 +517,12 @@
+         const char *ov = getenv("RECOMP_SAVE_DIR");
+         /* Room for the longest suffix the rules append (UDATA\<title id>\
+          * <save>\<file>); a longer root would only truncate later. */
+-        int n = (ov && ov[0])
+-              ? MultiByteToWideChar(CP_UTF8, 0, ov, -1, s_user_dir, MAX_PATH) : 0;
++        /* From the wide environment: getenv gave the ANSI code page's bytes, [waw-decomp/bro1] 2026-12-07
++         * which CP_UTF8 misread (a folder named with an e-acute or kanji [waw-decomp/bro1] 2026-12-07
++         * failed or went elsewhere). n counts the terminator, as before. */         /* [waw-decomp/bro1] 2026-12-07 */
++        DWORD wn = ov && ov[0] ? GetEnvironmentVariableW(L"RECOMP_SAVE_DIR",         /* [waw-decomp/bro1] 2026-12-07 */
++                                                         s_user_dir, MAX_PATH) : 0;  /* [waw-decomp/bro1] 2026-12-07 */
++        int n = wn && wn < MAX_PATH ? (int)wn + 1 : 0;                               /* [waw-decomp/bro1] 2026-12-07 */
+         if (ov && ov[0] && (n == 0 || n > MAX_PATH - 96)) {
+             xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                      "RECOMP_SAVE_DIR %s: %s; using the default save dir",

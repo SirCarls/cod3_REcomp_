@@ -1,7 +1,7 @@
 // waw - World at War's native renderer as the game's own picture, with the GPU emulation off (waw_native_vulkan).
 // [waw-decomp-waw] 2026-11-11 round 5
 //
-// Off by default, and in development. When it is on, the GPU plugin's host backend is loaded in place of the GPU
+// On by default (since 2026-12-23). When it is on, the GPU plugin's host backend is loaded in place of the GPU
 // emulation: it reads and answers the game's GPU commands (registers, fences, interrupts, swaps) as the emulation
 // does, but draws nothing. Each frame is drawn by the native side (waw_native_side.cpp, with ngl_vk) from the game's
 // own draws and handed to the window here, through the game's gamma table, as the emulated GPU's swap hands over its

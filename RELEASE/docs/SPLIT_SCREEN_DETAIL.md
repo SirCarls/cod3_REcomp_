@@ -2,7 +2,7 @@
 
 The consoles had to draw a level two to four times a frame in split screen, so the games draw less of it there. A PC has
 the speed, so here every player's view shows what a single player's view shows. So far this page covers Call of Duty 4's
-multiplayer (its campaign has no split screen).
+multiplayer (its campaign has no split screen) and World at War's campaign and zombies.
 
 **Not drawn yet:** Call of Duty 4's native renderer draws neither soldiers' shadows nor heat haze, with one player or
 with more. Every player does see what a single player sees, but the two cuts restored below don't show yet. The shadows
@@ -42,6 +42,67 @@ Addresses are cod4mp's.
 - **Heat haze:** the byte 84CD38A8 says whether it is on (8216BC48 sets it from `r_distortion` and the number of
   players). 82361AB0, which draws a view, reads it and gives the picture at 8501AF14 to 82154AC0: by its place, the copy
   of the scene. The shaders get that picture through 8501CD18 (0 with haze off).
+
+## World at War: campaign and zombies
+
+Two players share the screen here. Each sees what one player alone sees. World at War places the two views in its own
+way, apart from its multiplayer's, and moves them together and apart when a player goes down (zombies, campaign). The
+renderer takes the places from the game in every frame, so it follows.
+
+### Settings
+
+- `waw_split_screen_full_detail` (on): one setting for the whole screen, not one for each player, because the game
+  decides these things for all views at once. It needs a restart. Off, the game leaves out what it left out on the
+  console.
+- `waw_debug_split_detail` (off): writes to the log every 5 seconds what detail is in use, how full the game's lists
+  behind it get, and at a level's start how many small objects it has.
+
+### What is restored
+
+| | On the console, in split screen | Now |
+|---|---|---|
+| Simpler models | twice as near | as with one player |
+| Models and brushes a view may have | 65 % | all |
+| Glow, blur, water on the lens, streamed textures | off | on |
+| Particles | half size | full size |
+| Small objects of the level | every second one left out | all |
+| Bodies that stay on the ground | half | all |
+| Heat haze | none | as with one player |
+| Bullet and blast marks | half for each player | all for each player |
+| Model shadows | 24, shared out among the players | 24 for each player |
+| Fog of the area a player is in | left out by the level scripts | each player has their own |
+| Background soldiers | a quarter | all |
+| Level fog and view distance | thicker and shorter | as with one player |
+| Mortar blasts, anti-aircraft fire, far muzzle flashes, burning trees | drawn for player 1 alone | for every player |
+
+What the console draws but our renderer doesn't draw yet, even for one player, doesn't show here either.
+
+Each view also has its own color grading (the game's "film": the red when hurt, the look of a downed player). The
+console applies a view's film inside that view. Before, our renderer took one view's film for the whole picture, so one
+player's red covered both.
+
+Each view's HUD and fades are drawn inside that view. The game draws them in the view's own pixels, with the graphics
+card's viewport set to the view. Before, our renderer left the viewport out, so both players' HUD and fades landed in
+the top left corner of the picture.
+
+The bars above and below the two views are black, as on the console. Our renderer starts the picture in the level's fog
+color, which showed there until the bars were painted over.
+
+Not restored: after a teleport in `nazi_zombie_factory` the console leaves out the view that opens from 30 to 65 degrees
+in split screen. It sets one field of view for the whole screen; it needs one for each player first. The moving water
+for each view is separate work.
+
+### Where the code is
+
+| File | What it does |
+|---|---|
+| `recomp_waw/src/waw_split_screen_detail.cpp`, the last seven hooks in `recomp_waw/config/default.toml` | the console's cuts |
+| `recomp_waw/src/waw_split_screen_scripts.cpp`, `waw_level_scripts.h/.cpp` | the level-script functions that are told the screen isn't split, or that show to player 1 alone |
+| `recomp_waw/src/waw_split_screen_effects.cpp` | effects, tracers and moving things for every player |
+| `recomp_waw/src/waw_split_screen_fog.cpp` | each player's own fog |
+| `recomp_waw/src/waw_view_films.h/.cpp` | each view's own film |
+| `recomp/src/split_screen/view_clip.h`, `ViewOf2D` in `recomp_waw/src/waw_native_side.cpp` | each view's HUD and fades; test: `tests/test_view_places.py` |
+| `recomp/src/split_screen/` | what the games share: views' places, script functions, records for each player, logs |
 
 ## Where each view is drawn
 

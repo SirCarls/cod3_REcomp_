@@ -24,6 +24,7 @@ constexpr uint32_t kStatePass = 0x134;            // technique + 8 + 0x58 x pass
 constexpr uint32_t kStateTessIndices = 0x114C;    // the tess buffers' 16-bit indices
 constexpr uint32_t kStateTessVertices = 0x1150;   // and their 32-byte vertices
 constexpr uint32_t kStateBits = 0x1154;           // the pass's render state bits, two words (IW3's GFXS0, GFXS1)
+constexpr uint32_t kStateViewport = 0x116C;       // x, y, width, height (what reads it: SplitView, waw_native_side.cpp)
 
 // The prim state (state + 0xF0).
 constexpr uint32_t kPrimDevice = 0x00;

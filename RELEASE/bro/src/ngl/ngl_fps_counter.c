@@ -6,6 +6,7 @@
  * doesn't depend on the game's fonts or on what the game is doing. */
 #include "ngl_fps_counter.h"
 
+#include <stdatomic.h>              /* [f2-function] 2026-12-08 ngl_fps_counter_reload */
 #include <stdio.h>
 #include <string.h>
 
@@ -45,8 +46,18 @@ static char text[MAX_TEXT] = "";
 static int title_changed;
 static double shown_fps, shown_ms;
 
+/* [f2-function] 2026-12-08 bro-liveapply: display.show_fps changed in the F2 window; read again on the next frame. */
+static atomic_int reload_wanted;
+
+void ngl_fps_counter_reload(void)
+{
+    atomic_store(&reload_wanted, 1);
+}
+
 int ngl_fps_counter_on(void)
 {
+    if (atomic_exchange(&reload_wanted, 0))
+        enabled = -1;
     if (enabled < 0)
         enabled = bro_setting_bool("display.show_fps", "BRO_SHOW_FPS", 0);
     return enabled;

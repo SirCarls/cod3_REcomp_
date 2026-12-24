@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.24)
+project(cod3_radiant_vk LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(SDL3 CONFIG QUIET)
+find_package(Vulkan QUIET)
+
+add_executable(radiant_vk
+    main.cpp
+)
+
+if(MSVC)
+    target_compile_options(radiant_vk PRIVATE /W4)
+else()
+    target_compile_options(radiant_vk PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(SDL3_FOUND AND Vulkan_FOUND)
+    target_compile_definitions(radiant_vk PRIVATE COD3_HAS_SDL3_VULKAN=1)
+    target_link_libraries(radiant_vk PRIVATE SDL3::SDL3 Vulkan::Vulkan)
+    message(STATUS "cod3_radiant_vk: SDL3 + Vulkan interactive viewport enabled")
+else()
+    target_compile_definitions(radiant_vk PRIVATE COD3_HAS_SDL3_VULKAN=0)
+    message(STATUS "cod3_radiant_vk: building headless/self-test math & scene binary (SDL3/Vulkan not in prefix)")
+endif()
+
+find_program(GLSLC_EXECUTABLE NAMES glslc glslangValidator)
+if(GLSLC_EXECUTABLE AND SDL3_FOUND AND Vulkan_FOUND)
+    set(VERT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/viewport.vert")
+    set(FRAG_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/viewport.frag")
+    set(VERT_SPV "${CMAKE_CURRENT_BINARY_DIR}/viewport.vert.spv")
+    set(FRAG_SPV "${CMAKE_CURRENT_BINARY_DIR}/viewport.frag.spv")
+    if(GLSLC_EXECUTABLE MATCHES "glslangValidator")
+        add_custom_command(OUTPUT "${VERT_SPV}" COMMAND "${GLSLC_EXECUTABLE}" -V "${VERT_SRC}" -o "${VERT_SPV}" DEPENDS "${VERT_SRC}")
+        add_custom_command(OUTPUT "${FRAG_SPV}" COMMAND "${GLSLC_EXECUTABLE}" -V "${FRAG_SRC}" -o "${FRAG_SPV}" DEPENDS "${FRAG_SRC}")
+    else()
+        add_custom_command(OUTPUT "${VERT_SPV}" COMMAND "${GLSLC_EXECUTABLE}" "${VERT_SRC}" -o "${VERT_SPV}" DEPENDS "${VERT_SRC}")
+        add_custom_command(OUTPUT "${FRAG_SPV}" COMMAND "${GLSLC_EXECUTABLE}" "${FRAG_SRC}" -o "${FRAG_SPV}" DEPENDS "${FRAG_SRC}")
+    endif()
+    add_custom_target(radiant_vk_shaders DEPENDS "${VERT_SPV}" "${FRAG_SPV}")
+    add_dependencies(radiant_vk radiant_vk_shaders)
+    target_compile_definitions(radiant_vk PRIVATE COD3_HAS_COMPILED_SPV=1)
+else()
+    target_compile_definitions(radiant_vk PRIVATE COD3_HAS_COMPILED_SPV=0)
+endif()

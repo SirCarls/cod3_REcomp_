@@ -8,3 +8,56 @@
 [functions]
 0x85034B30 = {}  # b from 0x85029D94
 0x85035E50 = {}  # b from 0x8502AEB8
+# [codclassic] 2026-12-08 found before a run reached them (W/codclassic/scripts/missed_starts.py), each right after
+# an unconditional branch or bctr.
+0x85046FA0 = {}  # lis+addi from 0x8504716C and 0x850471E0 (a callback; game_sp's 0x8706AE18 twin)
+0x85034D58 = {}  # lis+addi from 0x8502C2DC (a callback, in a row of 0x18-byte stubs)
+0x85051A38 = {}  # in the command table at 0x85088160 (handler, flags, name)
+# [codclassic] 2026-12-08 engine-call stubs (lis r11 / li r3,N / lwz r11 / mtctr / bctr), each right after the previous
+# stub's bctr, reached only through tables (run r5: cgame 0x85036D68). Found by W/codclassic/scripts/stub_starts.py.
+0x85034CC0 = {}
+0x85035630 = {}
+0x85035B70 = {}
+0x85035C00 = {}
+0x85035C30 = {}
+0x85035C48 = {}
+0x85035D18 = {}
+0x85035DD8 = {}
+0x85035DF0 = {}
+0x85035EA8 = {}
+0x85036980 = {}
+0x850369B8 = {}
+0x85036A88 = {}
+0x85036AB8 = {}
+0x85036D68 = {}
+0x85036D88 = {}
+0x85036DF8 = {}
+0x85036EE8 = {}
+0x85037008 = {}
+0x85037020 = {}
+0x85037038 = {}
+0x85037050 = {}
+0x85046F10 = {}
+0x85046F20 = {}
+0x85046F30 = {}
+0x85046F40 = {}
+0x85046F50 = {}
+0x85046F60 = {}
+0x85046F70 = {}
+0x85046F80 = {}
+0x85046F90 = {}
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x85057878 = {}  # in data at 0x8500A6A8
+0x850579E0 = {}  # in data at 0x8500C550
+0x85057D0C = {}  # in data at 0x8500C570
+0x85064DA4 = {}  # in data at 0x8500A720
+0x8506CE68 = {}  # in data at 0x8500A800
+0x8506D0BC = {}  # in data at 0x8500A828
+0x8507084C = {}  # in data at 0x8500A930
+0x8507085C = {}  # in data at 0x8500A938
+0x85072568 = {}  # in data at 0x8500A960
+0x85073C5C = {}  # in data at 0x8500A990
+0x8507424C = {}  # in data at 0x8500A9D0
+0x85074994 = {}  # in data at 0x8500A9F8
+0x85074B0C = {}  # in data at 0x8500AA08

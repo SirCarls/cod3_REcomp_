@@ -59,24 +59,31 @@ python -c "%CHECK%" >nul 2>&1
 if "%ERRORLEVEL%"=="0" set PY=python
 if defined PY goto run
 
-rem Python 3.12 as a plain folder (python-build-standalone: Python's own source, built to run from any folder).
-set "PYARCHIVE=cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-set "PYURL=https://github.com/astral-sh/python-build-standalone/releases/download/20261215/%PYARCHIVE%"
-set "PYSHA256=51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da"
+rem Python as a plain folder (python-build-standalone: Python's own source, built to run from any folder).
+rem Which version, its SHA-256 and every place that has it are in this list, one word and one value to a line.
+set "PYLIST=%~dp0data\python-for-windows.txt"
+if not exist "%PYLIST%" goto not_extracted
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="version" set "PYVERSION=%%B"
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="file" set "PYARCHIVE=%%B"
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="sha256" set "PYSHA256=%%B"
 if defined C3W_WINE goto wine_python
 if not exist "%SYSTEM%\curl.exe" goto old_windows
 if not exist "%SYSTEM%\tar.exe" goto old_windows
+set "ARCHIVE=%TOOLS%\downloads\%PYARCHIVE%"
+set PYREADY=
+if exist "%PROJECT%\input\%PYARCHIVE%" call :use_own_download
+if defined PYREADY goto unpack_python
 
 echo.
-echo Python 3.12 is needed to run the setup tool. With your approval it is
-echo downloaded (22 MB) from
-echo   https://github.com/astral-sh/python-build-standalone
+echo Python %PYVERSION% is needed to run the setup tool. With your approval it is
+echo downloaded (about 22 MB) from the first of these places that has it:
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="from" echo   %%B
 echo checked, and unpacked into
 echo   "%PYDIR%"
 echo in this project folder. Nothing is installed; deleting the folder removes it.
 if not defined ASK goto get_python
 set "ANSWER="
-set /p "ANSWER=Download Python 3.12 and unpack it there? [y/N] "
+set /p "ANSWER=Download Python %PYVERSION% and unpack it there? [y/N] "
 if /i "%ANSWER%"=="y" goto get_python
 if /i "%ANSWER%"=="yes" goto get_python
 echo Nothing was downloaded.
@@ -84,11 +91,40 @@ goto stop
 
 :get_python
 if not exist "%TOOLS%\downloads" mkdir "%TOOLS%\downloads"
-set "ARCHIVE=%TOOLS%\downloads\%PYARCHIVE%"
-"%SYSTEM%\curl.exe" --fail --location --retry 3 --output "%ARCHIVE%" "%PYURL%"
-if not "%ERRORLEVEL%"=="0" goto download_failed
+rem One place after the other, until one hands out exactly the listed file.
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="from" set "PYURL=%%B" & call :download_python
+if defined PYREADY goto unpack_python
+goto download_failed
+
+:download_python
+if defined PYREADY exit /b 0
+echo.
+echo Downloading %PYURL%
+"%SYSTEM%\curl.exe" --fail --location --proto "=https" --retry 3 --output "%ARCHIVE%" "%PYURL%"
+if not "%ERRORLEVEL%"=="0" goto not_from_there
+goto check_archive
+
+:use_own_download
+echo Using the Python archive in your input folder.
+if not exist "%TOOLS%\downloads" mkdir "%TOOLS%\downloads"
+copy /y "%PROJECT%\input\%PYARCHIVE%" "%ARCHIVE%" >nul
+
+:check_archive
 "%SYSTEM%\certutil.exe" -hashfile "%ARCHIVE%" SHA256 | "%SYSTEM%\find.exe" /i "%PYSHA256%" >nul
 if not "%ERRORLEVEL%"=="0" goto wrong_file
+set PYREADY=1
+exit /b 0
+
+:not_from_there
+echo It couldn't be downloaded from there.
+exit /b 0
+
+:wrong_file
+del "%ARCHIVE%"
+echo That file isn't the expected one (its SHA-256 differs), so it isn't used.
+exit /b 0
+
+:unpack_python
 echo Unpacking it...
 "%SYSTEM%\tar.exe" -xf "%ARCHIVE%" -C "%TOOLS%"
 if not "%ERRORLEVEL%"=="0" goto unpack_failed
@@ -100,14 +136,9 @@ goto run
 
 :download_failed
 echo.
-echo The download didn't work. Check the internet connection and run setup.bat again.
-goto by_hand
-
-:wrong_file
-del "%ARCHIVE%"
-echo.
-echo The downloaded file isn't the expected one (its SHA-256 differs), so it was deleted.
-echo Something between this PC and GitHub changed it, or the download was cut off. Run setup.bat again.
+echo None of the places had the right file. Check the internet connection and run setup.bat again.
+echo Or download it in a browser from one of them, and put it into this folder first:
+echo   "%PROJECT%\input"
 goto by_hand
 
 :unpack_failed
@@ -153,8 +184,8 @@ pause
 exit /b 1
 
 :wine_python
-echo Python for Windows is not in this Wine prefix. Download
-echo   %PYURL%
+echo Python for Windows is not in this Wine prefix. Download it from one of
+for /f "usebackq tokens=1,2" %%A in ("%PYLIST%") do if "%%A"=="from" echo   %%B
 echo and unpack it on Linux:  tar -xf %PYARCHIVE% -C work/tools
 echo then run setup.bat again.
 echo Tip: on Linux, "sh setup.sh" makes the same Windows version, faster than Wine.

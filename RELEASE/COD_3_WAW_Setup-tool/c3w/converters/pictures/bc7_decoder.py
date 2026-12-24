@@ -25,6 +25,7 @@ class BitReader:
 
 
 class Bc7Decoder:
+    """Decodes BC7 texture blocks, so that the tool can look at a picture's colours."""
     RESERVED_BLOCK = (0, 0, 0, 0) * 16
 
     def decode_block(self, block: bytes) -> Tuple[List[int], bool]:

@@ -6,23 +6,26 @@ import unittest
 import zlib
 from pathlib import Path
 
+from c3w.converters.byte_stream import ByteStream
 from c3w.converters.errors import ConversionError
+from c3w.converters.format_tables import FormatTables
 from c3w.converters.gloves.arms_library import ArmsLibrary
 from c3w.converters.gloves.arms_name import ArmsName
 from c3w.converters.gloves.glove_converter import GloveConverter
 from c3w.converters.models.fast_files.fast_file import FastFile
+from c3w.converters.models.fast_files.format_finder import FormatFinder
 from c3w.converters.models.fast_files.memory_plan import MemoryPlan
 from c3w.converters.models.fast_files.model_reader import ZoneModelReader
 from c3w.converters.models.fast_files.packed_numbers import PackedNumbers
 from c3w.converters.models.fast_files.shared_part_finder import SharedPartFinder
 from c3w.converters.models.fast_files.signed_blocks import SignedBlocks
 from c3w.converters.models.fast_files.zone import Zone
-from c3w.converters.models.fast_files.zone_format import (BLACK_OPS, CALL_OF_DUTY_4, MODERN_WARFARE_2,
-                                                             MODERN_WARFARE_3, WORLD_AT_WAR)
+from c3w.converters.models.fast_files.zone_format import ZoneFormat, ZoneFormats
 from c3w.converters.models.material import Material
 from c3w.converters.models.mesh import Mesh, Vertex
 from c3w.converters.models.model import Model
 from c3w.converters.models.model_finder import ModelFinder
+from c3w.converters.sources.source_file import SourceFile
 from c3w.converters.sources.source_index import SourceIndex
 
 from arms_test_models import TestArms
@@ -31,6 +34,9 @@ from fast_file_test_files import TestFastFile
 from first_games_test_files import TestFirstGames
 from model_test_files import TestModels
 
+CALL_OF_DUTY_4, WORLD_AT_WAR = map(ZoneFormats.of_game, ("Call of Duty 4", "World at War"))
+MODERN_WARFARE_2, MODERN_WARFARE_3 = map(ZoneFormats.of_game, ("Modern Warfare 2", "Modern Warfare 3"))
+BLACK_OPS = ZoneFormats.of_game("Black Ops")
 GAMES = (CALL_OF_DUTY_4, WORLD_AT_WAR, MODERN_WARFARE_2, BLACK_OPS, MODERN_WARFARE_3)
 
 
@@ -58,8 +64,8 @@ class FastFileCase(unittest.TestCase):
     @staticmethod
     def read(data: bytes):
         """Every model in a fast file's bytes, by its name."""
-        opened = FastFile(data)
-        zone = Zone(opened.zone, opened.format)
+        form = FastFile.known_format(data)
+        zone = Zone(FastFile(data, form).zone, form)
         models = [ZoneModelReader(zone, place) for place in zone.models()]
         SharedPartFinder.fill_in_all(zone, models)
         return {model.name: model for model in models}
@@ -268,24 +274,77 @@ class ZoneTest(FastFileCase):
 
 class TestFiles:
     @staticmethod
+    def source(data: bytes, path: str = "zone/a.ff") -> SourceFile:
+        return SourceFile(path, len(data), lambda: data)
+
+    @staticmethod
     def packed(version: int, zone: bytes, magic: bytes = b"IWffu100") -> bytes:
         return magic + struct.pack("<I", version) + zlib.compress(zone, 1)
 
 
 class FastFileTest(unittest.TestCase):
     def test_other_games_are_refused(self):
-        with self.assertRaisesRegex(ConversionError, "another game or a console .version 147.*Export the models"):
-            FastFile(TestFiles.packed(147, b""))
+        with self.assertRaisesRegex(ConversionError, "another game or another console .version 147.*Export the models"):
+            FormatFinder().open(TestFiles.source(TestFiles.packed(147, b"")))
         with self.assertRaisesRegex(ConversionError, "a game whose files this tool can't open"):
-            FastFile(TestFiles.packed(1, b"", b"S2ffu100"))
+            FormatFinder().open(TestFiles.source(TestFiles.packed(1, b"", b"S2ffu100")))
 
     def test_a_cut_or_damaged_one_is_refused(self):
         whole = TestFiles.packed(387, bytes(range(256)) * 40)
-        self.assertEqual(len(FastFile(whole).zone), 256 * 40)
+        self.assertEqual(len(FastFile(whole, WORLD_AT_WAR).zone), 256 * 40)
         with self.assertRaisesRegex(ConversionError, "cut short"):
-            FastFile(whole[:-20])
+            FastFile(whole[:-20], WORLD_AT_WAR)
         with self.assertRaisesRegex(ConversionError, "damaged"):
-            FastFile(whole[:20] + b"\xff\xff\xff\xff" + whole[24:])
+            FastFile(whole[:20] + b"\xff\xff\xff\xff" + whole[24:], WORLD_AT_WAR)
+
+
+class FormatFinderTest(FastFileCase):
+    """Files with numbers in their heads that no list has: those of another edition, or of a patch to come."""
+    UNKNOWN = 4242
+
+    def file_of(self, form, *models: Model, version: int = UNKNOWN) -> SourceFile:
+        file = self.fast_file(form, *models)
+        for model in models:
+            file.add_model(model)
+        data = file.file()
+        return TestFiles.source(data[:8] + struct.pack("<I", version) + data[12:])
+
+    def test_an_unknown_number_is_read_by_the_layout_that_fits(self):
+        for form in GAMES:
+            with self.subTest(form.game):
+                model, finder = self.made_up("viewmodel_arms"), FormatFinder()
+                zone = finder.open(self.file_of(form, model))
+                self.assertEqual((zone.format.game, zone.format.version), (form.game, self.UNKNOWN))
+                (place,) = zone.models()
+                self.assertEqual(ZoneModelReader(zone, place).name, "viewmodel_arms")
+                self.assertEqual(len(finder.notes), 1)
+                self.assertIn(f"doesn't know (4242). It is laid out like those of {form.game}", finder.notes[0])
+                finder.open(self.file_of(form))          # one without models: its number is known by now
+                self.assertEqual(len(finder.notes), 1)
+
+    def test_a_known_number_needs_no_note(self):
+        for form in GAMES:
+            finder = FormatFinder()
+            self.assertIs(finder.open(self.file_of(form, version=form.version)).format, form)
+            self.assertEqual(finder.notes, [])
+
+    def test_files_that_tell_nothing_are_tried_only_so_often(self):
+        finder, reads = FormatFinder(), []
+        data = self.file_of(WORLD_AT_WAR).read()
+        for _ in range(FormatFinder.MOST_TRIED + 3):
+            with self.assertRaisesRegex(ConversionError, "version 4242"):
+                finder.open(SourceFile("a.ff", len(data), lambda: reads.append(1) or data,
+                                       lambda count: data[:count]))
+        self.assertEqual(len(reads), FormatFinder.MOST_TRIED)
+
+    def test_the_number_is_compared_in_the_order_of_its_own_format(self):
+        """So a console's files, whose numbers have the highest byte first, can have a row of their own."""
+        row = dict(FormatTables.read("fast_files")["games"][0], byte_order="highest first")
+        console = ZoneFormat.from_table(row)
+        self.assertEqual((console.version_bytes, CALL_OF_DUTY_4.version_bytes), (b"\0\0\0\5", b"\5\0\0\0"))
+        self.assertEqual(console.for_version(b"\0\0\1\0").version, 256)
+        self.assertEqual(ByteStream(b"\0\1\0\2", "a test", 0, console.byte_order).take("2H"), (1, 2))
+        self.assertEqual([ZoneFormat.from_table(dict(row, pointer_bytes=size)).pointer for size in (4, 8)], ["I", "Q"])
 
 
 class PackedNumbersTest(unittest.TestCase):
@@ -370,11 +429,28 @@ class GameFolderTest(FastFileCase):
         self.assertEqual(len(list(finder.find(SourceIndex([self.folder], ModelFinder.wants)))), 1)
         self.assertEqual([what for what, _why in finder.refused], ["b.ff and 1 more"])
 
+    def test_arms_with_any_name_in_a_mod_are_put_before_the_player(self):
+        """Not in a known game's own folder: there the names can be relied on."""
+        skin = Material("mc/skin", {Material.COLOUR: "skin_c"})
+        soldier = TestArms().model("soldier")
+        soldier.meshes[0].vertices[:] = [Vertex(corner.position, corner.normal, corner.uv, [(0, 1.0)])
+                                         for corner in soldier.meshes[0].vertices]
+        soldier.materials[:] = [skin]
+        self.put("mod/zone/a.ff", BLACK_OPS, self.arms("iron_man", skin), soldier)
+        self.put_pictures("skin_c")
+        library = ArmsLibrary.in_game_folder(self.game)
+        report = GloveConverter(library).convert([self.folder])
+        self.assertEqual((report.stored, report.no_arms, list(report.unsure_from.values())), ([], 1, [1]))
+        (self.folder / "mod" / "BlackOps.exe").write_bytes(b"")
+        report = GloveConverter(library).convert([self.folder])
+        self.assertEqual((report.found, report.unsure_from), (0, {}))
+
     def test_gloves_from_a_whole_game(self):
         """The Cubans' two kits have the same arms; one is enough."""
         skin = Material("mc/skin", {Material.COLOUR: "~-gviewarm_cuba_c"})
         self.put("zone/a.ff", BLACK_OPS, self.arms("viewmodel_cub_rebels_camo_arms", skin),
                  self.arms("viewmodel_cub_rebels_flak_arms", skin), self.arms("rifle_with_hands", skin))
+        (self.folder / "BlackOps.exe").write_bytes(b"")
         self.put_pictures("~-gviewarm_cuba_c")
         library = ArmsLibrary.in_game_folder(self.game)
         report = GloveConverter(library).convert([self.folder])

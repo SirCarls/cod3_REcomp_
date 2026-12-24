@@ -22,6 +22,27 @@ class FolderTest(unittest.TestCase):
             (self.folder / path).touch()
 
 
+class JunctionTest(FolderTest):
+    """Windows' links to folders, which older versions of Python enter like folders."""
+
+    def test_it_is_not_followed(self):
+        import os
+        from types import SimpleNamespace
+        self.put("game/a.png", "game/round/b.png")
+        real = os.lstat
+
+        def as_windows_tells_it(path, *arguments, **named):
+            facts = real(path, *arguments, **named)
+            if Path(path).name != "round":
+                return facts
+            names = [name for name in dir(facts) if name.startswith("st_")]
+            return SimpleNamespace(st_reparse_tag=FolderSource.JUNCTION, **{name: getattr(facts, name) for name in names})
+
+        with mock.patch("os.lstat", as_windows_tells_it):
+            files = [file.path for file in SourceFinder(self.folder / "game", lambda path: path.endswith(".png")).files()]
+        self.assertEqual(["a.png"], files)
+
+
 class OtherDrivesTest(FolderTest):
     """Drives that are mounted in the picked folder are not the player's pick."""
 

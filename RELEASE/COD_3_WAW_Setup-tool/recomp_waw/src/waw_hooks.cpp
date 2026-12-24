@@ -25,9 +25,11 @@
 #endif
 
 #include <rex/cvar.h>
+#include <rex/hook.h>  // [acct2-main] 2026-11-28 the aim-assist update's hook (waw_stick_turn_subms)
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
 #include <rex/system.h>
+#include <rex/thread.h>  // [acct2-main] 2026-11-28 the frame limit's sleep (a high-resolution timer on Windows)
 
 #include "generated/default/waw_pch.h"
 #include "waw_f2.h"  // [f2-menus] the F2 window's console page and its commands
@@ -63,11 +65,36 @@ REXCVAR_DEFINE_INT32(waw_log_clocks, 0, "waw",
 REXCVAR_DEFINE_BOOL(waw_extra_worker, false, "waw",
                     "One more scene worker thread (the 360 code makes two), in game thread slot 9, the one slot whose "
                     "per-thread tables have room");
-REXCVAR_DEFINE_INT32(waw_move_hz, 0, "waw",
-                     "The player's movement in fixed steps of 1000/N ms (a whole number of ms: 60 gives 17 ms, 125 "
-                     "gives 8), 20-1000, for the server's moves and the client's prediction alike, so a jump or a walk "
-                     "is the same at any frame rate (0: the game's own, one step per drawn frame of at most 66 ms). "
-                     "Above N frames a second the view moves once per step");
+// [acct2-main] 2026-11-28 (owner 14:25 "fix all these", 14:26 "you should be able to run any of these at any framerate
+// without problems"): on by default at 60, as the longest step only. FRAMERATE-WAW 7a measured the jump at 20 fps: 25.4
+// units with the game's own steps (one 50 ms step a frame), 38.1 with 60, about 38 at every other rate. The old fixed
+// grid (every move ending on the 60 Hz grid) is kept as waw_move_hz_grid, off: with it, above 60 frames a second most
+// frames run no step and the view moves only 60 times a second. Without it a frame shorter than a step is one step of
+// its own length, as the game does, so the view moves every frame; the jump height above 60 is waw_move_snap_hz's.
+REXCVAR_DEFINE_INT32(waw_move_hz, 60, "waw",
+                     "The longest movement step: 1000/N ms (a whole number of ms: 60 gives 17 ms, 125 gives 8), "
+                     "20-1000, for the server's moves and the client's prediction alike, so a frame longer than that "
+                     "is moved in several steps and a jump or a walk is the same at low frame rates as at 60 (0: the "
+                     "game's own, one step per drawn frame of at most 66 ms)");
+REXCVAR_DEFINE_BOOL(waw_move_hz_grid, false, "waw",
+                    "With waw_move_hz: also end every move on the N Hz grid, so every step is exactly 1000/N ms at any "
+                    "frame rate; above N frames a second the view then moves once per step ([acct2-main] 2026-11-28: "
+                    "what waw_move_hz did before, now off by default)");
+// [acct2-main] 2026-11-28 (owner 14:26 "you should be able to run any of these at any framerate without problems";
+// FRAMERATE-WAW C4 / I2): the stick's turn by each frame's real time, as Call of Duty 3's cod3_server_client_subms_dt.
+// The game's frame time is whole milliseconds (Com_Frame's msec), so at 144 fps its frames are 7, 7, 7, 6 ms and the
+// right stick's turn (CL_GamepadMove 0x822C8CF0 gives AimAssist_UpdateGamePadInput 0x820D24D0 deltaTime = msec x
+// 0.001) jolts by a seventh from frame to frame while the pictures come evenly: a quarter at 240 fps (4 and 5 ms), a
+// third at 300 (3 and 4). Below 60 fps it is a few percent (16 / 17 ms at 60, 33 / 34 at 30, none at 20).
+REXCVAR_DEFINE_BOOL(waw_stick_turn_subms, true, "waw",
+                    "The right stick's turn (and the aim assist's pull) by each frame's real time to a fraction of a "
+                    "millisecond, so the view turns evenly at any frame rate; over time it adds up to the game's own "
+                    "milliseconds. Every player's stick in split screen. Off: the game's whole milliseconds (up to a "
+                    "third more or less from one frame to the next above 144 fps)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(waw_debug_stick_time, 0, "waw",
+                     "Debug: every this many seconds, how far the stick's frame time was from each frame's real time "
+                     "with the game's whole milliseconds and with waw_stick_turn_subms (0: off)");
 // [waw-decomp] 11-09: on by default at 60 Hz. The 360 ran World at War with com_maxfps 85 and r_vsync 1 on a 60 Hz
 // display, so its jumps had about 60 cuts a second. The 11-08 evening runs in pel1a (acct2-waw's evening28b) gave
 // 31.3-31.4 units at 500 fps with the game's own cut, 37.8-38.3 at 500 fps and 38.2-38.5 at 125 fps with this at 60,
@@ -106,7 +133,7 @@ namespace {
 // Guest memory, big-endian, at `base + address` (as the translated code reads it).
 uint32_t ReadGuestU32(const uint8_t* base, uint32_t address) {
   uint32_t value;
-  std::memcpy(&value, base + address, sizeof(value));
+  std::memcpy(&value, REX_RAW_ADDR(address), sizeof(value));
   return __builtin_bswap32(value);
 }
 
@@ -796,8 +823,9 @@ void waw_count_pmove_step(PPCContext& ctx, uint8_t* base) {
 // ps->commandTime up to the command's time in pieces of at most 66 ms, so each step is one drawn frame and the move's
 // arithmetic (a jump's height above all) follows the frame rate. Both of its callers that matter go through it: the
 // server's ClientThink_real and the client's CG_PredictPlayerState_Internal, so the two stay in agreement.
-//   - at 0x820E9C40, r31 holds the command's time: it is moved up to the next multiple of the step, so every move
-//     ends on the step grid (a command that ends inside the step already moved runs no step at all);
+//   - at 0x820E9C40, r31 holds the command's time: with waw_move_hz_grid it is moved up to the next multiple of the
+//     step, so every move ends on the step grid (a command that ends inside the step already moved runs no step at
+//     all; [acct2-main] 2026-11-28: off by default, so above N frames a second each frame is one short step);
 //   - at 0x820E9C88, after the step's end is summed into r11 (r10 the step's start, r11 its end): no step is longer
 //     than one.
 // Off (0), both hooks return at once.
@@ -812,6 +840,7 @@ int32_t MoveStepMs() {
 
 void waw_move_grid(PPCContext& ctx, uint8_t* base) {
   (void)base;
+  if (!REXCVAR_GET(waw_move_hz_grid)) return;  // [acct2-main] 2026-11-28 the longest step only (waw_move_step)
   const int32_t step = MoveStepMs();
   if (step <= 0) return;
   const int32_t end = ctx.r31.s32;
@@ -935,9 +964,16 @@ void waw_count_anim_lerp(PPCContext& ctx, uint8_t* base) {
 }
 // BinkDoFrame 0x824733A0 (R_Cinematic's update calls it once a new picture is due, after BinkWait): the movie pictures
 // decoded, for the films' pictures a second against their own rate (11-07 23:25).
+// [waw-decomp] 2026-12-14 movies: and a running total, never taken, for the native side's movie picture
+// (waw_native_side.cpp MovieTexture: a new picture to convert once one is decoded)
+static std::atomic<uint64_t> g_bink_pictures_total{0};
+namespace waw {
+uint64_t BinkPicturesSoFar() { return g_bink_pictures_total.load(std::memory_order_relaxed); }
+}  // namespace waw
 void waw_count_bink_picture(PPCContext& ctx, uint8_t* base) {
   (void)ctx; (void)base;
   g_clocks.bink_pictures.fetch_add(1, std::memory_order_relaxed);
+  g_bink_pictures_total.fetch_add(1, std::memory_order_relaxed);
 }
 
 namespace {
@@ -1120,12 +1156,29 @@ void waw_native_draw_tess(PPCContext& ctx, uint8_t* base) {
 namespace {
 void HoldFov(uint8_t* base) {
   const double wanted = REXCVAR_GET(waw_fov);
-  if (wanted <= 0.0) return;
   constexpr uint32_t kCgFovDvarPointer = 0x844C9C04;
   const uint32_t dvar = ReadGuestU32(base, kCgFovDvarPointer);
   if (dvar < 0x40000000) return;  // not registered yet
-  const float fov = static_cast<float>(std::clamp(wanted, 1.0, 160.0));
+  // [f2-function] 2026-12-08 fovoff: while not held, the game's own value is followed; when the hold ends (the row
+  // turned off), that value goes back into the dvar once, so the game's FOV returns at once, not at the next start.
+  static float game_fov = 65.0f;  // cg_fov's default (WAW_SP_DVARS.md: 65, 1 .. 160) until the game's own is seen
+  static bool held = false;
   const float current = ReadGuestFloat(base, dvar + 0x0C);
+  if (wanted <= 0.0) {
+    if (held && game_fov > 0.0f) {
+      uint32_t back;
+      std::memcpy(&back, &game_fov, sizeof(back));
+      back = __builtin_bswap32(back);
+      std::memcpy(base + dvar + 0x0C, &back, sizeof(back));
+      REXLOG_INFO("waw: cg_fov back to the game's own {}", game_fov);
+    } else if (!held) {
+      game_fov = current;
+    }
+    held = false;
+    return;
+  }
+  held = true;
+  const float fov = static_cast<float>(std::clamp(wanted, 1.0, 160.0));
   if (current == fov) return;
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1) < 5) REXLOG_INFO("waw: cg_fov held at {} (the game had {})", fov, current);
@@ -1134,6 +1187,81 @@ void HoldFov(uint8_t* base) {
   bits = __builtin_bswap32(bits);
   std::memcpy(base + dvar + 0x0C, &bits, sizeof(bits));
 }
+}  // namespace
+
+// [acct2-main] 2026-11-28 waw_stick_turn_subms (see its definition). Each frame's real time is from one frame start
+// to the next (waw_frame_start, right after the frame limit's wait, so it is the limiter's even spacing); the
+// stick's deltaTime is scaled from the game's whole milliseconds to it. The difference between the two clocks is
+// carried from frame to frame and kept within a millisecond either way, so over any stretch the stick turns as far
+// as the game's own milliseconds would have turned it. A frame after one without a stick update (a menu, a load) or
+// after a hitch longer than 250 ms takes the game's own time. Every local player's update in one frame gets the
+// same factor (split screen). Only the main thread runs these.
+namespace {
+namespace stick_time {
+using Clock = std::chrono::steady_clock;
+Clock::time_point g_start{}, g_prev_start{};  // this frame's start and the last one's
+uint64_t g_frame = 0;                         // frames started
+uint64_t g_scaled_frame = ~0ull;              // the frame g_factor was worked out for
+uint64_t g_used_frame = ~0ull;                // the last frame that asked for the stick's time
+double g_carry_ms = 0.0;                      // the real time less the game's, carried (within +-1 ms)
+double g_factor = 1.0;
+struct Window {                               // waw_debug_stick_time
+  Clock::time_point since{};
+  uint64_t frames = 0;
+  double game_ms = 0.0, ours_ms = 0.0, real_ms = 0.0, game_off = 0.0, ours_off = 0.0;
+} g_window;
+
+void FrameStart(Clock::time_point now) {
+  g_prev_start = g_start;
+  g_start = now;
+  ++g_frame;
+}
+
+void Note(double game_ms, double ours_ms, double real_ms) {
+  const int32_t every = REXCVAR_GET(waw_debug_stick_time);
+  if (every <= 0) return;
+  Window& w = g_window;
+  if (w.since == Clock::time_point{}) w.since = g_start;
+  ++w.frames;
+  w.game_ms += game_ms;
+  w.ours_ms += ours_ms;
+  w.real_ms += real_ms;
+  w.game_off = std::max(w.game_off, std::fabs(game_ms - real_ms));
+  w.ours_off = std::max(w.ours_off, std::fabs(ours_ms - real_ms));
+  if (g_start - w.since < std::chrono::seconds(every)) return;
+  const double mean = w.real_ms / double(w.frames);
+  REXLOG_INFO("waw: stick time: {} frames, {:.2f} ms a frame; the game's ms {:.0f}, ours {:.1f}, real {:.1f}; a frame's "
+              "time off its real time by up to {:.2f} ms ({:.0f} %) with the game's, {:.2f} ms ({:.0f} %) with "
+              "waw_stick_turn_subms {}",
+              w.frames, mean, w.game_ms, w.ours_ms, w.real_ms, w.game_off, 100.0 * w.game_off / mean, w.ours_off,
+              100.0 * w.ours_off / mean, REXCVAR_GET(waw_stick_turn_subms) ? "on" : "off");
+  w = Window{};
+  w.since = g_start;
+}
+
+// The stick's deltaTime (seconds; the game's msec x 0.001) for this frame
+float Scaled(float delta_time) {
+  const double game_ms = double(delta_time) * 1000.0;
+  const double msec = std::round(game_ms);
+  if (msec < 1.0 || msec > 250.0 || std::fabs(game_ms - msec) > 0.01) return delta_time;  // not whole ms: as it is
+  if (g_scaled_frame != g_frame) {  // the frame's first stick update
+    const double real_ms = std::chrono::duration<double, std::milli>(g_start - g_prev_start).count();
+    double frame_ms = msec;
+    if (g_used_frame + 1 != g_frame || g_prev_start == Clock::time_point{} || real_ms <= 0.0 || real_ms > 250.0) {
+      g_carry_ms = 0.0;  // the first frame after a pause in the stick's updates, a load or a hitch: the game's time
+    } else {
+      const double before = g_carry_ms;
+      g_carry_ms = std::clamp(g_carry_ms + real_ms - msec, -0.999, 0.999);
+      frame_ms = msec + (g_carry_ms - before);  // the real time, unless the carry is at its limit
+    }
+    g_factor = (REXCVAR_GET(waw_stick_turn_subms) && frame_ms > 0.0) ? frame_ms / msec : 1.0;
+    g_scaled_frame = g_frame;
+    Note(msec, msec * g_factor, real_ms);
+  }
+  g_used_frame = g_frame;
+  return float(double(delta_time) * g_factor);
+}
+}  // namespace stick_time
 }  // namespace
 
 void waw_frame_start(PPCContext& ctx, uint8_t* base) {
@@ -1151,7 +1279,11 @@ void waw_frame_start(PPCContext& ctx, uint8_t* base) {
     while (waiting < next_frame) {
       const auto left = next_frame - waiting;
       if (left > std::chrono::microseconds(1500)) {
-        std::this_thread::sleep_for(left - std::chrono::milliseconds(1));
+        // [acct2-main] 2026-11-28 the SDK's sleep: on Windows a high-resolution waitable timer, which wakes within a
+        // fraction of a millisecond whatever the system tick is; std::this_thread::sleep_for is Sleep(ceil(ms)) in
+        // llvm-mingw's libc++ (up to ~2 ms late at the 1 ms tick, 15.6 ms when Windows drops the 1 ms request).
+        // Linux: nanosleep, as before.
+        rex::thread::Sleep(left - std::chrono::milliseconds(1));
       } else {
         std::this_thread::yield();
       }
@@ -1160,6 +1292,7 @@ void waw_frame_start(PPCContext& ctx, uint8_t* base) {
     next_frame += period;
   }
   const auto now = clock::now();
+  stick_time::FrameStart(now);  // [acct2-main] 2026-11-28 waw_stick_turn_subms: the frame's real time
 
   HoldFov(base);
   // [f2-menus] Commands from the F2 window (typed on its CONSOLE page, or a row that sets a game dvar), run through
@@ -1399,10 +1532,12 @@ struct alignas(16) GuestVec {
   float f[4];  // f[i] is the guest's element i
 };
 
+// [waw-decomp] 2026-12-08 the skinning reads/writes and ReadGuestU32 go through REX_RAW_ADDR (the generated code's own
+// +0x1000 for the 0xE0000000 view on Windows): vertex buffers can be physical memory, and base + address read 4 KB off there.
 inline __m128 LoadGuestVec(const uint8_t* base, uint32_t address) {
   address &= ~15u;  // lvx128 ignores the low four bits
   uint32_t words[4];
-  std::memcpy(words, base + address, sizeof(words));
+  std::memcpy(words, REX_RAW_ADDR(address), sizeof(words));
   for (uint32_t& w : words) w = __builtin_bswap32(w);
   return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(words)));
 }
@@ -1523,7 +1658,7 @@ inline __m128 TransformPosition(const BoneMatrix& m, __m128 p) {
 inline void WriteSkinnedVertex(const uint8_t* base, uint32_t source, __m128 p, __m128 moved, const BoneMatrix& m,
                                const SkinConstants& c, uint8_t* out) {
   uint32_t extra[4];  // the second 16 bytes: two words copied, then the packed tangent and normal
-  std::memcpy(extra, base + (source & ~15u) + 16, sizeof(extra));
+  std::memcpy(extra, REX_RAW_ADDR((source & ~15u) + 16), sizeof(extra));
   for (uint32_t& w : extra) w = __builtin_bswap32(w);
   const __m128 m0 = m.m0, m1 = m.m1, m2 = m.m2;
   alignas(16) float words_f[8];
@@ -1571,8 +1706,8 @@ uint32_t SkinRigidSurface(const uint8_t* base, uint32_t surface, uint32_t bones,
   uint32_t done = 0;
   for (uint32_t g = 0; g < groups; ++g, group += 12) {
     uint16_t offset_be, count_be;
-    std::memcpy(&offset_be, base + group, 2);
-    std::memcpy(&count_be, base + group + 2, 2);
+    std::memcpy(&offset_be, REX_RAW_ADDR(group), 2);
+    std::memcpy(&count_be, REX_RAW_ADDR(group + 2), 2);
     const uint32_t matrix = static_cast<uint32_t>(__builtin_bswap16(offset_be)) + bones;
     const uint32_t count = __builtin_bswap16(count_be);
     for (uint32_t i = 0; i < count; ++i, source += 32, ++done) {
@@ -1588,7 +1723,7 @@ void SkinOneBoneVertices(const uint8_t* base, uint32_t source, uint32_t offsets,
   const SkinConstants constants = LoadSkinConstants(base);
   for (uint32_t i = 0; i < count; ++i, source += 32, offsets += 2) {
     uint16_t offset_be;
-    std::memcpy(&offset_be, base + offsets, 2);
+    std::memcpy(&offset_be, REX_RAW_ADDR(offsets), 2);
     const uint32_t matrix = static_cast<uint32_t>(__builtin_bswap16(offset_be)) + bones;
     SkinOneVertex(base, source, matrix, constants, out + static_cast<size_t>(i) * 32);
   }
@@ -1603,7 +1738,7 @@ constexpr uint32_t kSkinWeightControl = 0x84E9C140; // v2: the weight vperm's co
 // guest order.
 inline __m128 LoadSkinWeight(const uint8_t* base, uint32_t address, const uint8_t* source16, const uint8_t* control16) {
   uint8_t loaded[16] = {};
-  std::memcpy(loaded, base + address, 16 - (address & 15));
+  std::memcpy(loaded, REX_RAW_ADDR(address), 16 - (address & 15));
   alignas(16) float weight[4];
   for (int e = 0; e < 4; ++e) {
     uint32_t word = 0;
@@ -1630,7 +1765,7 @@ void SkinWeightedVertices(const uint8_t* base, uint32_t source, uint32_t records
     const __m128 p = LoadGuestVec(base, source);
     auto bone_matrix = [&](uint32_t offset_address) {
       uint16_t offset_be;
-      std::memcpy(&offset_be, base + offset_address, 2);
+      std::memcpy(&offset_be, REX_RAW_ADDR(offset_address), 2);
       return LoadBoneMatrix(base, static_cast<uint32_t>(__builtin_bswap16(offset_be)) + bones);
     };
     const BoneMatrix m0 = bone_matrix(records);
@@ -1705,7 +1840,7 @@ void CompareSkinned(SkinCheck& check, SkinPending& pending, const uint8_t* base)
   uint64_t differ = 0;
   for (uint32_t i = 0; i < vertices; ++i) {
     const uint8_t* mine = pending.native.data() + static_cast<size_t>(i) * 32;
-    const uint8_t* theirs = base + dest + static_cast<size_t>(i) * 32;
+    const uint8_t* theirs = REX_RAW_ADDR(dest) + static_cast<size_t>(i) * 32;
     if (std::memcmp(mine, theirs, 32) == 0) continue;
     ++differ;
     bool expected = false;
@@ -1741,7 +1876,7 @@ bool waw_native_skin_rigid(PPCContext& ctx, uint8_t* base) {
   // The vector loads and stores ignore the low four bits; the native path assumes 16-byte-aligned vertices.
   if ((dest & 15) != 0 || (ReadGuestU32(base, surface + 24) & 15) != 0) return false;
   if (mode == 1) {
-    CountSkinned(g_skin_rigid, SkinRigidSurface(base, surface, bones, base + dest));
+    CountSkinned(g_skin_rigid, SkinRigidSurface(base, surface, bones, REX_RAW_ADDR(dest)));
     return true;
   }
   // Checking: count the vertices first for the buffer's size.
@@ -1750,7 +1885,7 @@ bool waw_native_skin_rigid(PPCContext& ctx, uint8_t* base) {
   uint32_t group = ReadGuestU32(base, surface + 64);
   for (uint32_t g = 0; g < groups; ++g, group += 12) {
     uint16_t count_be;
-    std::memcpy(&count_be, base + group + 2, 2);
+    std::memcpy(&count_be, REX_RAW_ADDR(group + 2), 2);
     total += __builtin_bswap16(count_be);
   }
   SkinPending& pending = t_skin_rigid_pending;
@@ -1775,7 +1910,7 @@ bool waw_native_skin_one_bone(PPCContext& ctx, uint8_t* base) {
                  dest = ctx.r7.u32;
   if ((dest & 15) != 0 || (source & 15) != 0) return false;
   if (mode == 1) {
-    SkinOneBoneVertices(base, source, offsets, count, bones, base + dest);
+    SkinOneBoneVertices(base, source, offsets, count, bones, REX_RAW_ADDR(dest));
     CountSkinned(g_skin_one_bone, count);
     return true;
   }
@@ -1806,7 +1941,7 @@ bool SkinWeightedEntry(PPCContext& ctx, uint8_t* base, int bones_per_vertex, Ski
                  dest = ctx.r7.u32;
   if ((dest & 15) != 0 || (source & 15) != 0) return false;
   if (mode == 1) {
-    SkinWeightedVertices(base, source, records, count, bones, bones_per_vertex, base + dest);
+    SkinWeightedVertices(base, source, records, count, bones, bones_per_vertex, REX_RAW_ADDR(dest));
     CountSkinned(check, count);
     return true;
   }
@@ -1841,4 +1976,21 @@ bool waw_native_skin_four_bones(PPCContext& ctx, uint8_t* base) {
 void waw_native_skin_four_bones_end(PPCContext& ctx, uint8_t* base) {
   (void)ctx;
   CompareSkinned(g_skin_four_bones, t_skin_four_bones_pending, base);
+}
+
+// [acct2-main] 2026-11-28 waw_stick_turn_subms: AimAssist_UpdateGamePadInput(input r3, output r4), called once a
+// usercmd for each local player by CL_GamepadMove 0x822C8CF0 (its only caller). The input's first float is deltaTime
+// (CL_GamepadMove stores cls.frametime x 0.001 there, at 0x822C901C); the update turns the view by the stick (pitch
+// +4, yaw +16 copied to the output first) and the aim assist's pulls by it.
+REX_EXTERN(__imp__sub_820D24D0);
+REX_HOOK_RAW(sub_820D24D0) {
+  const uint32_t input = ctx.r3.u32;
+  const float delta_time = ReadGuestFloat(base, input);
+  const float scaled = stick_time::Scaled(delta_time);
+  if (scaled != delta_time) {
+    uint32_t bits;
+    std::memcpy(&bits, &scaled, sizeof(bits));
+    WriteGuestU32(base, input, bits);
+  }
+  __imp__sub_820D24D0(ctx, base);
 }

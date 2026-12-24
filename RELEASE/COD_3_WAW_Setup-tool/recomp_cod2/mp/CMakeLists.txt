@@ -49,6 +49,8 @@ else()
 endif()
 
 target_include_directories(cod2mp PRIVATE ${COD2_SRC})
+# [pkg-1215] 2026-12-15 xplat/game_title.h (the window's title): _xplat_include is set by the parent CMakeLists.txt
+target_include_directories(cod2mp PRIVATE "${_xplat_include}")
 if(COD2_F2_SOURCES)  # [f2-menus]
     target_include_directories(cod2mp PRIVATE ${COD3_RECOMP_SRC})
     target_compile_definitions(cod2mp PRIVATE COD2_HAVE_F2=1)

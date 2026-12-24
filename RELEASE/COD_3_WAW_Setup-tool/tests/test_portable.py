@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from c3w import common, cross, deps, profiles, rippers  # noqa: E402
 from c3w.common import Cancelled, Install, Log, SetupError  # noqa: E402
 from c3w import project_paths  # noqa: E402
+from c3w.pinned_files import PinnedFile  # noqa: E402
 from c3w.game_kit import LinuxKit, WindowsKit  # noqa: E402
 from c3w.project_paths import BuildCaches, ProjectPaths  # noqa: E402
 
@@ -111,49 +112,25 @@ class RustTests(TemporaryFolder):
         self.assertFalse(self.tool_chain().needs_own_rust())
         self.assertTrue(self.tool_chain().needs_own_rust(windows_exe=True))
         self.assertFalse(self.tool_chain(rust_windows_target=True).needs_own_rust(windows_exe=True))
-        self.assertFalse(self.tool_chain(rust_is_ours=True).needs_own_rust(windows_exe=True))
+        self.assertTrue(self.tool_chain(rust_is_ours=True).needs_own_rust(windows_exe=True))   # the part is added
         self.assertTrue(deps.Toolchain().needs_own_rust())
 
     def test_downloaded_libraries_alone_are_no_rust(self):
-        (deps.rust_dir(self.folder) / "cargo" / "registry").mkdir(parents=True)
+        rippers.crates_folder(self.folder).mkdir(parents=True)
         self.assertFalse(deps.has_own_rust(self.folder))
 
     def test_the_pcs_rust_gets_no_windows_target(self):
         runner = mock.Mock(capture=lambda *a, **k: (0, str(self.folder)))
         with self.assertRaisesRegex(SetupError, "its own Rust"):
-            rippers.build_windows_rip(self.folder, self.folder, Path("/usr/bin/cargo"), Path("gcc"), 1, runner, Log())
+            rippers.build_windows_rip(self.folder, self.folder, self.folder, Path("/usr/bin/cargo"), Path("gcc"), 1,
+                                      runner, Log())
         runner.run.assert_not_called()
-
-    def test_installing_rust_leaves_the_pcs_alone(self):
-        commands = []
-        runner = mock.Mock(run=lambda cmd, **k: commands.append(([str(c) for c in cmd], k.get("env") or {})))
-        init = self.folder / "rustup-init"
-        init.write_bytes(b"")
-        with mock.patch.dict("os.environ"), mock.patch.object(deps, "download", lambda *a, **k: init), \
-                mock.patch.object(deps, "_published_sha256", lambda *a: "0" * 64), \
-                mock.patch.object(deps, "_which", lambda *a, **k: Path("/usr/bin/rustup")), \
-                mock.patch.object(deps.APPROVAL, "require", lambda *a: None):
-            deps.install_rust(self.folder, runner, Log(), threading.Event())
-        self.assertEqual([command[0] for command, _ in commands], [str(init)])
-        self.assertEqual(commands[0][1]["RUSTUP_HOME"], str(self.folder / "rust" / "rustup"))
-        self.assertIn("--no-modify-path", commands[0][0])
-
-    def test_windows_gets_the_rust_that_brings_its_own_linker(self):
-        commands = []
-        runner = mock.Mock(run=lambda cmd, **k: commands.append([str(c) for c in cmd]))
-        with mock.patch.dict("os.environ"), mock.patch.object(deps, "download", lambda *a, **k: Path("rustup-init.exe")), \
-                mock.patch.object(deps, "_published_sha256", lambda *a: "0" * 64), \
-                mock.patch.object(deps, "IS_WINDOWS", True), \
-                mock.patch.object(deps.APPROVAL, "require", lambda *a: None):
-            deps.install_rust(self.folder, runner, Log(), threading.Event())
-        self.assertEqual(commands[0][commands[0].index("--default-host") + 1], "x86_64-pc-windows-gnu")
-        self.assertIn("--no-modify-path", commands[0])   # neither PATH nor the registry
 
 
 class DownloadTests(TemporaryFolder):
     def download(self, answer, cancel=None):
         target = self.folder / "a tool.zip"
-        with mock.patch.object(common.urllib.request, "urlopen", lambda *a, **k: answer):
+        with mock.patch.object(common.HttpsOnlyRedirects, "open", lambda *a, **k: answer):
             common.download("https://example.org/tool.zip", target, Log(), cancel or threading.Event(),
                             approval=self.approved())
         return target
@@ -191,12 +168,11 @@ class DownloadTests(TemporaryFolder):
         store = self.folder / "work" / "wsl"
         asked = []
 
-        def fake_download(url, target, log, cancel, sha256=None, approval=None):
+        def fake_fetch(downloader, file, folder, approval):
             asked.append(approval)
-            return target
+            return folder / file.name
 
-        with mock.patch.object(deps, "published_sha256_in_list", lambda *found: "0" * 64), \
-                mock.patch.object(deps, "download", fake_download):
+        with mock.patch.object(deps.PinnedDownloader, "fetch", fake_fetch):
             deps.fetch_wsl_image(self.folder / "work" / "tools" / "downloads", store, Log(), threading.Event())
         self.assertEqual(asked[0].where, str(store))
         self.assertEqual(asked[0].where, deps.wsl_install(self.folder / "work").where)   # what the plan showed
@@ -209,8 +185,9 @@ class UnpackTests(TemporaryFolder):
             for name, text in files.items():
                 z.writestr(name, text)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        with mock.patch.dict(deps.PORTABLE, {"tool": ("https://example.org/tool.zip", "bin", checksum)}), \
-                mock.patch.object(deps, "download", lambda *a, **k: archive):
+        tool = mock.Mock(file=PinnedFile("tool.zip", None, checksum, ("https://example.org/tool.zip",)), folder="bin")
+        with mock.patch.dict(deps.PORTABLE, {"tool": tool}), \
+                mock.patch.object(deps.PinnedDownloader, "fetch", lambda *a, **k: archive):
             return deps.fetch_portable("tool", self.folder / "tools", mock.Mock(), Log(), threading.Event())
 
     def test_a_new_version_replaces_the_old_one(self):

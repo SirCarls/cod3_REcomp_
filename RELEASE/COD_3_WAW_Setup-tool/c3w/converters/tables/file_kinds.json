@@ -1,0 +1,47 @@
+{
+  "about": [
+    "What a file is, by its first bytes: sources/file_kinds.py reads this list. A file's name can lie or have no ending.",
+    "holds_files: how sources/archive_opener.py opens it to look inside; null: it is looked at itself.",
+    "starts: [where in the file, the bytes there]. endings: the first one is what a file of this kind is taken for when its own says",
+    "something else. left_alone: endings of files that are never looked at, for none of them holds a camo or arms.",
+    "packages_without_guns: what an Xbox 360 package is by the number of its kind, for the kinds that are passed over",
+    "(the list is on Free60's page about STFS). A kind that isn't here is opened.",
+    "still_downloading: what browsers and download programs put behind a file's name until all of it is there.",
+    "note_of_a_download: the same, for a small file that they keep beside the unfinished one."
+  ],
+  "kinds": [
+    {"name": "zip archive", "holds_files": "zip", "endings": [".zip", ".iwd", ".pk3"], "starts": [[0, "504b0304"], [0, "504b0506"]]},
+    {"name": "RAR archive", "holds_files": "rar", "endings": [".rar"], "starts": [[0, "526172211a07"]]},
+    {"name": "7-Zip archive", "holds_files": "seven_zip", "endings": [".7z"], "starts": [[0, "377abcaf271c"]]},
+    {"name": "Valve archive", "holds_files": "vpk", "endings": [".vpk"], "starts": [[0, "3412aa55"]]},
+    {"name": "disc image", "holds_files": "disc_image", "endings": [".iso", ".img", ".xiso"], "starts": []},
+    {"name": "Xbox 360 package", "holds_files": "disc_image", "endings": [], "starts": [[0, "4c495645"], [0, "50495253"], [0, "434f4e20"]]},
+    {"name": "IWI picture", "holds_files": null, "endings": [".iwi"], "starts": [[0, "495769"]]},
+    {"name": "DDS picture", "holds_files": null, "endings": [".dds"], "starts": [[0, "44445320"]]},
+    {"name": "VTF picture", "holds_files": null, "endings": [".vtf"], "starts": [[0, "56544600"]]},
+    {"name": "PNG picture", "holds_files": null, "endings": [".png"], "starts": [[0, "89504e470d0a1a0a"]]},
+    {"name": "GIF picture", "holds_files": null, "endings": [".gif"], "starts": [[0, "474946383761"], [0, "474946383961"]]},
+    {"name": "JPEG picture", "holds_files": null, "endings": [".jpg", ".jpeg"], "starts": [[0, "ffd8ff"]]},
+    {"name": "SEModel", "holds_files": null, "endings": [".semodel"], "starts": [[0, "53454d6f64656c"]]},
+    {"name": "Cast model", "holds_files": null, "endings": [".cast"], "starts": [[0, "63617374"]]},
+    {"name": "fast file", "holds_files": null, "endings": [".ff"], "starts": [
+      [0, "4957666630313030"], [0, "4957666675313030"], [0, "5331666630313030"], [0, "5331666675313030"],
+      [0, "5441666630313030"], [0, "5441666675313030"], [0, "5441666630303030"], [0, "5441666675303030"]]}
+  ],
+  "left_alone": [
+    ".wav", ".mp3", ".ogg", ".flac", ".xma", ".wma", ".fsb", ".sab", ".sabs", ".sabl", ".sbk",
+    ".bik", ".wmv", ".avi", ".mp4", ".mkv", ".webm", ".roq", ".mov",
+    ".exe", ".dll", ".so", ".sys", ".msi", ".bat", ".cmd", ".sh", ".ps1", ".vbs", ".lnk", ".url", ".com", ".scr",
+    ".txt", ".rtf", ".doc", ".docx", ".pdf", ".htm", ".html", ".nfo", ".md", ".log", ".ini", ".cfg", ".xml", ".json",
+    ".csv", ".str", ".gsc", ".csc", ".gsx", ".menu", ".vision", ".lua", ".arena", ".efx", ".fx", ".ai", ".atr", ".map",
+    ".prefab", ".ttf", ".otf", ".ico", ".cur", ".dmp", ".sha1", ".md5", ".sfv", ".torrent", ".acf", ".vdf"
+  ],
+  "packages_without_guns": {
+    "00000001": "a saved game", "00009000": "clothes for an Xbox avatar", "00010000": "a player's profile",
+    "00020000": "pictures for a player's profile", "00030000": "a theme for the console's menu", "00090000": "a video",
+    "000c0000": "a trailer", "00100000": "a film", "00200000": "a TV show", "00300000": "a music video",
+    "00400000": "a video", "00500000": "a podcast", "00600000": "a video"
+  },
+  "still_downloading": [".part", ".crdownload", ".download", ".partial", ".opdownload", ".!ut", ".!qb", ".bc!", ".filepart"],
+  "note_of_a_download": [".aria2", ".st"]
+}

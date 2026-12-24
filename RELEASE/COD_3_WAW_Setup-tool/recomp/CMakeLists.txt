@@ -89,6 +89,7 @@ set(COD3_SOURCES
     src/game/anim_clock.cpp  # [claude-9b] animation clocks in real time (cod3_fix_ui_clock, cod3_fix_frame_param)
     src/game/coronas.cpp  # [claude-9b] light coronas fade at the same speed at any frame rate (cod3_fix_corona_fade)
     src/game/muzzle_light.cpp  # [claude-9b-think] muzzle-flash lights held for a time, not one drawn frame (cod3_muzzle_light_ms)
+    src/game/tracer_start.cpp  # [split-sky] 2026-12-23 a tracer is drawn only once its flight has started (cod3_fix_early_tracers)
     src/game/effects_debug.cpp  # [claude-9b] effects not loaded or not created (cod3_debug_effects; barrels)
     src/game/missing_effects.cpp  # [acct2-main] debug only: effect events a level lacks, and how it defines some (cod3_debug_effects)
     src/game/title_update_fixes.cpp  # [rexglue-native] title update 3's campaign fixes, redone on the disc code (cod3_tu_*; campaign only)
@@ -182,6 +183,10 @@ set(COD3_SOURCES
     src/game/ngl_side.cpp  # [acct2-bro] cod3_debug_ngl_side: the frame's 2D drawn by ngl_vk beside the GPU emulation and saved next to the game's screenshot (a check; campaign first)
     src/game/picture_queue.cpp  # [microstutter] 2026-12-22 finished pictures wait in line for their show time
     src/game/window_pictures.cpp  # [microstutter] 2026-12-22 the images of the pictures the window shows
+    src/game/texture_announcements.cpp  # [hd-textures] 2026-12-22 the game's word that a texture arrives or leaves
+    src/game/texture_loading/texture_loader.cpp  # [hd-textures] 2026-12-22 reads and unpacks pictures on helper threads
+    src/game/texture_loading/texture_memory.cpp  # [hd-textures] 2026-12-22 how much memory the loaded pictures may take
+    src/game/texture_loading/worker_priority.cpp  # [hd-textures] 2026-12-22 helper threads give way to the game's own
     src/game/model_light.cpp  # [rexglue-native thread2] 2026-12-01 fix A phase 0: the game's model light (0x82142360) as a pure function, checked by cod3_debug_model_light_parity (campaign only until cod3mp's twin is diffed)
     src/game/pass_values.cpp  # [rexglue-native thread2] 2026-12-01 fix A phase A2: the game's per-pass parameter fill (0x82142F20) run on its own memory (pass_fill.inc, made at build time below)
     src/game/ngl_camo.cpp  # [acct2-bro] 2026-11-22 Camo lane: camos on the first-person guns (native)
@@ -190,6 +195,7 @@ set(COD3_SOURCES
     ${COD3_GLOVES_SOURCES}  # [camo converter] 2026-12-22 the glove classes ngl_gloves.cpp hands the work to (src/game/gloves/sources.cmake)
     src/game/ngl_renderer_textures.cpp  # [camo converter] 2026-12-22 the renderer's textures, as the camos and gloves ask for them
     src/game/ngl_renderer_meshes.cpp  # [camo converter] 2026-12-22 the renderer's shapes, as the gloves ask for them
+    src/game/menu_blur.cpp  # [menu-flicker] the blurred picture behind an open menu, in both programs
     src/game/post_effects.cpp  # [post-effects] depth of field and motion blur on or off, in both programs
     src/game/relaunch.cpp
     src/game/print_hooks.cpp
@@ -211,6 +217,11 @@ set(COD3_SOURCES
     src/game/vehicle_camera.cpp  # [clock-effects-audit] the camera behind a vehicle at any frame rate (cod3_fix_vehicle_camera_speed)
     src/game/flickering_lights.cpp  # [clock-effects-audit] lights flicker at one speed at any frame rate (cod3_fix_light_flicker)
     src/game/split_screen/local_players.cpp  # [clock-effects-audit] who plays on this screen
+    src/game/level_areas/loaded_areas.cpp  # [nglvk-classes] 2026-12-22 which areas of the level are in memory
+    src/game/level_areas/area_assets.cpp  # [nglvk-classes] 2026-12-22 what one area of a level brought along
+    src/game/level_areas/model_copies.cpp  # [nglvk-classes] 2026-12-22 the same model from an area that stays
+    src/game/level_areas/model_user.cpp  # [nglvk-classes] 2026-12-22 a thing in the level and the models it uses
+    src/game/level_areas/unloaded_area_models.cpp  # [nglvk-classes] 2026-12-22 nothing keeps using an unloaded area's models (cod3_fix_unloaded_models)
     src/game/split_screen/own_value.cpp  # [clock-effects-audit] one value of the game, kept apart for each player
     src/game/split_screen/view_clock_watch.cpp  # [clock-effects-audit] logs whether all views show one moment (cod3_debug_split_screen_values)
     src/game/hud_area.cpp  # [thread2 hudarea] 2026-12-01 each player's HUD area (16:9, full width, a safe area)

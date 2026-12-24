@@ -2,6 +2,8 @@
  * dev/agents/f2-menus/bro/BRO-F2.md says where each call goes. Every call on the game's thread, which also draws. */
 #pragma once
 
+#include <stdint.h>   /* [waw-decomp/bro1] 2026-12-01 uint64_t */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +28,12 @@ int bro_f2_game_gets_input(void);
  * out in bro_f2_events from each mouse event's own timing, so the frame rate has no part in it. Nothing is changed
  * while both are off. */
 void bro_f2_mouse(float *dx, float *dy);
+/* [waw-decomp/bro1] 2026-12-01 one SDL motion event as it is made (bro_pad.c's event filter), any thread */
+void bro_f2_motion_event(float dx, float dy, uint64_t timestamp_ns);
+
+/* [waw-decomp/bro1] 2026-12-01 the F2 test's "shot <name>" step (BRO_F2_TEST): 1 once for each, with its name in
+ * name[]; ngl_present.c then saves that frame as BRO_VK_DUMP does (the window over the game). */
+int bro_f2_take_shot(char *name, unsigned size);
 
 /* At the end: saves what changed. */
 void bro_f2_shutdown(void);

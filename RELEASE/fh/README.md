@@ -74,9 +74,14 @@ still pop only the return address, and a boot log that stops there points at the
 python -m tools.recomp default.xbe --game-name "Finest Hour" --all --split 250 --gen-dir GEN -o OUT \
     --manual-functions manual_functions.json -v          # run from the xboxrecomp checkout
 # 2. the port
-cmake -S fh -B fh/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DFH_GEN_DIR=GEN
+cmake -S fh -B fh/out -DXBOXRECOMP_DIR=<xboxrecomp checkout> -DFH_GEN_DIR=GEN \
+    -DSDL3_DIR=<work folder>/rexglue-sdk/out/install/linux-amd64/lib/cmake/SDL3
 cmake --build fh/out -j
 ```
+
+SDL3 (the window, sound and gamepads) is always the static one of the project's ReXGlue SDK, which the setup tool builds
+in the work folder. Without it configuring stops and says what to pass; an SDL3 installed on the PC is never used
+(`../xplat/cmake/XplatSdl3.cmake` has the reasons).
 
 The xboxrecomp checkout is the one Big Red One's port uses, with its lazy-decode patch (`bro/patches/`), and
 `patches/xboxrecomp-case-insensitive-paths.patch` (`git apply`): on Linux the game's paths are found whatever the
@@ -95,13 +100,15 @@ CMake project with llvm-mingw (clang for x86_64-w64-mingw32, one static program 
 the Vulkan loader): a toolchain file for that compiler, SDL3 built as a static library with it (`FH_SDL3_INCLUDE_DIR`,
 `FH_SDL3_LIBRARY`), the Vulkan headers and an import library made from the Vulkan loader's `vulkan-1.def` with
 llvm-mingw's dlltool (`Vulkan_INCLUDE_DIR`, `NGL_VK_VULKAN_INCLUDE_DIR`, `Vulkan_LIBRARY`), glslc (`FH_GLSLC`,
-`NGL_VK_GLSLC`), Dear ImGui (`FH_IMGUI_DIR`), the films' FFmpeg source (`FH_FFMPEG_SOURCE_DIR`),
+`NGL_VK_GLSLC`), Dear ImGui (`FH_IMGUI_DIR`), the films' FFmpeg source (`FH_FFMPEG_SOURCE_DIR`; from
+Call of Duty 3's SDK when the work folder has one, else fetched once at the same commit),
 `-DCMAKE_C_FLAGS=-Wno-error=int-conversion` (xboxrecomp's generated `memcpy(XBOX_PTR(...))`) and
 `-DCMAKE_EXE_LINKER_FLAGS=-static`.
 
 ## Run
 
-`fh GAME_DIR [SAVE_DIR]`: GAME_DIR holds the game's files from the disc. `FH_LOG=0/1/2` sets how much the stand-ins
+`fh GAME_DIR [SAVE_DIR]`: GAME_DIR holds the game's files from the disc; when its `default.xbe` is another edition's than
+the build's, the game says so and ends ("Is the game folder from the right disc?" in `../xplat/README.md`). `FH_LOG=0/1/2` sets how much the stand-ins
 print (`src/fh_log.h`). `FH_FRAME_DUMP=FILE.ppm` writes what the game has drawn into its render target by the CPU
 (a Bink movie frame, or XFONT text) once, after `FH_FRAME_DUMP_AT` locks of it (default 300; `src/fh_d3d.c`).
 `FH_SKIP_FILMS=1` stops every movie as soon as it starts, for tests (the game's own movie stop flag, held with

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 5955-6095 of the one-file version): taking the frame's list of mesh draws from the game. */
+/* Part of ngl_vk.cpp (included there, in order; lines 5955-6095 of the one-file version): taking the frame's list of mesh draws from the game. */
 
 static void slots_note(uint32_t taken, uint32_t refused)
 {
@@ -26,53 +26,57 @@ void ngl_vk_set_meshes(const struct ngl_vk_mesh_draw *draws, uint32_t count)
     const uint32_t asked = count;   /* [acct2-bro] 2026-11-29 C12 */
     uint32_t light_refused = 0;     /* C12 (tr8 merge): left without their lights by the A/B limit */
 
+    uint32_t lamp_casters = renderer.lamp_lights.caster_count();    /* listed after the draws, never in the picture */
+
     if (!vk.draws)
         return;
-    finish_frame();     /* the lights' slots */
+    renderer.last_frame.finish();     /* the lights' slots, and the lamps' */
     /* [rexglue-native thread2] 2026-12-01 drawcut: the list grows to the frame (doubling, kept for the next frames:
      * no allocation per frame once grown); v4: and the slots with it, one a draw. Only a failed allocation leaves
      * draws out, and that is logged. */
-    if (count > vk.draw_capacity) {
+    if (count + lamp_casters > vk.draw_capacity) {
         uint32_t capacity = vk.draw_capacity;
         struct ngl_vk_mesh_draw *grown;
 
-        while (capacity < count)
-            capacity = capacity <= 0x7FFFFFFFu ? capacity * 2u : count;
+        while (capacity < count + lamp_casters)
+            capacity = capacity <= 0x7FFFFFFFu ? capacity * 2u : count + lamp_casters;
         grown = (struct ngl_vk_mesh_draw *)realloc(vk.draws, (size_t)capacity * sizeof *vk.draws);
         if (grown) {
             vk.draws = grown;
             vk.draw_capacity = capacity;
             fprintf(stderr, "[ngl_vk] the frame's mesh list grew to %u draws\n", capacity);
         } else {
-            count = vk.draw_capacity;
+            lamp_casters = 0;
+            count = count < vk.draw_capacity ? count : vk.draw_capacity;
         }
     }
-    if (!vk.draw_light_data)
-        count = 0;
-    else if (grow_draw_slots(count))
-        count = vk.draw_slot_capacity;
+    if (!vk.draw_light_data) {
+        count = lamp_casters = 0;
+    } else if (grow_draw_slots(count + lamp_casters)) {
+        lamp_casters = 0;
+        count = count < vk.draw_slot_capacity ? count : vk.draw_slot_capacity;
+    }
     if (count)
         memcpy(vk.draws, draws, (size_t)count * sizeof *draws);
     vk.draw_count = count;
+    if (lamp_casters != renderer.lamp_lights.caster_count())
+        renderer.lamp_lights.leave_the_maps_out();
+    for (uint32_t k = 0; k < lamp_casters; k++) {
+        vk.draws[count + k] = renderer.lamp_lights.casters()[k];
+        vk.draws[count + k].lamp_caster = 1;
+    }
     c12_lights_placed = 0;  /* C12 */
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count + lamp_casters; i++) {
         struct ngl_vk_mesh_draw *d = &vk.draws[i];
         float *slot = vk.draw_light_data + (size_t)i * DRAW_LIGHT_FLOATS;  /* draw i's: slot number i + 1 */
+        const Material material = renderer.material_kinds.material_of(*d);
         int own = (d->point_light_count & 0xFFFFu) || d->irradiance_rows == 9 ||
-                  fabric_draw(d) ||         /* [rexglue-native] the fabric's numbers ride in the slot too */
-                  lens_draw(d) ||           /* [ngl-vk-fixes] place_draw_lights writes lens_cube glass numbers */
-                  env_scaled_draw(d) ||     /* [ngl-vk-fixes] place_draw_lights writes env_tint/env_strength */
-                  water_draw(d) ||          /* [waw-decomp] and the water's */
-                  lookup_draw(d) ||         /* [waw-decomp] and a highlights' lookup's */
-                  grid_draw(d) ||           /* [waw-decomp] and the light grid's */
-                  world_lookup_draw(d) ||   /* [waw-decomp] and a world surface's lookup */
-                  world_normal_draw(d) ||   /* [waw-decomp] 2026-11-11: and its normal map's */
-                  detail_add_draw(d);       /* [waw-decomp] and a detail map's */
+                  material.is_special() || material.own_shine;  /* (their numbers ride in the slot too) */
 
         resolve_tests(d);   /* [rexglue-native thread2] 2026-12-01 drawcut */
         if (own && c12_lights_placed >= draw_light_limit)
             light_refused++;    /* C12 */
-        if (own && place_draw_lights(d, slot)) {
+        if (own && place_draw_lights(d, material, slot)) {
             vk.slot_lights_written[i] = 1;
             c12_lights_placed++;    /* C12 */
         } else if (d->simple_fog) {
@@ -88,15 +92,24 @@ void ngl_vk_set_meshes(const struct ngl_vk_mesh_draw *draws, uint32_t count)
             memset(slot, 0, CUT_FLOATS_AT * sizeof(float));
             vk.slot_lights_written[i] = 0;
         }
-        put_tests(slot, d);
-        put_tint(slot, d);
+        put_tests(slot, d, material);
+        put_tint(slot, d, material);
         put_wind(slot, d);    /* [thread2 f1-wind] */
+        HeightFog::write(slot, *d);
     }
+    if (renderer.lamp_lights.write(vk.draws, count, vk.shadow_pass))
+        point_every_lamp_set();
     caps_note_meshes(asked, count);     /* [acct2-bro] 2026-11-29 C12; drawcut v4 */
     if (light_refused && caps_tenth(++caps_light_frames))   /* [bo1-render] 2026-11-30 C12 (tr8 merge) */
         fprintf(stderr, "[ngl_vk] [caps] %u draws of a frame were drawn without their own lights: the limit of %u "
                 "(%llu frames so far)\n", light_refused, draw_light_limit, (unsigned long long)caps_light_frames);
     slots_note(c12_lights_placed, light_refused);   /* [bo1-render] 2026-11-30 C12 */
+}
+
+void ngl_vk_set_lamps(const struct ngl_vk_lamp_frame *frame)
+{
+    if (vk.draws && frame)
+        renderer.lamp_lights.take(*frame);
 }
 
 /* The inverse of a 4 x 4 matrix (row by row), in double, by cofactors; 0 when it has none. */
@@ -139,4 +152,22 @@ void ngl_vk_set_decal_depth_bias(float constant_factor, float slope_factor)
 {
     vk.decal_depth_constant = constant_factor;
     vk.decal_depth_slope = slope_factor;
+}
+
+/* The sea (ngl_vk/sea_water.h): what a game calls. */
+void ngl_vk_set_sea_water(const struct ngl_vk_sea_water_frame *frame)
+{
+    renderer.sea_water.take(frame);
+}
+
+/* What it stays out of (ngl_vk/cut_outs.h). */
+void ngl_vk_set_cut_outs(const struct ngl_vk_mesh_draw *shapes, uint32_t count)
+{
+    renderer.cut_outs.take(shapes, count);
+}
+
+void ngl_vk_take_sea_water_counts(struct ngl_vk_sea_water_counts *counts)
+{
+    if (counts)
+        *counts = renderer.sea_water.take_counts();
 }

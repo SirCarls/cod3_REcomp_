@@ -5,6 +5,7 @@ import re
 
 
 class ArmsName:
+    """Makes the name a player sees for a pair of arms out of the model's own."""
     # Every game puts such words around the name of the one whose arms they are.
     BEFORE = re.compile(r"^(viewmodel|viewhands?|viewarms?|view)[\W_]+", re.IGNORECASE)
     BEHIND = re.compile(r"[\W_]+(view)?(arms?|hands?)$", re.IGNORECASE)

@@ -21,3 +21,6 @@ int bro_binds_aim_held(void);
 
 /* [f2-menus] 2026-11-11 Read the binds' settings again at the next poll (bro_pad.c, on the game's thread). */
 void bro_binds_reload(void);
+
+/* [waw-decomp/bro1] 2026-12-01 key prompts: an action's first key (inputkit's name: "F", "MOUSE1"), "" for none. */
+const char *bro_binds_action_key(const char *action);

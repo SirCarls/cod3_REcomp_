@@ -38,6 +38,7 @@
 
 #include "recomp_types.h"           /* MEM8, MEM32 */
 #include "bro_relaunch.h"
+#include "bro_log.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -75,13 +76,63 @@ uint32_t xbox_GetLaunchDataPage(void);
 #define WEAPON_TABLE    0x0095F59Cu     /* its weapon table (Z_MallocDebug 0x170) */
 #define WEAPON_OWNER    0x0095F5A0u     /* who frees it: 1 the game (G_FreeAnimTrees), 2 the client (CG_Shutdown) */
 #define ENV_PAGE        "BRO_LAUNCH_PAGE"
-#define IMAGE_PATH      "\\Device\\CdRom0;default.xbe"  /* as XLaunchNewImageA("d:\default.xbe") writes it */
+/* [bro1-native1] 2026-12-15 The disc holds two programs, each lifted to its own: the campaign (default.xbe) and
+ * multiplayer (codmp_xboxf.xbe). Each launches the other with the same 932 bytes of state, so the reboot starts the
+ * other port program, which sits next to this one under the same name with "mp" after it (bro, bromp). */
+#if defined(BRO_MP)
+#define THIS_IMAGE      "codmp_xboxf.xbe"
+#define OTHER_IMAGE     "default.xbe"
+#else
+#define THIS_IMAGE      "default.xbe"
+#define OTHER_IMAGE     "codmp_xboxf.xbe"
+#endif
+#define IMAGE_PATH      "\\Device\\CdRom0;" THIS_IMAGE  /* as XLaunchNewImageA("d:\default.xbe") writes it */
 
 static unsigned char s_page[PAGE_BYTES];  /* the page to hand on (Linux: at exit) */
 #if !defined(_WIN32)
 static volatile int s_pending;            /* at exit: start again (at_exit) */
 #endif
 static uint32_t s_restored;               /* the page this program was started with */
+static int s_start_other;                 /* the next program is the other one (bro <-> bromp) */
+
+/* The other program's path from this one's: "mp" put before the extension, or taken away (in place; 0: can't be) */
+#if defined(_WIN32)
+typedef wchar_t path_char;
+#define PATH_IS(c, x) ((c) == L##x)
+#else
+typedef char path_char;
+#define PATH_IS(c, x) ((c) == x)
+#endif
+static int other_program(path_char *path, size_t size)
+{
+    size_t n = 0, end, i;
+
+    while (path[n])
+        n++;
+    end = n;
+#if defined(_WIN32)
+    for (i = n; i > 0 && !PATH_IS(path[i - 1], '\\') && !PATH_IS(path[i - 1], '/'); i--)
+        if (PATH_IS(path[i - 1], '.')) {
+            end = i - 1;
+            break;
+        }
+#endif
+#if defined(BRO_MP)
+    if (end < 3 || !PATH_IS(path[end - 2], 'm') || !PATH_IS(path[end - 1], 'p'))
+        return 0;
+    for (i = end; i <= n; i++)
+        path[i - 2] = path[i];
+#else
+    if (n + 3 > size)
+        return 0;
+    for (i = n + 1; i-- > end;)
+        path[i + 2] = path[i];
+    path[end] = 'm';
+    path[end + 1] = 'p';
+#endif
+    (void)size;
+    return 1;
+}
 
 static int enabled(void)
 {
@@ -131,8 +182,13 @@ static int start_again(void)
     DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof exe / sizeof exe[0]));
     BOOL ok;
 
-    if (!line || !n || n >= sizeof exe / sizeof exe[0])
+    if (!line || !n || n >= sizeof exe / sizeof exe[0]) {                            /* [waw-decomp/bro1] 2026-12-07 */
+        free(line);         /* the copy was leaked when only the file name failed [waw-decomp/bro1] 2026-12-07 */
         return 0;
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    if (s_start_other && !other_program(exe, sizeof exe / sizeof exe[0]))
+        return 0;
+    bro_log_stop();     /* [bro1-native1] 2026-12-15 the next program gets the log's own file, not this one's pipe */
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;      /* the log goes on where this one's went */
@@ -168,6 +224,7 @@ static void start_again(void)
     argv[argc] = NULL;
     if (!argc)
         return;
+    bro_log_stop();     /* [bro1-native1] 2026-12-15 the next program gets the log's own file, not this one's pipe */
 #if defined(SYS_close_range)
     if (syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */) != 0)
 #endif
@@ -177,6 +234,20 @@ static void start_again(void)
             if (flags >= 0)
                 fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
         }
+    if (s_start_other) {
+        static char exe[4096];
+        ssize_t got = readlink("/proc/self/exe", exe, sizeof exe - 1);
+
+        if (got > 0) {
+            exe[got] = '\0';
+            if (other_program(exe, sizeof exe)) {
+                argv[0] = exe;
+                execv(exe, argv);
+                fprintf(stderr, "[relaunch] the other program, %s, isn't there\n", exe);
+            }
+        }
+        return;
+    }
     execv("/proc/self/exe", argv);
     fprintf(stderr, "[relaunch] couldn't start the program again; it ends here\n");
 }
@@ -218,6 +289,7 @@ static int host_starts_next(void)
     DWORD n = GetModuleFileNameW(NULL, wexe, (DWORD)(sizeof wexe / sizeof wexe[0]));
 
     if (!n || n >= sizeof wexe / sizeof wexe[0] ||
+        (s_start_other && !other_program(wexe, sizeof wexe / sizeof wexe[0])) ||
         !WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe, (int)sizeof exe, NULL, NULL))
         return 0;
     argv[argc++] = exe;
@@ -262,6 +334,10 @@ static int host_starts_next(void)
         return 0;
     }
     exe[got] = '\0';
+    if (s_start_other && !other_program(exe, sizeof exe)) {
+        fclose(f);
+        return 0;
+    }
     len = fread(all, 1, sizeof all - 1, f);
     fclose(f);
     all[len] = '\0';
@@ -292,6 +368,7 @@ static void relaunch(const unsigned char *page, int later_exit)
     if (subhost_child_hosted()) {   /* [acct2-bro] 2026-11-29: the host starts it once this process has ended */
         if (!host_starts_next())
             return;
+        bro_log_drain();    /* [bro1-native1] 2026-12-15 ExitProcess ends the log's thread where it is */
         if (!later_exit)
 #if defined(_WIN32)
             ExitProcess(0);
@@ -319,14 +396,14 @@ static void relaunch(const unsigned char *page, int later_exit)
 
 /* The page's path names this image: XLaunchNewImageA writes "d:\default.xbe" as its device path, a ';' and the file
  * ("\Device\CdRom0;default.xbe", as the first run of this showed); the port's own type-3 pages write the same. */
-static int names_this_image(const char *path)
+static int names_image(const char *path, const char *image)
 {
     const char *base = path, *p;
 
     for (p = path; *p; p++)
         if (*p == '\\' || *p == '/' || *p == ':' || *p == ';')
             base = p + 1;
-    for (p = "default.xbe"; *p; p++, base++)
+    for (p = image; *p; p++, base++)
         if (tolower((unsigned char)*base) != *p)
             return 0;
     return *base == '\0';
@@ -345,7 +422,8 @@ static void on_reboot(uint32_t routine, uint32_t page)
     for (i = 0; i < sizeof path - 1 && MEM8(page + PAGE_PATH + i); i++)
         path[i] = (char)MEM8(page + PAGE_PATH + i);
     path[i] = '\0';
-    if (!names_this_image(path)) {
+    s_start_other = names_image(path, OTHER_IMAGE);
+    if (!s_start_other && !names_image(path, THIS_IMAGE)) {
         fprintf(stderr, "[relaunch] the game launched \"%s\", which this port doesn't have; it ends here\n", path);
         return;
     }
@@ -364,8 +442,8 @@ static void on_reboot(uint32_t routine, uint32_t page)
         memcpy(copy + PAGE_DATA + DATA_CHAPTER, &chapter, 4);
         memcpy(copy + PAGE_DATA + DATA_UNLOCKED, &unlocked, 4);
     }
-    fprintf(stderr, "[relaunch] the game's reboot (\"%s\", launch type %u, chapter %u): the program starts again\n",
-            path, type, chapter);
+    fprintf(stderr, "[relaunch] the game's reboot (\"%s\", launch type %u, chapter %u): %s\n", path, type, chapter,
+            s_start_other ? "the other program (" OTHER_IMAGE ") starts" : "the program starts again");
     relaunch(copy, 1);
 }
 
@@ -423,6 +501,8 @@ int bro_relaunch_level_command(const char *line)
 #define CMD_ARGC        0x00934248u     /* cmd_argc */
 #define CMD_ARGV        0x0092DF90u     /* cmd_argv[]: guest char * */
 
+/* [bro1-native1] 2026-12-15 campaign only: multiplayer changes maps in one boot with the engine's own commands */
+#if !defined(BRO_MP)
 void sub_002F3F40_lifted(void);         /* the game's own SV_Map_f (xboxrecomp-wrap-lifted.patch) */
 
 /* 1 when the whole text fit in out */
@@ -467,6 +547,7 @@ void bro_sv_map_f(void)
     }
     sub_002F3F40_lifted();                  /* its ret takes the return address the caller pushed */
 }
+#endif /* BRO_MP */
 
 #if !defined(_WIN32)
 static long long now_ms(void)

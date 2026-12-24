@@ -42,7 +42,7 @@ void ngl_vk_set_shown_scale(uint32_t scale);
  *    probe results are dropped (the probe's NDC points stay). ngl_vk_target_pixels and ngl_vk_output give nothing
  *    until the next draw.
  *  - MSAA (ngl_vk_set_msaa) keeps its samples when they fit the new size, else steps down by halves (8, 4, 2) to the
- *    most that fit, and is let go only when not even 2 fit; the count it settles on is said on stderr once per
+ *    most that fit, and rests when not even 2 fit; a smaller size later brings back the samples asked for at the start; the count it settles on is said on stderr once per
  *    resize. "Fit" is what make_msaa_target checks at init: the device's framebufferColorSampleCounts,
  *    framebufferDepthSampleCounts and sampledImageDepthSampleCounts all have that count, and width x height x
  *    samples is at most ngl_vk's own budget MSAA_MOST_SAMPLES = 3840 x 2160 x 4 = 33,177,600 samples (ngl_vk.c; a
@@ -66,6 +66,27 @@ void ngl_vk_set_shown_scale(uint32_t scale);
  * A port that never calls this draws and presents exactly as before. */
 #define NGL_VK_SET_TARGET_SIZE 1
 int ngl_vk_set_target_size(uint32_t width, uint32_t height);
+
+/* 2026-12-23 (owner: "We use to have a slider that would adjust it, but it's done with going native."): the size the 3D
+ * scene is drawn at, in percent of the target each way (100, the default: the target's own size, every command and pixel
+ * as without this call). The target keeps its size, and what is drawn flat over the scene (ngl_vk_draw_quads: the HUD,
+ * menus, text) keeps the target's every pixel; a frame without meshes is drawn at the target's size as a whole.
+ *  - Below 100 the scene is scaled up with AMD FSR 1, above 100 averaged down (200: four pixels drawn for each shown).
+ *  - Everything the caller gives or gets in pixels of the scene is in the scene's own size, which ngl_vk_scene_size
+ *    gives: a mesh draw's scissor, the grass scissor, the one-pixel depth probe. ngl_vk_target_size,
+ *    ngl_vk_target_pixels, ngl_vk_output and the window stay the target's.
+ *  - The scene is made smaller, its shape kept, when the device draws none that large. MSAA takes as many of its samples
+ *    as fit the scene's size (ngl_vk_set_target_size), and gets them back when the scene is smaller again.
+ *  - The scale stays across ngl_vk_set_target_size; ngl_vk_shutdown ends it.
+ *  - Quads under the effects (ngl_vk_set_quads_under_effects) belong to the scene and are drawn at its size, and so are
+ *    the pictures NGL_VK_LAST_FRAME and NGL_VK_THIS_FRAME stand for.
+ *  - Called as ngl_vk_set_target_size is: on the drawing thread between two frames, after the start. 0; nonzero when it
+ *    can't be done (no start yet, out of range, no memory, ngl_vk_set_overlay in use), and then all stays as it was. */
+#define NGL_VK_SCENE_SCALE 1
+#define NGL_VK_SCENE_SCALE_LEAST 25u
+#define NGL_VK_SCENE_SCALE_MOST 200u
+int ngl_vk_set_scene_scale(uint32_t percent);
+int ngl_vk_scene_size(uint32_t *width, uint32_t *height);  /* 0, or -1 before the start */
 
 /* [win-builds] 2026-11-30 res-fix (owner 11-30: "Make the resolutions function properly without any shortcuts"): the
  * largest target ngl_vk_set_target_size can be asked for on this device: the smaller of maxImageDimension2D and
@@ -111,7 +132,7 @@ uint32_t ngl_vk_msaa(void);
  * lightmap v with a negative scale), the decal depth bias (ngl_vk_set_decal_depth_bias: toward the eye is now a
  * positive constant and slope), and ngl_vk_probe_results' depths (1 near, 0 far; -1 still means off the target).
  * What ngl_vk flips are its own fixed choices: the scene's depth and the effect layer's are cleared to 0 (not 1); the
- * meshes', grass's and camo's test is GREATER_OR_EQUAL (not LESS_OR_EQUAL); the multiplied decals' and camo's
+ * meshes' and grass's test is GREATER_OR_EQUAL (not LESS_OR_EQUAL); the multiplied decals'
  * built-in bias is +1 (not -1); the shaders that read the scene's depth take nearer as larger (the depth of field's
  * ramp and bands, the tint's keep, the effect layer's edge test, which now reads the depth as the game's without
  * 1 - d, the glow's and bloom's sky test, the soft draws' fade, an orthographic draw's eye); the tint pass's own "keep
@@ -125,7 +146,7 @@ uint32_t ngl_vk_msaa(void);
  * 0 (the default): standard Z, every pipeline, command and pixel exactly as before the setting existed. May be called
  * before ngl_vk_init or ngl_vk_init_on_device, or at any time between frames on the thread that draws; a change
  * takes effect at the next draw (ngl_vk_draw_quads and the like), which first waits for the GPU and makes the
- * depth-dependent pipelines again (the meshes', their MSAA twins, the grass, the camo and five full-screen passes).
+ * depth-dependent pipelines again (the meshes', their MSAA twins, the grass, a camo's and five full-screen passes).
  * Give that draw's matrices and depths in the new convention. A setting: it stays across ngl_vk_shutdown.
  * ngl_vk_reversed_depth: the convention the next draw uses, 1 reversed; when a change couldn't be made (its pipelines
  * failed; said on stderr) it goes back to the old one, and that draw is drawn in it. */

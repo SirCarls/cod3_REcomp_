@@ -267,25 +267,42 @@ class LogPage:
 
     # ------------------------------------------------------------------ the live log
     def _append(self, kind: str, text: str) -> None:
-        self.log_lines.append((kind, text))
-        if _group(kind) == "detail":
-            self._log_detail_n += 1
+        self._append_batch([(kind, text)])
+
+    def _append_batch(self, items: List[Tuple[str, str]]) -> None:
+        """Appends a batch of live log lines in one Tk text edit (keeps builds responsive)."""
+        if not items:
+            return
+        self.log_lines.extend(items)
+        self._log_detail_n += sum(1 for kind, _ in items if _group(kind) == "detail")
         if len(self.log_lines) > MAX_LINES:   # keep the window responsive on very long builds
-            del self.log_lines[:5000]
+            drop = max(5000, len(self.log_lines) - MAX_LINES)
+            del self.log_lines[:drop]
             self._log_detail_n = sum(1 for k, _ in self.log_lines if _group(k) == "detail")
             if self._log_path() is None:
                 self._log_render()
-                return
+            return
         if self._log_path() is not None:
             return
         query = self.v_log_query.get().strip().lower()
-        if not self._live_matches(kind, text, self._levels(), query):
+        groups = self._levels()
+        matched = [(kind, text) for kind, text in items if self._live_matches(kind, text, groups, query)]
+        if not matched:
             return
         t = self.txt
         at_end = t.yview()[1] >= 0.999
         t.configure(state="normal")
-        start = t.index("end-1c")
-        t.insert("end", PREFIX.get(kind, "") + text + "\n", kind)
+        start = t.index("end-1c") if query else ""
+        # Group adjacent lines with the same tag so Tk receives fewer insert calls.
+        run_kind, run_lines = matched[0][0], [PREFIX.get(matched[0][0], "") + matched[0][1]]
+        for kind, text in matched[1:]:
+            line = PREFIX.get(kind, "") + text
+            if kind == run_kind:
+                run_lines.append(line)
+            else:
+                t.insert("end", "\n".join(run_lines) + "\n", run_kind)
+                run_kind, run_lines = kind, [line]
+        t.insert("end", "\n".join(run_lines) + "\n", run_kind)
         if query:
             pos = t.search(query, start, stopindex="end", nocase=True)
             while pos:
@@ -295,7 +312,8 @@ class LogPage:
         t.configure(state="disabled")
         if at_end:   # follow the end, unless the user scrolled up to read
             t.see("end")
-        if len(self.log_lines) % 50 == 0 or kind in ("step", "error"):
+        if (len(self.log_lines) % 50 < len(items)
+                or any(kind in ("step", "error") for kind, _ in items)):
             self._log_count(*self._live_counts())
 
     def _live_counts(self) -> Tuple[int, int]:

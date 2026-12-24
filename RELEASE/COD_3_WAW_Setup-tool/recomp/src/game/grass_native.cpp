@@ -83,6 +83,9 @@
 #include <rex/ppc.h>
 #include <rex/ppc/func.h>
 
+#include "x360_native/guest_mem.h"
+#include "x360_native/layout/native_grass_cache.h"
+
 // No contraction into fma anywhere: the generated code's separate roundings are the result.
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -98,6 +101,11 @@ REXCVAR_DEFINE_BOOL(cod3_native_grass, true, "cod3/Performance",
 REXCVAR_DEFINE_BOOL(cod3_native_grass_check_all, false, "cod3/Performance",
                     "Testing: every grass cull runs both ways and every byte it writes is compared with the "
                     "game's code (slower)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(cod3_native_grass_layout, true, "cod3/Performance",
+                    "Whole-screen: cache immutable CoD3 grass block headers and patch arrays in host byte order "
+                    "per level generation so per-view culls skip repeated big-endian swaps (shared across all "
+                    "1-4 split-screen views; off: read big-endian guest words each cull)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #endif
 
@@ -159,34 +167,13 @@ constexpr uint32_t kPatchOffset = 404, kQuarterSize = 408, kPatchesPerSide = 412
 // Guest memory, the way the generated code reaches it (REX_LOAD / REX_STORE)
 // ---------------------------------------------------------------------------
 
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(REX_ARCH_ARM64))
-constexpr uint32_t kHighViewOffset = 0x1000;
-#else
-constexpr uint32_t kHighViewOffset = 0;
-#endif
-
-inline uint8_t* Host(uint8_t* base, uint32_t addr) {
-  return base + addr + (addr >= 0xE0000000u ? kHighViewOffset : 0u);
-}
-inline uint32_t LdW(uint8_t* base, uint32_t a) {
-  uint32_t v;
-  std::memcpy(&v, Host(base, a), 4);
-  return __builtin_bswap32(v);
-}
-inline int32_t LdS(uint8_t* base, uint32_t a) { return int32_t(LdW(base, a)); }
-inline uint64_t LdD(uint8_t* base, uint32_t a) {
-  uint64_t v;
-  std::memcpy(&v, Host(base, a), 8);
-  return __builtin_bswap64(v);
-}
-inline void StW(uint8_t* base, uint32_t a, uint32_t v) {
-  v = __builtin_bswap32(v);
-  std::memcpy(Host(base, a), &v, 4);
-}
-inline void StH(uint8_t* base, uint32_t a, uint16_t v) {
-  v = __builtin_bswap16(v);
-  std::memcpy(Host(base, a), &v, 2);
-}
+// Delegate host offset + big-endian boundary helpers to shared iw::gm (zero duplicate bswap / 0xE0000000 offset).
+inline uint8_t* Host(uint8_t* base, uint32_t addr) { return iw::gm::Host(base, addr); }
+inline uint32_t LdW(uint8_t* base, uint32_t a) { return iw::gm::LdU32(base, a); }
+inline int32_t LdS(uint8_t* base, uint32_t a) { return int32_t(iw::gm::LdU32(base, a)); }
+inline uint64_t LdD(uint8_t* base, uint32_t a) { return iw::gm::LdU64(base, a); }
+inline void StW(uint8_t* base, uint32_t a, uint32_t v) { iw::gm::StU32(base, a, v); }
+inline void StH(uint8_t* base, uint32_t a, uint16_t v) { iw::gm::StU16(base, a, v); }
 
 // Single and double values as the generated code holds them (an FPR is a double).
 inline float BitsF(uint32_t b) {
@@ -276,6 +263,8 @@ struct Plan {
   // C14 / thread2 1201b B1: a Long view's patches, held until the native result commits (a plan that stops for
   // the game's code hands nothing on: the game's cull then collects them itself).
   std::vector<LongPatch> long_kept;
+  iw::layout::ngl::NativeGrassCache* grass_cache = nullptr;
+  uint64_t cache_gen = 0;
   Why why = kOk;
 
   void Reset() {
@@ -376,13 +365,24 @@ void HeapSiftDown(Plan& p, uint32_t i) {
 
 // grassmanager::FrustumCullGPatch, 0x823F10A8: one patch. *kept is set when it is kept (or would be but for
 // the heap). block_x, block_y: the block's origin (f2, f3); far2: f1 (full_density^2 x factor); test: r10.
-void CullPatch(Plan& p, uint32_t patch, double far2, double block_x, double block_y, int test, bool* kept) {
+void CullPatch(Plan& p, uint32_t patch, double far2, double block_x, double block_y, int test, bool* kept,
+               const iw::layout::ngl::NativeGrassPatch* cached_patch = nullptr, bool count_avoided = false) {
   uint8_t* base = p.base;
   PPCFPSCRRegister& fp = *p.fp;
   fp.disableFlushMode();
   double size = LdF(base, p.grid + 12);
-  const int32_t index = LdS(base, patch + 0);
-  const double z0 = LdF(base, patch + 4), z1 = LdF(base, patch + 8);
+  int32_t index;
+  double z0, z1;
+  if (cached_patch != nullptr) {
+    index = cached_patch->index;
+    z0 = double(BitsF(cached_patch->z0_bits));
+    z1 = double(BitsF(cached_patch->z1_bits));
+    if (count_avoided) p.grass_cache->NoteSwapsAvoided(3u);
+  } else {
+    index = LdS(base, patch + 0);
+    z0 = LdF(base, patch + 4);
+    z1 = LdF(base, patch + 8);
+  }
   const int32_t per_side = LdS(base, p.manager + kPatchesPerSide);
   const double z_sum = Console::Add(z0, z1);
   const int32_t row = Divw(index, per_side);
@@ -405,11 +405,11 @@ void CullPatch(Plan& p, uint32_t patch, double far2, double block_x, double bloc
   const double floor = LdF(base, kA.density_floor);
   double density = distance;
   if (LdS(base, kA.near_mode) == 2) {
-    const double near = LdF(base, kA.near_distance);
-    if (Lt(distance, near)) {
+    const double near_dist = LdF(base, kA.near_distance);
+    if (Lt(distance, near_dist)) {
       density = floor;
     } else if (Lt(distance, LdF(base, kA.near_end))) {
-      density = Console::Multiply(Console::Subtract(distance, near), LdF(base, kA.near_scale));
+      density = Console::Multiply(Console::Subtract(distance, near_dist), LdF(base, kA.near_scale));
     }
   }
   double cap = LdF(base, kA.density_cap);
@@ -543,14 +543,24 @@ void Plan_Cull(Plan& p, uint32_t manager) {
     for (uint32_t block = blocks; block != blocks_end; block += 16) {
       if (LdW(base, block + 8) == 0 || LdW(base, block + 12) == 0) continue;
       const uint32_t info = LdW(base, block + 0);
+      const uint32_t patches_base = LdW(base, block + 4);
+      const uint64_t hits_before = p.grass_cache != nullptr ? p.grass_cache->stats().hits : 0u;
+      const iw::layout::ngl::NativeGrassBlockEntry* blk =
+          (p.grass_cache != nullptr && p.cache_gen != 0u)
+              ? p.grass_cache->LookupOrLoad(base, block, info, patches_base, p.cache_gen)
+              : nullptr;
+      const bool blk_is_hit = blk != nullptr && p.grass_cache->stats().hits > hits_before;
+      const bool blk_hit = blk != nullptr && blk->has_complete_patches();
       fp.disableFlushMode();
       const double cell_size = LdF(base, p.grid + 8);
       const int32_t width = LdS(base, origin + 28);
       const double origin_x = LdF(base, origin + 4), origin_y = LdF(base, origin + 8);
       const double offset = LdF(base, manager + kQuarterSize);
       const double min_half = LdF(base, manager + kMinHalfHeight);
-      const int32_t index = LdS(base, info + 0);
-      const double z1 = LdF(base, info + 12), z0 = LdF(base, info + 8);
+      const int32_t index = blk != nullptr ? blk->block_index : LdS(base, info + 0);
+      const double z1 = blk != nullptr ? double(BitsF(blk->z1_bits)) : LdF(base, info + 12);
+      const double z0 = blk != nullptr ? double(BitsF(blk->z0_bits)) : LdF(base, info + 8);
+      if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(3u);
       const int32_t row = Divw(index, width);
       const double z_span = Console::Subtract(z1, z0);
       double z_mid = Console::Add(z0, z1);
@@ -580,27 +590,40 @@ void Plan_Cull(Plan& p, uint32_t manager) {
 
       fp.disableFlushMode();
       const double size = LdF(base, p.grid + 8);
-      const double box[6] = {x, y, LdF(base, info + 8), Console::Add(size, x), Console::Add(size, y),
-                             LdF(base, info + 12)};
+      const double box_z0 = blk != nullptr ? double(BitsF(blk->z0_bits)) : LdF(base, info + 8);
+      const double box_z1 = blk != nullptr ? double(BitsF(blk->z1_bits)) : LdF(base, info + 12);
+      if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(2u);
+      const double box[6] = {x, y, box_z0, Console::Add(size, x), Console::Add(size, y), box_z1};
       const int test = BoxAgainstFrustum(p, box);
       if (test == 1) continue;
       bool kept = false;
 
       if (test == 0) {
-        for (int32_t k = 0, off = 0; k < LdS(base, LdW(base, block + 0) + 4); ++k, off += 12) {
-          CullPatch(p, LdW(base, block + 4) + uint32_t(off), far2, x, y, 0, &kept);
+        const int32_t n_patches = blk != nullptr ? blk->patch_count : LdS(base, LdW(base, block + 0) + 4);
+        if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(2u);
+        for (int32_t k = 0, off = 0; k < n_patches; ++k, off += 12) {
+          const auto* cp = blk_hit ? &blk->patches[static_cast<size_t>(k)] : nullptr;
+          CullPatch(p, patches_base + uint32_t(off), far2, x, y, 0, &kept, cp, blk_is_hit);
           if (p.why != kOk) return;
         }
       } else {
         uint32_t count[4] = {0, 0, 0, 0};
         uint32_t quarter[4 * kQuarterSlots];
-        int32_t n = LdS(base, LdW(base, block + 0) + 4);
+        int32_t quarter_idx[4 * kQuarterSlots];
+        int32_t n = blk != nullptr ? blk->patch_count : LdS(base, LdW(base, block + 0) + 4);
+        if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(2u);
         if (n > 0) {
           const int32_t per_side = LdS(base, manager + kPatchesPerSide);
           const int32_t half_side = per_side >> 1;
-          uint32_t patch = LdW(base, block + 4);
-          for (uint32_t left = uint32_t(n); left != 0; --left, patch += 12) {
-            const int32_t packed = LdS(base, patch + 0);
+          uint32_t patch = patches_base;
+          for (int32_t idx = 0; idx < n; ++idx, patch += 12) {
+            int32_t packed;
+            if (blk_hit) {
+              packed = blk->patches[static_cast<size_t>(idx)].index;
+              if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(1u);
+            } else {
+              packed = LdS(base, patch + 0);
+            }
             const int32_t r = Divw(packed, per_side);
             const int32_t c = int32_t(uint32_t(packed) - uint32_t(per_side) * uint32_t(r));
             const uint32_t q = (uint32_t(Divw(r, half_side)) << 1) + uint32_t(Divw(c, half_side));
@@ -615,6 +638,7 @@ void Plan_Cull(Plan& p, uint32_t manager) {
             }
             ++count[q];
             quarter[at] = patch;
+            quarter_idx[at] = idx;
           }
         }
         for (uint32_t q = 0; q < 4; ++q) {
@@ -623,15 +647,18 @@ void Plan_Cull(Plan& p, uint32_t manager) {
           const int32_t qc = int32_t(q - (uint32_t(qr) << 1));
           fp.disableFlushMode();
           const double qsize = LdF(base, manager + kQuarterSize);
-          const uint32_t info_q = LdW(base, block + 0);
-          const double qz1 = LdF(base, info_q + 12), qz0 = LdF(base, info_q + 8);
+          const double qz1 = blk != nullptr ? double(BitsF(blk->z1_bits)) : LdF(base, LdW(base, block + 0) + 12);
+          const double qz0 = blk != nullptr ? double(BitsF(blk->z0_bits)) : LdF(base, LdW(base, block + 0) + 8);
+          if (blk_is_hit) p.grass_cache->NoteSwapsAvoided(4u);
           const double qy = Console::MultiplyAdd(Rs(Cfid(qr)), qsize, y);
           const double qx = Console::MultiplyAdd(Rs(Cfid(qc)), qsize, x);
           const double qbox[6] = {qx, qy, qz0, Console::Add(qsize, qx), Console::Add(qsize, qy), qz1};
           const int qtest = BoxAgainstFrustum(p, qbox);
           if (qtest == 1) continue;
           for (uint32_t j = 0; j < count[q]; ++j) {
-            CullPatch(p, quarter[q * kQuarterSlots + j], far2, x, y, qtest, &kept);
+            const uint32_t at = q * kQuarterSlots + j;
+            const auto* cp = blk_hit ? &blk->patches[static_cast<size_t>(quarter_idx[at])] : nullptr;
+            CullPatch(p, quarter[at], far2, x, y, qtest, &kept, cp, blk_is_hit);
             if (p.why != kOk) return;
           }
         }
@@ -712,6 +739,8 @@ uint64_t g_spot = 0;
 std::atomic<bool> g_off{false};
 std::atomic<bool> g_announced{false};
 std::atomic<uint64_t> g_native{0}, g_checked{0}, g_passed{0}, g_kept{0}, g_grown{0};
+std::atomic<uint64_t> g_cache_hits{0}, g_cache_misses{0}, g_swaps_avoided{0};
+std::atomic<uint64_t> g_grass_cache_epoch{1};
 std::atomic<uint64_t> g_why[kWhyCount];
 std::atomic<int64_t> g_next_report_ns{0};
 
@@ -728,8 +757,11 @@ void Report() {
     if (v) why += std::string(why.empty() ? "" : ", ") + kWhyName[k] + " " + std::to_string(v);
   }
   REXLOG_INFO("cod3: native grass cull so far: {} culls native ({} patches kept, {} list growths through the "
-              "game's push), {} compared with the game's code, {}; by the game's code: {}",
-              g_native.load(), g_kept.load(), g_grown.load(), g_checked.load(),
+              "game's push; cache hits {}, misses {}, swaps avoided {}), {} compared with the game's code, {}; "
+              "by the game's code: {}",
+              g_native.load(), g_kept.load(), g_grown.load(),
+              g_cache_hits.load(std::memory_order_relaxed), g_cache_misses.load(std::memory_order_relaxed),
+              g_swaps_avoided.load(std::memory_order_relaxed), g_checked.load(),
               g_off.load(std::memory_order_relaxed) ? "one differed (native off since)" : "all the same",
               why.empty() ? std::string("none") : why);
 }
@@ -759,9 +791,9 @@ uint32_t Compare(const Plan& p, uint8_t* base, const std::vector<uint8_t>& slots
     const uint32_t i = p.written_list[k];
     uint8_t* s = want.data() + i * kSlotBytes;
     const Slot& v = p.slot[i];
-    const uint32_t w[3] = {__builtin_bswap32(v.patch), __builtin_bswap32(v.density), __builtin_bswap32(v.distance)};
+    const uint32_t w[3] = {iw::gm::Swap(v.patch), iw::gm::Swap(v.density), iw::gm::Swap(v.distance)};
     std::memcpy(s, w, 12);
-    const uint16_t t = __builtin_bswap16(v.tag);
+    const uint16_t t = iw::gm::Swap(v.tag);
     std::memcpy(s + 12, &t, 2);
     s[14] = 0;
   }
@@ -770,7 +802,7 @@ uint32_t Compare(const Plan& p, uint8_t* base, const std::vector<uint8_t>& slots
     if (slots[k] != want[k]) return kA.slots + k;
   std::vector<uint8_t> heap_want(heap_before);
   for (uint32_t i = 0; i < p.heap_count; ++i) {
-    const uint32_t w[2] = {__builtin_bswap32(p.heap_key[i]), __builtin_bswap32(p.heap_slot[i])};
+    const uint32_t w[2] = {iw::gm::Swap(p.heap_key[i]), iw::gm::Swap(p.heap_slot[i])};
     std::memcpy(heap_want.data() + i * 8, w, 8);
   }
   const uint8_t* heap = Host(base, kA.heap);
@@ -935,6 +967,8 @@ void SelfTestGrass(PPCContext& ctx, uint8_t* base) {
     plan.Reset();
     plan.base = base;
     plan.fp = &ctx.fpscr;
+    plan.grass_cache = nullptr;
+    plan.cache_gen = 0u;
     Plan_Cull(plan, m);
     if (plan.why != kOk) continue;  // (a world the plan hands to the game's code: nothing native to compare)
     Apply(plan, ctx, base);
@@ -999,11 +1033,24 @@ extern "C" void cod3_grass_cull(PPCContext& ctx, uint8_t* base) {
     return;
   }
   if (cod3::native_capture::Want(cod3::native_capture::kGrass)) CaptureCull(ctx, base);
+  static thread_local iw::layout::ngl::NativeGrassCache* grass_cache = [] {
+    return new iw::layout::ngl::NativeGrassCache();
+  }();
   Plan& p = *plan;
   p.Reset();
   p.base = base;
   p.fp = &ctx.fpscr;
+  const bool use_cache = REXCVAR_GET(cod3_native_grass_layout);
+  const auto before_stats = grass_cache->stats();
+  p.grass_cache = use_cache ? grass_cache : nullptr;
+  p.cache_gen = use_cache ? g_grass_cache_epoch.load(std::memory_order_relaxed) : 0u;
   Plan_Cull(p, ctx.r3.u32);
+  if (use_cache) {
+    const auto after_stats = grass_cache->stats();
+    g_cache_hits.fetch_add(after_stats.hits - before_stats.hits, std::memory_order_relaxed);
+    g_cache_misses.fetch_add(after_stats.misses - before_stats.misses, std::memory_order_relaxed);
+    g_swaps_avoided.fetch_add(after_stats.swaps_avoided - before_stats.swaps_avoided, std::memory_order_relaxed);
+  }
   if (p.why != kOk) {
     g_why[p.why].fetch_add(1, std::memory_order_relaxed);
     COD3_GRASS_GUEST_CULL(ctx, base);
@@ -1073,6 +1120,7 @@ extern "C" void cod3_grass_cull(PPCContext& ctx, uint8_t* base) {
 // [native1201] 2026-12-01 the grass self-test's entry, once a session at level load (SV_SpawnServer wiring).
 extern "C" void cod3_grass_self_test(PPCContext& ctx, uint8_t* base) {
 #if defined(COD3_GRASS_NATIVE)
+  cod3_grass::g_grass_cache_epoch.fetch_add(1u, std::memory_order_relaxed);
   // (the switch first: with grass off at this load, the test stays due for the next one; round 4, G-R6)
   if (!REXCVAR_GET(cod3_native_grass) || cod3_grass::g_self_tested.exchange(true)) return;
   cod3_grass::SelfTestGrass(ctx, base);

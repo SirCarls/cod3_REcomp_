@@ -111,7 +111,10 @@ using f2::Section;
 // The game's own options this game has (indices into f2::kGameOptions; all nine answered on its console, run dv1).
 // [f2-menus] 2026-11-10 20:30: 11 to 16 and 18 to 21 (controller, hints and small effects, the game's picture
 // switches; taken by the console with cheats off, run t2022). Not 17: sun shadows are waw_sun_shadows' row here.
-const int kGameOptionRows[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,  // 9, 10: the weapon in view, the HUD
+// [menus-native] 2026-12-07 portcheat: not 0, 1, 4, 5, 6, 8, 9: cg_drawCrosshair,
+// cg_crosshairEnemyColor, the three aim assist dvars, cg_drawCrosshairNames and cg_drawGun are cheat protected in
+// this program (WAW_SP_DVARS.md).
+const int kGameOptionRows[] = {2, 3, 7, 10,  // 10: the HUD
                                11, 12, 13, 14, 15, 16, 18, 19, 20, 21,
                                22};  // 22 (21:00): smooth mouse in the game's own mouse look
 constexpr int kGameOptionRowCount = int(sizeof(kGameOptionRows) / sizeof(kGameOptionRows[0]));
@@ -129,27 +132,33 @@ f2::PortSpec Spec() {
   s.game_options = kGameOptionRows;
   s.game_option_count = kGameOptionRowCount;
   // ---------------------------------------------------------------------------------------------- VIDEO
-  s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "waw_graphics_api"); };
+  // [waw-decomp] 2026-12-07 Graphics API row dropped: Vulkan only (2026-12-01); the setup tool passes it on Windows.
   s.resolution = [](PageContext& c) { f2::DrawGameDrawSizeRows(c); };  // the 3D scene's own size (IW3 games)
   s.frame_rate = [](PageContext& c) {
-    if (f2::SliderInt("Frame rate limit", "waw_max_fps", 0, 1000, "%d fps", Applies::kAtOnce, &c.restart)) {
-      c.dirty = true;
-      // The game's own limit (com_maxfps) stops at 255; past it the port's limit is the only one, so the game's is
-      // turned off once, when the slider crosses 255 (not on every frame of a drag).
-      static bool above_game_limit = false;
-      const bool above = REXCVAR_GET(waw_max_fps) > 255;
-      if (above && !above_game_limit) QueueCommand("set com_maxfps 0");
-      above_game_limit = above;
+    {  // [menus-native] 2026-12-07 portlayout: Call of Duty 3's list, in this port's numbers
+      const char* v[] = {"0", "30", "60", "75", "85", "120", "144", "165", "200", "240", "300", "360", "500", "1000"};
+      const char* n[] = {"The game's own", "30", "60", "75", "85", "120", "144", "165", "200", "240", "300", "360",
+                         "500", "1000"};
+      // [f2-function] 2026-12-08 waw-framelimit: the game's own com_maxfps follows this in OnUiFrame.
+      c.dirty |= f2::Choice("Frame rate limit", "waw_max_fps", v, n, 14, Applies::kAtOnce, &c.restart);
     }
     // [acct2-main] 2026-11-28 the limit above 60 needs the console's display signal off (the row below; it was told
     // as "turn V-Sync off", the old row's name for it).
     Help("The most frames a second the game draws, paced on the PC's own clock; the game's speed doesn't change with "
-         "it. 0 is the game's own limit. Above 60, turn off \"Hold the game to the console's display signal\" "
+         "it. Above 60, turn off \"Hold the game to the console's display signal\" "
          "below as well.");
-    c.dirty |= f2::Check("Show the frame rate", "waw_show_fps", Applies::kAtOnce, &c.restart);
+    c.dirty |= f2::Check("Show FPS", "waw_show_fps", Applies::kAtOnce, &c.restart);
     Help("The game's own frame rate counter in the corner (its cg_drawFPS).");
   };
   s.quality = [](PageContext& c) {
+    {  // [waw-lighting-1215] 2026-12-15 owner: "allow for a toggle to swap between both of them"
+      const char* v[] = {"console", "pc"};
+      const char* n[] = {"Xbox 360 (the default)", "PC copy"};
+      c.dirty |= f2::Choice("Lighting", "waw_lighting", v, n, 2, Applies::kAtOnce, &c.restart);
+      Help("How the world's baked light is drawn: as the Xbox 360 draws it, or as the PC copy does. The maps' "
+           "light is the same on both; the two copies' shaders read it with slightly different numbers. "
+           "Applies at once (native renderer).");
+    }
     c.dirty |= f2::Check("Sun shadows", "waw_sun_shadows", Applies::kAtOnce, &c.restart);
     Help("The sun's shadows (the game's sm_sunEnable). Off by default for now: through the GPU emulation they come "
          "out as blue or purple patches and a grid of dots on soldiers, leaves and walls.");
@@ -164,7 +173,7 @@ f2::PortSpec Spec() {
     Help("How soldiers' and weapons' vertices follow their bones: the game's own code as translated, or the same "
          "work in native code.");
   };
-  s.video_settings = {"waw_max_fps", "waw_show_fps", "waw_sun_shadows", "waw_graphics_api", "waw_extra_worker",
+  s.video_settings = {"waw_max_fps", "waw_show_fps", "waw_sun_shadows", "waw_lighting", "waw_extra_worker",
                       "waw_native_skin", f2::kGameDrawSizeSettings[0], f2::kGameDrawSizeSettings[1]};
   // ---------------------------------------------------------------------------------------------- GAME
   s.view = [](PageContext& c) {
@@ -191,12 +200,17 @@ f2::PortSpec Spec() {
            "60 Hz display, so every jump is about 38 units, as on the console.");
     }
     {
-      const char* v[] = {"0", "60", "125", "250"};
-      const char* n[] = {"The game's own (one step a frame)", "60 steps a second", "125 steps a second",
-                         "250 steps a second"};
+      // [acct2-main] 2026-11-28 waw_move_hz is the longest step now (60 by default); the old fixed grid is its own row
+      const char* v[] = {"60", "125", "250", "0"};
+      const char* n[] = {"At most 17 ms a step (the default)", "At most 8 ms a step", "At most 4 ms a step",
+                         "The game's own (one step a frame, up to 66 ms)"};
       c.dirty |= f2::Choice("Movement steps", "waw_move_hz", v, n, 4, Applies::kAtOnce, &c.restart);
-      Help("The player's movement in fixed steps, for the server and the client's prediction alike, so a walk or a "
-           "jump is the same at any frame rate. Above that many frames a second the view moves once per step.");
+      Help("A frame longer than a step is moved in several steps, for the server and the client's prediction alike, "
+           "so a walk or a jump is the same at 20 frames a second as at 60 (with the game's own, a jump at 20 fps "
+           "rises about 25 units instead of 38). Frames shorter than a step move as the game does.");
+      c.dirty |= f2::Check("Fixed step grid", "waw_move_hz_grid", Applies::kAtOnce, &c.restart);
+      Help("Every step exactly that long at any frame rate. Above that many frames a second the view then moves "
+           "once per step, not every frame.");
     }
   };
   s.options = [](PageContext& c) {
@@ -219,7 +233,7 @@ f2::PortSpec Spec() {
                          &c.restart);
     Help("Holding fire doesn't fire a weapon the game treats as a d-pad item.");
   };
-  s.game_settings = {"waw_fov", "waw_move_snap_hz", "waw_move_hz", "waw_fix_rifle_grenade_switch",
+  s.game_settings = {"waw_fov", "waw_move_snap_hz", "waw_move_hz", "waw_move_hz_grid", "waw_fix_rifle_grenade_switch",
                      "waw_fix_vehicle_push_while_mantling", "waw_fix_standing_but_looks_crouched",
                      "waw_fix_dpad_item_firing"};
   // ---------------------------------------------------------------------------------------------- CONTROLS
@@ -229,16 +243,22 @@ f2::PortSpec Spec() {
   s.mouse = [](PageContext& c) {
     Help("World at War's own PC mouse code: its look sensitivity in Options (and sensitivity, m_yaw, m_pitch, "
          "m_filter, cl_mouseAccel in the console), as on the PC.");
-    // [menus-native] 2026-11-24 for input-port: Call of Duty 3's "Even turning at high frame rates" (waw_mouse.cpp).
-    c.dirty |= f2::Check("Even turning at high frame rates", "waw_mouse_resample", Applies::kAtOnce, &c.restart);
-    Help("On (the default): the mouse's motion is spread over the time it arrived in, so every frame turns by "
-         "its share (up to a few milliseconds later). Off: each frame takes what arrived since the last one. "
-         "Applies at once.");
+    // [menus-native] 2026-12-08 waw_mouse_resample has no row (owner: "the f2 menu shouldn't even mention
+    // it"): always on, its default; Reset keeps it on.
     // [acct2-main] 2026-11-28 input-port's ADS turn (waw_ads.cpp) had no row
     f2::DrawAdsRows(c, "waw_ads_model", "waw_ads_coefficient", "waw_ads_percent");
   };
   // [acct2-main] 2026-11-28 input-port's waw_rumble_with_keys (waw_rumble.cpp) had no row: Call of Duty 3's row
-  s.controller = [](PageContext& c) { f2::DrawRumbleWithKeysRow(c, "waw_rumble_with_keys"); };
+  s.controller = [](PageContext& c) {
+    f2::DrawRumbleWithKeysRow(c, "waw_rumble_with_keys");
+    // [acct2-main] 2026-11-28 waw_stick_turn_subms (waw_hooks.cpp): the stick's turn by each frame's real time
+    c.dirty |= f2::Check("Even stick turning at high frame rates", "waw_stick_turn_subms", Applies::kAtOnce,
+                         &c.restart);
+    Help("On (the default): the right stick turns the view, and the aim assist pulls it, by each frame's real "
+         "time, so it turns evenly at any frame rate. Off: by the game's whole milliseconds, which make the turn "
+         "jolt from frame to frame (a seventh at 144 fps, a third at 300). Every player's stick in split screen. "
+         "Applies at once.");
+  };
   s.keys = [](PageContext& c) {
     // [f2-menus] 2026-11-11 ctl 14:50 (owner 14:29: "Check all control options and make sure they work."): the PC
     // keys (waw_keys.cpp, on by default) had no row.
@@ -252,7 +272,8 @@ f2::PortSpec Spec() {
   };
   s.pad_keys_help = kPadKeysHelp;
   s.controls_settings = {"waw_mouse_look", "waw_mouse_resample", "waw_pc_keys", "waw_ads_model",
-                         "waw_ads_coefficient", "waw_ads_percent", "waw_rumble_with_keys"};
+                         "waw_ads_coefficient", "waw_ads_percent", "waw_rumble_with_keys",
+                         "waw_stick_turn_subms"};  // [acct2-main] 2026-11-28
   // ---------------------------------------------------------------------------------------------- INTERFACE
   // [menus-native] 2026-11-24 Call of Duty 3's "Skip cutscenes automatically", as Call of Duty 2's and 4's start rows.
   s.prompts = [](PageContext& c) {
@@ -281,6 +302,27 @@ void OnUiFrame(f2::Overlay& overlay) {
   if (REXCVAR_GET(waw_show_fps) != shown_fps) {
     shown_fps = REXCVAR_GET(waw_show_fps);
     QueueCommand(shown_fps ? "set cg_drawFPS 1" : "set cg_drawFPS 0");
+  }
+  // [f2-function] 2026-12-08 waw-framelimit: the game's own frame wait (Com_Frame 0x8223C200) holds three frames to
+  // 3 x com_maxfps, and com_maxfps is 85 in this program (dev/agents/f2-menus/dvars/WAW_SP_DVARS.md, asked on its
+  // console). So a limit of the port's above 85 (waw_max_fps, waw_hooks.cpp waw_frame_start) gave 85, and before this
+  // the game's was turned off only when the F2 row crossed 255, never for a saved value or the setup tool's
+  // --waw_max_fps. Now: whenever the port's limit is set (> 0), the port paces alone and com_maxfps is 0, sent again
+  // every few seconds as the forced game options are (the game puts archived values back when it loads the player's
+  // profile); set back to 0 (the game's own), it is reset to the game's own value once.
+  {
+    static bool port_paces = false;  // the game starts with its own com_maxfps
+    static std::chrono::steady_clock::time_point next_send{};
+    const bool wanted = REXCVAR_GET(waw_max_fps) > 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (wanted != port_paces || (wanted && now >= next_send)) {
+      if (wanted)
+        QueueCommand("set com_maxfps 0");
+      else
+        QueueCommand("reset com_maxfps");
+      port_paces = wanted;
+      next_send = now + std::chrono::seconds(3);
+    }
   }
 
   f2::crosshair::Draw();  // the custom crosshair, window open or not

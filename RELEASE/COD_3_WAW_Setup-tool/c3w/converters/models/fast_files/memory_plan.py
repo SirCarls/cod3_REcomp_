@@ -10,6 +10,7 @@ from typing import List, Tuple
 
 
 class MemoryPlan:
+    """What one model puts into one block of the game's memory, and how far apart its things lie."""
     ROUND = 16                        # the roundest address any list starts on
 
     def __init__(self) -> None:

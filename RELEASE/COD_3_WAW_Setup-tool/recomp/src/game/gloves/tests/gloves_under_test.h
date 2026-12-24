@@ -38,7 +38,7 @@ class GlovesUnderTest {
   void WritePicture(const std::string& id, const std::string& picture, float crawl_u = 0) const {
     using camo::tests::TestPictures;
     camo::tests::CamoFileBuilder builder;
-    builder.crawl_u = crawl_u;
+    builder.speeds.pattern.u = crawl_u;
     builder.maps.push_back(TestPictures::Map(camo::MapKind::Colour, camo::PixelFormat::Rgba8, 16, 16, 5, 7));
     std::filesystem::create_directories(folder.path() / id);
     folder.Write(id + "/" + picture + ".c3camo", builder.Bytes());

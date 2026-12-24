@@ -32,3 +32,11 @@ void bro_cl_finish_move(void);
  * commands are empty). See bro_pad.c. */
 void bro_sprint_down(void);
 void bro_sprint_up(void);
+
+/* [waw-decomp/bro1] 2026-12-01 M8 (input-port's draft): 1 while the keyboard and mouse were used last, 0 while the
+ * controller was (the key prompts' last-device tracking); read by the sticky-aim gate (bro_tweaks.c). */
+int bro_pad_kbm_in_use(void);
+
+/* [waw-decomp/bro1] 2026-12-01 glyphkit: the open controller's USB vendor and product ids and its name (each may be
+ * NULL); returns 0 (and zeros) when no controller is open. */
+int bro_pad_controller_ids(uint16_t *vendor, uint16_t *product, const char **name);

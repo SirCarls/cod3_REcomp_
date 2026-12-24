@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "game/camo/camo_file.h"
+#include "game/camo/camo_speeds.h"
 #include "game/camo/pixel_format.h"
 
 namespace cod3::camo::tests {
@@ -34,10 +35,9 @@ class TestPictures {
 class CamoFileBuilder {
  public:
   uint32_t version = 1;
-  float crawl_u = 0, crawl_v = 0, scale = 1;
-  uint32_t frame_count = 0;         // version 3: 0, or the flip book's frames
-  float frames_per_second = 0;
-  MeanColour mean;                  // version 3 stores it
+  CamoSpeeds speeds;                // the frames' from version 3 on, the glow's from version 4 on
+  float scale = 1;
+  uint32_t frame_count = 0;         // from version 3 on: 0, or the flip book's frames
   std::vector<TestMap> maps;
 
   // The file's bytes, with both checksums right.
@@ -47,12 +47,16 @@ class CamoFileBuilder {
   struct Field {
     static constexpr size_t kVersion = 8, kHeaderBytes = 12, kRowCount = 16, kFlags = 20, kCrawlU = 24, kCrawlV = 28,
                             kScale = 32, kFramesPerSecond = 36, kDataBytes = 40, kDataChecksum = 44, kFrameCount = 48,
-                            kMeanRedGreen = 52, kMeanBlue = 56, kHeaderChecksum = 60, kTable = 64;
+                            kMeanRedGreen = 52, kMeanBlue = 56, kHeaderChecksum = 60;
+    // Version 4 only.
+    static constexpr size_t kGlowFirstU = 64, kGlowFirstV = 68, kGlowSecondU = 72, kGlowSecondV = 76;
   };
   struct RowField {
     static constexpr size_t kKind = 0, kFormat = 4, kWidth = 8, kHeight = 12, kLevels = 16, kOffset = 20, kBytes = 24,
                             kFrame = 28, kRowBytes = 32;
   };
+  // Where a row of the table starts; the row after the last is where the data starts.
+  static size_t RowAt(const std::vector<uint8_t>& file, size_t row);
   static void PutU32(std::vector<uint8_t>* file, size_t at, uint32_t value);
   static void PutF32(std::vector<uint8_t>* file, size_t at, float value);
   static uint32_t GetU32(const std::vector<uint8_t>& file, size_t at);

@@ -10,14 +10,15 @@ import zlib
 from pathlib import Path
 
 from c3w.converters.pictures import pixel_format
-from c3w.converters.camos.camo_animation import CamoAnimation
+from c3w.converters.camos.camo_animation import CamoAnimation, GlowCrawl
 from c3w.converters.camos.camo_builder import CamoBuilder
 from c3w.converters.camos.camo_converter import CamoConverter
 from c3w.converters.camos.camo_file import Camo, CamoFile, CamoMap
-from c3w.converters.camos.camo_library import CamoLibrary
+from c3w.converters.camos.camo_library import AlreadyThere, CamoLibrary
 from c3w.converters.camos.camo_set import CamoSetFinder
 from c3w.converters.camos.camo_settings_file import CamoSettingsFile
 from c3w.converters.command_line import CommandLine
+from c3w.converters.converter import Take
 from c3w.converters.errors import ConversionError
 from c3w.converters.pictures.flip_book_cutter import FlipBookCutter
 from c3w.converters.pictures.full_size_mean import FullSizeMean
@@ -45,6 +46,12 @@ def flip_book(frame_count: int, side: int, stored=pixel_format.BC3, level_count:
     return Camo(frames, CamoAnimation(frame_count=frame_count, frames_per_second=10))
 
 
+def glowing(crawl: GlowCrawl = GlowCrawl((0.02, 0.12), (0.24, 0.06)), scale: float = 1.0) -> Camo:
+    """A pattern with a glow behind it."""
+    maps = [CamoMap(CamoMap.COLOUR, block_picture(16)), CamoMap(CamoMap.GLOW, block_picture(8, pixel_format.BC1))]
+    return Camo(maps, CamoAnimation(glow=crawl), scale)
+
+
 def source_file(path: str, data: bytes) -> SourceFile:
     return SourceFile(path, len(data), lambda: data)
 
@@ -56,7 +63,8 @@ class PictureNameTest(unittest.TestCase):
         self.assertEqual((specular.base, specular.kind), ("tiger", CamoMap.SPECULAR))
         self.assertTrue(normal.is_unused_map)
         self.assertEqual(PictureName("lava").kind, CamoMap.COLOUR)        # no ending: the colour map
-        self.assertTrue(PictureName("packapunch_mov_scroll").says_crawl)
+        glow = PictureName("packapunch_mov_scroll")
+        self.assertEqual((glow.base, glow.kind), ("packapunch_mov", CamoMap.GLOW))
         self.assertEqual(PictureName("fire_4x2_c").grid, (4, 2))
         self.assertIsNone(PictureName("fire_c").grid)
 
@@ -78,6 +86,8 @@ class PictureNameTest(unittest.TestCase):
     def test_the_marks_of_the_games_own_names(self):
         for name, base, kind in (("camo_brush_#0", "camo_brush", CamoMap.COLOUR),
                                  ("~camo_brush_spec_#0-rgb&camo_~1a2b3c4d", "camo_brush", CamoMap.SPECULAR),
+                                 ("~camo_brush_nrml_#0-gggr", "camo_brush", None),
+                                 ("~camo_brush_spec_#0-rgb&camo_brush_cos_#0-l-11", "camo_brush", CamoMap.SPECULAR),
                                  ("~~-gviewarm_usa_cia_camo_s-rg~cc1b81e4", "viewarm_usa_cia_camo", CamoMap.SPECULAR),
                                  ("~~-gslo_wall_metal_camo_s-rgb&$white-l", "slo_wall_metal_camo", CamoMap.SPECULAR),
                                  ("camo_brush_nrml_#0", "camo_brush", None),
@@ -89,8 +99,10 @@ class PictureNameTest(unittest.TestCase):
 class CamoSettingsFileTest(unittest.TestCase):
     def test_reads_its_lines(self):
         settings = CamoSettingsFile("# my camo\nname = Lava flow\ncrawl = 0.25, -0.5\nframes = 4 x 2\n"
-                                    "frame_count = 7\nframes_per_second = 12\nscale = 2\n")
+                                    "frame_count = 7\nframes_per_second = 12\nscale = 2\n"
+                                    "glow_crawl_1 = 0 0.5\nglow_crawl_2 = -1 2\n")
         self.assertEqual((settings.name, settings.crawl, settings.grid), ("Lava flow", (0.25, -0.5), (4, 2)))
+        self.assertEqual((settings.glow_crawl_1, settings.glow_crawl_2), ((0.0, 0.5), (-1.0, 2.0)))
         self.assertEqual((settings.frame_count, settings.frames_per_second, settings.scale), (7, 12.0, 2.0))
         self.assertEqual(settings.problems, [])
 
@@ -112,11 +124,18 @@ class CamoAnimationTest(unittest.TestCase):
         self.assertEqual(CamoAnimation(0.5, 0.0, 2, 0.1).describe(),
                          "crawls 0.5, 0 pattern widths a second; flip book of 2 frames, 0.1 a second")
 
+    def test_a_glow_slides_at_two_speeds(self):
+        glow = CamoAnimation(glow=GlowCrawl((0.02, 0.12), (0.24, 0.06)))
+        self.assertTrue(glow.moves and not glow.crawls and not glow.is_flip_book)
+        self.assertEqual(glow.describe(), "a glow sliding 0.02, 0.12 and 0.24, 0.06 pattern widths a second")
+        self.assertFalse(CamoAnimation(glow=GlowCrawl((0, 0), (0, 0))).moves)       # it can stand still, too
+
     def test_refuses_what_the_game_would_refuse(self):
         for arguments in (dict(crawl_u=17.0), dict(frame_count=1, frames_per_second=10),
                           dict(frame_count=129, frames_per_second=10), dict(frame_count=4),
                           dict(frame_count=4, frames_per_second=0.05), dict(frame_count=4, frames_per_second=121),
-                          dict(frames_per_second=10), dict(crawl_v=float("nan"))):
+                          dict(frames_per_second=10), dict(crawl_v=float("nan")),
+                          dict(glow=GlowCrawl((0, 0), (0, -16.5))), dict(glow=GlowCrawl((float("inf"), 0), (0, 0)))):
             with self.assertRaises(ConversionError, msg=str(arguments)):
                 CamoAnimation(**arguments)
 
@@ -156,6 +175,57 @@ class CamoFileTest(unittest.TestCase):
                  struct.pack("<8I", 2, 1, 1, 1, 1, 32, 4, 0))
         header += struct.pack("<I", zlib.crc32(header + table) & 0xFFFFFFFF)
         self.assertEqual(CamoFile().write(camo), header + table + levels)    # CamoFile::Parse in the game takes this
+
+    def test_a_glow_is_written_the_way_the_game_reads_it_byte_for_byte(self):
+        # One grey pixel in front of one blue one. Four speeds stand between the checksum and the table.
+        colour = Picture(pixel_format.RGBA8, 1, 1, [bytes((51, 51, 51, 128))])
+        glow = Picture(pixel_format.RGBA8, 1, 1, [bytes((0, 0, 255, 255))])
+        camo = Camo([CamoMap(CamoMap.GLOW, glow), CamoMap(CamoMap.COLOUR, colour)],
+                    CamoAnimation(glow=GlowCrawl((0.02, 0.12), (0.24, 0.06))))
+        levels = colour.levels[0] + glow.levels[0]
+        mean = round(65535 * 51 / 255)
+        header = b"C3CAMO1\0" + struct.pack("<4I4f2I3I", 4, 80, 2, 0, 0.0, 0.0, 1.0, 0.0, len(levels),
+                                           zlib.crc32(levels) & 0xFFFFFFFF, 0, mean | mean << 16, mean)
+        rest = (struct.pack("<4f", 0.02, 0.12, 0.24, 0.06) + struct.pack("<8I", 1, 1, 1, 1, 1, 0, 4, 0) +
+                struct.pack("<8I", 4, 1, 1, 1, 1, 4, 4, 0))
+        header += struct.pack("<I", zlib.crc32(header + rest) & 0xFFFFFFFF)
+        self.assertEqual(CamoFile().write(camo), header + rest + levels)     # CamoFile::Parse in the game takes this
+
+    def test_a_glow_reads_back_the_same(self):
+        written = glowing(GlowCrawl((-0.5, 0.25), (16, -16)), 2.0)
+        camo = CamoFile().read(CamoFile().write(written))
+        self.assertEqual(camo.animation.glow.speeds, (-0.5, 0.25, 16.0, -16.0))
+        self.assertEqual([camo_map.kind for camo_map in camo.maps], [CamoMap.COLOUR, CamoMap.GLOW])
+        self.assertEqual(camo.map_of(CamoMap.GLOW).picture.levels, written.map_of(CamoMap.GLOW).picture.levels)
+        self.assertEqual(camo.scale, 2.0)
+
+    def test_a_flip_book_can_have_a_glow_and_every_other_map(self):
+        book = flip_book(3, 8)
+        others = [CamoMap(kind, block_picture(8)) for kind in (CamoMap.SPECULAR, CamoMap.ENVIRONMENT, CamoMap.GLOW)]
+        written = Camo(book.maps + others, CamoAnimation(0.1, 0.0, 3, 10, GlowCrawl((0, 1), (1, 0))))
+        camo = CamoFile().read(CamoFile().write(written))
+        self.assertEqual([camo_map.kind for camo_map in camo.maps], [1, 1, 1, 2, 3, 4])
+
+    def test_a_glow_and_its_speeds_belong_together(self):
+        colour, glow = glowing().maps
+        for maps, animation in (([colour, glow], CamoAnimation()),
+                                ([colour], CamoAnimation(glow=GlowCrawl((0, 1), (1, 0))))):
+            with self.assertRaisesRegex(ConversionError, "belong together"):
+                Camo(maps, animation)
+
+    def test_a_glow_in_a_file_of_an_older_version_is_refused(self):
+        """An older game build would not know the map, so the converter never writes such a file."""
+        data = bytearray(CamoFile().write(flip_book(2, 8)))
+        data[64 + 32:64 + 36] = struct.pack("<I", CamoMap.GLOW)
+        data[60:64] = struct.pack("<I", zlib.crc32(bytes(data[:60]) + bytes(data[64:64 + 64])) & 0xFFFFFFFF)
+        with self.assertRaisesRegex(ConversionError, "unknown kind"):
+            CamoFile().read(bytes(data))
+
+    def test_a_file_of_a_version_to_come_is_called_newer(self):
+        data = bytearray(CamoFile().write(glowing()))
+        data[8:12] = struct.pack("<I", CamoFile.NEWEST_VERSION + 1)
+        with self.assertRaisesRegex(ConversionError, "newer"):
+            CamoFile().read(bytes(data))
 
     def test_everything_written_reads_back_the_same(self):
         still = [CamoMap(CamoMap.COLOUR, block_picture(64, pixel_format.BC1, 7)),
@@ -200,13 +270,11 @@ class CamoFileTest(unittest.TestCase):
             CamoFile().read(bytes(data))
         self.assertIn("out of order", str(refused.exception))
 
-    def test_a_black_picture_can_be_kept_but_not_worn_as_a_camo(self):
-        """As in the game: a gun's camo is weighed by its mean colour, a glove's picture is shown as it is."""
+    def test_a_colour_map_may_be_black(self):
+        """Black Ops' own gold camo has a black one: its gold is in its specular map."""
         black = Picture(pixel_format.RGBA8, 4100, 1, [bytes((0, 0, 0, 255)) * 4100])
         camo = CamoFile().read(CamoFile().write(Camo([CamoMap(CamoMap.COLOUR, black)])))
         self.assertEqual(camo.stored_mean, (0.0, 0.0, 0.0))
-        with self.assertRaisesRegex(ConversionError, "black"):
-            camo.check_it_can_be_worn()
 
     def test_a_4096_camo_keeps_its_full_size(self):
         picture = block_picture(4096, pixel_format.BC3, 13)
@@ -214,16 +282,21 @@ class CamoFileTest(unittest.TestCase):
         self.assertEqual((camo.maps[0].picture.width, len(camo.maps[0].picture.levels[0])), (4096, 4096 * 4096))
 
     def test_damage_is_noticed(self):
-        data = CamoFile().write(flip_book(4, 16))
-        for position in (9, 20, 37, 49, 53, 70, 64 + 32 + 28, len(data) - 1):
-            damaged = bytearray(data)
-            damaged[position] ^= 0x40
-            with self.assertRaises(ConversionError, msg=f"byte {position}"):
-                CamoFile().read(bytes(damaged))
-        with self.assertRaises(ConversionError):
-            CamoFile().read(data + b"\0")
-        with self.assertRaises(ConversionError):
-            CamoFile().read(data[:-1])
+        # In the header, the table and the data; with a glow also in its four speeds, which lie from byte 64 to 79.
+        for camo, positions in ((flip_book(4, 16), (9, 20, 37, 49, 53, 70, 64 + 32 + 28)),
+                                (glowing(), (9, 12, 20, 53, 64, 70, 79, 80, 80 + 32 + 28))):
+            data = CamoFile().write(camo)
+            for position in (*positions, len(data) - 1):
+                damaged = bytearray(data)
+                damaged[position] ^= 0x40
+                with self.assertRaises(ConversionError, msg=f"byte {position}"):
+                    CamoFile().read(bytes(damaged))
+            with self.assertRaises(ConversionError):
+                CamoFile().read(data + b"\0")
+            with self.assertRaises(ConversionError):
+                CamoFile().read(data[:-1])
+            with self.assertRaises(ConversionError):
+                CamoFile().read(data[:70])
 
     def test_two_maps_of_one_kind_are_refused(self):
         with self.assertRaises(ConversionError):
@@ -231,14 +304,11 @@ class CamoFileTest(unittest.TestCase):
 
 
 class PictureColoursTest(unittest.TestCase):
-    def test_black_and_flat_pictures_are_told_apart_from_patterns(self):
-        pattern = Picture(pixel_format.RGBA8, 8, 8, [TestPixels.rgba(8, 8)])
-        black = Picture(pixel_format.RGBA8, 8, 8, [bytes((0, 0, 0, 255)) * 64])
-        flat = Picture(pixel_format.RGBA8, 8, 8, [bytes((90, 90, 90, 255)) * 64])
-        self.assertTrue(PictureColours(pattern).has_pattern and not PictureColours(pattern).is_black)
-        self.assertTrue(PictureColours(black).is_black)
-        self.assertFalse(PictureColours(flat).has_pattern or PictureColours(flat).is_black)
-        self.assertFalse(PictureColours(block_picture(16)).is_black)
+    def test_black_pictures_are_told_apart(self):
+        for picture in (Picture(pixel_format.RGBA8, 8, 8, [TestPixels.rgba(8, 8)]),
+                        Picture(pixel_format.RGBA8, 8, 8, [bytes((0, 0, 9, 255)) * 64]), block_picture(16)):
+            self.assertFalse(PictureColours(picture).is_black)
+        self.assertTrue(PictureColours(Picture(pixel_format.RGBA8, 8, 8, [bytes((0, 0, 0, 255)) * 64])).is_black)
 
 
 class FullSizeMeanTest(unittest.TestCase):
@@ -356,10 +426,14 @@ class CamoSetFinderTest(unittest.TestCase):
         for file in files:
             file.archive = file.path.split("/images/")[0] if ".iwd" in file.path else None
         finder = CamoSetFinder(False)
-        self.assertEqual([camo_set.identity for camo_set in finder.find(files)],
+        found = finder.find(files)
+        self.assertEqual([camo_set.identity for camo_set in found if not camo_set.doubt],
                          ["bo1/main/a.iwd/images/camo_gold", "exported/camo_gold", "exported/dark_camo",
                           "mod/main/z.iwd/images/dark_camo"])
-        self.assertEqual(finder.of_other_things, 2)
+        self.assertEqual(sorted(camo_set.identity.rsplit("/", 1)[1] for camo_set in found if camo_set.doubt),
+                         ["c_usa_mp_camo"])
+        self.assertEqual(finder.skipped, {"bo1/main/b.iwd/images/menu_camo_gold.iwi": "a menu's small picture of a camo"})
+        self.assertFalse(any(camo_set.doubt for camo_set in CamoSetFinder(True).find(files)))
         self.assertEqual(len(CamoSetFinder(True).find(files)), 6)
 
     def test_the_name_of_the_pack_tells_equal_paths_apart(self):
@@ -383,16 +457,31 @@ class CamoSetFinderTest(unittest.TestCase):
         self.assertEqual(sets[0].files[CamoMap.COLOUR].name, "tiger_c.iwi")
 
     def test_a_whole_game_folder_gives_only_pictures_named_camo(self):
-        sets, finder = self.find(["images/brick_c.iwi", "images/weapon_camo_gold_c.iwi", "images/photo.jpg"], False)
+        names = ["images/brick_c.iwi", "images/weapon_camo_gold_c.iwi", "images/photo.jpg", "images/camo_red_c.jpg"]
+        sets, finder = self.find(names, False)
         self.assertEqual([camo_set.identity for camo_set in sets], ["images/weapon_camo_gold"])
         self.assertEqual(sets[0].files[CamoMap.COLOUR].name, "weapon_camo_gold_c.iwi")
-        self.assertIn("images/photo.jpg", finder.skipped)
+        self.assertEqual(list(finder.skipped), ["images/camo_red_c.jpg"])     # a photo is no loss, a camo would be
+        self.assertEqual(sorted(self.find(names)[1].skipped), ["images/camo_red_c.jpg", "images/photo.jpg"])
 
     def test_names_that_say_how_a_camo_moves(self):
-        sets, _ = self.find(["a/plasma_scroll.dds", "a/fire_4x2_c.png"])
+        sets, _ = self.find(["a/plasma_scroll.dds", "a/fire_4x2_c.png", "a/lava_c.dds", "a/lava_scroll.dds"])
         by_identity = {camo_set.identity: camo_set for camo_set in sets}
-        self.assertTrue(by_identity["a/plasma"].name_says_crawl)
         self.assertEqual(by_identity["a/fire_4x2"].name_grid, (4, 2))
+        self.assertEqual({kind: file.name for kind, file in by_identity["a/lava"].maps.items()},
+                         {CamoMap.COLOUR: "lava_c.dds", CamoMap.GLOW: "lava_scroll.dds"})
+        # Without a picture for it to glow behind, the glow is the camo itself.
+        alone = by_identity["a/plasma"]
+        self.assertTrue(alone.is_a_lone_glow and not by_identity["a/lava"].is_a_lone_glow)
+        self.assertEqual({kind: file.name for kind, file in alone.maps.items()}, {CamoMap.COLOUR: "plasma_scroll.dds"})
+
+    def test_of_a_still_and_a_moving_pack_a_punch_camo_in_one_folder_the_still_one_is_taken(self):
+        moving = ["a/packapunch_mov_c.iwi", "a/packapunch_mov_s.iwi", "a/packapunch_mov_scroll.iwi"]
+        both, _ = self.find(moving + ["a/camo_packapunch_c.iwi"])
+        self.assertEqual([sorted(camo_set.files) for camo_set in both], [[CamoMap.COLOUR]])
+        alone, _ = self.find(moving)
+        self.assertEqual([sorted(camo_set.files) for camo_set in alone],
+                         [[CamoMap.COLOUR, CamoMap.SPECULAR, CamoMap.GLOW]])
 
 
 class CamoBuilderTest(unittest.TestCase):
@@ -406,9 +495,21 @@ class CamoBuilderTest(unittest.TestCase):
         self.assertFalse(built.camo.animation.moves)
         self.assertEqual(built.camo.maps[0].picture.levels[0], TestPixels.rgba(8, 8))
 
-    def test_a_name_ending_in_scroll_crawls_at_the_usual_speed(self):
+    def test_a_glow_slides_at_the_usual_speeds_or_at_those_of_its_settings(self):
+        files = [("a/lava_c.png", TestPng.of_pixels(8, 8)), ("a/lava_scroll.png", TestPng.of_pixels(4, 4))]
+        usual = self.build(files)
+        self.assertEqual(usual.camo.animation.glow.speeds, (0.02, 0.12, 0.24, 0.06))
+        self.assertFalse(usual.camo.animation.crawls)                  # what it glows behind stands still
+        self.assertTrue(usual.name.endswith("(moving)"))
+        self.assertEqual(usual.camo.map_of(CamoMap.GLOW).picture.levels[0], TestPixels.rgba(4, 4))
+        told = self.build(files + [("a/lava.camo.txt", b"glow_crawl_2 = -1 0\ncrawl = 0 1\n")])
+        self.assertEqual(told.camo.animation.glow.speeds, (0.02, 0.12, -1.0, 0.0))
+        self.assertEqual((told.camo.animation.crawl_u, told.camo.animation.crawl_v), (0.0, 1.0))
+
+    def test_a_glow_on_its_own_is_the_pattern_and_slides(self):
         built = self.build([("a/plasma_scroll.png", TestPng.of_pixels(8, 8))])
-        self.assertEqual((built.camo.animation.crawl_u, built.camo.animation.crawl_v), (0.0, 0.12))
+        self.assertIsNone(built.camo.animation.glow)
+        self.assertEqual((built.camo.animation.crawl_u, built.camo.animation.crawl_v), (0.02, 0.12))
         self.assertTrue(built.name.endswith("(moving)"))
 
     def test_a_flip_book_from_its_name_and_from_its_settings(self):
@@ -437,14 +538,32 @@ class CamoBuilderTest(unittest.TestCase):
         self.assertIsNone(told.camo)
         self.assertIn("equal frames", told.error)
 
-    def test_a_black_colour_map_uses_the_specular_pattern(self):
-        black = TestPng.of_pixels(8, 8, bytes((0, 0, 0, 255)) * 64)
-        built = self.build([("a/gold_c.png", black), ("a/gold_s.png", TestPng.of_pixels(8, 8))])
-        self.assertEqual(built.camo.map_of(CamoMap.COLOUR).picture.levels[0], TestPixels.rgba(8, 8))
-        self.assertTrue(any("specular" in note for note in built.notes))
-        alone = self.build([("a/gold_c.png", black)])
-        self.assertIsNone(alone.camo)
-        self.assertIn("black colour map", alone.error)
+    def test_gold_is_black_with_a_golden_shine(self):
+        """As Black Ops keeps it: nothing is put in the place of the black colour map."""
+        black = bytes((0, 0, 0, 255)) * 64
+        built = self.build([("a/gold_c.png", TestPng.of_pixels(8, 8, black)), ("a/gold_s.png", TestPng.of_pixels(8, 8)),
+                            ("a/gold_env.png", TestPng.of_pixels(4, 4))])
+        self.assertEqual([built.camo.map_of(kind).picture.levels[0] for kind in
+                          (CamoMap.COLOUR, CamoMap.SPECULAR, CamoMap.ENVIRONMENT)],
+                         [black, TestPixels.rgba(8, 8), TestPixels.rgba(4, 4)])
+        self.assertEqual(built.notes, [])
+
+    def test_a_black_camo_without_a_shine_is_made_and_noted(self):
+        built = self.build([("a/gold_c.png", TestPng.of_pixels(8, 8, bytes((0, 0, 0, 255)) * 64))])
+        self.assertIsNotNone(built.camo)
+        self.assertEqual(built.notes, ["a black colour map and no other: it makes the gun black"])
+
+    def test_a_shine_without_a_colour_map_is_a_black_camo(self):
+        built = self.build([("a/gold_s.png", TestPng.of_pixels(8, 8))])
+        self.assertEqual(built.camo.map_of(CamoMap.COLOUR).picture.levels, [bytes((0, 0, 0, 255))])
+        self.assertEqual(built.notes, ["no colour map: black under its shine"])
+
+    def test_without_its_colours_a_camo_is_not_made(self):
+        broken = self.build([("a/gold_c.png", b"not a picture"), ("a/gold_s.png", TestPng.of_pixels(8, 8))])
+        self.assertEqual((broken.camo, broken.error), (None, "its colour map can't be read"))
+        self.assertEqual(broken.skipped_files[0][0], "a/gold_c.png")
+        env_only = self.build([("a/gold_env.png", TestPng.of_pixels(8, 8))])
+        self.assertEqual((env_only.camo, env_only.error), (None, "no colour or specular map could be read"))
 
     def test_a_file_that_cannot_be_read_is_reported_not_fatal(self):
         built = self.build([("a/gold_c.png", TestPng.of_pixels(8, 8)), ("a/gold_s.png", b"not a picture")])
@@ -458,7 +577,11 @@ class CamoLibraryTest(unittest.TestCase):
             library = CamoLibrary.in_game_folder(Path(game_folder))
             camo = Camo([CamoMap(CamoMap.COLOUR, block_picture(16))], CamoAnimation(0.0, 0.12))
             library.store("camo_0123456789ab", "Tiger\tstripe", camo)
-            library.store("camo_ba9876543210", "Lava", camo)
+            with self.assertRaisesRegex(AlreadyThere, "the same as Tigerstripe"):
+                library.store("camo_ba9876543210", "Copy", camo)
+            library.store("camo_0123456789ab", "Tiger\tstripe", camo)          # its own id is no other camo
+            library.store("camo_ba9876543210", "Lava", Camo([CamoMap(CamoMap.COLOUR, block_picture(16))],
+                                                            CamoAnimation(0.0, 0.24)))
             library.save_index()
             folder = Path(game_folder, "data", "cod3", "camos")
             rows = (folder / "index.tsv").read_text(encoding="utf-8").splitlines()
@@ -499,7 +622,7 @@ class CamoConverterTest(unittest.TestCase):
             self.make_pack(pack)
             lines = []
             library = CamoLibrary.in_game_folder(game)
-            report = CamoConverter(library).convert([pack], take_everything=True, say=lines.append)
+            report = CamoConverter(library).convert([pack], Take.ALL, say=lines.append)
             self.assertEqual((report.found, len(report.stored), len(report.failed)), (5, 5, 0), lines)
             self.assertEqual(report.moving, 2)
             self.assertTrue(any("photo.jpg skipped" in line for line in lines))
@@ -510,7 +633,7 @@ class CamoConverterTest(unittest.TestCase):
                 CamoFile().read((library.folder / (camo_id + ".c3camo")).read_bytes())
             # importing the same pack again changes nothing: same ids, same files
             before = {path.name: path.read_bytes() for path in library.folder.iterdir()}
-            CamoConverter(CamoLibrary.in_game_folder(game)).convert([pack], take_everything=True)
+            CamoConverter(CamoLibrary.in_game_folder(game)).convert([pack], Take.ALL)
             self.assertEqual(before, {path.name: path.read_bytes() for path in library.folder.iterdir()})
 
     def test_two_packs_with_equal_names_live_side_by_side(self):
@@ -520,13 +643,25 @@ class CamoConverterTest(unittest.TestCase):
                 pack.mkdir()
                 (pack / "gold.png").write_bytes(TestPng.of_pixels(16, 16, bytes((shade * 90 + 40, 80, 20, 255)) * 256))
             library = CamoLibrary.in_game_folder(Path(folder, "game"))
-            report = CamoConverter(library).convert(packs, take_everything=True)
+            report = CamoConverter(library).convert(packs, Take.ALL)
             self.assertEqual([built.name for built in report.stored], ["one / gold", "two / gold"])
             files = {(library.folder / (camo_id + ".c3camo")).read_bytes() for camo_id in library.ids()}
             self.assertEqual(len(files), 2)
             # a picture picked by itself is the same camo as when its folder is picked
-            CamoConverter(library).convert([packs[0] / "gold.png"], take_everything=True)
+            CamoConverter(library).convert([packs[0] / "gold.png"], Take.ALL)
             self.assertEqual(len(library.ids()), 2)
+
+    def test_a_programs_own_pictures_are_no_camos(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pack, program = Path(folder, "pack"), Path(folder, "program")
+            picture = TestPng.of_pixels(16, 16, bytes((200, 80, 20, 255)) * 256)
+            for one in (pack, program):
+                (one / "resource").mkdir(parents=True)
+                (one / "resource" / "game-icon.png").write_bytes(picture)
+            (program / "engine.so").write_bytes(b"\x7fELF")
+            library = CamoLibrary.in_game_folder(Path(folder, "game"))
+            self.assertEqual(CamoConverter(library).convert([program], Take.FITTING).found, 0)
+            self.assertEqual(CamoConverter(library).convert([pack], Take.FITTING).found, 1)
 
     def test_the_command_line(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -15,7 +15,6 @@
 
 #include "camo_file_builder.h"
 #include "game/camo/camo_file.h"
-#include "game/camo/picture_preparer.h"
 #include "game/camo/pixel_format.h"
 
 namespace cod3::camo::tests {
@@ -42,6 +41,22 @@ class ProofPattern {
     return rgba;
   }
 
+  // A black picture with see-through squares in it, which show the glow behind them.
+  static std::vector<uint8_t> BlackWithWindows(uint32_t width, uint32_t height) {
+    std::vector<uint8_t> rgba(size_t(width) * height * 4, 0);
+    for (uint32_t y = 0; y < height; ++y)
+      for (uint32_t x = 0; x < width; ++x)
+        rgba[(size_t(y) * width + x) * 4 + 3] = (x / kGridStep + y / kGridStep) % 2 ? 0 : 255;
+    return rgba;
+  }
+
+  static std::vector<uint8_t> OneColour(uint32_t side, Colour colour, uint8_t alpha) {
+    std::vector<uint8_t> rgba;
+    for (uint32_t pixel = 0; pixel < side * side; ++pixel)
+      rgba.insert(rgba.end(), {colour.red, colour.green, colour.blue, alpha});
+    return rgba;
+  }
+
  private:
   static constexpr uint32_t kStripeWidth = 8, kGridStep = 64;
 };
@@ -60,6 +75,9 @@ class ProofCamoSet {
     written &= Write("camo_2048000000b3", "Proof 2048 BC3, one stored level", LargeBlocks(2048, PixelFormat::Bc3, 1));
     written &= Write("camo_1024f11b0006", "Proof flip book, 6 frames, crawling", CrawlingFlipBook());
     written &= Write("camo_0512c4a41000", "Proof 512 BC1, crawling", CrawlingSmall());
+    written &= Write("camo_001690140000", "Proof gold: black, and all in the shine", Shiny({255, 186, 82}, 49));
+    written &= Write("camo_001600140000", "Proof red metal", Shiny({170, 0, 21}, 79));
+    written &= Write("camo_102461040000", "Proof glow behind windows", Glowing());
     return written && WriteIndex();
   }
 
@@ -86,8 +104,8 @@ class ProofCamoSet {
   static CamoFileBuilder CrawlingFlipBook() {
     CamoFileBuilder builder;
     builder.version = 3;
-    builder.frame_count = 6, builder.frames_per_second = 4.0f;
-    builder.crawl_u = 0.3f, builder.crawl_v = 0.1f;
+    builder.frame_count = 6, builder.speeds.frames_per_second = 4.0f;
+    builder.speeds.pattern.u = 0.3f, builder.speeds.pattern.v = 0.1f;
     for (uint32_t frame = 0; frame < builder.frame_count; ++frame) {
       const uint8_t shade = uint8_t(40 * frame + 30);
       TestMap map = TestPictures::MapOf(
@@ -103,41 +121,43 @@ class ProofCamoSet {
   static CamoFileBuilder CrawlingSmall() {
     CamoFileBuilder builder;
     builder.version = 1;
-    builder.crawl_u = -0.2f, builder.crawl_v = 0.05f;
+    builder.speeds.pattern.u = -0.2f, builder.speeds.pattern.v = 0.05f;
     builder.scale = 2.0f;
     builder.maps.push_back(TestPictures::MapOf(
         MapKind::Colour, PixelFormat::Bc1, ProofPattern::Stripes(512, 512, {230, 120, 20}, {30, 30, 30}), 512, 512, 10));
     return builder;
   }
 
-  // A version 3 file carries its colour map's mean colour and the game believes it, so a proof camo must carry the
-  // true one: the game's own function works it out from the pixels just made, over every frame.
-  static bool CarryTrueMean(CamoFileBuilder* builder, std::string* why) {
-    if (builder->version < 3) return true;
-    const std::vector<uint8_t> bytes = builder->Bytes();
-    CamoFile file;
-    if (!file.Parse(bytes, why)) return false;
-    double red = 0, green = 0, blue = 0;
-    uint32_t frames = 0;
-    for (const StoredMap& map : file.maps()) {
-      if (map.kind != MapKind::Colour) continue;
-      const MeanColour mean = PicturePreparer::MeanOf(map);
-      red += mean.red, green += mean.green, blue += mean.blue;
-      ++frames;
-    }
-    if (frames) builder->mean = {float(red / frames), float(green / frames), float(blue / frames)};
-    return true;
+  // Metal the way Black Ops makes it: the colour map is black, and the metal's colour is the specular map's. Its
+  // alpha says how blurred the reflection is (0: a mirror).
+  static CamoFileBuilder Shiny(ProofPattern::Colour metal, uint8_t blur) {
+    CamoFileBuilder builder;
+    builder.version = 3;
+    builder.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8,
+                                               ProofPattern::OneColour(16, {0, 0, 0}, 255), 16, 16, 5));
+    builder.maps.push_back(TestPictures::MapOf(MapKind::Specular, PixelFormat::Rgba8,
+                                               ProofPattern::OneColour(16, metal, blur), 16, 16, 5));
+    return builder;
   }
 
-  bool Write(const std::string& id, const std::string& name, CamoFileBuilder builder) {
-    std::string why;
-    if (!CarryTrueMean(&builder, &why)) {
-      std::fprintf(stderr, "%s would be refused by the game: %s\n", id.c_str(), why.c_str());
-      return false;
-    }
+  // Stripes that glow behind the windows of a black picture, in two copies that slide apart.
+  static CamoFileBuilder Glowing() {
+    CamoFileBuilder builder;
+    builder.version = 4;
+    builder.speeds.glow_first = {0.02f, 0.12f}, builder.speeds.glow_second = {0.24f, 0.06f};
+    builder.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8,
+                                               ProofPattern::BlackWithWindows(1024, 1024), 1024, 1024, 1));
+    builder.maps.push_back(TestPictures::MapOf(MapKind::Glow, PixelFormat::Bc1,
+                                               ProofPattern::Stripes(1024, 1024, {255, 40, 200}, {90, 20, 255}), 1024,
+                                               1024, 11));
+    return builder;
+  }
+
+  bool Write(const std::string& id, const std::string& name, const CamoFileBuilder& builder) {
     const std::vector<uint8_t> bytes = builder.Bytes();
     // The file is read back the way the game reads it: a file the game would refuse is no proof of anything.
     CamoFile check;
+    std::string why;
     if (!check.Parse(bytes, &why)) {
       std::fprintf(stderr, "%s would be refused by the game: %s\n", id.c_str(), why.c_str());
       return false;

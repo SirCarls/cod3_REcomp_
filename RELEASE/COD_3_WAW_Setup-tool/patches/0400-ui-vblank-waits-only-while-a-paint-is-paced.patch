@@ -1,0 +1,83 @@
+The DXGI UI tick thread waits for a vertical blank only while a paint is paced.
+
+It waited for every blank for as long as any UI drawer existed (the achievement toast keeps one all session) and V-Sync
+was off, although guest frames are never paced. Under Wine with DXVK, WaitForVBlank busy-waits; at 240 Hz it filled one
+processor core for the whole session. The thread also called WaitForVBlank through the member while unlocked instead of
+through the reference it holds.
+
+The new member sits in the padding after the three bools, so Presenter's layout doesn't change.
+
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -1123,6 +1123,10 @@
+   }
+   void DXGIUITickThread();
+ 
++  // The vertical blanks one paced paint asks for: the one it waits for, and one more so that a paint
++  // following right after it sees a blank that passed while it was drawing.
++  static constexpr uint8_t kDXGIUITickVBlanksPerPaint = 2;
++
+   // Accessible only from the UI thread, to avoid updating monitor-dependent
+   // information such as the DXGI output if the monitor hasn't actually been
+   // changed in the current state change (such as window positioning changes).
+@@ -1148,14 +1152,18 @@
+   // was removed from a connected monitor.
+   Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_ui_tick_output_;
+   // To avoid allocating processing resources to the thread when nothing needs
+-  // the ticks (not drawing the UI), the thread waits for vertical blanking
+-  // intervals only when the UI drawing ticks are needed, and sleeping waiting
+-  // for the control condition variable signals otherwise. Modifiable only from
+-  // the UI thread, so readable by it without locking the mutex.
++  // the ticks, the thread waits for vertical blanking intervals only while the
++  // UI is being drawn and a paint has asked for them
++  // (dxgi_ui_tick_vblanks_wanted_), and sleeps waiting for the control condition
++  // variable otherwise. Waiting is not free everywhere: DXVK busy-waits for the
++  // blank. Modifiable only from the UI thread, so readable by it without
++  // locking the mutex.
+   bool dxgi_ui_ticks_needed_ = false;
+   // The shutdown flag is modifiable only from the UI thread.
+   bool dxgi_ui_tick_thread_shutdown_ = false;
+   bool dxgi_ui_tick_force_requested_ = false;
++  // Blanks still to be counted for paced paints. Protected by dxgi_ui_tick_mutex_.
++  uint8_t dxgi_ui_tick_vblanks_wanted_ = 0;
+ 
+   std::condition_variable dxgi_ui_tick_control_condition_;
+   // May be signaled by guest output refreshing.
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -1831,6 +1831,11 @@
+   }
+   std::unique_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
+   uint64_t last_vblank_before_wait = dxgi_ui_tick_last_vblank_;
++  // Only a paint that is going to be paced asks the tick thread to count. A new guest frame isn't paced.
++  if (!dxgi_ui_tick_force_requested_) {
++    dxgi_ui_tick_vblanks_wanted_ = kDXGIUITickVBlanksPerPaint;
++    dxgi_ui_tick_control_condition_.notify_all();
++  }
+   while (true) {
+     // Guest output present requests should interrupt the wait as quickly as
+     // possible as they should be fulfilled as early as possible.
+@@ -1919,7 +1924,7 @@
+     if (dxgi_ui_tick_thread_shutdown_) {
+       return;
+     }
+-    if (!AreDXGIUITicksWaitable(dxgi_ui_tick_lock)) {
++    if (!AreDXGIUITicksWaitable(dxgi_ui_tick_lock) || dxgi_ui_tick_vblanks_wanted_ == 0) {
+       dxgi_ui_tick_control_condition_.wait(dxgi_ui_tick_lock);
+       continue;
+     }
+@@ -1930,11 +1935,13 @@
+     {
+       Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
+       dxgi_ui_tick_lock.unlock();
+-      wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
++      // Through the reference held here: the UI thread may replace the member while unlocked.
++      wait_succeeded = SUCCEEDED(dxgi_output->WaitForVBlank());
+     }
+     dxgi_ui_tick_lock.lock();
+     if (wait_succeeded) {
+       ++dxgi_ui_tick_last_vblank_;
++      --dxgi_ui_tick_vblanks_wanted_;
+     } else {
+       // Lost the ability to wait for a vertical blank on this output, notify
+       // the waiting threads, and wait for a new one.

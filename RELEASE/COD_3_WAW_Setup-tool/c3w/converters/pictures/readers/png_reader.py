@@ -17,6 +17,7 @@ from ...safety_limits import SafetyLimits
 
 
 class PngReader:
+    """Reads a .png picture with Python's own zlib."""
     MAGIC = b"\x89PNG\r\n\x1a\n"
     GREY, COLOUR, PALETTE, GREY_ALPHA, COLOUR_ALPHA = 0, 2, 3, 4, 6
     CHANNELS = {GREY: 1, COLOUR: 3, PALETTE: 1, GREY_ALPHA: 2, COLOUR_ALPHA: 4}
@@ -127,7 +128,7 @@ class PngReader:
     def _to_rgba8(self, samples: bytes, width: int, height: int, kind: int, palette: bytes,
                   transparency: bytes) -> bytes:
         if kind == self.PALETTE:
-            if not palette or len(palette) % 3:
+            if not palette or len(palette) % 3 or len(palette) > 3 * 256:
                 raise ConversionError("a palette .png without a proper palette")
             colours = len(palette) // 3
             if max(samples, default=0) >= colours:

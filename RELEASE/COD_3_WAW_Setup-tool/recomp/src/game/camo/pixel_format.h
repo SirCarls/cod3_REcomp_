@@ -21,8 +21,19 @@ inline const char* NameOf(PixelFormat format) {
   return "an unknown format";
 }
 
-// What a map is for. The numbers are the ones a .c3camo file's table holds.
-enum class MapKind : uint32_t { Colour = 1, Specular = 2, Environment = 3 };
+// What a map is for (camo_maps.h says what each one holds). The numbers are the ones a .c3camo file's table holds.
+enum class MapKind : uint32_t { Colour = 1, Specular = 2, Environment = 3, Glow = 4 };
+
+// A map's name, for a log line.
+inline const char* NameOf(MapKind kind) {
+  switch (kind) {
+    case MapKind::Colour: return "colour";
+    case MapKind::Specular: return "specular";
+    case MapKind::Environment: return "environment";
+    case MapKind::Glow: return "glow";
+  }
+  return "an unknown map";
+}
 
 // Sizes of a picture's levels. Level 0 is the full picture; each next level is half as wide and high, down to 1 x 1.
 class LevelMath {

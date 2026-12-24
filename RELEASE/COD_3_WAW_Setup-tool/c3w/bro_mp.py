@@ -112,7 +112,7 @@ class MpBuildLayout(MpLayout):
 
     @property
     def cmake_extra(self) -> List[str]:
-        sodium = self.tools / "bro-libsodium" / bro_windows.DOWNLOADS["bro-libsodium"][1]
+        sodium = self.tools / "bro-libsodium" / bro_windows.DOWNLOADS["bro-libsodium"].folder
         return ["-DBRO_MP=ON", f"-DLIBSODIUM_SOURCE_DIR={sodium.as_posix()}"]
 
 

@@ -54,6 +54,13 @@ std::string Flag(const char* name) {
 void ApplyInputDefaults() {
   SetIfUnset("mnk_mode", "true");
   SetIfUnset("keybind_start", "Escape,Return");
+  // [menus-native] 2026-12-08 portnohz: cod2_mouse_resample is always on (F2 has no row for it): a settings
+  // file that saved it off (an older F2 had the row) loads as on.
+  if (rex::cvar::GetFlagInfo("cod2_mouse_resample") &&
+      std::string(rex::cvar::GetFlagByName("cod2_mouse_resample")) != "true") {
+    rex::cvar::SetFlagByName("cod2_mouse_resample", "true");
+    REXLOG_INFO("cod2: cod2_mouse_resample was off (saved by an older version); on, as always now");
+  }
 #if defined(COD2_MP)
   // cod2mp has no start-up films.
   REXLOG_INFO("cod2: keyboard pad {} (START {}, A {})", Flag("mnk_mode"), Flag("keybind_start"),

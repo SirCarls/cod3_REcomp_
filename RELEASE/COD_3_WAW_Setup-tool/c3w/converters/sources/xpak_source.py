@@ -2,14 +2,15 @@
 
 A picture in an .xpak can be spread over several records of the same name, each holding some of its levels. This
 source joins them into one picture at its full stored size, blocks kept exactly as stored (no decoding, no
-shrinking). Only colour maps ("diffuseMap") whose name says "camo" are offered."""
+shrinking). Only colour maps whose name says "camo" are offered."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Iterator, List, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..pictures import pixel_format
 from ..errors import ConversionError
+from ..format_tables import FormatTables
 from ..pictures.frame_sequence import FrameSequence
 from ..pictures.picture import Picture
 from ..pictures.pixel_format import PixelFormat, full_level_count
@@ -20,11 +21,10 @@ from .xpak_file import XpakFile, XpakRecord
 
 class XpakPicture(SourceFile):
     """One named picture of an .xpak, with all the records that hold its levels."""
-    FORMATS: Dict[str, PixelFormat] = {
-        "BC7": pixel_format.BC7, "BC7_SRGB": pixel_format.BC7, "BC1": pixel_format.BC1,
-        "BC1_SRGB": pixel_format.BC1, "BC3": pixel_format.BC3, "BC3_SRGB": pixel_format.BC3,
-        "R8G8B8A8": pixel_format.RGBA8, "R8G8B8A8_SRGB": pixel_format.RGBA8,
-    }
+    _TABLE = FormatTables.read("pictures")["xpak"]
+    FORMATS: Dict[str, PixelFormat] = {name: pixel_format.BY_NAME[ours] for name, ours in _TABLE["formats"].items()}
+    # What a format's name can end in without being another format: how the game reads its numbers.
+    FORMAT_ENDINGS = tuple(_TABLE["format_endings"])
     # A BC7 map with more blocks of the reserved (invalid) mode than this share is refused.
     LARGEST_RESERVED_SHARE = 0.01
 
@@ -37,8 +37,8 @@ class XpakPicture(SourceFile):
         return FrameSequence.still(self._read_picture())
 
     def _read_picture(self) -> Picture:
-        stored_format = self.FORMATS.get(self._records[0].format_name)
-        if stored_format is None or any(self.FORMATS.get(r.format_name) is not stored_format for r in self._records):
+        stored_format = self._format_of(self._records[0])
+        if stored_format is None or any(self._format_of(record) is not stored_format for record in self._records):
             raise ConversionError(f"format {self._records[0].format_name or '?'} is not read")
         levels_by_size: Dict[Tuple[int, int], bytes] = {}
         notes = []
@@ -62,6 +62,12 @@ class XpakPicture(SourceFile):
             self._refuse_many_reserved_blocks(levels[0])
         return Picture(stored_format, width, height, levels, read_as=f"xpak, {self._records[0].format_name}",
                        note="; ".join(notes))
+
+    @classmethod
+    def _format_of(cls, record: XpakRecord) -> Optional[PixelFormat]:
+        name = record.format_name
+        plain = next((name[:-len(ending)] for ending in cls.FORMAT_ENDINGS if name.endswith(ending)), name)
+        return cls.FORMATS.get(plain)
 
     def _levels_of(self, record: XpakRecord, stored_format: PixelFormat):
         """(width, height, bytes) of each level a record holds, largest first. A record holds either the number of
@@ -87,8 +93,9 @@ class XpakPicture(SourceFile):
 
 
 class XpakSource:
-    FILE_NAMES = ("core_mod.xpak", "zm_mod.xpak", "mp_mod.xpak")
+    """The camo pictures in the .xpak files of a Black Ops III mod."""
     ENDING = ".xpak"
+    COLOUR_MAPS = frozenset(FormatTables.read("pictures")["xpak"]["colour_maps"])       # as a record calls them
 
     def __init__(self, path: Path, shown_as: str, mod_name: str) -> None:
         self.path = Path(path)
@@ -106,7 +113,7 @@ class XpakSource:
         self.refused.extend(xpak.refused)
         records_by_name: Dict[str, List[XpakRecord]] = {}
         for record in xpak.records:
-            if record.kind == "image" and record.semantic == "diffuseMap":
+            if record.kind == "image" and record.semantic in self.COLOUR_MAPS:
                 records_by_name.setdefault(record.name, []).append(record)
         for name in sorted(records_by_name):
             picture = XpakPicture(xpak, self.shown_as, records_by_name[name])

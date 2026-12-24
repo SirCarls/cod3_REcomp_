@@ -13,6 +13,8 @@
 #include "../gpu/xenos_texture.h"
 #include "../gpu/xenos_vertex.h"
 #include "../guest_mem.h"
+#include "../layout/native_grass_cache.h"
+#include "../layout/native_mesh_cache.h"
 #include "../layout/ngl_mesh.h"
 #include "../mem/handle_table64.h"
 #include "../mem/native_arena64.h"
@@ -168,16 +170,19 @@ static int TestNativeMeshRoundTrip() {
   constexpr uint32_t kMesh = 0x10000u;
   constexpr uint32_t kSurfTable = 0x11000u;
   constexpr uint32_t kSurf0 = 0x12000u;
+  constexpr uint32_t kLodTable = 0x13000u;
+  constexpr uint32_t kLod1Mesh = 0x14000u;
+  constexpr uint32_t kSNaNBits = 0x7F801234u;
 
   iw::gm::StU32(mem.data(), kMesh + 0, 0x11223344u);
   iw::gm::StU32(mem.data(), kMesh + 8, 1u);
   iw::gm::StU32(mem.data(), kMesh + 12, kSurfTable);
-  iw::gm::StU32(mem.data(), kMesh + 20, 0x00013000u);
-  iw::gm::StU32(mem.data(), kMesh + 24, 0x00014000u);
+  iw::gm::StU32(mem.data(), kMesh + 20, 2u);
+  iw::gm::StU32(mem.data(), kMesh + 24, kLodTable);
   iw::gm::StU32(mem.data(), kMesh + 28, 7u);
   iw::gm::StF32(mem.data(), kMesh + 32, 1.25f);
   iw::gm::StF32(mem.data(), kMesh + 36, -2.5f);
-  iw::gm::StF32(mem.data(), kMesh + 40, 3.75f);
+  iw::gm::StU32(mem.data(), kMesh + 40, kSNaNBits);  // verify sNaN bits survive Load -> Encode untouched
   iw::gm::StF32(mem.data(), kMesh + 44, 16.0f);
   iw::gm::StU32(mem.data(), kMesh + 48, 0x55667788u);
 
@@ -190,6 +195,11 @@ static int TestNativeMeshRoundTrip() {
   iw::gm::StU32(mem.data(), kSurf0 + 96, 0x03u);
   iw::gm::StU32(mem.data(), kSurf0 + 104, 0x04u);
 
+  iw::gm::StU32(mem.data(), kLodTable + 0, 0u);  // 0 means the base mesh itself
+  iw::gm::StF32(mem.data(), kLodTable + 4, 10.0f);
+  iw::gm::StU32(mem.data(), kLodTable + 8, kLod1Mesh);
+  iw::gm::StF32(mem.data(), kLodTable + 12, 50.0f);
+
   iw::layout::GuestView view(mem.data(), 0u, static_cast<uint32_t>(mem.size()));
   iw::layout::ngl::MeshConverter conv;
   auto asset = conv.Convert(view, kMesh);
@@ -197,16 +207,67 @@ static int TestNativeMeshRoundTrip() {
 
   const auto* m = static_cast<const iw::layout::ngl::NativeMesh*>(asset.get());
   CHECK(m->word0 == 0x11223344u);
-  CHECK(m->surfaces.size() == 1u);
-  CHECK(m->sphere[0] == 1.25f && m->sphere[1] == -2.5f && m->sphere[2] == 3.75f && m->sphere[3] == 16.0f);
+  CHECK(m->SurfaceCount() == 1u);
+  CHECK(m->LodCount() == 2u);
+  CHECK(m->lod_table == kLodTable);
+  CHECK(m->sphere(0) == 1.25f && m->sphere(1) == -2.5f && m->sphere_bits[2] == kSNaNBits && m->sphere(3) == 16.0f);
   CHECK(m->surfaces[0].material_ref == 0x00015000u);
   CHECK(m->surfaces[0].stat72 == 99u);
+  CHECK(m->lods[0].mesh == 0u && m->lods[0].distance() == 10.0f);
+  CHECK(m->lods[1].mesh == kLod1Mesh && m->lods[1].distance() == 50.0f);
+
+  // Zero-swap LOD selection checks (matches Xbox 360 sub_8214C708, incl. forced-1 == count quirk).
+  CHECK(m->PickLodByDistance(5.0) == kMesh);
+  CHECK(m->PickLodByDistance(20.0) == kMesh);  // lod 0 has mesh == 0 -> base mesh
+  CHECK(m->PickLodByDistance(60.0) == kLod1Mesh);
+  CHECK(m->PickLodByDistance(std::nan("")) == kMesh);
+  bool oob = false;
+  CHECK(m->PickLodByIndex(0u, &oob) == kMesh && !oob);
+  CHECK(m->PickLodByIndex(1u, &oob) == kMesh && !oob);
+  CHECK(m->PickLodByIndex(2u, &oob) == kLod1Mesh && !oob);
+  CHECK(m->PickLodByIndex(3u, &oob) == kMesh && oob);  // forced - 1 == count quirk flagged
+  CHECK(m->PickLodByIndex(4u, &oob) == kLod1Mesh && !oob);
 
   iw::layout::GuestImage img(0u, static_cast<uint32_t>(mem.size()));
   conv.Encode(*asset, img);
   CHECK(!img.overflow());
   CHECK(img.covered() > 0u);
   CHECK(img.FirstDifference(mem.data()) == 0u);
+
+  // Zero-swap cache checks: hit, PPC vector lane order (aligned & misaligned), lazy LODs/surfaces, gen bump, overflow.
+  iw::layout::ngl::NativeMeshCache cache;
+  auto* e1 = cache.LookupOrLoad(mem.data(), kMesh, 1u);
+  CHECK(e1 != nullptr && cache.stats().misses == 1u && cache.stats().hits == 0u);
+  CHECK(e1->surface_count == 1u && e1->surface_table == kSurfTable);
+  CHECK(e1->lod_count == 2u && e1->lod_table == kLodTable && e1->stat28 == 7u && e1->chunk == 0x55667788u);
+  CHECK(e1->sphere_vec_ppc[3] == iw::gm::LdU32(mem.data(), kMesh + 32u));
+  CHECK(e1->sphere_vec_ppc[2] == iw::gm::LdU32(mem.data(), kMesh + 36u));
+  CHECK(e1->sphere_vec_ppc[1] == kSNaNBits);
+  CHECK(e1->sphere_vec_ppc[0] == iw::gm::LdU32(mem.data(), kMesh + 44u));
+  CHECK(e1->EnsureLods(mem.data()) && e1->lod_mesh[1] == kLod1Mesh);
+  CHECK(e1->EnsureSurfaces(mem.data()) && e1->surf_guest[0] == kSurf0 && e1->surf_stat72[0] == 99u);
+
+  // Cache hit even if guest bytes change within the same generation; generation bump reloads cleanly.
+  iw::gm::StU32(mem.data(), kMesh + 28, 123u);
+  auto* e2 = cache.LookupOrLoad(mem.data(), kMesh, 1u);
+  CHECK(e2 == e1 && e2->stat28 == 7u && cache.stats().hits == 1u);
+  auto* e3 = cache.LookupOrLoad(mem.data(), kMesh, 2u);
+  CHECK(e3 != nullptr && e3->stat28 == 123u && cache.stats().misses == 2u);
+
+  // Misaligned mesh address (+4): sphere_vec_ppc still aligns down to 16 bytes like lvx128.
+  constexpr uint32_t kMis = 0x15004u;
+  iw::gm::StU32(mem.data(), 0x15020u, 0x01020304u);
+  iw::gm::StU32(mem.data(), 0x15024u, 0x05060708u);
+  iw::gm::StU32(mem.data(), 0x15028u, 0x090A0B0Cu);
+  iw::gm::StU32(mem.data(), 0x1502Cu, 0x0D0E0F10u);
+  iw::gm::StU32(mem.data(), kMis + 8u, 0u);
+  iw::gm::StU32(mem.data(), kMis + 20u, iw::layout::ngl::NativeMeshEntry::kInlineLods + 1u);
+  iw::gm::StU32(mem.data(), kMis + 24u, kLodTable);
+  auto* em = cache.LookupOrLoad(mem.data(), kMis, 2u);
+  CHECK(em != nullptr);
+  CHECK(em->sphere_vec_ppc[3] == 0x01020304u && em->sphere_vec_ppc[0] == 0x0D0E0F10u);
+  CHECK(!em->EnsureLods(mem.data()));  // > kInlineLods falls back cleanly without allocating
+  CHECK(em->has_complete_surfaces());    // surface_count == 0 completes immediately without touching surface_table
   return 0;
 }
 
@@ -289,6 +350,35 @@ static int TestXenosTexture() {
       CHECK(plane[y * stride + x] == static_cast<uint8_t>((y * 32u + x) & 0xFFu));
     }
   }
+
+  // 4) A lamp's falloff curve (World at War's falloff_linear): 16 x 1 texels of one byte with packed mips, so its row
+  //    is the tile's 17th, 2048 bytes in: past the 1024 bytes that 32 x 32 texels have, inside the 4096 they take.
+  const uint32_t base_curve = 0x12000u;
+  const uint8_t curve[16] = {255, 255, 244, 223, 202, 181, 159, 138, 117, 96, 74, 53, 32, 11, 0, 0};
+  std::memcpy(&phys_mem[base_curve + 0x800u], curve, 8u);
+  std::memcpy(&phys_mem[base_curve + 0x840u], curve + 8, 8u);
+  std::array<uint32_t, 6> fetch_curve = {
+      (1u << 31) | (1u << 22) | 2u,
+      base_curve | 2u,                  // format=k_8, endian=0
+      15u,                              // 16x1
+      0xA00u << 1,                      // red in all three colors, alpha 1
+      4u << 6,                          // 5 levels
+      1u << 11,                         // packed mips
+  };
+  CHECK(XenosTexture::DecodeTopLevel(phys, fetch_curve, bgra, w, h, why));
+  CHECK(w == 16u && h == 1u && bgra.size() == 64u);
+  for (uint32_t x = 0; x < 16u; ++x) {
+    CHECK(bgra[x * 4u] == curve[x] && bgra[x * 4u + 2u] == curve[x] && bgra[x * 4u + 3u] == 255u);
+  }
+
+  // 5) Cube faces (Call of Duty 2 and 4's skies): each face 4 KB apart at least. 64 x 64 DXT1 is 32 x 32 blocks of 8
+  //    bytes; 32 x 32 texels of one byte are 1024 bytes, rounded up; an unknown format has no size.
+  const std::array<uint32_t, 6> fetch_cube = {(1u << 31) | (2u << 22) | 2u, 18u, 63u | (63u << 13), 0u, 0u, 3u << 9};
+  CHECK(XenosTexture::CubeFaceBytes(fetch_cube) == 8192u);
+  const std::array<uint32_t, 6> fetch_small = {(1u << 22) | 2u, 2u, 31u | (31u << 13), 0u, 0u, 3u << 9};
+  CHECK(XenosTexture::CubeFaceBytes(fetch_small) == 4096u);
+  const std::array<uint32_t, 6> fetch_unknown = {2u, 63u, 63u | (63u << 13), 0u, 0u, 3u << 9};
+  CHECK(XenosTexture::CubeFaceBytes(fetch_unknown) == 0u);
   return 0;
 }
 
@@ -462,11 +552,60 @@ static int TestNativeMemory64AndHandles() {
   return 0;
 }
 
+int TestNativeGrassCache() {
+  std::vector<uint8_t> mem(4096u, 0u);
+  const uint32_t block = 0x100u;
+  const uint32_t info = 0x200u;
+  const uint32_t patches = 0x400u;
+  iw::gm::StU32(mem.data(), info + 0u, 7u);
+  iw::gm::StU32(mem.data(), info + 4u, 3u);
+  iw::gm::StU32(mem.data(), info + 8u, 0x7F800042u);   // sNaN preserved bit-for-bit
+  iw::gm::StU32(mem.data(), info + 12u, 0x80000000u);  // -0.0f preserved bit-for-bit
+  for (uint32_t i = 0; i < 3u; ++i) {
+    iw::gm::StU32(mem.data(), patches + i * 12u + 0u, i * 11u);
+    iw::gm::StU32(mem.data(), patches + i * 12u + 4u, 0x3F800000u + i);
+    iw::gm::StU32(mem.data(), patches + i * 12u + 8u, 0x7F800010u + i);
+  }
+  iw::layout::ngl::NativeGrassCache cache;
+  auto* e1 = cache.LookupOrLoad(mem.data(), block, info, patches, 1u);
+  CHECK(e1 != nullptr && e1->has_complete_patches());
+  CHECK(cache.stats().misses == 1u && cache.stats().hits == 0u);
+  CHECK(e1->block_index == 7 && e1->patch_count == 3);
+  CHECK(e1->z0_bits == 0x7F800042u && e1->z1_bits == 0x80000000u);
+  CHECK(e1->patches[2].index == 22 && e1->patches[2].z1_bits == 0x7F800012u);
+
+  // Hit on same generation + pointers
+  auto* e2 = cache.LookupOrLoad(mem.data(), block, info, patches, 1u);
+  CHECK(e2 == e1 && cache.stats().hits == 1u);
+  cache.NoteSwapsAvoided(9u);
+  CHECK(cache.stats().swaps_avoided == 9u);
+
+  // Pointer change (info or patches) forces reload without bumping generation
+  CHECK(cache.LookupOrLoad(mem.data(), block, info, patches + 12u, 1u) != nullptr);
+  CHECK(cache.stats().misses == 2u);
+
+  // Generation bump invalidates cleanly
+  CHECK(cache.LookupOrLoad(mem.data(), block, info, patches, 2u) != nullptr);
+  CHECK(cache.stats().misses == 3u);
+
+  // >100 patches falls back cleanly (has_complete_patches == false)
+  iw::gm::StU32(mem.data(), info + 4u, 101u);
+  auto* big = cache.LookupOrLoad(mem.data(), block, info, patches, 3u);
+  CHECK(big != nullptr && !big->has_complete_patches());
+
+  // 0 patches is complete with zero dereferences
+  iw::gm::StU32(mem.data(), info + 4u, 0u);
+  auto* empty = cache.LookupOrLoad(mem.data(), block, info, 0u, 4u);
+  CHECK(empty != nullptr && empty->has_complete_patches() && empty->patch_count == 0);
+  return 0;
+}
+
 int main() {
   if (TestGuestMemAndTitleTable() != 0) return 1;
   if (TestD3dNoHardwareAllTitles() != 0) return 1;
   if (TestD3dGammaAllTitles() != 0) return 1;
   if (TestNativeMeshRoundTrip() != 0) return 1;
+  if (TestNativeGrassCache() != 0) return 1;
   if (TestXenosTexture() != 0) return 1;
   if (TestXenosVertex() != 0) return 1;
   if (TestD3dQueriesAndSkipDraws() != 0) return 1;

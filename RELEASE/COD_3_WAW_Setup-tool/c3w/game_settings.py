@@ -208,9 +208,9 @@ SETTINGS: List[Setting] = [
                        ("scaled", "Scaled: smaller with the game's 2x MSAA, multiplied by the GPU")),
             default="native"),
     Setting("cod3_render_percent", "Resolution scale (%)",
-            "Below 100 draws fewer pixels and stretches them to the screen, for speed. Above 100 (up to 200) "
-            "draws more pixels than the screen shows and shrinks them, for smoother edges (200 is 4x the "
-            "pixels).",  # [claude-9b] 2026-10-27 owner 06:41: 200% as an option
+            "The size the 3D world is drawn at. Below 100 draws fewer pixels and scales them up, for speed. "
+            "Above 100 (up to 200) draws more and scales them down, for smoother edges (200 is 4x the pixels). "
+            "The HUD, menus and text always stay at full size.",  # [claude-9b] 2026-10-27 owner 06:41: 200% as an option
             "int", min=25, max=200, default=100),
     Setting("cod3_live_resolution", "Change the resolution without restarting",
             "On: a new render resolution applies while the game runs. Off: it applies at the next start.",
@@ -303,7 +303,8 @@ SETTINGS: List[Setting] = [
             "The blurred background the game draws while you aim, where a mission or map uses it. "
             "Off keeps the whole picture sharp.", "bool", default=True),
     Setting("cod3_motion_blur", "Motion blur",
-            "The screen trails the game shows at some moments. Off never draws them.", "bool", default=True),
+            "The screen trails the game shows at some moments, the echo of a hit, a fall or an explosion "
+            "included. Off never draws them.", "bool", default=True),
     Setting("cod3_hd_textures", "HD textures (waifu2x)",
             "Use the HD texture pack this tool made, when it is there.", "bool", default=True),
     Setting("cod3_user_textures", "Your own textures (insignia censor)",   # [acct2-main] 2026-11-28 F2's

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 10835-11294 of the one-file version): sky glow, bloom and the heat warp. */
+/* Part of ngl_vk.cpp (included there, in order; lines 10835-11294 of the one-file version): sky glow, bloom and the heat warp. */
 
 /* [rexglue-native] 2026-11-10: the sky glow's two small targets, their sets and its three pipelines (the struct's note
  * has the whole of it). After make_dof (its blur pass serves: one color attachment left ready to sample) and make_tint
@@ -7,12 +7,13 @@
 static int make_glow(void)
 {
     VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8 * sizeof(float) };
-    VkDescriptorSetLayout set_layouts[2] = { vk.set_layout, vk.shadow_set_layout };
+    const VkDescriptorSetLayout picture = renderer.picture_set_layout.handle();
+    VkDescriptorSetLayout set_layouts[2] = { picture, vk.shadow_set_layout };
     VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
     VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 };
     VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    VkDescriptorSetLayout layouts[2] = { vk.set_layout, vk.set_layout };
+    VkDescriptorSetLayout layouts[2] = { picture, picture };
     VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     VkDescriptorImageInfo images[2] = { { 0 }, { 0 } };
     VkWriteDescriptorSet writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
@@ -27,39 +28,39 @@ static int make_glow(void)
     layout_info.pSetLayouts = set_layouts;
     layout_info.pushConstantRangeCount = 1;
     layout_info.pPushConstantRanges = &range;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.glow_layout));
+    CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.glow_layout));
     framebuffer_info.renderPass = vk.dof_blur_pass;
     framebuffer_info.attachmentCount = 1;
     framebuffer_info.width = GLOW_SIZE;
     framebuffer_info.height = GLOW_SIZE;
     framebuffer_info.layers = 1;
     for (uint32_t i = 0; i < 2; i++) {
-        if (make_image(GLOW_SIZE, GLOW_SIZE, 1, TARGET_FORMAT,
-                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &vk.glow_image[i],
-                       &vk.glow_memory[i], &vk.glow_view[i]))
+        if (renderer.gpu.make_image(GLOW_SIZE, GLOW_SIZE, 1, TARGET_FORMAT,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &vk.glow_image[i],
+                                    &vk.glow_memory[i], &vk.glow_view[i]))
             return -1;
         framebuffer_info.pAttachments = &vk.glow_view[i];
-        CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.glow_framebuffer[i]));
+        CHECK(vkCreateFramebuffer(renderer.gpu.device(), &framebuffer_info, NULL, &vk.glow_framebuffer[i]));
     }
     pool_info.maxSets = 2;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.glow_pool));
+    CHECK(vkCreateDescriptorPool(renderer.gpu.device(), &pool_info, NULL, &vk.glow_pool));
     set_info.descriptorPool = vk.glow_pool;
     set_info.descriptorSetCount = 2;
     set_info.pSetLayouts = layouts;
-    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, vk.glow_set));
-    /* The game sets its glow's four samplers to the border mode with a black border (0x820D1A10: address mode 6 for
-     * both ways, border color 0), so a blur's tap past the target's edge fetches black: the glow fades toward the
-     * picture's edges, and a lean toward a sun outside the picture takes less light, not the edge's sky again. */
+    CHECK(vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, vk.glow_set));
+    /* On purpose not the game's: it reads black past its glow targets' edges (0x820D1A10: address mode 6 both ways,
+     * border color 0), so its glow fades out toward every edge of the picture and of each split-screen view, a dark
+     * border that a TV's overscan hid. Here the glow keeps its strength up to the edge: a texel at the edge is not mixed
+     * with anything beyond it, and the blurs leave out the taps past the edge (glow_blur.frag, bloom_blur.frag). */
     sampler_info.magFilter = VK_FILTER_LINEAR;
     sampler_info.minFilter = VK_FILTER_LINEAR;
     sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    sampler_info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    CHECK(vkCreateSampler(vk.device, &sampler_info, NULL, &vk.glow_sampler));
+    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    CHECK(vkCreateSampler(renderer.gpu.device(), &sampler_info, NULL, &vk.glow_sampler));
     for (uint32_t i = 0; i < 2; i++) {
         images[i].sampler = vk.glow_sampler;
         images[i].imageView = vk.glow_view[i];
@@ -70,13 +71,13 @@ static int make_glow(void)
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[i].pImageInfo = &images[i];
     }
-    vkUpdateDescriptorSets(vk.device, 2, writes, 0, NULL);
-    if (make_fullscreen_pipeline(glow_first_frag_spirv, sizeof glow_first_frag_spirv, vk.glow_layout,
-                                 vk.dof_blur_pass, 0, &vk.glow_first_pipeline) ||
-        make_fullscreen_pipeline(glow_blur_frag_spirv, sizeof glow_blur_frag_spirv, vk.glow_layout,
-                                 vk.dof_blur_pass, 0, &vk.glow_blur_pipeline) ||
-        make_fullscreen_pipeline(glow_add_frag_spirv, sizeof glow_add_frag_spirv, vk.glow_layout, vk.render_pass,
-                                 4, &vk.glow_add_pipeline))
+    vkUpdateDescriptorSets(renderer.gpu.device(), 2, writes, 0, NULL);
+    if (renderer.fullscreen_pipelines.make(shaders::glow_first_frag, vk.glow_layout, vk.dof_blur_pass,
+                                           FullscreenPipelines::Blend::none, &vk.glow_first_pipeline) ||
+        renderer.fullscreen_pipelines.make(shaders::glow_blur_frag, vk.glow_layout, vk.dof_blur_pass,
+                                           FullscreenPipelines::Blend::none, &vk.glow_blur_pipeline) ||
+        renderer.fullscreen_pipelines.make(shaders::glow_add_frag, vk.glow_layout, vk.render_pass,
+                                           FullscreenPipelines::Blend::add, &vk.glow_add_pipeline))
         return -1;
     vk.glow_ready = 1;
     return 0;
@@ -126,7 +127,8 @@ void ngl_vk_set_glow_views(uint32_t count, const float rects[][4], const float l
 static int make_bloom(void)
 {
     VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 * sizeof(float) };
-    VkDescriptorSetLayout set_layouts[2] = { vk.set_layout, vk.shadow_set_layout };
+    const VkDescriptorSetLayout picture = renderer.picture_set_layout.handle();
+    VkDescriptorSetLayout set_layouts[2] = { picture, vk.shadow_set_layout };
     VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 
     vk.bloom_ready = 0;
@@ -136,13 +138,13 @@ static int make_bloom(void)
     layout_info.pSetLayouts = set_layouts;
     layout_info.pushConstantRangeCount = 1;
     layout_info.pPushConstantRanges = &range;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.bloom_layout));
-    if (make_fullscreen_pipeline(bloom_first_frag_spirv, sizeof bloom_first_frag_spirv, vk.bloom_layout,
-                                 vk.dof_blur_pass, 0, &vk.bloom_first_pipeline) ||
-        make_fullscreen_pipeline(bloom_blur_frag_spirv, sizeof bloom_blur_frag_spirv, vk.bloom_layout,
-                                 vk.dof_blur_pass, 0, &vk.bloom_blur_pipeline) ||
-        make_fullscreen_pipeline(sky_bleed_frag_spirv, sizeof sky_bleed_frag_spirv, vk.glow_layout,   /* g4 */
-                                 vk.render_pass, 1, &vk.bloom_bleed_pipeline))
+    CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.bloom_layout));
+    if (renderer.fullscreen_pipelines.make(shaders::bloom_first_frag, vk.bloom_layout, vk.dof_blur_pass,
+                                           FullscreenPipelines::Blend::none, &vk.bloom_first_pipeline) ||
+        renderer.fullscreen_pipelines.make(shaders::bloom_blur_frag, vk.bloom_layout, vk.dof_blur_pass,
+                                           FullscreenPipelines::Blend::none, &vk.bloom_blur_pipeline) ||
+        renderer.fullscreen_pipelines.make(shaders::sky_bleed_frag, vk.glow_layout, vk.render_pass,   /* g4 */
+                                           FullscreenPipelines::Blend::by_alpha, &vk.bloom_bleed_pipeline))
         return -1;
     vk.bloom_ready = 1;
     return 0;
@@ -151,7 +153,8 @@ static int make_bloom(void)
 void ngl_vk_set_bloom(const float setup[4], const float *taps, uint32_t blurs, float intensity, float sky_bleed)
 {
     /* [cod2-native] g5: made on the first call that wants a bloom, so a port that never asks makes nothing */
-    if (!vk.bloom_ready && !vk.bloom_tried && vk.device && setup && taps && (intensity > 0.0f || sky_bleed > 0.0f)) {
+    if (!vk.bloom_ready && !vk.bloom_tried && renderer.gpu.device() && setup && taps &&
+        (intensity > 0.0f || sky_bleed > 0.0f)) {
         vk.bloom_tried = 1;
         if (make_bloom())
             fprintf(stderr, "[ngl_vk] no bloom: drawn without it\n");
@@ -201,9 +204,9 @@ static int make_warp_pipeline(void)
     VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     VkResult result;
 
-    if (make_shader(heat_warp_vert_spirv, sizeof heat_warp_vert_spirv, &vertex_shader) ||
-        make_shader(heat_warp_frag_spirv, sizeof heat_warp_frag_spirv, &fragment_shader)) {
-        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+    if (renderer.gpu.make_shader(heat_warp_vert_spirv, sizeof heat_warp_vert_spirv, &vertex_shader) ||
+        renderer.gpu.make_shader(heat_warp_frag_spirv, sizeof heat_warp_frag_spirv, &fragment_shader)) {
+        vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
         return -1;
     }
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -251,8 +254,8 @@ static int make_warp_pipeline(void)
     info.renderPass = vk.render_pass;       /* (the overlay pass is compatible) */
     info.subpass = 0;
     result = renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.heat_pipeline);
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
     if (result != VK_SUCCESS) {
         fprintf(stderr, "[ngl_vk] vkCreateGraphicsPipelines (screen warp) failed (%d)\n", (int)result);
         return -1;
@@ -267,9 +270,10 @@ static int make_heat_sized(void)
     VkImageView views[2];
     VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
 
-    if (make_image(vk.effect_width, vk.effect_height, 1, TARGET_FORMAT,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                   &vk.heat_mask, &vk.heat_mask_memory, &vk.heat_mask_view))
+    if (renderer.gpu.make_image(vk.effect_width, vk.effect_height, 1, TARGET_FORMAT,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                &vk.heat_mask, &vk.heat_mask_memory, &vk.heat_mask_view))
         return -1;
     views[0] = vk.heat_mask_view;
     views[1] = vk.effect_depth_view;
@@ -279,14 +283,15 @@ static int make_heat_sized(void)
     framebuffer_info.width = vk.effect_width;
     framebuffer_info.height = vk.effect_height;
     framebuffer_info.layers = 1;
-    CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.heat_framebuffer));
+    CHECK(vkCreateFramebuffer(renderer.gpu.device(), &framebuffer_info, NULL, &vk.heat_framebuffer));
     return 0;
 }
 
 /* [rexglue-native thread2] 2026-11-24: the mask's set pointed at it */
 static void heat_point(void)
 {
-    point_image(vk.heat_mask_set, 0, vk.sampler, vk.heat_mask_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    renderer.gpu.point_image(vk.heat_mask_set, 0, renderer.samplers.plain(), vk.heat_mask_view,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 /* [rexglue-native-fx] 2026-11-11 fx1: the heat mask, its framebuffer (effect_pass: the mask and the layer's depth), its
@@ -297,7 +302,8 @@ static int make_heat(void)
     VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
     VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorSetAllocateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    VkDescriptorSetLayout layouts[2] = { vk.set_layout, vk.set_layout };   /* the picture's copy, the mask */
+    const VkDescriptorSetLayout picture = renderer.picture_set_layout.handle();
+    VkDescriptorSetLayout layouts[2] = { picture, picture };    /* the picture's copy, the mask */
     VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 
     vk.heat_ready = 0;
@@ -308,19 +314,20 @@ static int make_heat(void)
     pool_info.maxSets = 1;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.heat_pool));
+    CHECK(vkCreateDescriptorPool(renderer.gpu.device(), &pool_info, NULL, &vk.heat_pool));
     set_info.descriptorPool = vk.heat_pool;
     set_info.descriptorSetCount = 1;
-    set_info.pSetLayouts = &vk.set_layout;
-    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.heat_mask_set));
+    set_info.pSetLayouts = &renderer.picture_set_layout.handle();
+    CHECK(vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, &vk.heat_mask_set));
     heat_point();
     layout_info.setLayoutCount = 2;
     layout_info.pSetLayouts = layouts;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.heat_layout));
+    CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.heat_layout));
     vk.warp_corners = (float *)calloc((size_t)NGL_VK_WARP_MOST_CORNERS * 4u, sizeof(float));
     if (!vk.warp_corners ||
-        make_host_buffer((VkDeviceSize)NGL_VK_WARP_MOST_CORNERS * 4u * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                         &vk.warp_buffer, &vk.warp_memory, (void **)&vk.warp_data) ||
+        renderer.gpu.make_host_buffer((VkDeviceSize)NGL_VK_WARP_MOST_CORNERS * 4u * sizeof(float),
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk.warp_buffer, &vk.warp_memory,
+                                      (void **)&vk.warp_data) ||
         make_warp_pipeline())
         return -1;
     vk.heat_ready = 1;
@@ -348,22 +355,23 @@ static void draw_warp(VkRenderPassBeginInfo *pass, const VkViewport *view, const
     float from_u = view->x / (float)vk.width, from_v = view->y / (float)vk.height;
     float to_u = view->width / (float)vk.width, to_v = view->height / (float)vk.height;
 
-    vkCmdEndRenderPass(vk.commands);
+    vkCmdEndRenderPass(renderer.commands.buffer());
     record_post_copy();
-    for (uint32_t i = 0; i < vk.warp_count; i++) {     /* (the last frame is done with the buffer: finish_frame) */
+    for (uint32_t i = 0; i < vk.warp_count; i++) {     /* (the last frame is done with the buffer) */
         vk.warp_data[4 * i + 0] = vk.warp_corners[4 * i + 0];
         vk.warp_data[4 * i + 1] = vk.warp_corners[4 * i + 1];
         vk.warp_data[4 * i + 2] = from_u + vk.warp_corners[4 * i + 2] * to_u;
         vk.warp_data[4 * i + 3] = from_v + vk.warp_corners[4 * i + 3] * to_v;
     }
     pass->renderPass = vk.overlay_pass;
-    vkCmdBeginRenderPass(vk.commands, pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, view);
-    vkCmdSetScissor(vk.commands, 0, 1, whole);
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.heat_pipeline);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.heat_layout, 0, 2, sets, 0, NULL);
-    vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.warp_buffer, &no_offset);
-    vkCmdDraw(vk.commands, vk.warp_count, 1, 0, 0);
+    vkCmdBeginRenderPass(renderer.commands.buffer(), pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, view);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, whole);
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.heat_pipeline);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.heat_layout, 0, 2, sets, 0,
+                            NULL);
+    vkCmdBindVertexBuffers(renderer.commands.buffer(), 0, 1, &vk.warp_buffer, &no_offset);
+    vkCmdDraw(renderer.commands.buffer(), vk.warp_count, 1, 0, 0);
 }
 
 /* [rexglue-native] 2026-11-10: the sky glow's small passes, between two parts of the overlay pass (the target left
@@ -387,26 +395,28 @@ static int record_bloom(const float screen[4], int sky)
     pass.renderPass = vk.dof_blur_pass;
     pass.renderArea = area;
     pass.framebuffer = vk.glow_framebuffer[0];
-    vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, &view);
-    vkCmdSetScissor(vk.commands, 0, 1, &area);
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_first_pipeline);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_layout, 0, 2, first_sets, 0, NULL);
-    vkCmdPushConstants(vk.commands, vk.bloom_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof first, first);
-    vkCmdDraw(vk.commands, 3, 1, 0, 0);
-    vkCmdEndRenderPass(vk.commands);
+    vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_first_pipeline);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_layout, 0, 2,
+                            first_sets, 0, NULL);
+    vkCmdPushConstants(renderer.commands.buffer(), vk.bloom_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof first,
+                       first);
+    vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+    vkCmdEndRenderPass(renderer.commands.buffer());
     for (uint32_t k = 0; k < vk.bloom_blurs; k++) {
         pass.framebuffer = vk.glow_framebuffer[from ^ 1];
-        vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(vk.commands, 0, 1, &view);
-        vkCmdSetScissor(vk.commands, 0, 1, &area);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_blur_pipeline);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_layout, 0, 1,
+        vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_blur_pipeline);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.bloom_layout, 0, 1,
                                 &vk.glow_set[from], 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.bloom_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof vk.bloom_taps[k],
-                           vk.bloom_taps[k]);
-        vkCmdDraw(vk.commands, 3, 1, 0, 0);
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.bloom_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof vk.bloom_taps[k], vk.bloom_taps[k]);
+        vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+        vkCmdEndRenderPass(renderer.commands.buffer());
         from ^= 1;
     }
     return from;
@@ -425,29 +435,32 @@ static int record_glow_part(const float screen[4], float lean, const float towar
     pass.renderPass = vk.dof_blur_pass;
     pass.renderArea = area;
     pass.framebuffer = vk.glow_framebuffer[0];
-    vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, &view);
-    vkCmdSetScissor(vk.commands, 0, 1, &area);
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_first_pipeline);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 2, first_sets, 0, NULL);
-    vkCmdPushConstants(vk.commands, vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float), screen);
-    vkCmdDraw(vk.commands, 3, 1, 0, 0);
-    vkCmdEndRenderPass(vk.commands);
+    vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_first_pipeline);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 2,
+                            first_sets, 0, NULL);
+    vkCmdPushConstants(renderer.commands.buffer(), vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float),
+                       screen);
+    vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+    vkCmdEndRenderPass(renderer.commands.buffer());
     for (uint32_t k = 1; k <= vk.glow_passes; k++) {
         /* the taps' distance in the small target's 0..1, the gain, the lean; the point the taps lean toward */
         float blur[8] = { (float)k * vk.glow_tap / (float)GLOW_SIZE, vk.glow_gain, lean, 0.0f,
                           toward[0], toward[1], 0.0f, 0.0f };
 
         pass.framebuffer = vk.glow_framebuffer[from ^ 1];
-        vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(vk.commands, 0, 1, &view);
-        vkCmdSetScissor(vk.commands, 0, 1, &area);
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_blur_pipeline);
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
+        vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &area);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_blur_pipeline);
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.glow_layout, 0, 1,
                                 &vk.glow_set[from], 0, NULL);
-        vkCmdPushConstants(vk.commands, vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof blur, blur);
-        vkCmdDraw(vk.commands, 3, 1, 0, 0);
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdPushConstants(renderer.commands.buffer(), vk.glow_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof blur,
+                           blur);
+        vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
+        vkCmdEndRenderPass(renderer.commands.buffer());
         from ^= 1;
     }
     return from;

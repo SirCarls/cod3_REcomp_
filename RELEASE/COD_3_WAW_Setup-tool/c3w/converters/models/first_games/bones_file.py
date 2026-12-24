@@ -11,6 +11,7 @@ from .file_version import FileVersion
 
 
 class BonesFile:
+    """Reads xmodelparts/<bones>: the joints of a model."""
     # A turn is kept as three of its four numbers, each 32768 times too large. The fourth is never below 0.
     TURN_SCALE = 32768.0
     BOX_BYTES = 24                                    # the first game keeps a box around what each joint moves

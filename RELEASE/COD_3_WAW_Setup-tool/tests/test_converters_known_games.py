@@ -5,6 +5,7 @@ from pathlib import Path
 
 from c3w.converters.camos.camo_converter import CamoConverter
 from c3w.converters.camos.camo_library import CamoLibrary
+from c3w.converters.converter import Take
 from c3w.converters.gloves.arms_library import ArmsLibrary
 from c3w.converters.gloves.glove_converter import GloveConverter
 from c3w.converters.safety_limits import SafetyLimits
@@ -20,12 +21,15 @@ class KnownGamesTest(unittest.TestCase):
         programs = [program for game in KnownGames.ALL for program in game.programs]
         self.assertEqual(len(programs), len(set(programs)))
         self.assertEqual(programs, [program.lower() for program in programs])
-        for game in KnownGames.ALL:
+        numbers = [number for game in KnownGames.XBOX_360 for number in game.programs]
+        self.assertEqual(len(numbers), len(set(numbers)))
+        for game in KnownGames.ALL + KnownGames.XBOX_360:
             for kind in ("camos", "gloves"):
                 self.assertTrue(game.advice(kind).startswith(game.title + ": "))
 
     def test_every_word_is_used(self):
-        used = {(kind, game._getting[kind]) for game in KnownGames.ALL for kind in ("camos", "gloves")}
+        used = {(kind, game._getting[kind]) for game in KnownGames.ALL + KnownGames.XBOX_360
+                for kind in ("camos", "gloves")}
         self.assertEqual(used, set(KnownGame.WORDS))
 
 
@@ -47,6 +51,14 @@ class GameFoldersTest(unittest.TestCase):
         self.put("waw/CoDWaW.exe", "mine/readme.txt")
         self.assertEqual(self.titles("waw"), ["Call of Duty: World at War"])
         self.assertEqual(self.titles("mine", "nowhere", "mine/readme.txt"), [])
+
+    def test_programs_of_other_editions_and_systems(self):
+        """Another name behind the first letters, capitals, and a Mac's program, which is a folder."""
+        self.put("a/iw3mp_v17.exe", "b/iw5mp_ship.app/Contents/Info.plist", "c/s2_mp64_ship_new.EXE",
+                 "d/CoDWaW.app/Contents/Info.plist", "e/blackops_notes.txt")
+        self.assertEqual(self.titles("a", "b", "c", "d", "e"),
+                         ["Call of Duty 4: Modern Warfare", "Call of Duty: Modern Warfare 3", "Call of Duty: WWII",
+                          "Call of Duty: World at War"])
 
     def test_the_add_on_in_the_first_games_folder(self):
         self.put("cod/CoDSP.exe", "cod/CoDMP.exe")
@@ -77,7 +89,7 @@ class GameFoldersTest(unittest.TestCase):
         self.assertEqual([built.name for built in converter.convert([self.folder / "common"]).stored],
                          ["common / bo1 / camo_gold"])
         self.assertEqual(converter.convert([self.folder / "common" / "waw"]).found, 0)
-        self.assertEqual(converter.convert([self.folder / "common" / "waw"], take_everything=True).found, 1)
+        self.assertEqual(converter.convert([self.folder / "common" / "waw"], Take.ALL).found, 1)
 
     def test_the_imports_say_what_to_do_about_a_locked_game(self):
         self.put("wwii/s2_sp64_ship.exe")
@@ -88,7 +100,7 @@ class GameFoldersTest(unittest.TestCase):
         gloves, camos = [], []
         GloveConverter(ArmsLibrary.in_game_folder(self.folder / "game")).convert([self.folder / "wwii"],
                                                                                  say=gloves.append)
-        CamoConverter(CamoLibrary.in_game_folder(self.folder / "game")).convert([self.folder / "wwii"], False,
+        CamoConverter(CamoLibrary.in_game_folder(self.folder / "game")).convert([self.folder / "wwii"], Take.NAMED,
                                                                                 say=camos.append)
         self.assertIn("gloves: Call of Duty: WWII: its models are packed", gloves[0])
         self.assertIn("patch.ff not read: a fast file of a game whose files this tool can't open", gloves[1])

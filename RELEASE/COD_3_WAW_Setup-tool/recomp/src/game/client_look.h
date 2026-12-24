@@ -17,6 +17,7 @@
 
 namespace cod3 {
 
+// Lets the client game look at the game between the updates of a long frame, so that no sound or effect is missed.
 class ClientLook {
  public:
   static constexpr int kLongestGapMs = 100;  // the console's longest frame

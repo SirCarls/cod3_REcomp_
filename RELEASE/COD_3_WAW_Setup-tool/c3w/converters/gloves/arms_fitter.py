@@ -21,6 +21,7 @@ from .arms_limits import ArmsLimits
 
 
 class ArmsFitter:
+    """Makes any game's first-person arms into arms that Call of Duty 3 can wear."""
     # More of the model than this on no arm means it is a whole body, not first-person arms.
     MOST_OUTSIDE_THE_ARMS = 0.25
     # Games have stand-ins without a shape ("viewmodel_hands_no_model"), for when nothing should be seen.
@@ -30,6 +31,7 @@ class ArmsFitter:
     def fit(self, model: Model) -> Arms:
         joints = ArmJoints(model.skeleton)
         joint_of_bone = joints.of_every_bone()
+        self._check_the_game_takes_them(model, joints.places)
         meshes = [mesh for mesh in model.meshes if mesh.triangles]
         self._check_it_is_only_arms(meshes, joint_of_bone)
         turn_around = self._are_wound_the_other_way(meshes)
@@ -51,6 +53,14 @@ class ArmsFitter:
         if outside > self.MOST_OUTSIDE_THE_ARMS * corners:
             raise NotArmsError(f"a whole body, not first-person arms ({round(100 * outside / corners)}% of it is "
                                "not on an arm)")
+
+    @staticmethod
+    def _check_the_game_takes_them(model: Model, places: List[Optional[Vector]]) -> None:
+        """The game refuses a whole file for one corner out of bounds, and the player would never hear why."""
+        if (not all(ArmsLimits.within(place, ArmsLimits.LARGEST_PLACE) for place in places if place)
+                or not all(ArmsLimits.take(corner) for mesh in model.meshes if mesh.triangles for corner in mesh.vertices)):
+            raise ConversionError("a joint or corner with numbers far out of bounds, for which the game would refuse "
+                                  "these arms")
 
     def _corner(self, corner: Vertex, joint_of_bone: List[Optional[int]], places: List[Optional[Vector]]) -> Vertex:
         """The corner tied to joints. What hangs on no arm, such as a shoulder's strap, goes with the nearer arm."""

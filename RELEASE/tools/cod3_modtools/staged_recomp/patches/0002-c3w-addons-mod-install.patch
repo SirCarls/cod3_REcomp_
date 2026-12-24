@@ -1,0 +1,27 @@
+# Staged unified patch for Claude review only — NOT applied to c3w/.
+# Extends COD_3_WAW_Setup-tool/c3w/addons.py so built `cod3_modtools` mod packages
+# (containing `mod.json`) can be installed and removed cleanly on the Setup Tool Add-ons page
+# alongside Xbox 360 STFS map packs using the existing `"mod"` slot in `c3w.addons.KINDS`.
+
+--- a/COD_3_WAW_Setup-tool/c3w/addons.py
++++ b/COD_3_WAW_Setup-tool/c3w/addons.py
+@@ -120,6 +120,25 @@
++def install_cod3_mod_package(source_dir: Path, game_dir: Path) -> dict:
++    """Install a compiled CoD3 Mod Tools output package (with mod.json) into userdata/addons/."""
++    import json, shutil
++    manifest_path = source_dir / "mod.json"
++    if not manifest_path.is_file():
++        raise AddonError(f"{source_dir}: missing mod.json")
++    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
++    mod_id = str(manifest["id"])
++    dest = game_dir / "userdata" / "addons" / mod_id
++    if dest.exists():
++        shutil.rmtree(dest)
++    shutil.copytree(source_dir, dest)
++    utex_src = source_dir / "user_textures" / mod_id
++    if utex_src.is_dir():
++        utex_dst = game_dir / "userdata" / "user_textures" / mod_id
++        if utex_dst.exists():
++            shutil.rmtree(utex_dst)
++        shutil.copytree(utex_src, utex_dst)
++    return {"id": mod_id, "kind": "mod", "display_name": manifest.get("display_name", mod_id)}

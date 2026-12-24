@@ -1,0 +1,53 @@
+sp	mp	how
+008BBC80	00401820	aligned lines (mp_data_align.py), same delta as 008A2978
+0098B7F8	004FE238	aligned lines
+0098F2D4	00501E7C	aligned lines
+00933EE4	00483424	aligned lines (2 functions)
+008A2978	003E8518	aligned lines, same delta as 008BBC80
+0095F6C8	004B2FB8	aligned lines (2 functions)
+0082E908	003D4D24	aligned lines
+008A29B0	003E8550	same bytes (the gamma ramp, unique with the delta of 008A2978)
+008D208C	003D50D4	same bytes, unique
+008FEBD0	0044E7A0	MP FastSinCos 0x000110F0 names it where SP's names 008FEBD0; same 16 bytes
+003F8318	0032A358	aligned lines (63 votes): the D3D device pointer
+007A9F78	003693D8	aligned lines (2): the XPP gamepad device type
+001F6ABC	0016353C	__trandisp2 001F6A1F + 0x9D -> MP 0016349F + 0x9D
+0030FE23	00281523	Movie_DrawFrame 0030FE00 + 0x23 -> MP 00281500 + 0x23
+000A66A0	000A74E0	the fx render range: same +0xE40 as FxOp31_Draw 000A66B0 and FxOp15b_DrawQuads 000AB8F0
+000AC1B0	000ACFF0	the fx render range's end, same +0xE40
+0011DA40	00132A60	matches_sp (ScrCall_ScrIface_atof), reached through the lookup only
+00400100	00400100	not an address: the XC_FACTORY_AV_REGION value
+008FF028	0044EB94	G_VehiclePhysicsFrame's scale (MP 001A1580 loads it where SP loads 008FF028)
+00922174	00471C9C	MP Scr_SuspendWaitTime 00132970 calls through it; the interface table's one delta (-4B04D8)
+0092217C	00471CA4	same: called at 001329A4
+00922180	00471CA8	same delta
+00922184	00471CAC	same delta
+00922120	00471C48	aligned lines
+00922124	00471C4C	aligned lines
+00922128	00471C50	aligned lines
+0092212C	00471C54	aligned lines
+00922130	00471C58	aligned lines
+00922134	00471C5C	aligned lines
+00922138	00471C60	aligned lines
+00922E5C	00472B60	aligned lines
+00922E60	00472B64	aligned lines
+00922E6C	00472B70	aligned lines
+00922ED4	00472BD8	MP 00132970 stores esp there; delta -4B02FC
+00922ED8	00472BDC	same delta
+00922EDC	00472BE0	same delta
+0011D974	00132994	return addresses in the wait functions: +15020, seen in MP's code
+0011D98A	001329AA	same
+0011D9B4	001329D4	same
+0011D9CA	001329EA	same
+0011D9F4	00132A14	same
+0011DA3B	00132A5B	same
+002FE114	002726F4	Scr_ResumeThread: -8BA20, seen in MP's code
+002FE17B	0027275B	same
+002FE1E0	002727C0	same
+00336670	FFFFFFFF	the campaign pause menu's item method: none in MP (never matches)
+0083F254	003D5240	MP R_RenderView 001B4AB0 loads it for nglSetAspect: 16/9
+000AC3A0	000AD1E0	slot 0 of FxOp5b's node vtable (MP 0038745C): the same 14-byte thunk
+000ACBC2	000ADA02	FxOp5b_DrawQuads's end: the same 2082 bytes but for addresses
+0032F57F	0029984F	the resolver's same Loc_GetString call, seen in MP's code
+00273DCE	FFFFFFFF	the turret's cmd split: campaign only (never matches, every cmd is thought as before)
+00331340	FFFFFFFF	the campaign's Options page apply: none in MP (bro_game_options.c never calls it there)

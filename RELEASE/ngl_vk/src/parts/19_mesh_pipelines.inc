@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 4212-4584 of the one-file version): the mesh pipelines. */
+/* Part of ngl_vk.cpp (included there, in order; lines 4212-4584 of the one-file version): the mesh pipelines. */
 
 /* [rexglue-native thread2] 2026-11-24 rz: pipelines_only 1: only the pipelines and their MSAA twins, into the layout
  * made already (apply_reversed_depth makes them again for the other depth convention); 0: all of it, as before */
@@ -11,7 +11,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
     };
-    VkVertexInputBindingDescription binding = { 0, CORNER_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputBindingDescription binding = { 0, NGL_VK_CORNER_FLOATS * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX };
     VkVertexInputAttributeDescription attributes[5] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },                   /* position */
         { 1, 0, VK_FORMAT_R32G32_SFLOAT, 3 * sizeof(float) },      /* texture coordinates */
@@ -21,9 +21,9 @@ static int make_mesh_pipeline_parts(int pipelines_only)
     };
     /* [rexglue-native] 2026-11-09: sets 4 and 5 hold the uniforms' fabric mask and swatch (mesh.frag); rn34: set 6 the
      * gun metal's cube (the same one-sampler layout: the view is a cube) */
-    VkDescriptorSetLayout set_layouts[MESH_SETS_FABRIC] = { vk.set_layout, vk.set_layout, vk.set_layout,
-                                                            vk.shadow_set_layout, vk.set_layout, vk.set_layout,
-                                                            vk.set_layout };
+    const VkDescriptorSetLayout picture = renderer.picture_set_layout.handle();
+    VkDescriptorSetLayout set_layouts[MESH_SETS_FABRIC] = { picture, picture, picture, vk.shadow_set_layout,
+                                                            picture, picture, picture };
     VkPhysicalDeviceProperties properties;
     VkPipelineVertexInputStateCreateInfo vertex_input = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo assembly = {
@@ -41,25 +41,26 @@ static int make_mesh_pipeline_parts(int pipelines_only)
 
     /* [rexglue-native] 2026-11-09: the fabric's two sets (rn34: and the gun metal's cube) only where the device binds
      * seven (Vulkan promises four; every desktop driver has eight or more); else the shader built without them */
-    if (!pipelines_only) {  /* [rexglue-native thread2] 2026-11-24 rz: (vk.fabric_sets and the layout kept) */
-        vkGetPhysicalDeviceProperties(vk.gpu, &properties);
-        vk.fabric_sets = properties.limits.maxBoundDescriptorSets >= MESH_SETS_FABRIC;
-        if (!vk.fabric_sets)
+    if (!pipelines_only) {  /* [rexglue-native thread2] 2026-11-24 rz: (the layout and its sets kept) */
+        vkGetPhysicalDeviceProperties(renderer.gpu.physical_device(), &properties);
+        renderer.material_kinds.set_fabric_sets(properties.limits.maxBoundDescriptorSets >= MESH_SETS_FABRIC);
+        if (!renderer.material_kinds.fabric_sets())
             fprintf(stderr, "[ngl_vk] the device binds %u descriptor sets: the uniforms' fabric is drawn without its "
                     "mask and swatch, and the gun metal without its cube\n", properties.limits.maxBoundDescriptorSets);
-        layout_info.setLayoutCount = vk.fabric_sets ? MESH_SETS_FABRIC : 4u;
+        layout_info.setLayoutCount = renderer.material_kinds.fabric_sets() ? MESH_SETS_FABRIC : 4u;
         layout_info.pSetLayouts = set_layouts;
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &matrices;
-        CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.mesh_layout));
+        CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.mesh_layout));
+        renderer.camo_paint.make(layout_info, renderer.device_loss_probe.sets_taken());
     }
 
     if (make_mesh_vertex(&vertex_shader) ||     /* [rexglue-native thread2] 2026-12-01 weapon-p1: the builds */
-        make_mesh_fragment(vk.fabric_sets ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader))
+        make_mesh_fragment(renderer.material_kinds.fabric_sets() ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader))
         return -1;
     /* [acct2-bro] 2026-11-22 rn113b: the mesh twins' fragment shader, mesh.frag with the cut-outs' coverage (made
      * only with MSAA and the fabric's sets; without it the twins share the one-sample shader) */
-    if (vk.msaa_samples > 1u && vk.fabric_sets &&
+    if (vk.msaa_samples > 1u && renderer.material_kinds.fabric_sets() &&
         make_mesh_fragment(MESH_COVERAGE, &vk.msaa_mesh_fragment))
         vk.msaa_mesh_fragment = VK_NULL_HANDLE;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -69,8 +70,8 @@ static int make_mesh_pipeline_parts(int pipelines_only)
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
     /* [rexglue-native thread2] 2026-11-24 rz: mesh.vert's and mesh.frag's REVERSED_DEPTH (NULL in standard Z) */
-    stages[0].pSpecializationInfo = reversed_depth_shaders();
-    stages[1].pSpecializationInfo = reversed_depth_shaders();
+    stages[0].pSpecializationInfo = renderer.depth_direction.shader_constants();
+    stages[1].pSpecializationInfo = renderer.depth_direction.shader_constants();
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
     vertex_input.vertexAttributeDescriptionCount = (uint32_t)(sizeof attributes / sizeof attributes[0]);
@@ -91,7 +92,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
     depth.depthWriteEnable = VK_TRUE;
     /* [rexglue-native thread2] 2026-11-24 rz: LESS_OR_EQUAL, or GREATER_OR_EQUAL reversed; every pipeline below and
      * the MSAA twins (msaa_keep_recipe) inherit it, all but the shadow casters' */
-    depth.depthCompareOp = scene_depth_compare();
+    depth.depthCompareOp = renderer.depth_direction.nearer_or_level();
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dynamic_states;
 
@@ -140,7 +141,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
     }
     /* [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 8: NGL_VK_BLEND_ALPHA_DEPTH: blended by alpha as
      * the blended one, Direct3D's SRC_ALPHA / INV_SRC_ALPHA on the alpha too, every channel, writing depth with the
-     * meshes' own test (scene_depth_compare), no bias, both faces (blended_cull drops faces in mesh.frag): cdWater
+     * meshes' own test (nearer or level), no bias, both faces (blended_cull drops faces in mesh.frag): cdWater
      * in an opaque list whose depth write is on (0x8214F770 sets ZWRITEENABLE from the scene's +0x3D4 before the
      * list, 0x8214F2A0 its ZFUNC; the water's Render changes neither). Not made: such draws are not drawn. */
     if (result == VK_SUCCESS) {
@@ -176,7 +177,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
         if (renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.mesh_opaque_depth_pipeline) != VK_SUCCESS)
             vk.mesh_opaque_depth_pipeline = VK_NULL_HANDLE;
         depth.depthWriteEnable = VK_FALSE;
-        depth.depthCompareOp = reversed_depth_built ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_GREATER_OR_EQUAL;
+        depth.depthCompareOp = renderer.depth_direction.farther_or_level();
         blend_attachment = kept_blend;  /* the blended one's: SRC_ALPHA / INV_SRC_ALPHA, ADD */
         blend_attachment.colorWriteMask = rgb;
         if (renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.mesh_alpha_behind_pipeline) != VK_SUCCESS)
@@ -220,7 +221,8 @@ static int make_mesh_pipeline_parts(int pipelines_only)
         /* toward the eye, so it isn't lost in the surface it lies on; no slope part: at a grazing view that would
          * lift it through what covers it (CoD2's decals under the snow on the ground, cod2side15) */
         raster.depthBiasEnable = VK_TRUE;
-        raster.depthBiasConstantFactor = toward_eye_bias();     /* [rexglue-native thread2] 2026-11-24 rz: -1, or +1 */
+        /* [rexglue-native thread2] 2026-11-24 rz: -1, or +1 */
+        raster.depthBiasConstantFactor = renderer.depth_direction.bias_toward_the_eye();
         raster.depthBiasSlopeFactor = 0.0f;
         result = renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.mesh_multiply_pipeline);
         raster.depthBiasEnable = VK_FALSE;  /* as the subtracting pipeline left them, for what follows */
@@ -240,7 +242,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
         blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
         raster.depthBiasEnable = VK_TRUE;
         /* [rexglue-native thread2] 2026-11-24 rz: -1, +1 reversed (dynamic below: what is drawn takes the caller's) */
-        raster.depthBiasConstantFactor = toward_eye_bias();
+        raster.depthBiasConstantFactor = renderer.depth_direction.bias_toward_the_eye();
         raster.depthBiasSlopeFactor = 0.0f;
         /* [rexglue-native stlo 2026-11-17] their depth bias set as they are bound (ngl_vk_set_decal_depth_bias) */
         VkDynamicState decal_states[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -330,10 +332,17 @@ static int make_mesh_pipeline_parts(int pipelines_only)
             vk.mesh_heat_add_pipeline = VK_NULL_HANDLE;
         blend_attachment = kept;    /* as the subtracting pipeline left it, for what follows [rexglue-native-fx] */
     }
-    if (result == VK_SUCCESS) {         /* the sun's shadow casters: depth only, into the shadow map */
+    if (result == VK_SUCCESS) {         /* the sun's and the lamps' shadow casters: depth only, into a shadow map */
         VkShaderModule shadow_shader = VK_NULL_HANDLE;
+        /* the two are pulled away from their light by different amounts, set as they are drawn */
+        const VkDynamicState caster_states[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                                  VK_DYNAMIC_STATE_DEPTH_BIAS };
+        VkPipelineDynamicStateCreateInfo caster_dynamic = dynamic;
 
-        if (make_shader(shadow_frag_spirv, sizeof shadow_frag_spirv, &shadow_shader)) {
+        caster_dynamic.dynamicStateCount = 3;
+        caster_dynamic.pDynamicStates = caster_states;
+
+        if (renderer.gpu.make_shader(shadow_frag_spirv, sizeof shadow_frag_spirv, &shadow_shader)) {
             result = VK_ERROR_INITIALIZATION_FAILED;
         } else {
             stages[1].module = shadow_shader;
@@ -347,16 +356,15 @@ static int make_mesh_pipeline_parts(int pipelines_only)
             blend.pAttachments = NULL;
             depth.depthWriteEnable = VK_TRUE;
             raster.depthBiasEnable = VK_TRUE;
-            raster.depthBiasConstantFactor = 1.0f;
-            raster.depthBiasSlopeFactor = 1.5f;
+            info.pDynamicState = &caster_dynamic;
             info.renderPass = vk.shadow_pass;
             result = renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.mesh_shadow_pipeline);
-            vkDestroyShaderModule(vk.device, shadow_shader, NULL);
+            vkDestroyShaderModule(renderer.gpu.device(), shadow_shader, NULL);
         }
     }
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
-    vkDestroyShaderModule(vk.device, vk.msaa_mesh_fragment, NULL);   /* [acct2-bro] rn113b */
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vk.msaa_mesh_fragment, NULL);   /* [acct2-bro] rn113b */
     vk.msaa_mesh_fragment = VK_NULL_HANDLE;
     if (result != VK_SUCCESS) {
         fprintf(stderr, "[ngl_vk] vkCreateGraphicsPipelines (meshes) failed (%d)\n", (int)result);
@@ -368,14 +376,7 @@ static int make_mesh_pipeline_parts(int pipelines_only)
     vk.draw_capacity = vk.draws ? MESH_DRAWS_FIRST : 0;    /* drawcut: grows in ngl_vk_set_meshes */
     if (!vk.draws)
         return -1;
-    if (!vk.geometry_in_host_memory && make_geometry_on_gpu() == 0)
-        return 0;
-    if (make_host_buffer((VkDeviceSize)MESH_CORNERS * CORNER_FLOATS * sizeof(float),
-                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk.mesh_corners, &vk.mesh_corner_memory,
-                         (void **)&vk.mesh_corner_data))
-        return -1;
-    return make_host_buffer((VkDeviceSize)MESH_INDICES * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                            &vk.mesh_indices, &vk.mesh_index_memory, (void **)&vk.mesh_index_data);
+    return renderer.geometry.make();
 }
 
 static int make_mesh_pipeline(void)

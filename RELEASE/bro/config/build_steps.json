@@ -1,1 +1,1 @@
-{"lift_passes": [], "multiplayer": false}
+{"lift_passes": ["guest_round", "iface_direct", "script_globals", "native_data", "rdata_constants"], "multiplayer": true}

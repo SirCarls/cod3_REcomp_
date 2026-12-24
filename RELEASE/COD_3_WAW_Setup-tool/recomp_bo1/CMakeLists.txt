@@ -29,6 +29,8 @@ set(BO1_SOURCES
     src/main.cpp
     src/bo1_app.cpp
     src/bo1_hooks.cpp
+    src/bo1_effect_limit.cpp  # [nglvk-oop] 2026-12-22 every particle at any frame rate (r_effectLimit starts off)
+    src/bo1_mouse.cpp  # [bo1-mouse] 2026-12-08 the game's own PC mouse look (raw counts, any frame rate, up to 16 kHz)
     src/bo1_shots.cpp
     src/bo1_tu_fixes.cpp  # [tu-rebuild] 2026-11-25 title update 11's fixes, rebuilt (bo1_tu_*)
     ${COD3_RECOMP_SRC}/test_input.cpp
@@ -47,6 +49,15 @@ set(BO1_SOURCES
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp
     ${COD3_RECOMP_SRC}/f2/f2_window.cpp
+    # [x360-native-gpu-mem] Shared Xbox 360 native GPU commands & Xenos decoders (../recomp/src/x360_native/gpu/).
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_no_hardware.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_gamma.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_queries.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_skip_draws.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_texture.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_vertex.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/native_arena64.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/handle_table64.cpp
 )
 
 if(WIN32)
@@ -78,6 +89,13 @@ if(NOT EXISTS "${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 endif()
 include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 inputkit_add_library()
+# [pkg-1215] 2026-12-15 xplat's headers (the project's xplat/, next to inputkit/): xplat/game_title.h, the window
+# title every game shares
+get_filename_component(_xplat_include "${INPUTKIT_DIR}/../xplat/include" ABSOLUTE)
+if(NOT EXISTS "${_xplat_include}/xplat/game_title.h")
+    message(FATAL_ERROR "bo1: the project's xplat/ folder wasn't found next to inputkit/ (${_xplat_include}).")
+endif()
+target_include_directories(bo1 PRIVATE "${_xplat_include}")
 target_link_libraries(bo1 PRIVATE inputkit::inputkit)
 
 # MinGW (the Windows build made on Linux): the SDK's entry point is wWinMain, which MinGW's C runtime only calls when

@@ -1,0 +1,44 @@
+{
+  "about": [
+    "The Calls of Duty for the PC and the Xbox 360: sources/known_games.py reads this list. It is only for telling the player what to expect.",
+    "programs: names of the game's programs, small letters, without \".exe\"; * stands for anything. The first game that fits counts.",
+    "seen: whether the names were seen in a real game folder. The others are those the exporter Greyhound looks for",
+    "(github.com/Scobalula/Greyhound), and for the Xbox 360, those that lists of its games give.",
+    "numbers: Microsoft's number of an Xbox 360 game, which its programs, packages and updates have in them.",
+    "gloves, camos: what the converters get out of it; the words are explained in known_games.py."
+  ],
+  "program_endings": [".exe", ".app"],
+  "games": [
+    {"title": "Call of Duty: United Offensive", "seen": true, "programs": ["coduomp*", "coduosp*"], "gloves": "directly", "camos": "never"},
+    {"title": "Call of Duty", "seen": true, "programs": ["codmp*", "codsp*"], "gloves": "directly", "camos": "never"},
+    {"title": "Call of Duty 2", "seen": true, "programs": ["cod2mp*", "cod2sp*"], "gloves": "directly", "camos": "never"},
+    {"title": "Call of Duty 4: Modern Warfare", "seen": true, "programs": ["iw3mp*", "iw3sp*"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: World at War", "seen": true, "programs": ["codwaw*"], "gloves": "directly", "camos": "never"},
+    {"title": "Call of Duty: Modern Warfare 2", "seen": true, "programs": ["iw4mp*", "iw4sp*"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: Black Ops", "seen": true, "programs": ["blackops", "blackopsmp"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: Modern Warfare 3", "seen": true, "programs": ["iw5mp*", "iw5sp*"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: Black Ops II", "seen": true, "programs": ["t6mp*", "t6sp*", "t6zm*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Ghosts", "seen": false, "programs": ["iw6mp*", "iw6sp*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Advanced Warfare", "seen": false, "programs": ["s1_mp*", "s1_sp*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Black Ops III", "seen": false, "programs": ["blackops3"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Infinite Warfare", "seen": false, "programs": ["iw7*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Modern Warfare Remastered", "seen": true, "programs": ["h1_mp*", "h1_sp*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: WWII", "seen": true, "programs": ["s2_mp*", "s2_sp*"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Black Ops 4", "seen": false, "programs": ["blackops4"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Modern Warfare 2 Campaign Remastered", "seen": false, "programs": ["mw2cr"], "gloves": "after_export", "camos": "after_export"},
+    {"title": "Call of Duty: Black Ops Cold War", "seen": true, "programs": ["blackopscoldwar*"], "gloves": "after_export", "camos": "after_export"}
+  ],
+  "xbox_360": [
+    {"title": "Call of Duty 2", "seen": false, "numbers": ["415607d1"], "gloves": "on_pc", "camos": "never"},
+    {"title": "Call of Duty 3", "seen": true, "numbers": ["415607e1"], "gloves": "nothing_to_add", "camos": "nothing_to_add"},
+    {"title": "Call of Duty 4: Modern Warfare", "seen": true, "numbers": ["415607e6"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: World at War", "seen": true, "numbers": ["4156081c"], "gloves": "directly", "camos": "never"},
+    {"title": "Call of Duty: Modern Warfare 2", "seen": true, "numbers": ["41560817"], "gloves": "directly", "camos": "directly"},
+    {"title": "Call of Duty: Black Ops", "seen": true, "numbers": ["41560855"], "gloves": "on_pc", "camos": "on_pc"},
+    {"title": "Call of Duty: Modern Warfare 3", "seen": true, "numbers": ["415608cb"], "gloves": "on_pc", "camos": "on_pc"},
+    {"title": "Call of Duty: Black Ops II", "seen": true, "numbers": ["415608c3"], "gloves": "on_pc", "camos": "on_pc"},
+    {"title": "Call of Duty: Ghosts", "seen": false, "numbers": ["415608fc"], "gloves": "on_pc", "camos": "on_pc"},
+    {"title": "Call of Duty: Advanced Warfare", "seen": false, "numbers": ["41560914"], "gloves": "on_pc", "camos": "on_pc"},
+    {"title": "Call of Duty: Black Ops III", "seen": true, "numbers": ["4156091d"], "gloves": "on_pc", "camos": "on_pc"}
+  ]
+}

@@ -123,3 +123,30 @@ address = 0x8257B180
 name = "Cod3MpExitTankHud"
 registers = ["ctx", "base"]
 jump_address_on_true = 0x8257B1BC
+
+# ---------------------------------------------------------------------------
+# [world-gaps] 2026-12-22 The flash and smoke of a player's own gun in split screen (src/game/split_screen/
+# gun_effect_views.cpp). 0x82554BA0 makes a weapon event's effects. At 0x82554EF8 it compares how many people share the
+# screen (0x82BCC878, in r11) with 1 and makes no picture for the shooter's own gun when there are more. With
+# cod3_split_screen_full_detail on, the count it compares is 1.
+# The picture is then made a second time for the other players, on the gun in the soldier's hands. That second set is
+# only a picture: 0x82554C80 starts a sound (the jump goes where no sound goes), and 0x82554F74 tests for a shake, with a
+# light after it (the jump goes to the effect that may follow, past both; r20 counts what was made, r26 holds the effect
+# asked for).
+# ---------------------------------------------------------------------------
+[[midasm_hook]]
+address = 0x82554EF8
+name = "Cod3MpPlayersForDetail"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x82554C80
+name = "Cod3MpSkipSecondShotSound"
+registers = ["r31"]
+jump_address_on_true = 0x82554D04
+
+[[midasm_hook]]
+address = 0x82554F74
+name = "Cod3MpSkipSecondShotShake"
+registers = ["r6"]
+jump_address_on_true = 0x82555124

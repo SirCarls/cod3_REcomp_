@@ -24,6 +24,7 @@ Mean = Tuple[float, float, float]
 
 
 class FullSizeMean:
+    """The mean colour of a camo's colour map, which decides how bright the camo looks."""
     # Blocks decoded for one camo, all its frames together (16 pixels each). A picture with fewer is counted whole.
     MOST_BLOCKS = 65536
     # A flip book's frame still gets this many, however many frames share the budget.

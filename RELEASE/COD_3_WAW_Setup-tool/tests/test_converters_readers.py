@@ -1,7 +1,6 @@
 """The picture readers: every format a camo can arrive in, read at full size with nothing shrunk."""
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 
 from c3w.converters.pictures import pixel_format
@@ -11,7 +10,6 @@ from c3w.converters.pictures.readers.iwi_reader import IwiReader
 from c3w.converters.pictures.readers.picture_reader import PictureReader
 from c3w.converters.pictures.readers.png_reader import PngReader
 from c3w.converters.pictures.readers.tga_reader import TgaReader
-from c3w.converters.sources.archive_source import ArchiveSource
 from c3w.converters.sources.xpak_file import XpakFile
 from c3w.converters.sources.xpak_source import XpakSource
 
@@ -44,6 +42,14 @@ class IwiReaderTest(unittest.TestCase):
         self.assertEqual(bgr.levels[0], rgba)                         # the test pixels' alpha is 255 already
         grey = IwiReader().read(TestIwi.file(13, 4, 4, 2, [TestPixels.reordered(rgba, "L")]))
         self.assertEqual(grey.levels[0][:4], bytes((rgba[0], rgba[0], rgba[0], 255)))
+
+    def test_a_version_nobody_has_seen_is_read_by_the_layout_that_fits(self):
+        small, large = TestPixels.colour_blocks(4, 4, 8), TestPixels.colour_blocks(8, 8, 8)
+        for version in (6, 8, 13, 27):
+            data = bytearray(TestIwi.file(version, 11, 8, 8, [small, large]))
+            data[3] = 77
+            with self.subTest(like=version):
+                self.assertEqual(IwiReader().read(bytes(data)).levels, [large, small])
 
     def test_what_is_not_a_flat_picture_is_refused_with_a_reason(self):
         level = TestPixels.colour_blocks(8, 8, 8)
@@ -187,24 +193,14 @@ class PictureReaderTest(unittest.TestCase):
                  TestPng.file(4, 4, 6, 8, [rgba[row * 16:(row + 1) * 16] for row in range(4)]))
         for data in files:
             self.assertEqual(PictureReader().read(data).levels[0], rgba)
-        with self.assertRaises(ConversionError):
-            PictureReader().read(b"\xff\xd8\xff\xe0" + bytes(64))
+        with self.assertRaisesRegex(ConversionError, "not a picture this tool reads"):
+            PictureReader().read(b"\x01\x02\x03\x04" + bytes(64))
 
-
-class ArchiveSourceTest(unittest.TestCase):
-    def test_reads_wanted_pictures_and_skips_unsafe_names(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "pack.iwd"
-            with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr("images/weapon_camo_tiger.iwi", b"IWi-one")
-                archive.writestr("images/readme.md", b"no")
-                archive.writestr("../outside_camo.iwi", b"IWi-two")
-            self.assertTrue(ArchiveSource.is_archive(path))
-            files = list(ArchiveSource(path, "pack.iwd").files(lambda path: path.endswith(".iwi")))
-            self.assertEqual([file.path for file in files], ["pack.iwd/images/weapon_camo_tiger.iwi"])
-            self.assertEqual(files[0].read(), b"IWi-one")
-            (Path(folder) / "not.zip").write_bytes(b"plain text")
-            self.assertFalse(ArchiveSource.is_archive(Path(folder) / "not.zip"))
+    def test_a_picture_of_another_kind_under_a_wrong_name_is_told_by_its_kind(self):
+        for ending, data in ((".jpg", b"\xff\xd8\xff\xe0"), (".tif", b"II*\0"), (".tif", b"MM\0*"),
+                             (".webp", b"RIFF\0\0\0\0WEBP")):
+            with self.assertRaisesRegex(ConversionError, f"whatever its name says, a {ending} picture"):
+                PictureReader().read(data + bytes(64))
 
 
 class XpakTest(unittest.TestCase):
@@ -228,6 +224,20 @@ class XpakTest(unittest.TestCase):
             self.assertIs(picture.pixel_format, pixel_format.BC7)
             self.assertEqual((picture.width, picture.height), (256, 256))
             self.assertEqual(picture.levels, [large, small])
+
+    def test_another_version_is_read_when_all_its_numbers_fit(self):
+        level = bytes((64 + (i % 97)) for i in range(64 * 64))
+        data = bytearray(TestXpak.file([("i_camo_a_c", "BC7", "diffuseMap", 64, 64, 1, level)]))
+        data[6] = 11
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "core_mod.xpak"
+            path.write_bytes(data)
+            (file,) = XpakSource(path, "core_mod.xpak", "mod").files()
+            self.assertEqual(file.read_frames(None).first.levels, [level])
+            data[8] = 2                                                       # a number that has to be 1 so far
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ConversionError, "version 11, which is laid out in a way this tool doesn't"):
+                XpakFile(path)
 
     def test_compressed_blocks_and_damaged_files_are_refused(self):
         level = bytes((64 + (i % 97)) for i in range(64 * 64))

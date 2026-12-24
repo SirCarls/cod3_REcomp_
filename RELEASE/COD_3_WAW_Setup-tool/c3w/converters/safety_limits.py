@@ -4,6 +4,7 @@ numbers."""
 
 
 class SafetyLimits:
+    """Caps for files from outside the project: every size in one is checked against these first."""
     # A picture's side. The largest camo seen so far is 4096; 8192 leaves room above it.
     LARGEST_SIDE = 8192
     # One map with all its levels, as stored in our file. An 8192 x 8192 block-compressed map with its levels
@@ -11,6 +12,10 @@ class SafetyLimits:
     LARGEST_MAP_BYTES = 96 * 1024 * 1024
     # A source file bigger than this is not opened at all.
     LARGEST_SOURCE_BYTES = 512 * 1024 * 1024
+    # A disc image or package in an archive that is larger than this is unpacked to the disk and not held in memory.
+    LARGEST_HELD_BYTES = 128 * 1024 * 1024
+    # Nothing is unpacked to a disk that would then have less room than this. (AssetLibrary keeps the same.)
+    LEAST_FREE_ON_DISK = 2_000_000_000
     # A flip book's frames; each is a texture of its own in the game.
     MOST_FRAMES = 128
     SLOWEST_FRAMES_PER_SECOND = 0.1
@@ -34,5 +39,9 @@ class SafetyLimits:
     MOST_MODEL_CORNERS = 2_000_000
     # Files looked at in one import (a whole game folder holds tens of thousands of pictures).
     MOST_SOURCE_FILES = 200000
+    # What a ripper's download unpacks to, all together. The largest one used so far is about 100 MB.
+    LARGEST_RIPPER_BYTES = 1024 * 1024 * 1024
     # Entries read from one archive's list.
     MOST_ARCHIVE_ENTRIES = 100000
+    # The same for a .vpk, for Counter-Strike 2 keeps the whole game in one. Its list is short and quickly read.
+    MOST_VPK_ENTRIES = 2_000_000

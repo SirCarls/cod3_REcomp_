@@ -79,10 +79,10 @@ REXCVAR_DEFINE_STRING(cod3_render_method, "native", "cod3/Display",
                       "by the GPU (game/render_resolution.h). Applies at once")
     .allowed({"native", "scaled"});
 REXCVAR_DEFINE_INT32(cod3_render_percent, 100, "cod3/Display",
-                     "Resolution scale in percent: 100 draws every pixel; less draws fewer pixels "
-                     "and stretches them to the window, for speed; more (up to 200) draws more "
-                     "pixels than the window shows and shrinks the picture to fit, for smoother "
-                     "edges (200 = 4x the pixels). Applies at once")
+                     "Resolution scale in percent: the size the 3D world is drawn at. 100 draws every "
+                     "pixel; less draws fewer pixels and scales them up, for speed; more (up to 200) "
+                     "draws more pixels and scales them down, for smoother edges (200 = 4x the pixels). "
+                     "The HUD, menus and text always stay at full size. Applies at once")
     .range(25, 200);
 // [win-builds] 2026-12-01 res-fix rev 3.3 (owner 00:29: a 4:3 resolution stretched over a wider screen is kept; the
 // CoD3 thread: stretch by default, the others offered, the same result on every platform and driver)
@@ -500,6 +500,11 @@ void DisplayRect(uint32_t view_width, uint32_t view_height, float aspect, uint32
 std::string Size(uint32_t width, uint32_t height) { return fmt::format("{}x{}", width, height); }
 }  // namespace
 
+uint32_t RenderPercentSetting() {
+  return uint32_t(std::clamp<int32_t>(REXCVAR_GET(cod3_render_percent), int32_t(kMinRenderPercent),
+                                      int32_t(kMaxRenderPercent)));
+}
+
 RenderPlan PlanForView(const std::string& choice, uint32_t view_width, uint32_t view_height) {
   if (!view_width || !view_height) {
     view_width = 1280;
@@ -569,8 +574,10 @@ RenderPlan PlanForView(const std::string& choice, uint32_t view_width, uint32_t 
   // Above 100 it draws more than the window shows and the presenter shrinks them (supersampling; 200 =
   // each pixel on screen from 2x2 drawn ones, the presenter's bilinear filter then averages them exactly).
   // Beyond what the emulated EDRAM holds the GPU's draw scale adds the rest, as for 1440p and 4K.
-  const uint32_t percent = uint32_t(
-      std::clamp<int32_t>(REXCVAR_GET(cod3_render_percent), int32_t(kMinRenderPercent), int32_t(kMaxRenderPercent)));
+  // 2026-12-23: not with the native renderer, which draws the 3D world at that share itself (ngl_side SceneScale);
+  // the game's own buffers, which nobody sees then, stay as they are and aren't remade when the setting changes.
+  const bool native = rex::cvar::GetFlagByName("cod3_native_vulkan") == "true";
+  const uint32_t percent = native ? 100 : RenderPercentSetting();
   if (percent != 100) {
     width = (width * percent + 50) / 100;
     height = (height * percent + 50) / 100;

@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 352-914 of the one-file version): all of the renderer's state: the big `vk` block and the settings kept across a restart. */
+/* Part of ngl_vk.cpp (included there, in order; lines 352-914 of the one-file version): all of the renderer's state: the big `vk` block and the settings kept across a restart. */
 /* One extra split-screen view's grass (vk.grass_extra below, ngl_vk_add_grass). Declared out here, not inside the
  * block, so that C++ sees it under the same name as C does. */
 struct grass_view {
@@ -14,15 +14,6 @@ struct grass_view {
 };
 
 static struct {
-    VkInstance instance;
-    VkPhysicalDevice gpu;
-    VkDevice device;
-    VkQueue queue;
-    uint32_t queue_family;
-    VkCommandPool command_pool;
-    VkCommandBuffer commands;
-    VkFence done;
-
     /* the target, and the host's copy of it */
     uint32_t width, height;
     VkImage target;
@@ -38,73 +29,11 @@ static struct {
     void *readback_pixels;
     int drawn;
 
-    /* the picture being drawn, and the buffer it is copied in through */
-    uint32_t picture_width, picture_height;
-    VkImage picture;
-    VkDeviceMemory picture_memory;
-    VkImageView picture_view;
-    VkBuffer upload;
-    VkDeviceMemory upload_memory;
-    void *upload_pixels;
-
-    VkSampler sampler;
-    /* [acct2-bro] 2026-11-12: the same sampler with anisotropy, for the textures with smaller levels; none
-     * (VK_NULL_HANDLE) unless it was asked for and the device has the feature on (ngl_vk_set_anisotropy) */
-    VkSampler aniso_sampler;
-    float anisotropy;                   /* its samples at most */
-    int anisotropy_feature;             /* the device in use has samplerAnisotropy on */
-    VkDescriptorSetLayout set_layout;
-    VkDescriptorPool descriptor_pool;
-    VkDescriptorSet set;
-    VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline;
-
-    /* textures, numbered from 1 (0 is the frame's picture) */
-    struct {
-        VkImage image;
-        VkDeviceMemory memory;
-        VkImageView view;
-        VkDescriptorSet set;
-        int cube;                       /* [rexglue-native] rn34: a cube (ngl_vk_texture_cube), not a 2D texture */
-    } textures[MAX_TEXTURES + 1];
-    uint32_t texture_count;
-    /* [rexglue-native] 2026-11-09 rn34: a 1 x 1 black cube, bound in set 6 for every draw that has no cube of its own
-     * (mesh.frag declares the gun metal's cube there) */
-    VkImage empty_cube;
-    VkDeviceMemory empty_cube_memory;
-    VkImageView empty_cube_view;
+    /* [rexglue-native] 2026-11-09 rn34: renderer.empty_cube's, bound in set 6 for every draw that has no cube of its
+     * own (mesh.frag declares the gun metal's cube there) */
     VkDescriptorSet empty_cube_set;
-    /* [rexglue-native] 2026-11-09: batched textures (ngl_vk_set_batched_textures). A new texture's levels wait in this
-     * frame's half of a staging buffer; their copies are recorded at the start of the next draw's commands (that draw's
-     * frame then owns the half until it is done, finish_frame) and the next textures go in the other half, as the
-     * meshes' staging does (side220). */
-    int batch_textures;
-    VkBuffer texture_staging;
-    VkDeviceMemory texture_staging_memory;
-    uint8_t *texture_staging_data;
-    VkDeviceSize texture_staged;        /* bytes used in this half */
-    uint32_t texture_staging_half;
-    uint32_t pending_count;             /* new textures waiting in this half */
-    struct {
-        uint32_t texture;               /* its number */
-        uint32_t level_count;
-        VkBufferImageCopy copies[MAX_TEXTURE_LEVELS];   /* each level's place in the staging buffer */
-    } pending[MAX_PENDING_TEXTURES];
-    uint64_t batched_textures, texture_flushes;          /* since ngl_vk_take_texture_uploads */
-
-    /* 2D quads */
-    VkPipelineLayout quad_layout;
-    VkPipeline quad_pipeline;
-    /* [rexglue-native-render] 2026-11-11 rn48l: the same, adding (NGL_VK_QUAD_ADD), and which of the two is bound in
-     * the quads' loops (0 the plain one) */
-    VkPipeline quad_add_pipeline;
-    int quad_bound_added;
-    VkBuffer vertices;
-    VkDeviceMemory vertex_memory;
-    void *vertex_data;
-    /* 3D meshes: every mesh's corners and indices, and this frame's draws */
+    /* 3D meshes: their pipelines, and this frame's draws */
     VkPipelineLayout mesh_layout;
-    int fabric_sets;                    /* [rexglue-native] 1: the layout has the fabric's sets 4 and 5 (mesh.frag) */
     VkPipeline mesh_pipeline;
     /* [acct2-bro] 2026-11-13 rn69a: the same with the faces that wind clockwise on the screen culled (NGL_VK_CULL_CW;
      * the mesh pipeline's front faces), and with the others culled (NGL_VK_CULL_CCW); VK_NULL_HANDLE: not made */
@@ -132,30 +61,6 @@ static struct {
     VkPipeline mesh_subtract_behind_pipeline, mesh_opaque_depth_pipeline;
     float decal_depth_constant;             /* [rexglue-native stlo 2026-11-17] ngl_vk_set_decal_depth_bias */
     float decal_depth_slope;                /* [rexglue-native stlo 2026-11-17] */
-    VkBuffer mesh_corners, mesh_indices;
-    VkDeviceMemory mesh_corner_memory, mesh_index_memory;
-    float *mesh_corner_data;        /* mapped, when the corners are in memory the host sees (side220: not by default) */
-    uint16_t *mesh_index_data;
-    /* side220: the corners and indices in the GPU's own memory (the GPU had read every corner over the bus every
-     * frame), written through a staging buffer of two halves: the copies wait in this frame's half and are recorded at
-     * the start of the next draw, then that draw's frame owns the half until it is done (finish_frame) */
-    int geometry_on_gpu;
-    int geometry_in_host_memory;    /* ngl_vk_set_geometry_on_gpu(0): the old way, for comparing */
-    VkBuffer staging;
-    VkDeviceMemory staging_memory;
-    uint8_t *staging_data;
-    VkDeviceSize staged;            /* bytes used in this half */
-    uint32_t staging_half;
-    uint32_t copy_count[2];         /* copies waiting, into the corners (0) and into the indices (1) */
-    VkBufferCopy copies[2][MAX_STAGED_COPIES];
-    uint64_t staged_bytes, staging_flushes;    /* since ngl_vk_take_staging */
-    uint32_t corners_used, indices_used, frame_corners_used;
-    uint32_t frame_corner_half;     /* side214: which half of the frames' corners this frame writes (0 or 1) */
-    int frame_corners_written;      /* this frame wrote some, so the next one takes the other half */
-    struct {
-        uint32_t first_corner, first_index, index_count;
-    } meshes[MAX_MESHES + 1];
-    uint32_t mesh_count;
     struct ngl_vk_mesh_draw *draws;
     uint32_t draw_count;
     /* the grass (ngl_vk_set_grass): its pipeline, its constants' set, the shared blades, and this frame's patches */
@@ -239,6 +144,7 @@ static struct {
      * the multisampled color and depth, the first half's pass and framebuffer, the pass after it (the depth into
      * the one-sample depth, the grass), the pipelines' twins (msaa_slot's order) and their coverage shader */
     uint32_t msaa_samples;
+    uint32_t msaa_asked;                /* the samples asked for at the start: what a resize goes back up to */
     int msaa_swapped;                   /* the twins are in the one-sample pipelines' places now */
     VkImage msaa_color, msaa_depth;
     VkDeviceMemory msaa_color_memory, msaa_depth_memory;
@@ -259,7 +165,6 @@ static struct {
      * the last frame counted into (-1: none), the layer's pixels over the game's screen with it, and the last
      * count (the layer's pixels in the high 32 bits, the samples in the low 32; 0: none yet) */
     VkQueryPool effect_queries;
-    VkQueryControlFlags effect_query_flags;
     uint32_t effect_query_next;
     int effect_query_frame, effect_query_last;
     uint64_t effect_screen_frame, effect_screen_last;
@@ -306,11 +211,6 @@ static struct {
     /* [clock-effects-audit] 2026-12-22: the mask draws of NGL_VK_BLEND_HEAT_MASK_ADD: alpha x alpha taken from
      * heat_mask's alpha, its other channels left alone; null when it couldn't be made (such draws are left out) */
     VkPipeline mesh_heat_add_pipeline;
-    /* [acct2-bro] 2026-11-22 Camo lane: the camo pass (ngl_vk.h camo_texture; make_camo, draw_camo): by the draw's
-     * culling (none, NGL_VK_CULL_CW, NGL_VK_CULL_CCW), and their MSAA twins for the multisampled first half */
-    VkPipeline camo_pipeline[3];
-    VkPipeline camo_msaa_pipeline[3];
-    uint32_t camo_count;                /* [acct2-bro] 2026-11-22 Camo lane: camo passes drawn (ngl_vk_camo_count) */
     /* [acct2-bro] 2026-11-28 proven1128 (ngl_vk.h): the four choices, each 0 until a port makes one */
     float shadow_fade_share;            /* ngl_vk_set_sun_shadow_fade: the maps' outer share faded */
     float far_fade_far, far_fade_per_unit;  /* ngl_vk_set_far_fade: the far plane's depth, 1 / the band (0: none) */
@@ -352,7 +252,7 @@ static struct {
     VkFramebuffer glow_framebuffer[2];
     VkDescriptorPool glow_pool;
     VkDescriptorSet glow_set[2];
-    VkSampler glow_sampler;             /* filtered; black past the edges, as the game fetches its glow targets */
+    VkSampler glow_sampler;             /* filtered; nothing past the edges is mixed in */
     VkPipeline glow_first_pipeline, glow_blur_pipeline, glow_add_pipeline;
     /* [cod2-native] 2026-11-24: the IW engine's bloom (ngl_vk_set_bloom): the sky glow's targets, sets and adding
      * with a first pass and a blur of its own (bloom_first.frag, bloom_blur.frag), and a layout of its own for their
@@ -402,7 +302,7 @@ static struct {
     VkDescriptorSet post_history_set;
     int history_layout_ok;              /* post_history has been put in its sampled layout once */
     int motion_on;                      /* this frame blends with the last one (and keeps itself for the next) */
-    uint64_t frames_done, history_frame; /* frames drawn; the one post_history holds (0: none) */
+    uint64_t history_frame;             /* the frame post_history holds (renderer.commands' count; 0: none) */
     int tint_on;                        /* this frame has a tint (or a brightness, or a motion blur) */
     uint32_t lookup_table;              /* ngl_vk_set_color_lookup's table this frame (0: none) */
     /* [rexglue-native] 2026-11-11 rn47g: post effect 4 as the game draws it (ngl_vk_set_afterimage): the picture it
@@ -426,8 +326,6 @@ static struct {
     VkDescriptorSet after_small_set;
     uint32_t after_small_width, after_small_height;
     int after_small_on;
-    uint32_t under_count;               /* [rexglue-native] 2026-11-11 rn47i: ngl_vk_set_quads_under_effects' count
-                                         * this frame (0: none) */
     int keep_frame;                     /* [rexglue-native] 2026-11-11 rn47n: this frame's finished picture is
                                          * kept in post_history for the next (ngl_vk_keep_last_frame) */
     /* [rexglue-native thread2] 2026-12-01 P16 #11: the post effects by split-screen view (ngl_vk_set_post_view) */
@@ -447,97 +345,13 @@ static struct {
                                          * constants Vulkan always allows): the film tweak's delta and 1 for on
                                          * (ngl_vk_set_film_tweak, which puts its bias and base where the weights and
                                          * the color are), 0 in every draw but the tint's own */
-    /* the window (ngl_vk_set_window): its surface and swapchain, while draws are shown in it */
-    VkSurfaceKHR surface;
-    VkSwapchainKHR swapchain;
-    VkFormat swap_format;
-    VkExtent2D swap_extent;
-    uint32_t swap_count;
-    VkImage swap_images[MAX_SWAP_IMAGES];
-    VkSemaphore swap_ready;                         /* the acquired image is free to be written */
-    VkSemaphore swap_shown[MAX_SWAP_IMAGES];        /* that image's copy is done: it can be shown */
-    int swap_stale;                                 /* the window changed: make the swapchain again */
-    /* someone else's device (ngl_vk_init_on_device): left to its owner at shutdown, its queue held through theirs */
-    int borrowed;
-    ngl_vk_queue_lock queue_lock;
-    ngl_vk_queue_unlock queue_unlock;
-    void *queue_user;
     int no_readback;                /* ngl_vk_set_readback(0) */
-    int frame_pending;              /* a draw's work may still be on the GPU (frames overlap on a borrowed device) */
-    uint64_t gpu_wait_ns;           /* side219: time finish_frame waited for the GPU, since ngl_vk_take_gpu_wait */
-    uint32_t gpu_waits;             /* and how many times it waited */
     int read_back;                  /* the last draw copied the target out */
-    /* ngl_vk_output: the target drawn into another image through a color table, in a pass made for that image's
-     * format, with its own command buffer, fence and framebuffer (made each time, freed the next) */
-    VkFormat output_format;
-    VkRenderPass output_pass;
-    VkPipelineLayout output_layout;
-    VkPipeline output_pipeline;
-    VkDescriptorSet output_target_set, output_table_set;
-    VkImage table_image;            /* 256 x 1, the table's red, green and blue */
-    VkDeviceMemory table_memory;
-    VkImageView table_view;
-    VkBuffer table_upload;
-    VkDeviceMemory table_upload_memory;
-    void *table_upload_data;
-    uint32_t table_words[256];      /* what table_image holds */
-    int table_ready;                /* table_image has been filled once (and is in its sampled layout) */
-    VkCommandBuffer output_commands;
-    VkFence output_done;
-    int output_pending;             /* output_done waits on the last output */
-    VkFramebuffer output_framebuffer;
     /* [acct2-bro] 2026-11-08: a frame recorded by a lower layer (ngl_vk_begin_frame .. ngl_vk_end_frame) */
-    int low_frame_open;             /* begun and not yet ended */
-    /* [rexglue-native thread2] 2026-11-24: a frame's commands are being recorded or submitted now (draw, or
-     * ngl_vk_end_frame's submit with its overlay): ngl_vk_set_target_size must not run */
-    int recording;
     int low_showing;                /* it has a window image (acquired at the begin) */
     uint32_t low_window_image;
-    VkPhysicalDeviceFeatures enabled_features;  /* the device's, as its owner says (ngl_vk_set_device_features) */
-    int block_textures;     /* [acct2-bro] 2026-11-23 c3camo v2: BC7 textures can be made (ngl_vk_texture_blocks) */
-    /* [rexglue-native thread2] 2026-11-24: depth probes (ngl_vk_probe_depth; made at the first points): the next
-     * draw's points and the frame they are for, the host buffer the texels go into (two slots of
-     * NGL_VK_DEPTH_PROBES floats, taken in turn), each slot's frame, points, state and which points were on the
-     * target, and the newest finished frame's depths (ngl_vk_probe_results) */
-    float probe_points[NGL_VK_DEPTH_PROBES][2];
-    uint32_t probe_count;
-    uint64_t probe_frame;
-    VkBuffer probe_buffer;
-    VkDeviceMemory probe_memory;
-    float *probe_mapped;
-    uint32_t probe_next_slot;
-    uint64_t probe_slot_frame[2];
-    uint32_t probe_slot_count[2];
-    int probe_slot_state[2];        /* PROBE_FREE, PROBE_RECORDED (in the commands being made), PROBE_SUBMITTED */
-    uint8_t probe_slot_on_target[2][NGL_VK_DEPTH_PROBES];
-    float probe_depths[NGL_VK_DEPTH_PROBES];
-    uint32_t probe_depth_count;
-    uint64_t probe_depth_frame;
 } vk;
 
-/* What ngl_vk_set_window was given (kept across ngl_vk_shutdown, which clears vk) */
-static struct {
-    const char *const *extensions;
-    uint32_t extension_count;
-    ngl_vk_surface_maker make_surface;
-    void *user;
-    uint32_t width, height;
-    int present_mode;
-} window;
-
-static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-/* [acct2-bro] 2026-11-12: what ngl_vk_set_anisotropy asked for (settings: they stay across ngl_vk_shutdown) */
-static float anisotropy_asked = 1.0f;
-/* [rexglue-native thread2] 2026-12-01 aniso-live: ngl_vk_set_anisotropy_live changed anisotropy_asked after the start;
- * apply_anisotropy makes the samplers again at the next frame's start */
-static int anisotropy_change_pending;
-static uint64_t anisotropy_change_frame;    /* vk.frames_done when the change came (for the stderr line) */
-static int anisotropy_fence_misses;         /* frame starts whose 0 ns fence check found it not signalled */
-/* [rexglue-native thread2] 2026-12-01 weapon-p1: ngl_vk_set_anisotropy_floor's samples (1: the game's own alone), and
- * whether it was called before ngl_vk_init (ngl_vk's own device then turns samplerAnisotropy on when it can) */
-static float anisotropy_floor = 1.0f;
-static int anisotropy_floor_asked;
-static int anisotropy_on_borrowed_device;
 /* [acct2-bro] 2026-11-12 rn61a: ngl_vk_set_shown_scale: the target is this many times the shown picture each way */
 static uint32_t shown_scale = 1u;
 /* [acct2-bro] 2026-11-22 rn113: ngl_vk_set_msaa: the samples asked for the 3D scene (1: none) */
@@ -545,28 +359,4 @@ static uint32_t msaa_wanted = 1u;
 /* [acct2-bro] 2026-11-22 rn114: ngl_vk_set_effect_count: the effect layer's samples counted, and whether a
  * borrowed device has occlusionQueryPrecise on (as its owner made it) */
 static int effect_count_wanted, effect_precise_on_borrowed_device;
-/* [acct2-bro] 2026-11-23 c3camo v2: ngl_vk_set_block_textures: asked for, and whether a borrowed device has
- * textureCompressionBC on (as its owner made it) */
-static int block_textures_asked, block_textures_on_borrowed_device;
-/* [rexglue-native thread2] 2026-11-24: ngl_vk_set_target_size has been called (once is enough; it stays across
- * ngl_vk_shutdown, as the window's settings do). The port then asks for its picture at the size it is shown, so the
- * window copy is one to one when the target fits (record_window_copy); a port that never calls it keeps the copy
- * scaled to fit, exactly as before. */
-static int target_size_asked;
-
-/* [rexglue-native thread2] 2026-11-24 rz: reversed depth (ngl_vk.h ngl_vk_set_reversed_depth). reversed_depth_wanted
- * is the caller's setting (it stays across ngl_vk_shutdown, as MSAA's does); reversed_depth_built is the convention
- * the pipelines in use were made for. They differ only from the call until the next draw (apply_reversed_depth), so
- * everything recorded reads reversed_depth_built, never the wanted one. Off (0, the default) every choice below is
- * the one ngl_vk made before the setting existed, value for value. */
-static int reversed_depth_wanted;
-static int reversed_depth_built;
 static float effect_depth_share = 1.0f;  /* [acct2-bro] 2026-11-28 tents1128 eb: ngl_vk_set_effect_depth_share */
-/* The specialization constant the depth-reading shaders flip on (dof_mix, tint, effect_back, glow_first,
- * bloom_first, mesh.vert and mesh.frag: `layout(constant_id = 1) const int REVERSED_DEPTH = 0`). ID 0 is mesh.frag's
- * MSAA_SAMPLES (msaa_twin). Pipelines made without it (pSpecializationInfo NULL, as before) take the default 0. */
-#define REVERSED_DEPTH_CONSTANT_ID 1u
-static const int32_t reversed_depth_one = 1;
-static const VkSpecializationMapEntry reversed_depth_entry = { REVERSED_DEPTH_CONSTANT_ID, 0, sizeof(int32_t) };
-static const VkSpecializationInfo reversed_depth_special = { 1, &reversed_depth_entry, sizeof(int32_t),
-                                                             &reversed_depth_one };

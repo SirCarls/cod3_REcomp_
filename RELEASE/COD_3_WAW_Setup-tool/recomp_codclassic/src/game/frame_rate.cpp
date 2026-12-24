@@ -57,11 +57,23 @@ int g_planned_fps = 0;             // the limit g_next_frame was planned with
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 // A high-resolution waitable timer (Windows 10 1803 and later) wakes within a fraction of a millisecond,
-// whatever the system timer's tick. nullptr on older Windows, which then yields through the whole wait.
+// whatever the system timer's tick. nullptr on older Windows, which then sleeps the coarse part of the
+// wait ([waw-decomp] 2026-12-07 antigrav2).
 HANDLE HighResolutionTimer() {
   static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                      TIMER_MODIFY_STATE | SYNCHRONIZE);
   return timer;
+}
+
+// The system timer's tick now, in milliseconds (15.625 unless a program asked for a finer one; 15.625 if
+// unknown). Sleep() wakes on the first tick after the time asked.
+double TimerTickMs() {
+  using QueryFn = LONG(NTAPI*)(PULONG, PULONG, PULONG);
+  static const auto query = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryTimerResolution")));
+  ULONG coarsest = 0, finest = 0, current = 0;  // in 100 ns units
+  if (query && query(&coarsest, &finest, &current) == 0 && current > 0) return current / 10000.0;
+  return 15.625;
 }
 #endif
 
@@ -71,8 +83,18 @@ void SleepAbout(Clock::duration length) {
     LARGE_INTEGER due;  // negative: relative, in 100 ns units
     due.QuadPart =
         -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(length).count() / 100);
-    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+        WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
+      return;
   }
+  // [waw-decomp] 2026-12-07 antigrav2: no high-resolution timer (Windows before 10 1803), or it failed:
+  // Sleep() for what leaves a whole system-timer tick before the frame is due, then the caller yields the
+  // rest (a wait shorter than a tick is yielded, as before; a longer one no longer keeps a core busy).
+  const double ms = std::chrono::duration<double, std::milli>(length).count() - TimerTickMs();
+  if (ms >= 1.0)
+    ::Sleep(static_cast<DWORD>(ms));
+  else
+    std::this_thread::yield();
 #else
   std::this_thread::sleep_for(length);
 #endif

@@ -45,6 +45,8 @@
 #include "xbox_memory_layout.h"     /* xbox_HeapAlloc, XBOX_PTR: guest memory */
 #include "ngl_mesh.h"               /* ngl_mesh_current_scene, NGL_CORNER_FLOATS */
 #include "ngl_quad_batch.h"
+#include "bro_viewstate.h"         /* [waw-decomp/bro1] 2026-12-01 P9 (BRO_VIEWSTATE_CHECK=1) */
+#include "bro_settings.h"         /* [waw-decomp] 2026-12-01 display.poly_additive */
 
 #define NGL_CUR_SCENE       0x0090259Cu
 #define SCENE_NEXT_SIBLING  0x2D4u
@@ -55,6 +57,14 @@
 #define NODE_KEY            0x08u
 #define FX_RENDER_FIRST     0x000A66A0u /* the effect ops' Render thunks and draws: FxOp31_Draw 0x000A66B0 to */
 #define FX_RENDER_END       0x000AC1B0u /* FxOp15b_DrawQuads's end */
+/* [waw-decomp/bro1] 2026-12-01 (FxOp5b) The range above stopped at FxOp15b and left out the last op: FxOp5b's node
+ * vtable 0x007C7FBC has slot 0 = 0x000AC3A0, its Render thunk (push ecx; ecx = esp; call FxOp5b_DrawQuads 0x000AC3B0;
+ * pop; ret, the same 14 bytes as FxOp15b's 0x000AB8E0 -> 0x000AB8F0), slot 1 0x00080060 like every op's. The vtable
+ * is right; the port's range was short, so no FxOp5b node was ever drawn (the Xbox's NGL calls slot 0 of every node,
+ * no range). Its Render and draw: 0x000AC3A0 to FxOp5b_DrawQuads's end 0x000ACBC1. The 460 bytes between the two
+ * ranges (0x000AC1B0-0x000AC37C, no name, no vtable points there) stay out. BRO_FX_OP5B=0: left out, as before. */
+#define FX_OP5B_FIRST       0x000AC3A0u
+#define FX_OP5B_END         0x000ACBC2u
 #define MAX_SCENE_DEPTH     16
 #define MAX_EFFECT_NODES    4096u
 
@@ -73,6 +83,9 @@ static uint32_t texture, blend;     /* the material */
 static uint32_t fog_enable = 1, alpha_reference;    /* [acct2-bro] 2026-11-28 bro1128 F3: and the rest of it */
 static uint32_t node_translucent;   /* [acct2-bro] 2026-11-28 bro1128 F2: the node being rendered: its list and key */
 static float node_key;
+/* [waw-decomp/bro1] 2026-12-01 P9: node_translucent / node_key belong to the node being rendered (tagged with its
+ * scene); a batch drawn under another scene, or a polygon added while a node renders (it zeroes them), mixes them up */
+static struct bro_viewstate_slot vs_node = { .name = "effect node list and key (ngl_quad_batch.c)" };
 static struct ngl_quad_batch batches[MAX_BATCHES];
 static unsigned batch_count;
 static unsigned long frames, quads_drawn, quads_refused, draws_dropped, nodes_rendered, nodes_dropped, polys_drawn;
@@ -135,6 +148,13 @@ void ngl_quad_batch_draw(void)
     b->scene = view.scene;
     b->translucent = node_translucent;
     b->key = node_key;
+    if (bro_viewstate_on() && node_translucent && bro_viewstate_read(&vs_node, view.scene, BRO_PASS_RENDER)) {
+        char what[160];
+
+        snprintf(what, sizeof what, "a batch in scene 0x%08X took the translucent key %g of a node of scene 0x%08X",
+                 view.scene, node_key, vs_node.view);
+        bro_viewstate_mismatch(&vs_node, what);
+    }
     used += reserved;
     quads_drawn += reserved;
     reserved = 0;
@@ -184,6 +204,21 @@ static uint32_t effect_render(uint32_t node)
     if (!readable(vtable))
         return 0;
     render = MEM32(vtable);
+    if (render >= FX_OP5B_FIRST && render < FX_OP5B_END) {     /* [waw-decomp/bro1] 2026-12-01 (FxOp5b) */
+        static int op5b = -1;
+        static unsigned long seen;
+
+        if (op5b < 0) {
+            const char *v = getenv("BRO_FX_OP5B");
+
+            op5b = !(v && *v && atoi(v) == 0);
+            fprintf(stderr, "[fx] FxOp5b nodes (Render 0x%08X) %s (BRO_FX_OP5B=%d)\n", FX_OP5B_FIRST,
+                    op5b ? "drawn" : "left out, as before", op5b);
+        }
+        if (++seen == 1 || seen % 100000 == 0)
+            fprintf(stderr, "[fx] FxOp5b node 0x%08X (lookup %lu)%s\n", node, seen, op5b ? "" : ": not drawn");
+        return op5b ? render : 0;
+    }
     return render >= FX_RENDER_FIRST && render < FX_RENDER_END ? render : 0;
 }
 
@@ -233,6 +268,8 @@ static void render_scene_effects(uint32_t scene, int depth)
     for (uint32_t child = MEM32(scene + SCENE_FIRST_CHILD); readable(child); child = MEM32(child + SCENE_NEXT_SIBLING))
         render_scene_effects(child, depth + 1);
     MEM32(NGL_CUR_SCENE) = scene;
+    if (bro_viewstate_on())
+        bro_viewstate_write(&vs_node, scene, BRO_PASS_RENDER);     /* [waw-decomp/bro1] 2026-12-01 P9 */
     for (uint32_t node = MEM32(scene + SCENE_OPAQUE), n = 0; node && n < MAX_EFFECT_NODES;
          node = MEM32(node + NODE_NEXT), n++) {
         uint32_t render = effect_render(node);
@@ -285,10 +322,31 @@ static void render_scene_effects(uint32_t scene, int depth)
  *
  * A polygon corner (polyVert_t) is 32 bytes: the position (three floats), u and v at +0x0C, and the color's red,
  * green, blue and alpha bytes at +0x1C. The strip goes 0, 1, 3, 2, which is the quads' corner order. The game makes
- * the material with ShaderPCUV_InitMaterial (0x00047200: the shader at +0x1C, then 3 and 2); it is taken as the
- * effects' texture with alpha blending. Polygons of other sizes the game doesn't draw either. */
+ * the material with ShaderPCUV_InitMaterial (0x00047200: the shader at +0x1C, then 3 and 2 at +0x20
+ * and +0x24); it is taken as the effects' texture, added ([waw-decomp] 2026-12-01 poly_blend; was alpha blending).
+ * Polygons of other sizes the game doesn't draw either. */
 #define POLY_CORNER_BYTES   32u
 #define POLYS_SHOWN         4
+
+/* [waw-decomp] 2026-12-01: the game's polygons are added, not mixed by their alpha. RE_AddPolyToScene (0x0023EE60,
+ * the stand-in above) makes each polygon's material with ShaderPCUV_InitMaterial(shader, 3, 2) (the call at
+ * 0x0023EE94; 0x00047200 stores its second argument at material +0x20), and ShaderPCUV_Draw passes material +0x20 to
+ * nglSetBlendMode (0x00047353-0x00047363). NGL's mode 3 (0x00075BE3-0x00075CAF) is blending on, operation ADD, source
+ * SRCALPHA, destination ONE, alpha test GREATER 0: the picture behind plus the color times its alpha, which is
+ * NGL_QUAD_BLEND_ADD (ngl_vk's NGL_VK_BLEND_ADD). Before, the polygons were drawn with ALPHA (SRCALPHA,
+ * INVSRCALPHA), which darkens what is behind by 1 - alpha. display.poly_additive (BRO_POLY_ADDITIVE, on) off: as
+ * before. One for the whole screen: the material is fixed in the game's code for every polygon and every view. */
+static uint32_t poly_blend(void)
+{
+    static int additive = -1;
+
+    if (additive < 0) {
+        additive = bro_setting_bool("display.poly_additive", "BRO_POLY_ADDITIVE", 1);
+        fprintf(stderr, "[fx] the game's polygons: %s\n", additive ? "added, as ShaderPCUV draws them (display."
+                "poly_additive)" : "mixed by their alpha, as before (display.poly_additive off)");
+    }
+    return additive ? NGL_QUAD_BLEND_ADD : NGL_QUAD_BLEND_ALPHA;
+}
 
 void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t corners)
 {
@@ -299,6 +357,13 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
 
     if (corner_count != 4 || !readable(corners) || !readable(corners + 4u * POLY_CORNER_BYTES - 1u))
         return;
+    if (bro_viewstate_on() && (node_translucent || node_key != 0.0f)) {    /* [waw-decomp/bro1] 2026-12-01 P9 */
+        char what[160];
+
+        snprintf(what, sizeof what, "a polygon added while an effect node of scene 0x%08X renders: its list and key "
+                 "(%g) are zeroed for the node's later batches", vs_node.view, node_key);
+        bro_viewstate_mismatch(&vs_node, what);
+    }
     if (shown < POLYS_SHOWN) {
         float first[3];
 
@@ -308,7 +373,7 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
                 first[2]);
     }
     texture = shader;
-    blend = NGL_QUAD_BLEND_ALPHA;
+    blend = poly_blend();   /* [waw-decomp] 2026-12-01: added, as ShaderPCUV draws it (see poly_blend) */
     {   /* [acct2-bro] 2026-11-28 bro1128 F2: the game's polygon is a ShaderPCUV mesh of the translucent list, keyed by
          * its view depth (ShaderPCUV_AddToList 0x000474E0, nglNode_ViewDepth); here the corners' mean clip w, which
          * the scene's projection makes the view depth (ngl_mesh.c's header) */
@@ -325,7 +390,11 @@ void ngl_quad_batch_add_poly(uint32_t shader, uint32_t corner_count, uint32_t co
             }
         node_translucent = 1;
         node_key = sum / 4.0f;
-        fog_enable = 1;             /* ShaderPCUV's own states aren't read yet: fogged, no alpha test, as before */
+        /* [waw-decomp] 2026-12-01: ShaderPCUV_Draw (0x000472E0) sets FOGENABLE 1 itself (the deferred state at
+         * 0x003F8498, dirty bit 0x2000, written from a register holding 1 at 0x000474A3-0x000474AA): fogged, as here.
+         * Its blend mode's test is "greater than 0" (nglSetBlendMode mode 3, 0x00075BE3), which keeps every texel an
+         * additive draw changes the picture with: no reference needed. */
+        fog_enable = 1;
         alpha_reference = 0;
     }
     at = ngl_quad_batch_reserve(1);

@@ -47,6 +47,12 @@ inline constexpr float kMaxScale = 2.0f;
 inline constexpr float kMinEffective = 65.0f;  // cg_fov x cg_fovScale
 inline constexpr float kMaxEffective = 165.0f;
 
+// The one rule for a view our scales change (cg_fovScale and, in a vehicle, cod3_vehicle_fov_scale): the game's own
+// view angle times the scale, never above kMaxEffective. In a vehicle too: the vehicle's limit was 170 before. The
+// game's 1 degree is the lowest, so aiming and scopes still narrow the view. A scale of 1 returns the game's angle
+// untouched. Both angles are cg_fov's kind (the width of a 4:3 picture), so 165 means the same everywhere.
+double ScaledViewFov(double game_fov, double scale);
+
 // Allowed values of one setting, given the other one. cg_fov bounds are whole
 // degrees and cg_fovScale bounds two decimals, both rounded inward, so any
 // value in the range keeps the effective FOV within 65-165.
@@ -95,6 +101,37 @@ void AdoptFromGuest(PPCContext& ctx, uint8_t* base);
 // Game main thread: a level starts (SV_SpawnServer, map_restart). The
 // player's cg_fov and cg_fovScale are set again and any scripted view ends.
 void OnLevelStart(PPCContext& ctx, uint8_t* base);
+
+// The un-zoomed FOV a view is compared with while the game's CG_CalcFov works that view out. Its one job: cgame's
+// copy of cg_fov holds this view's own value until CG_CalcFov is done, and then what it held before.
+// Root cause it removes: right after CG_GetViewFov, CG_CalcFov divides the view's angle by cg_fov to see how far the
+// view is zoomed: (view - 20) / (cg_fov - 20) is the controller's look speed, and the view's width / cg_fov is the
+// models' detail distance. Our scales were in the view and not in cg_fov, and in split screen cg_fov is player 1's
+// for every view. So cg_fov 65 with a scale of 2 looked around 110 / 45 = 2.4 times too fast.
+// With no scale and no own FOV the two are equal and nothing is written. Main thread; based on nothing; made by the
+// CG_CalcFov hook (cgame_view_shape.cpp), told the value by the CG_GetViewFov hook (fov.cpp).
+class ViewReference {
+ public:
+  explicit ViewReference(uint8_t* base);
+  ~ViewReference();
+  ViewReference(const ViewReference&) = delete;
+  ViewReference& operator=(const ViewReference&) = delete;
+
+  // The view's own un-zoomed FOV, for the CG_CalcFov running now; nothing happens when none runs (CG_GetViewFov has
+  // other callers, which compare it with nothing).
+  static void Use(float unzoomed_fov);
+
+ private:
+  // The game's look speed formula is 0 / 0 at 20 degrees and turns around below: such a value is not handed to it.
+  static constexpr float kLookSpeedZeroFov = 20.0f;
+
+  void Hold(float unzoomed_fov);
+
+  uint8_t* base_;
+  float game_value_;      // the copy as the game had it
+  bool replaced_ = false;
+  static ViewReference* running_;
+};
 
 // [acct2-ocr] 2026-11-07 cod3mp split screen: players 2 to 4's own field of view and FOV scale (owner 22:24 "Make
 // sure these controller options account for split-screen. Make sure you do this for everything", 22:26 "every

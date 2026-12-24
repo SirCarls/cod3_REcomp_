@@ -60,9 +60,11 @@ change what you see on your own screen.
   unpacked as archives, and archive entries that would land outside their
   folder are refused.
 - Every download needs your approval first, uses HTTPS and is checked
-  before it's used: against a fixed SHA-256, the publisher's own checksum or
-  signature, or a pinned commit or lock file (the SDK source, the ripper's
-  Rust libraries).
+  before it's used: a file against its fixed SHA-256, a source against its
+  pinned commit id. The check is the same for every place it can come from,
+  and for files you put into the `input` folder yourself. One that doesn't
+  match is deleted (your own is left alone and not used), and the next place
+  is tried. The list, and who runs each site: [DOWNLOADS.md](DOWNLOADS.md).
 - It never deletes your Call of Duty 3 disc image, your World at War folder
   or anything outside its own folders. The work folder is emptied after a
   build, so the tool only uses a folder it made: a folder that already holds

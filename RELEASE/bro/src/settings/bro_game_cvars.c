@@ -20,6 +20,7 @@
 #include "xbox_memory_layout.h"     /* XBOX_PTR: guest memory */
 #include "bro_settings.h"
 #include "bro_game_cvars.h"
+#include "bro_game_options.h"       /* [menus-native] 2026-11-30 bro_game_options_frame */
 
 /* The campaign program's (default.xbe) */
 #define CVAR_INDEXES        0x00940A10u
@@ -416,4 +417,5 @@ void bro_game_cvars_frame(void)
     }
     queued_count = 0;
     watch_kept();
+    bro_game_options_frame();       /* [menus-native] 2026-11-30 the game's own Options page's settings */
 }

@@ -25,9 +25,6 @@
 #include "game/program.h"
 #include "game/ngl_side.h"    // [rexglue-native thread2] 2026-12-01 P16 root: NoteSceneEnd, KeepDepthOfFieldPass
 #include "game/slot_trace.h"  // [rexglue-native thread2] 2026-12-01 P16 debug lane
-#if defined(COD3_MP)
-#include "game/mp/test_autojoin_mp.h"  // [land] MenuRouteUpdate: the harness's line in the one hook below
-#endif
 #include "game/build_address.h"  // [waw-decomp] 2026-11-23: A(), this build's address of a USA address (discmap)
 
 REXCVAR_DEFINE_BOOL(cod3_depth_of_field, true, "cod3/Display",
@@ -35,8 +32,8 @@ REXCVAR_DEFINE_BOOL(cod3_depth_of_field, true, "cod3/Display",
                     "mission or map uses it (the game's own effect; off skips it)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_motion_blur, true, "cod3/Display",
-                    "Motion blur: the screen trails the missions show at some moments (the game's own "
-                    "effect; off skips it)")
+                    "Motion blur: the screen trails the game shows at some moments, the echo of a hit, a fall "
+                    "or an explosion included (the game's own effects; off never draws them)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(cod3_test_post_effects, false, "cod3",
                     "Testing, from the command line only: depth of field drawn with fixed distances "
@@ -538,56 +535,9 @@ void RestoreBlur(uint8_t* base, const BlurRate& b) {
 }
 }  // namespace
 
-// ---------------------------------------------------------------------------------------------------------------
-// [rexglue-native thread2] 2026-12-01 P16 root: the menus' blur arm, held until its list is sent (post_effects.h).
-// DRAFT, UNTESTED. The arm word per view: cod3mp 0x82BCC8C0 + 4 x player (0x8242F390 reads it by the scene's r3 + 40,
-// GM cod3mp_recomp.82.cpp; writers InGameMenuSystem__vfunc_16 0x824DBAA8, DialogMenuSystem__vfunc_16 0x824F6370,
-// 0x824E7FF0, 0x824E8060, 0x8252D1B0, SV_SpawnServer 0x82535A18: mp/globals.tsv and P16-SWEEP.md 9.7); the campaign's one word 0x82A2ABE4 (0x82420DE8
-// reads it, G cod3_recomp.52.cpp:24336; the state-4 writers 0x824CB5E0, 0x824CD8D8, 0x824ED130, 0x824EE128,
-// 0x824EE250, G .22/.83/.82/.42/.15.cpp). Only the arm (state 4) is held; the amount word and the other states (the
-// pause menu's opening steps 1-3, its close 0) stay as the game writes them.
-// ---------------------------------------------------------------------------------------------------------------
 namespace {
-#if defined(COD3_MP)
-constexpr uint32_t kMenuBlurArm = 0x82BCC8C0;
-constexpr int kArmViews = 4;
-#else
-constexpr uint32_t kMenuBlurArm = 0x82A2ABE4;
-constexpr int kArmViews = 1;
-#endif
-constexpr uint32_t kArmed = 4;
-std::mutex g_arm_mutex;   // the game thread's (the menus and the list send); the job thread only reads the words
-bool g_arm_held[4] = {};
-uint32_t g_arm_left[4] = {};  // what the word was left at when the arm was taken back
-std::atomic<bool> g_arms_held{false};
-std::atomic<uint64_t> g_sends{0};  // list sends seen by ReleaseMenuBlurArms (the lane's pass number)
-std::atomic<uint64_t> g_arms_taken{0}, g_arms_released{0}, g_arms_dropped{0}, g_arms_raced{0};
-
-bool ArmsOld() { return REXCVAR_GET(cod3_debug_p16_old); }
-
-// The guest word's compare-and-swap (big-endian), so a scene end clearing it at the same moment isn't overwritten
-bool SwapGuestWord(uint8_t* base, uint32_t address, uint32_t expected, uint32_t desired) {
-  auto* word = reinterpret_cast<uint32_t*>(cod3::guest::Ptr(base, address));
-  uint32_t want = __builtin_bswap32(expected);
-  return __atomic_compare_exchange_n(word, &want, __builtin_bswap32(desired), false, __ATOMIC_SEQ_CST,
-                                     __ATOMIC_SEQ_CST);
-}
-
-// The lane: an arm found by a view's scene end must be the one released at this job's own list send
-void NoteArmAtSceneEnd(uint8_t* base, int view) {
-  if (!cod3::slot_trace::On() || view < 0 || view >= kArmViews) return;
-  if (ReadU32(base, kMenuBlurArm + 4u * uint32_t(view)) != kArmed) return;
-  cod3::slot_trace::Read(cod3::slot_trace::kMenuBlurArm, view, static_cast<int64_t>(g_sends.load()), false);
-}
-
-void LogArmsOnce() {
-  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  if (!REXCVAR_GET(cod3_debug_post_effects) || std::chrono::steady_clock::now() < next) return;
-  next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  REXLOG_INFO("cod3: menus' blur arms: {} held, {} released at their list send, {} dropped (the game changed the word "
-              "first), {} taken by a scene end before they could be held (cod3_debug_post_effects)",
-              g_arms_taken.load(), g_arms_released.load(), g_arms_dropped.load(), g_arms_raced.load());
-}
+// The proof switch: the end of the scene as it was before the 2026-12-01 change
+bool OldPostEffects() { return REXCVAR_GET(cod3_debug_p16_old); }
 }  // namespace
 
 namespace cod3::post_effects {
@@ -607,107 +557,7 @@ void ScaleQueuedEffect(uint8_t* base, uint32_t type, uint32_t parameters) {
     WriteF32(base, parameters + 8, static_cast<float>(0.5 * (1.0 - std::pow(1.0 - 2.0 * double(d), rate))));
   g_blur_queued.fetch_add(1, std::memory_order_relaxed);
 }
-MenuBlurArmGuard::MenuBlurArmGuard(uint8_t* base, int player) : base_(base), player_(player) {
-  for (int v = 0; v < 4; ++v) before_[v] = v < kArmViews ? ReadU32(base, kMenuBlurArm + 4u * uint32_t(v)) : 0u;
-}
-MenuBlurArmGuard::~MenuBlurArmGuard() {
-  if (ArmsOld()) return;
-  for (int v = 0; v < kArmViews; ++v) {
-    const uint32_t at = kMenuBlurArm + 4u * uint32_t(v);
-    if (player_ >= 0 && v != player_) continue;   // another player's word: not this menu's
-    if (ReadU32(base_, at) != kArmed) continue;  // not armed by this update
-    if (player_ < 0 && before_[v] == kArmed) continue;  // unchanged: not known to be this update's
-    const uint32_t left = before_[v];
-    // An arm released at the last send and not used yet (left 4) stays for the running job; otherwise the word gets
-    // its value from before the update back. If the job's scene end cleared the new arm first, it drew it this once.
-    if (left != kArmed && !SwapGuestWord(base_, at, kArmed, left)) g_arms_raced.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_arm_mutex);
-    g_arm_held[v] = true;
-    g_arm_left[v] = left;
-    g_arms_held.store(true, std::memory_order_relaxed);
-    g_arms_taken.fetch_add(1, std::memory_order_relaxed);
-  }
-}
-bool MenuBlurArmsHeld() { return g_arms_held.load(std::memory_order_relaxed); }
-void ReleaseMenuBlurArms(uint8_t* base) {
-  const uint64_t send = g_sends.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (!g_arms_held.load(std::memory_order_relaxed)) return;
-  std::lock_guard<std::mutex> lock(g_arm_mutex);
-  for (int v = 0; v < kArmViews; ++v) {
-    if (!g_arm_held[v]) continue;
-    g_arm_held[v] = false;
-    const uint32_t at = kMenuBlurArm + 4u * uint32_t(v);
-    const uint32_t now = ReadU32(base, at);
-    // the word as the guard left it, or cleared by the last job's scene end: the arm goes in; anything else is the
-    // game's own later change (a pause menu's opening or closing step): that one stays
-    if (now == g_arm_left[v] || now == 0 || now == kArmed) {
-      WriteU32(base, at, kArmed);
-      g_arms_released.fetch_add(1, std::memory_order_relaxed);
-      cod3::slot_trace::Write(cod3::slot_trace::kMenuBlurArm, v, static_cast<int64_t>(send));
-    } else {
-      g_arms_dropped.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
-  g_arms_held.store(false, std::memory_order_relaxed);
-  LogArmsOnce();
-}
 }  // namespace cod3::post_effects
-
-// The menus whose update arms the blur (see above): each wrapped in the guard. The campaign's 0x824EE128 is hooked in
-// menu_fov.cpp (one hook a function), which wraps its own call the same way.
-#if defined(COD3_MP)
-#define COD3_MENU_BLUR_ARM_HOOK(name)                    \
-  REX_EXTERN(__imp__##name);                             \
-  REX_HOOK_RAW(name) {                                   \
-    cod3::post_effects::MenuBlurArmGuard guard(base);    \
-    __imp__##name(ctx, base);                            \
-  }
-// the player each indexes the words by (GM .14.cpp ~28203 this+48, .41.cpp ~27153 this+52, .32.cpp ~28040 r3+48)
-#define COD3_MENU_BLUR_ARM_HOOK_PLAYER(name, offset)                                                         \
-  REX_EXTERN(__imp__##name);                                                                                \
-  REX_HOOK_RAW(name) {                                                                                      \
-    const uint32_t self = ctx.r3.u32;                                                                       \
-    const int player = self >= 0x10000 && (self & 3) == 0 ? static_cast<int>(ReadU32(base, self + offset)) : -1; \
-    cod3::post_effects::MenuBlurArmGuard guard(base, player >= 0 && player < 4 ? player : -1);              \
-    __imp__##name(ctx, base);                                                                               \
-  }
-// [rexglue-native thread2 land] 2026-12-01: test_autojoin_mp.cpp's menu route line (debug, off) first; its own
-// hook of this function is gone (one hook a function)
-REX_EXTERN(__imp__InGameMenuSystem__vfunc_16);
-REX_HOOK_RAW(InGameMenuSystem__vfunc_16) {
-  cod3::mp_test::MenuRouteUpdate(base, ctx.r3.u32);
-  const uint32_t self = ctx.r3.u32;
-  const int player = self >= 0x10000 && (self & 3) == 0 ? static_cast<int>(ReadU32(base, self + 48)) : -1;
-  cod3::post_effects::MenuBlurArmGuard guard(base, player >= 0 && player < 4 ? player : -1);
-  __imp__InGameMenuSystem__vfunc_16(ctx, base);
-}
-COD3_MENU_BLUR_ARM_HOOK_PLAYER(DialogMenuSystem__vfunc_16, 52)
-COD3_MENU_BLUR_ARM_HOOK_PLAYER(sub_824E7FF0, 48)
-COD3_MENU_BLUR_ARM_HOOK_PLAYER(sub_824E8060, 48)  // the same store (GM .62.cpp), found by the reader/writer scan
-COD3_MENU_BLUR_ARM_HOOK(sub_8252D1B0)  // a loop over the players: only the words it changes
-#undef COD3_MENU_BLUR_ARM_HOOK_PLAYER
-#undef COD3_MENU_BLUR_ARM_HOOK
-#else
-#define COD3_MENU_BLUR_ARM_HOOK(name)                    \
-  REX_EXTERN(__imp__##name);                             \
-  REX_HOOK_RAW(name) {                                   \
-    cod3::post_effects::MenuBlurArmGuard guard(base);    \
-    __imp__##name(ctx, base);                            \
-  }
-// the campaign has one view: player 0
-#undef COD3_MENU_BLUR_ARM_HOOK
-#define COD3_MENU_BLUR_ARM_HOOK(name)                    \
-  REX_EXTERN(__imp__##name);                             \
-  REX_HOOK_RAW(name) {                                   \
-    cod3::post_effects::MenuBlurArmGuard guard(base, 0); \
-    __imp__##name(ctx, base);                            \
-  }
-COD3_MENU_BLUR_ARM_HOOK(sub_824CB5E0)
-COD3_MENU_BLUR_ARM_HOOK(sub_824CD8D8)
-COD3_MENU_BLUR_ARM_HOOK(sub_824ED130)
-COD3_MENU_BLUR_ARM_HOOK(sub_824EE250)
-#undef COD3_MENU_BLUR_ARM_HOOK
-#endif
 
 // The end of the scene's post effects (tint, color curves, motion blur, the
 // death fade, old film, and depth of field before them; cod3mp 0x824311E0),
@@ -752,12 +602,11 @@ REX_HOOK_RAW(sub_82426500) {
     scene_view = Readable(scene) ? static_cast<int>(ReadU32(base, scene + kSceneViewPlayer)) : -1;
   }
   const SceneViewScope scene_view_scope(scene_view);
-  NoteArmAtSceneEnd(base, scene_view);                  // P16 lane: whose list's arm this view finds
   cod3::ngl_side::NoteSceneEnd(base, scene_view);  // P16 root: the views this list's job ended (by their part)
   OldFilmScope film_scope;     // [claude-9b-think] cod3_fix_old_film
   OldFilmBefore(ctx, base);
   if (!TestMode()) {
-    const BlurRate blur = ScaleBlur(ctx, base, !ArmsOld());  // [rexglue-native thread2] rule 14 A5 (P16 #10: queued)
+    const BlurRate blur = ScaleBlur(ctx, base, !OldPostEffects());  // rule 14 A5 (P16 #10: queued)
     t_blur_queue_rate = blur.queue_rate;
     __imp__sub_82426500(ctx, base);
     t_blur_queue_rate = 0.0;
@@ -781,7 +630,7 @@ REX_HOOK_RAW(sub_82426500) {
       g_dof_by_test.fetch_add(1, std::memory_order_relaxed);
     }
   }
-  const BlurRate blur = ScaleBlur(ctx, base, !ArmsOld());  // rule 14 A5 (after the test's amount; P16 #10)
+  const BlurRate blur = ScaleBlur(ctx, base, !OldPostEffects());  // rule 14 A5 (after the test's amount; P16 #10)
   t_blur_queue_rate = blur.queue_rate;
   __imp__sub_82426500(ctx, base);
   t_blur_queue_rate = 0.0;

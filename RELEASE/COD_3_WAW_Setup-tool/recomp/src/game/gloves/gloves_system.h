@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "game/camo/camo_index.h"
-#include "game/camo/camo_motion.h"
+#include "game/camo/camo_layer.h"
 #include "game/camo/camo_store.h"
 #include "game/camo/texture_maker.h"
 #include "game/camo/wear_log.h"
@@ -42,7 +42,8 @@ struct GlovesSettings {
 // One surface of worn arms, ready to be drawn. All numbers are the renderer's; a picture's is 0 for one it has not.
 struct WornSurface {
   uint32_t mesh = 0, corners = 0;
-  uint32_t colour = 0, normal = 0, shine = 0;
+  camo::CamoLayer picture;           // its colour picture, with the glow behind it when it has one
+  uint32_t normal = 0, shine = 0;
   ArmsLook look = ArmsLook::Solid;
   bool both_sides = false;
 };
@@ -89,9 +90,9 @@ class GlovesSystem {
   LiveArms* ArmsToShow(int player, std::string_view gun);
   LiveArms* IfReady(const std::string& id);
   bool HandOut(LiveArms* arms, const GameArms& game, size_t room, std::vector<WornSurface>* surfaces);
-  // The renderer's number for one of the arms' pictures (0: it has none, or its file can't be used).
-  uint32_t TextureOf(const std::string& picture);
-  static void Slide(std::span<DrawnCorner> corners, const camo::CamoMotion& motion);
+  // One of the arms' pictures (null: it has none, or its file can't be used).
+  const camo::LiveCamo* PictureOf(const std::string& picture);
+  static void SlideUnder(std::span<DrawnCorner> corners, const camo::SlidSoFar& slid);
 
   const std::filesystem::path folder_;
   camo::CamoIndex index_;

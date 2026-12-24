@@ -4,9 +4,9 @@
 // On the console it runs on a processor core of its own while the game's main thread goes on with the next frame. Since
 // 2026-12-08 the main thread here waited for it right after each send, because the native frame needs its effects. A
 // thread that waits for the game's jobs helps with them, so the main thread ran the whole job itself and the job worker
-// slept: with four players on one screen that was the longest part of the main thread's frame. With the setting
-// cod3_native_render_job_beside (off by default for now) the job's own end tells the native frame that its effects are
-// there (ngl_side::OnRenderJobEnd), and the main thread waits only for the render lock, which the job holds meanwhile.
+// slept: with four players on one screen that was the longest part of the main thread's frame. Now the job's own end
+// tells the native frame that its effects are there (ngl_side::OnRenderJobEnd), and the main thread waits only when it
+// takes the render lock for its next frame. The job holds that lock while it runs, so there it had to wait anyway.
 #pragma once
 
 #include <atomic>
@@ -35,6 +35,12 @@ class RenderJob {
   // awaiting it already, or when it holds the render lock (the job needs that lock, so the wait would never end).
   void WaitUntilDone(PPCContext& ctx, uint8_t* base);
 
+  // The main thread is about to send the next list. As WaitUntilDone, but with the render lock held too: the game's own
+  // send begins with this same wait whether it holds the lock or not. Now and then the main thread keeps the lock from one
+  // send to the next; without this wait the last job then ran inside the next send, after everything here had already
+  // moved on to the next list, and its effects and blurs were counted to the wrong frame.
+  void WaitBeforeSend(PPCContext& ctx, uint8_t* base);
+
   // This thread is about to take the render lock. The one that sends the lists waits for the last job first: with the
   // lock in hand it could reach its next send, which waits for that job, while a job worker that has just begun the
   // job waits for the lock.
@@ -60,6 +66,7 @@ class RenderJob {
     const bool before_;
   };
 
+  void Wait(PPCContext& ctx, uint8_t* base);
   bool OnSender() const { return std::this_thread::get_id() == sender_.load(std::memory_order_relaxed); }
   void Report();
 

@@ -1,0 +1,33 @@
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -196,7 +196,10 @@
+                 return False
+     except OSError:
+         pass
+-    with open(path, "w", encoding="utf-8") as f:
++    # [Big Red One port, bro/patches/xboxrecomp-line-ends.patch] LF on every
++    # system: Windows' own line ends made other files of the same C, and the
++    # passes that read it as it lies on the disk didn't find their places.
++    with open(path, "w", encoding="utf-8", newline="\n") as f:
+         f.write(text)
+     return True
+ 
+@@ -3451,7 +3454,7 @@
+             output_file = os.path.join(self.output_dir, "recompiled.c")
+ 
+         output_text = "\n".join(c_chunks)
+-        with open(output_file, "w", encoding="utf-8") as f:
++        with open(output_file, "w", encoding="utf-8", newline="\n") as f:
+             f.write(output_text)
+ 
+         stats["output_file"] = output_file
+@@ -3661,7 +3664,7 @@
+                 with open(types_dst, "r", encoding="utf-8") as dst:
+                     have = dst.read()
+             if have != want:
+-                with open(types_dst, "w", encoding="utf-8") as dst:
++                with open(types_dst, "w", encoding="utf-8", newline="\n") as dst:
+                     dst.write(want)
+                 print("  %s recomp_types.h (runtime register model)"
+                       % ("refreshed" if have is not None else "wrote"),

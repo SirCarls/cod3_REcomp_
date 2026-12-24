@@ -40,6 +40,27 @@ void bro_sv_run_game_frame(void);
 void bro_server_step_restore(void);
 int bro_server_step_skeleton_state(uint32_t bone_ptr);  /* [waw-decomp/bro1] 2026-11-30 */
 void bro_scr_run_threads(void);           /* Scr_RunThreads (0x0030B9E0): once a step */
+/* [waw-decomp/bro1] 2026-12-01 jitter (PROOF-jitter.md): F2 the view at its exact time (from CG_CalcFov's end), F3
+ * the physics objects PhysObj_UpdateAll moves (before / after it), the frame's time sample for BRO_JITTER_LOG */
+void bro_server_step_view_subms(void);
+void bro_server_step_physics_objects(int after);
+double bro_server_step_frame_sample_ms(void);
+double bro_server_step_frame_step_ms(void);
+/* [waw-decomp/bro1] 2026-12-01 display.smooth_pacing (ngl_frame_clock.c): plans this frame's show time at its start,
+ * sets *msec to the game's step (plan less the last plan) and returns 1; 0 when off or out of play */
+int ngl_frame_clock_smooth_step(double start_ms, int in_play, int32_t *msec, double *plan_ms);
+double bro_sys_milliseconds_exact(void);  /* bro_sys_time.c: the last Sys_Milliseconds, not truncated */
+double bro_sys_now_ms(void);              /* bro_sys_time.c: the game's millisecond clock now, exact */
+/* BRO_ONE_RENDER_TIME (proof/PROOF-onetime.md): one render time a drawn frame. [waw-decomp/bro1] 2026-12-07
+ * bro_server_step.c hands ngl_frame_clock.c the frame's render time (game ms, valid 0 [waw-decomp/bro1] 2026-12-07
+ * when there is none, e.g. paused or the switch off); the shader time is then derived [waw-decomp/bro1] 2026-12-07
+ * from it instead of summed. During each update the shader float (0x00901E90) holds the [waw-decomp/bro1] 2026-12-07
+ * update's own time (push / pop), so G_FloatOnWater poses floaters on the update's [waw-decomp/bro1] 2026-12-07
+ * waves. [waw-decomp/bro1] 2026-12-07 */
+void ngl_frame_clock_set_render_ms(double render_ms, int valid);    /* [waw-decomp/bro1] 2026-12-07 */
+int ngl_frame_clock_shader_time_push(double game_ms);               /* [waw-decomp/bro1] 2026-12-07 1: pushed */
+void ngl_frame_clock_shader_time_pop(void);                         /* [waw-decomp/bro1] 2026-12-07 */
+void bro_server_step_note_shader(double seconds);   /* [waw-decomp/bro1] 2026-12-07 BRO_TIME_GAP_LOG: drawn waves */
 /* [acct2-bro] 2026-11-28: done natively too: SV_Map_f (0x002F3F40), the console's map, devmap and spmap: after
  * a level, the program starts again on the new one (bro/src/runtime/bro_relaunch.c), else the game's own body runs */
 void bro_sv_map_f(void);
@@ -56,9 +77,15 @@ void bro_sys_milliseconds(void);
 /* [waw-decomp/bro1] 2026-11-25: XGetLanguage (0x001E6F2A) answers game.language (bro/src/settings/bro_language.c) */
 void bro_x_get_language(void);
 void bro_cg_get_view_fov(void);     /* [waw-decomp/bro1] CG_GetViewFov (0x0027A7B0): bro/src/settings/bro_view.c */
+/* [waw-decomp/bro1] 2026-12-01 widescreen Hor+ (bro_view.c): nglSetAspect (0x00061CC0), CG_CalcFov (0x002843E0) */
+void bro_ngl_set_aspect(void);
+void bro_cg_calc_fov(void);
 void bro_pm_update_sticky_aim(void);    /* [waw-decomp/bro1] bro/src/settings/bro_tweaks.c */
 void bro_play_front_end_film(void);
 void bro_tank_health_update(void);   /* [waw-decomp/bro1] 2026-11-30 bro_tweaks.c: widescreen_fixes */
+void bro_client_think(void);    /* [waw-decomp/bro1] 2026-12-07 bro_server_step.c: ClientThink 0x002726B0 native row (cmd per step) */
+#include "bro_key_prompts.h"   /* [waw-decomp/bro1] 2026-12-01 bro_ui_resolve_action_token (0x0032EED0): key prompts */
 uint32_t bro_ngl_select_video_mode(void);   /* [waw-decomp/bro1] ngl_present.c: display.widescreen */
 #include "bro_menu_mouse.h"     /* [waw-decomp/bro1] bro_ui_handle_input, bro_ui_text_draw (input.menu_mouse) */
+#include "ngl_screen_item.h"    /* bro_ui_text_lines_draw (UIText_Draw 0x0030F900), bro_hud_hint_draw (0x003110E0) */
 #include "bro_screenshot.h"   /* [waw-decomp/bro1] bro_ngl_save_screenshot (nglSaveScreenshot 0x000634D0) */

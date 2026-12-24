@@ -11,6 +11,7 @@ struct ngl_quad {
     uint32_t flags;             /* nglSetQuadFlags */
     uint32_t blend, blend_arg;  /* nglSetQuadBlend */
     uint32_t texture;           /* the nglTexture, a guest address; 0 for none */
+    uint32_t item;              /* the screen item it is part of (ngl_screen_item.h), 0 for none; set when it is added */
 };
 
 /* What nglListAddQuad does with the quad at guest address quad: a copy for this frame's drawing. */

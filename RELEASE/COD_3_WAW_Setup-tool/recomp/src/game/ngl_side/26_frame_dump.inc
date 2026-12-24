@@ -66,9 +66,8 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
     g_shares.store(&AskedShares(), std::memory_order_relaxed);
 #if defined(NGL_VK_WEAPON_P1_PROOF)
     // [rexglue-native thread2] 2026-12-01 weapon-p1 proof switches (removed at landing): the vertex shaders' loose
-    // build (applied at the next draw, as the depth convention) and the camo's old bias (at once)
+    // build (applied at the next draw, as the depth convention)
     ngl_vk_debug_loose_positions(REXCVAR_GET(cod3_debug_weapon_loose_positions) ? 1 : 0);
-    ngl_vk_debug_camo_bias(REXCVAR_GET(cod3_debug_weapon_camo_bias) ? 1 : 0);
     ngl_vk_debug_shadow_addressing(REXCVAR_GET(cod3_debug_weapon_shadow_addressing) ? 1 : 0);
 #endif
 #if defined(NGL_VK_GRASS_PLAIN_MULTIPLY)
@@ -91,7 +90,8 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
 #if defined(NGL_VK_ZPROBE)
     zprobe::Frame(frame);  // [rexglue-native thread2] 2026-12-01 weapon-p1 (debug, off by default)
 #endif
-    drawdist::Latch(base);  // drawdist: the frame's far plane scales (part 2: each player's), before any camera
+    split_screen::ViewOwners::Shared().Latch(base);  // whose view each quarter is: cameras, camos and gloves ask
+    drawdist::Latch();  // drawdist: the frame's far plane scales (part 2: each player's), before any camera
 #if defined(NGL_VK_EFFECT_DEPTH_SHARE)
     // [acct2-bro] 2026-11-28 tents1128 eb: cod3_native_effect_share: the world's share for the effect layer's blend
     // back (ngl_vk_set_effect_depth_share; 1: the depths as drawn, as rz)
@@ -102,6 +102,10 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
   // side210: on the presenter's device the target goes to the window on the GPU, so it is copied out to the CPU only
   // for the pictures saved on dump frames
   ngl_vk_set_readback(!g_shared_device || pictures || g_live_shot);  // rn42j: and the live frames saved
+#if defined(COD3_NGL_VK)
+  // before anything of a level's first picture asks for a texture
+  if (!pictures && !census.solids.empty()) HdPictures::Shared().FinishLevelLoad();
+#endif
   g_draw_notes.Clear();
   const bool at_send = !pictures && g_at_send.On();  // [thread2] 2026-12-15: the sky is made after the solids
   const takepass::SunCarry sun_before_solids;
@@ -345,6 +349,10 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
         }
       }
     }
+    if (ScreenEchoOption::LeavesOut(q)) {  // [forced-blur] Motion blur off: no screen trail
+      over_effects_seen = true;  // as a quad left out for want of a kept frame (below)
+      continue;
+    }
     uint32_t texture = 0;
     bool last_frame_quad = false;  // rn47n: a quad of the game's last screen picture (cod3_debug_ngl_side_screen_echo)
 #if !defined(COD3_MP)
@@ -383,8 +391,9 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
       texture = TextureFor(base, q.texture);
     }
     textured += texture != 0;
+    const Quad drawn = echo_of_last ? ScreenEchoRate::ForThisFrame(q) : q;  // [forced-blur] by time, not by frames
     if (last_frame_quad && REXCVAR_GET(cod3_native_echo_edges)) {  // [acct2-bro] 2026-11-22 rn47y: to the edges
-      Quad echo = q;
+      Quad echo = drawn;
       const bool moved = EchoToEdges(echo);
       static std::atomic<int> said_edges{0};
       if (said_edges.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -397,7 +406,7 @@ void Dump(uint8_t* base, uint32_t root, uint64_t frame, bool pictures = true, Ta
       }
       AddQuad(vertices, echo, texture);
     } else {
-      AddQuad(vertices, q, texture);
+      AddQuad(vertices, drawn, texture);
     }
     quadcenter::t_tags.resize(vertices.size(), static_cast<uint8_t>((q.list == -1 ? 1 : 0) | (last_frame_quad ? 2 : 0)));  // [rexglue-native stlo 2026-11-17] patch20
     if (last_frame_quad) {  // the picture is opaque: its alpha is the quad's own

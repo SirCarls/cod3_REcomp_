@@ -20,7 +20,8 @@
  * of shape while playing reaches each camera already set at the next Swap (fh_aspect_follow), on the game's thread,
  * as long as the camera still holds the window this file gave it.
  *
- * The 2D (the HUD, the menus, the films) is kept 4:3 in the middle of the picture by fh_draw.c (set_viewport).
+ * The 2D (the HUD, the menus, the films) is kept 4:3 in the middle of the picture by fh_draw.c (set_viewport), and its
+ * layer is measured with the game's own window (fh_screen_layer.c, fh_aspect_game_window).
  *
  * [acct2-fh] 2026-11-29 (owner 00:35, the menus' Field of View): display.fov_percent makes the view bigger or smaller
  * than the game's, as a share of its angle up and down, 50 to 200 (100: the game's). The window keeps its shape, so
@@ -198,6 +199,25 @@ uint32_t fh_aspect_set_view_window(uint32_t camera, uint32_t window)
     return camera;
 }
 
+/* [glyphs-1221] 2026-12-21 Whether the camera still holds the window this file gave it (one freed and its memory used
+ * again won't). */
+static int holds_given_window(int i)
+{
+    return MEMF(cameras[i].camera + CAMERA_WINDOW_X) == cameras[i].given_x &&
+           MEMF(cameras[i].camera + CAMERA_WINDOW_Y) == cameras[i].given_y;
+}
+
+int fh_aspect_game_window(uint32_t camera, float *x, float *y)
+{
+    const int i = find_camera(camera);
+
+    if (i < 0 || !holds_given_window(i))
+        return 0;
+    *x = cameras[i].x;
+    *y = cameras[i].y;
+    return 1;
+}
+
 void fh_aspect_set_shape(float new_shape)
 {
     if (!(new_shape > 0.0f))
@@ -230,8 +250,7 @@ void fh_aspect_follow(void)
         uint32_t camera = cameras[i].camera;
         float given_x, given_y;
 
-        /* only a camera that still holds this file's window (one freed and its memory used again won't) */
-        if (MEMF(camera + CAMERA_WINDOW_X) != cameras[i].given_x || MEMF(camera + CAMERA_WINDOW_Y) != cameras[i].given_y)
+        if (!holds_given_window((int)i))
             continue;
         view_for(cameras[i].x, cameras[i].y, &given_x, &given_y);
         cameras[i].given_x = given_x;

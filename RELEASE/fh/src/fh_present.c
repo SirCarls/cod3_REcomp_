@@ -73,9 +73,12 @@
 #include "fh_watch.h"       /* [acct2-fh] FH_WATCH: guest words printed as they change */
 #include "f2/fh_f2.h"       /* [acct2-fh] 11-14: the F2 settings window (does nothing when not built) */
 #include "recomp_types.h"   /* [acct2-fh] MEM8: the gamma ramp in guest memory */
+#include <xplat/game_title.h>  /* [pkg-1215] 2026-12-15 the window title, shared by every game */
 
 #if defined(FH_HAVE_SDL3)
 #include <SDL3/SDL.h>
+#include <xplat/window_icon.h>  /* [portable-1221] 2026-12-21 the disc picture as the window icon (Linux) */
+#include <xplat/graphics_start_failure.h>  /* [missing-deps] 2026-12-23 a message instead of a black window */
 #endif
 #if defined(FH_HAVE_VULKAN)
 #include "ngl_vk.h"
@@ -90,7 +93,8 @@
 
 #define GAME_WIDTH          640u    /* the game's own screen; the window opens at twice this */
 #define GAME_HEIGHT         480u
-#define WINDOW_TITLE        "Call of Duty: Finest Hour"
+/* [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game") */
+#define WINDOW_TITLE        xplat_game_title("fh")
 #define FPS_LOG_SECONDS     5.0
 
 static unsigned long frames;        /* Swaps so far */
@@ -716,6 +720,7 @@ static int open_window(void)
         window = NULL;
         return 0;
     }
+    xplat_set_window_icon(window);
     if (!fullscreen_waits && (display_mode != MODE_WINDOW || hosted()))
         apply_display_mode();       /* [acct2-fh] 11-29: inside the host, a window tells the host too */
     if (background_window) {
@@ -974,11 +979,6 @@ static void follow_window_settings(void)
     say_display("after the change");
 }
 
-static void set_window_title(const char *title)
-{
-    if (window)
-        SDL_SetWindowTitle(window, title);
-}
 #else
 static uint32_t view_width, view_height;
 
@@ -1001,11 +1001,6 @@ static void pump_window(void)
 {
 }
 
-static void set_window_title(const char *title)
-{
-    (void)title;
-}
-
 static void follow_window_settings(void)
 {
 }
@@ -1016,11 +1011,11 @@ static void follow_window_settings(void)
 
 /* [acct2-fh] 2026-11-29: display.show_fps (fh.toml, F2's VIDEO > Frame rate, the in-game Options), with FH_SHOW_FPS on
  * top, read again whenever a setting changes, so turning it on or off in F2 shows at once. The corner number is
- * fh_f2.cpp's (DrawFrameRateCorner); this is the window title's and the log's. Counts by time, at any frame rate. */
+ * fh_f2.cpp's (DrawFrameRateCorner); this is the log's. Counts by time, at any frame rate. */
 static void count_frame_rate(void)
 {
-    static double second_start, log_start;
-    static unsigned long second_frames, log_frames;
+    static double log_start;
+    static unsigned long log_frames;
     static int show = -1;
     static unsigned show_generation;
     double now = seconds_now();
@@ -1031,26 +1026,17 @@ static void count_frame_rate(void)
         show_generation = fh_settings_generation();
         show = fh_setting_bool("display.show_fps", "FH_SHOW_FPS", 0);
         if (show != was) {
-            second_start = log_start = 0.0; /* a new count, not one across the time it was off */
-            second_frames = log_frames = 0;
-            if (was == 1)
-                set_window_title(WINDOW_TITLE);
+            log_start = 0.0;            /* a new count, not one across the time it was off */
+            log_frames = 0;
         }
     }
     if (!show)
         return;
-    if (second_start == 0.0)
-        second_start = log_start = now;
-    second_frames++;
+    if (log_start == 0.0)
+        log_start = now;
     log_frames++;
-    if (now - second_start >= 1.0) {
-        char title[128];
-
-        snprintf(title, sizeof title, "%s - %.0f fps", WINDOW_TITLE, second_frames / (now - second_start));
-        set_window_title(title);
-        second_start = now;
-        second_frames = 0;
-    }
+    /* [pkg-1215] 2026-12-15 the window title stays the game's title (xplat/game_title.h): the frame rate is in the
+     * corner (fh_f2.cpp's DrawFrameRateCorner) and the log, no longer in the title */
     if (now - log_start >= FPS_LOG_SECONDS) {
         fprintf(stderr, "[fh] frame rate: %.1f frames a second (%lu frames in %.1f s; frame %lu)\n",
                 log_frames / (now - log_start), log_frames, now - log_start, frames);
@@ -1202,6 +1188,9 @@ static int remake_target(const struct fh_render_plan *plan)
                 plan->height, text, plan_now.width, plan_now.height);
         ngl_vk_shutdown();
         if (make_target(&plan_now)) {
+#if defined(FH_HAVE_SDL3)
+            xplat_stop_for_no_graphics("fh", window, fh_console_end_log_copy);
+#endif
             fprintf(stderr, "[fh] Vulkan didn't start again; frames are not drawn from here on\n");
             return -1;
         }
@@ -1286,6 +1275,9 @@ static void show_render_target(void)
             snprintf(game.note, sizeof game.note, "the GPU couldn't make %ux%u", plan_now.width, plan_now.height);
             ngl_vk_shutdown();
             if (make_target(&game)) {
+#if defined(FH_HAVE_SDL3)
+                xplat_stop_for_no_graphics("fh", window, fh_console_end_log_copy);
+#endif
                 fprintf(stderr, "[fh] Vulkan didn't start; frames are not drawn\n");
                 state = -1;
                 return;

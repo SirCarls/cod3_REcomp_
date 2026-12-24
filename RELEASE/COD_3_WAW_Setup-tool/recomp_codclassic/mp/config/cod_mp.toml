@@ -24,3 +24,49 @@ longjmp_address = 0x821FE360
 # 0x8210A4C0 again (same layout, same compile errors at the same offsets, 22:03). Its end is set to
 # 0x82118E08's, so it holds all of the shared code.
 0x82118CB8 = { end = 0x82119230 }
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x820D7808 = {}  # in data at 0x8200F5D8 0x8200F5F4 0x8200F610
+0x8213B738 = {}  # in data at 0x8203D8D0
+0x8213CEBC = {}  # in data at 0x8203D918
+0x8213D034 = {}  # in data at 0x8203D928
+0x821402A8 = {}  # in data at 0x82013C68
+0x82143D38 = {}  # in data at 0x82013CA0 0x82013DF0 0x82013E68
+0x82143D80 = {}  # in data at 0x82013C94 0x82013DE4 0x82013E5C
+0x82147D10 = {}  # in data at 0x82014024 0x82014060 0x8201408C
+0x821492D8 = {}  # in data at 0x8201400C 0x82014048 0x820140D4
+0x8214D428 = {}  # in data at 0x82014FF0 0x820150F8
+0x8214DD68 = {}  # in data at 0x82014F68
+0x8214DD90 = {}  # in data at 0x82014F70 0x82015078
+0x8214E168 = {}  # in data at 0x82014F80
+0x82150030 = {}  # in data at 0x82015098
+0x82150040 = {}  # in data at 0x820150A0
+0x82150068 = {}  # in data at 0x82015070 0x82015074
+0x82150070 = {}  # in data at 0x820150A8
+0x82150088 = {}  # in data at 0x82014FD4 0x820150DC
+0x82150090 = {}  # in data at 0x82014008 0x82014044 0x820140D0
+0x82150098 = {}  # in data at 0x82014FDC 0x820150E4
+0x821500A0 = {}  # in data at 0x82015068
+0x821FABB0 = {}  # in data at 0x82045AC8
+0x821FAC00 = {}  # in data at 0x82045AD0
+0x821FB3DC = {}  # in data at 0x82045B08
+0x821FD62C = {}  # in data at 0x8203DA00
+0x822085F4 = {}  # in data at 0x8203DBD0
+0x82208700 = {}  # in data at 0x8203DBE0
+0x8225D558 = {}  # in data at 0x82047840
+0x8225DB60 = {}  # in data at 0x8203DCD0
+0x8225DB7C = {}  # in data at 0x8203DCD8
+0x8225DCD8 = {}  # in data at 0x8203DCF8
+0x8225E044 = {}  # in data at 0x8203DD10
+0x8225E184 = {}  # in data at 0x8203DD28
+0x8225E844 = {}  # in data at 0x8203DD40
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x82098098 = {}
+0x82175D60 = {}
+0x82199EE4 = {}
+0x821A0BF0 = {}
+0x821A0C30 = {}
+0x821A0C70 = {}
+0x821A0CB4 = {}

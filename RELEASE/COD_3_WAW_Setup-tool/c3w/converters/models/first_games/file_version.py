@@ -6,6 +6,7 @@ from ...errors import ConversionError
 
 
 class FileVersion:
+    """Checks the version number that every model file of the first games starts with."""
     FIRST_GAME = 14               # Call of Duty and United Offensive
     SECOND_GAME = 20              # Call of Duty 2
     LATER = {25: "Call of Duty 4's and World at War's mod tools"}

@@ -9,6 +9,7 @@ from ...byte_cursor import ByteCursor
 
 
 class TgaReader:
+    """Reads a .tga picture, packed or not."""
     HEADER_BYTES = 18
     COLOUR, GREY, PACKED_COLOUR, PACKED_GREY = 2, 3, 10, 11   # the picture kinds taken (no palettes)
     TOP_ROW_FIRST = 0x20

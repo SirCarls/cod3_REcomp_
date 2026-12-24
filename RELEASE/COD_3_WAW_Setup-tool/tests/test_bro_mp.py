@@ -153,9 +153,9 @@ class Sodium(unittest.TestCase):
         if not cmake.is_file():
             self.skipTest("no xplat/ beside the tool")
         text = cmake.read_text(encoding="utf-8")
-        url, folder, sha = bro_windows.DOWNLOADS["bro-libsodium"]
-        self.assertEqual(re.search(r'LIBSODIUM_SHA256 "(\w+)"', text).group(1), sha)
-        self.assertIn(re.search(r'LIBSODIUM_VERSION "([\d.]+)"', text).group(1), folder)
+        sodium = bro_windows.DOWNLOADS["bro-libsodium"]
+        self.assertEqual(re.search(r'LIBSODIUM_SHA256 "(\w+)"', text).group(1), sodium.file.sha256)
+        self.assertEqual(re.search(r'LIBSODIUM_VERSION "([\d.]+)"', text).group(1), sodium.release.version)
 
 
 if __name__ == "__main__":

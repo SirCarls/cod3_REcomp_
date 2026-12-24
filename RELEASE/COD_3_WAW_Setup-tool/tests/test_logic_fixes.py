@@ -317,7 +317,7 @@ class DownloadTests(unittest.TestCase):
         common.APPROVAL.reset()
 
     def _download(self, response, dest: Path, sha256=None):
-        with mock.patch.object(common.urllib.request, "urlopen", return_value=response):
+        with mock.patch.object(common.HttpsOnlyRedirects, "open", return_value=response):
             return common.download("https://example.invalid/tool.zip", dest, quiet_log(), threading.Event(),
                                    sha256=sha256)
 

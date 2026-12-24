@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 2647-3132 of the one-file version): multisampling: its images, passes and depth resolve. */
+/* Part of ngl_vk.cpp (included there, in order; lines 2647-3132 of the one-file version): multisampling: its images, passes and depth resolve. */
 
 /* the one-sample pipeline whose twin is vk.msaa_twin[slot]: the first half's (draw_meshes(0)) */
 static VkPipeline *msaa_slot(int slot)
@@ -37,9 +37,9 @@ static void msaa_twin(VkGraphicsPipelineCreateInfo *info, VkPipelineMultisampleS
     /* [rexglue-native thread2] 2026-11-24 rz: and, reversed, REVERSED_DEPTH after it (the coverage build's stage
      * replaces the one-sample stage and its specialization); standard Z: one entry, the samples, as before */
     VkSpecializationMapEntry entries[2] = { { 0, 0, sizeof(int32_t) },
-                                            { REVERSED_DEPTH_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
+                                            { DepthDirection::SHADER_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
     int32_t values[2] = { (int32_t)vk.msaa_samples, 1 };
-    const uint32_t entry_count = reversed_depth_built ? 2u : 1u;
+    const uint32_t entry_count = renderer.depth_direction.is_reversed() ? 2u : 1u;
     VkSpecializationInfo special = { entry_count, entries, entry_count * sizeof(int32_t), values };
 
     if (vk.msaa_samples < 2u || made == VK_NULL_HANDLE || slot < 0 || slot >= MSAA_TWINS)
@@ -63,35 +63,35 @@ static void msaa_twin(VkGraphicsPipelineCreateInfo *info, VkPipelineMultisampleS
 /* MSAA's parts let go (each may be missing), the twins back out of the pipelines' places first */
 static void msaa_free(void)
 {
-    if (!vk.device)
+    if (!renderer.gpu.device())
         return;
     if (vk.msaa_swapped)
         msaa_swap_pipelines();
     for (int i = 0; i < MSAA_TWINS; i++) {
-        vkDestroyPipeline(vk.device, vk.msaa_twin[i], NULL);
+        vkDestroyPipeline(renderer.gpu.device(), vk.msaa_twin[i], NULL);
         vk.msaa_twin[i] = VK_NULL_HANDLE;
     }
-    vkDestroyPipeline(vk.device, vk.layer_msaa_pipeline, NULL);   /* [acct2-bro] 2026-11-28 proven1128 (3) */
+    vkDestroyPipeline(renderer.gpu.device(), vk.layer_msaa_pipeline, NULL);  /* [acct2-bro] 2026-11-28 proven1128 (3) */
     vk.layer_msaa_pipeline = VK_NULL_HANDLE;
     for (int k = 0; k < 2; k++) {   /* oldclasses batch 11 */
-        vkDestroyPipeline(vk.device, vk.water_msaa_pipeline[k], NULL);
+        vkDestroyPipeline(renderer.gpu.device(), vk.water_msaa_pipeline[k], NULL);
         vk.water_msaa_pipeline[k] = VK_NULL_HANDLE;
     }
-    vkDestroyPipeline(vk.device, vk.msaa_depth_pipeline, NULL);
-    vkDestroyPipelineLayout(vk.device, vk.msaa_depth_layout, NULL);
-    vkDestroyDescriptorPool(vk.device, vk.msaa_pool, NULL);     /* and its set */
-    vkDestroyDescriptorSetLayout(vk.device, vk.msaa_set_layout, NULL);
-    vkDestroySampler(vk.device, vk.msaa_sampler, NULL);
-    vkDestroyFramebuffer(vk.device, vk.msaa_framebuffer, NULL);
-    vkDestroyFramebuffer(vk.device, vk.msaa_depth_framebuffer, NULL);
-    vkDestroyRenderPass(vk.device, vk.msaa_opaque_pass, NULL);
-    vkDestroyRenderPass(vk.device, vk.msaa_depth_pass, NULL);
-    vkDestroyImageView(vk.device, vk.msaa_color_view, NULL);
-    vkDestroyImageView(vk.device, vk.msaa_depth_view, NULL);
-    vkDestroyImage(vk.device, vk.msaa_color, NULL);
-    vkDestroyImage(vk.device, vk.msaa_depth, NULL);
-    vkFreeMemory(vk.device, vk.msaa_color_memory, NULL);
-    vkFreeMemory(vk.device, vk.msaa_depth_memory, NULL);
+    vkDestroyPipeline(renderer.gpu.device(), vk.msaa_depth_pipeline, NULL);
+    vkDestroyPipelineLayout(renderer.gpu.device(), vk.msaa_depth_layout, NULL);
+    vkDestroyDescriptorPool(renderer.gpu.device(), vk.msaa_pool, NULL);     /* and its set */
+    vkDestroyDescriptorSetLayout(renderer.gpu.device(), vk.msaa_set_layout, NULL);
+    vkDestroySampler(renderer.gpu.device(), vk.msaa_sampler, NULL);
+    vkDestroyFramebuffer(renderer.gpu.device(), vk.msaa_framebuffer, NULL);
+    vkDestroyFramebuffer(renderer.gpu.device(), vk.msaa_depth_framebuffer, NULL);
+    vkDestroyRenderPass(renderer.gpu.device(), vk.msaa_opaque_pass, NULL);
+    vkDestroyRenderPass(renderer.gpu.device(), vk.msaa_depth_pass, NULL);
+    vkDestroyImageView(renderer.gpu.device(), vk.msaa_color_view, NULL);
+    vkDestroyImageView(renderer.gpu.device(), vk.msaa_depth_view, NULL);
+    vkDestroyImage(renderer.gpu.device(), vk.msaa_color, NULL);
+    vkDestroyImage(renderer.gpu.device(), vk.msaa_depth, NULL);
+    vkFreeMemory(renderer.gpu.device(), vk.msaa_color_memory, NULL);
+    vkFreeMemory(renderer.gpu.device(), vk.msaa_depth_memory, NULL);
     vk.msaa_depth_pipeline = VK_NULL_HANDLE;
     vk.msaa_depth_layout = VK_NULL_HANDLE;
     vk.msaa_pool = VK_NULL_HANDLE;
@@ -133,16 +133,17 @@ static int make_msaa_image(VkFormat format, VkImageUsageFlags usage, VkImage *im
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    CHECK(vkCreateImage(vk.device, &info, NULL, image));
-    vkGetImageMemoryRequirements(vk.device, *image, &needs);
+    CHECK(vkCreateImage(renderer.gpu.device(), &info, NULL, image));
+    vkGetImageMemoryRequirements(renderer.gpu.device(), *image, &needs);
     allocation.allocationSize = needs.size;
-    if (find_memory(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &allocation.memoryTypeIndex)) {
+    if (renderer.gpu.find_memory(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                 &allocation.memoryTypeIndex)) {
         fprintf(stderr, "[ngl_vk] rn113: no GPU memory for a %ux%u image of %u samples\n", vk.width, vk.height,
                 vk.msaa_samples);
         return -1;
     }
-    CHECK(vkAllocateMemory(vk.device, &allocation, NULL, memory));
-    CHECK(vkBindImageMemory(vk.device, *image, *memory, 0));
+    CHECK(vkAllocateMemory(renderer.gpu.device(), &allocation, NULL, memory));
+    CHECK(vkBindImageMemory(renderer.gpu.device(), *image, *memory, 0));
     view_info.image = *image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view_info.format = format;
@@ -150,7 +151,7 @@ static int make_msaa_image(VkFormat format, VkImageUsageFlags usage, VkImage *im
                                                                    : VK_IMAGE_ASPECT_COLOR_BIT;
     view_info.subresourceRange.levelCount = 1;
     view_info.subresourceRange.layerCount = 1;
-    CHECK(vkCreateImageView(vk.device, &view_info, NULL, view));
+    CHECK(vkCreateImageView(renderer.gpu.device(), &view_info, NULL, view));
     return 0;
 }
 
@@ -203,7 +204,7 @@ static int make_msaa_opaque_pass(void)
     pass_info.pSubpasses = &subpass;
     pass_info.dependencyCount = 2;
     pass_info.pDependencies = dependencies;
-    CHECK(vkCreateRenderPass(vk.device, &pass_info, NULL, &vk.msaa_opaque_pass));
+    CHECK(vkCreateRenderPass(renderer.gpu.device(), &pass_info, NULL, &vk.msaa_opaque_pass));
     return 0;
 }
 
@@ -273,7 +274,7 @@ static int make_msaa_depth_parts(void)
     pass_info.pSubpasses = &subpass;
     pass_info.dependencyCount = 2;
     pass_info.pDependencies = dependencies;
-    CHECK(vkCreateRenderPass(vk.device, &pass_info, NULL, &vk.msaa_depth_pass));
+    CHECK(vkCreateRenderPass(renderer.gpu.device(), &pass_info, NULL, &vk.msaa_depth_pass));
     /* (its framebuffer is sized from the target: make_msaa_sized) */
 
     /* the samples read texel by texel (texelFetch: the sampler's filters aren't used) */
@@ -284,29 +285,29 @@ static int make_msaa_depth_parts(void)
     sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_info.maxLod = 0.0f;
-    CHECK(vkCreateSampler(vk.device, &sampler_info, NULL, &vk.msaa_sampler));
+    CHECK(vkCreateSampler(renderer.gpu.device(), &sampler_info, NULL, &vk.msaa_sampler));
     binding.binding = 0;
     binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     binding.descriptorCount = 1;
     binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     set_layout_info.bindingCount = 1;
     set_layout_info.pBindings = &binding;
-    CHECK(vkCreateDescriptorSetLayout(vk.device, &set_layout_info, NULL, &vk.msaa_set_layout));
+    CHECK(vkCreateDescriptorSetLayout(renderer.gpu.device(), &set_layout_info, NULL, &vk.msaa_set_layout));
     pool_info.maxSets = 1;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    CHECK(vkCreateDescriptorPool(vk.device, &pool_info, NULL, &vk.msaa_pool));
+    CHECK(vkCreateDescriptorPool(renderer.gpu.device(), &pool_info, NULL, &vk.msaa_pool));
     set_info.descriptorPool = vk.msaa_pool;
     set_info.descriptorSetCount = 1;
     set_info.pSetLayouts = &vk.msaa_set_layout;
-    CHECK(vkAllocateDescriptorSets(vk.device, &set_info, &vk.msaa_set));   /* (pointed by msaa_point) */
+    CHECK(vkAllocateDescriptorSets(renderer.gpu.device(), &set_info, &vk.msaa_set));   /* (pointed by msaa_point) */
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &vk.msaa_set_layout;
-    CHECK(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &vk.msaa_depth_layout));
+    CHECK(vkCreatePipelineLayout(renderer.gpu.device(), &layout_info, NULL, &vk.msaa_depth_layout));
 
-    if (make_shader(quad_vert_spirv, sizeof quad_vert_spirv, &vertex_shader) ||
-        make_shader(msaa_depth_frag_spirv, sizeof msaa_depth_frag_spirv, &fragment_shader)) {
-        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+    if (renderer.gpu.make_shader(quad_vert_spirv, sizeof quad_vert_spirv, &vertex_shader) ||
+        renderer.gpu.make_shader(msaa_depth_frag_spirv, sizeof msaa_depth_frag_spirv, &fragment_shader)) {
+        vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
         return -1;
     }
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -344,8 +345,8 @@ static int make_msaa_depth_parts(void)
     info.renderPass = vk.msaa_depth_pass;
     info.subpass = 0;
     result = renderer.pipeline_cache.make_pipelines(1, &info, NULL, &vk.msaa_depth_pipeline);
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
     if (result != VK_SUCCESS) {
         vk.msaa_depth_pipeline = VK_NULL_HANDLE;
         fprintf(stderr, "[ngl_vk] rn113: vkCreateGraphicsPipelines (MSAA's depth) failed (%d)\n", (int)result);
@@ -381,12 +382,12 @@ static int make_msaa_sized(void)
     framebuffer_info.width = vk.width;
     framebuffer_info.height = vk.height;
     framebuffer_info.layers = 1;
-    CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.msaa_framebuffer));
+    CHECK(vkCreateFramebuffer(renderer.gpu.device(), &framebuffer_info, NULL, &vk.msaa_framebuffer));
     views[0] = vk.target_view;
     views[1] = vk.depth_view;
     framebuffer_info.renderPass = vk.msaa_depth_pass;
     framebuffer_info.attachmentCount = 2;
-    CHECK(vkCreateFramebuffer(vk.device, &framebuffer_info, NULL, &vk.msaa_depth_framebuffer));
+    CHECK(vkCreateFramebuffer(renderer.gpu.device(), &framebuffer_info, NULL, &vk.msaa_depth_framebuffer));
     return 0;
 }
 
@@ -394,7 +395,8 @@ static int make_msaa_sized(void)
  * in its read-only layout), once it and the set are made */
 static void msaa_point(void)
 {
-    point_image(vk.msaa_set, 0, vk.msaa_sampler, vk.msaa_depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    renderer.gpu.point_image(vk.msaa_set, 0, vk.msaa_sampler, vk.msaa_depth_view,
+                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 }
 
 static int make_msaa_target(void)
@@ -406,7 +408,7 @@ static int make_msaa_target(void)
     vk.msaa_samples = 1u;
     if (samples < 2u)
         return 0;
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+    vkGetPhysicalDeviceProperties(renderer.gpu.physical_device(), &properties);
     can = properties.limits.framebufferColorSampleCounts & properties.limits.framebufferDepthSampleCounts &
           properties.limits.sampledImageDepthSampleCounts;
     while (samples >= 2u && (!(can & samples) || (uint64_t)vk.width * vk.height * samples > MSAA_MOST_SAMPLES))
@@ -462,26 +464,27 @@ static void msaa_resolve_depth(const VkViewport *view)
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } };
     VkViewport all = { 0.0f, 0.0f, (float)vk.width, (float)vk.height, 0.0f, 1.0f };
 
-    depth_barrier(vk.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    renderer.commands.depth_barrier(vk.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     pass.renderPass = vk.msaa_depth_pass;
     pass.framebuffer = vk.msaa_depth_framebuffer;
     pass.renderArea = whole;
-    vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdSetViewport(vk.commands, 0, 1, &all);
-    vkCmdSetScissor(vk.commands, 0, 1, &whole);
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.msaa_depth_pipeline);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.msaa_depth_layout, 0, 1, &vk.msaa_set, 0,
-                            NULL);
-    vkCmdDraw(vk.commands, 3, 1, 0, 0);
+    vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &all);
+    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &whole);
+    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.msaa_depth_pipeline);
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.msaa_depth_layout, 0, 1,
+                            &vk.msaa_set, 0, NULL);
+    vkCmdDraw(renderer.commands.buffer(), 3, 1, 0, 0);
     mesh_viewport(view);        /* [acct2-bro] 2026-11-28 proven1128 (5): (vkCmdSetViewport, kept) */
     draw_grass_floored(NULL);   /* (the whole target as its scissor, given back; proven1128 (5): with the floor) */
-    vkCmdEndRenderPass(vk.commands);
-    depth_barrier(vk.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
-                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+    vkCmdEndRenderPass(renderer.commands.buffer());
+    renderer.commands.depth_barrier(
+        vk.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
 }

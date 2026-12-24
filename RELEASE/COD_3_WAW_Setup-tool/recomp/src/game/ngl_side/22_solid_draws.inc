@@ -127,7 +127,7 @@ void MakeSolids(const SolidFrame& in, const SolidOutput& out, size_t from, size_
     if (!mesh) {
       left_out[why]++;
       prim_note.Drop("mesh: " + why);
-      if (s.old_class == kOldImpact) impactlog::left_out[why]++;  // impactmark
+      if (s.old_class == kOldImpact) ImpactMarkLog::Shared().LeftOut(why);
       continue;
     }
     ngl_vk_mesh_draw d{};
@@ -1796,15 +1796,14 @@ void MakeSolids(const SolidFrame& in, const SolidOutput& out, size_t from, size_
       const bool blended = Readable(material + 0x18) && *g::At(base, material + 0x18) != 0;  // g::At: Windows-safe
       if (!blended) {  // never made (see above): not drawn as something it isn't
         left_out["(impact marks) an unblended mark material (material +0x18 0)"]++;
-        impactlog::left_out["an unblended mark material"]++;
+        ImpactMarkLog::Shared().LeftOut("an unblended mark material");
         prim_note.Drop("impactmark: an unblended mark material");
         continue;
       }
       d.alpha = NGL_VK_ALPHA_BLEND;
       d.blend = impact_mode == 1 ? NGL_VK_BLEND_ALPHA : NGL_VK_BLEND_MARK;  // 1: plainly blended (a check)
       d.float_color = 1;  // the corners' red, green and blue as the vertex shader's floats (ImpactMarkMesh)
-      ++impactlog::drawn;
-      impactlog::marks += impact_indices / 6;
+      ImpactMarkLog::Shared().Drawn(impact_indices / 6);
       left_out["(of those, impactmark: impact marks drawn from this frame's corners)"]++;
     }
     if (camera->split) {  // [rexglue-native] 2026-11-09: kept in its player's part of the screen
@@ -2438,6 +2437,7 @@ void MakeSolids(const SolidFrame& in, const SolidOutput& out, size_t from, size_
         d.world_blend = 0;
         d.wheel_mark = 0;
         d.metal_sum = 0;
+        CornerLitDraw(d).TakeBackOwnLights();  // [split-sky] 2026-12-22
         d.color_twice = 1;
         d.cull = vk_cull;
         d.blended_cull = propeller ? 1u : 0u;
@@ -2489,6 +2489,7 @@ void MakeSolids(const SolidFrame& in, const SolidOutput& out, size_t from, size_
       d.wheel_mark = 0;
       d.metal_sum = 0;
       d.color_twice = 0;
+      CornerLitDraw(d).TakeBackOwnLights();  // [split-sky] 2026-12-22: the fog color takes their place in the slot
       d.simple_fog = 1;
       for (int c = 0; c < 3; ++c) d.simple_fog_color[c] = simple_fog.color[c];
       d.tint &= ~static_cast<uint32_t>(NGL_VK_TINT_ONE_SIDED | NGL_VK_TINT_OTHER_SIDE);
@@ -3455,6 +3456,9 @@ void SolidDraws(uint8_t* base, uint64_t frame, const Census& census, std::vector
   const std::unordered_set<CasterPlace, CasterPlaceHash>* caster_places =
       game_casters ? &GameCasterPlaces(base, census, world_scene) : nullptr;
   LogCount::CountFromNow(flicker_log);  // the take lines' totals
+  // cod3_debug_ngl_side is read once: what is counted for its lines and the number of solid threads go together
+  const bool debug_log = REXCVAR_GET(cod3_debug_ngl_side);
+  ImpactMarkLog::Shared().CountFromNow(debug_log);
   // fix A phase 1: the views' inputs, filled as they come; tr8 dual: also beside "old" (the port's inputs)
   takelight::BeginTake(base, world_scene, from_game || tr8::dual::On());
   // fix A phase A2: the kept sun record before each solid's fill (the game's draw order) and the fill's surfaces
@@ -3480,6 +3484,7 @@ void SolidDraws(uint8_t* base, uint64_t frame, const Census& census, std::vector
   solid_frame.from_game = from_game;
   solid_frame.common_sun = common_sun;
   solid_frame.flicker_log = flicker_log;
+  solid_frame.debug_log = debug_log;
   solid_frame.trace2_on = trace2_on;
   solid_frame.blended_only = blended_only;
   solid_frame.laps_on = laps_on;
@@ -3524,7 +3529,7 @@ void SolidDraws(uint8_t* base, uint64_t frame, const Census& census, std::vector
   TreeDraws(base, census, draws, left_out);
   PickCommonSun();  // rn57k: for the next frame's draws
   if (census.far_solids) left_out["(of the surfaces, from the far lists)"] = census.far_solids;
-  if (REXCVAR_GET(cod3_debug_ngl_side) && impactlog::Frame(frame, census.impact_nodes)) {  // impactmark: im1
+  if (ImpactMarkLog::Shared().Frame(frame, census.impact_nodes)) {  // impactmark: im1
     plain_mesh::Tally::Shared().Write(frame);  // and the plain meshes' line, over the same frames
   }
   // oldclasses batch 3: the world dynamic lights' non-finite count, every 5 s of real time while they are on (0 too,

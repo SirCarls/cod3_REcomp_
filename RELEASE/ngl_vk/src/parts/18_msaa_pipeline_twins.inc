@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 3934-4211 of the one-file version): the multisampled twins of the mesh, water and layer pipelines. */
+/* Part of ngl_vk.cpp (included there, in order; lines 3934-4211 of the one-file version): the multisampled twins of the mesh, water and layer pipelines. */
 
 /* [rexglue-native thread2] 2026-11-24: MSAA's twins made again at another sample count (ngl_vk_set_target_size steps
  * MSAA down when a new size is too large for its samples). A twin is the opaque mesh pipeline's create info with the
@@ -71,12 +71,12 @@ static int msaa_make_twins(void)
     if (!msaa_recipe.kept || vk.msaa_samples < 2u)
         return -1;
     if (make_mesh_vertex(&vertex_shader) ||     /* [rexglue-native thread2] 2026-12-01 weapon-p1: the builds */
-        make_mesh_fragment(vk.fabric_sets ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader)) {
-        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+        make_mesh_fragment(renderer.material_kinds.fabric_sets() ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader)) {
+        vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
         return -1;
     }
     /* the coverage build, as make_mesh_pipeline makes it (rn113b: told the new count by msaa_twin) */
-    if (vk.fabric_sets && make_mesh_fragment(MESH_COVERAGE, &vk.msaa_mesh_fragment))
+    if (renderer.material_kinds.fabric_sets() && make_mesh_fragment(MESH_COVERAGE, &vk.msaa_mesh_fragment))
         vk.msaa_mesh_fragment = VK_NULL_HANDLE;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertex_shader;
@@ -85,8 +85,8 @@ static int msaa_make_twins(void)
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
     /* [rexglue-native thread2] 2026-11-24 rz: as make_mesh_pipeline's stages (NULL in standard Z, as before) */
-    stages[0].pSpecializationInfo = reversed_depth_shaders();
-    stages[1].pSpecializationInfo = reversed_depth_shaders();
+    stages[0].pSpecializationInfo = renderer.depth_direction.shader_constants();
+    stages[1].pSpecializationInfo = renderer.depth_direction.shader_constants();
     info.stageCount = 2;
     info.pStages = stages;
     info.pVertexInputState = &msaa_recipe.vertex_input;
@@ -106,9 +106,9 @@ static int msaa_make_twins(void)
         msaa_twin(&info, &multisample, slot, *msaa_slot(slot));
         missing += *msaa_slot(slot) && !vk.msaa_twin[slot];
     }
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
-    vkDestroyShaderModule(vk.device, vk.msaa_mesh_fragment, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vk.msaa_mesh_fragment, NULL);
     vk.msaa_mesh_fragment = VK_NULL_HANDLE;
     return missing ? -1 : 0;
 }
@@ -136,12 +136,12 @@ static void make_water_msaa(void)
     VkPipelineDepthStencilStateCreateInfo depth = msaa_recipe.depth;
     VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 
-    if (vk.water_msaa_pipeline[0] || vk.water_msaa_pipeline[1] || !vk.device || vk.msaa_samples < 2u ||
+    if (vk.water_msaa_pipeline[0] || vk.water_msaa_pipeline[1] || !renderer.gpu.device() || vk.msaa_samples < 2u ||
         !vk.msaa_opaque_pass || !msaa_recipe.kept)
         return;
     if (make_mesh_vertex(&vertex_shader) ||
-        make_mesh_fragment(vk.fabric_sets ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader)) {
-        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+        make_mesh_fragment(renderer.material_kinds.fabric_sets() ? MESH_FABRIC : MESH_FOUR_SETS, &fragment_shader)) {
+        vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
         fprintf(stderr, "[ngl_vk] oldclasses batch 11: the water's MSAA shaders couldn't be made: no tail under "
                 "MSAA\n");
         return;
@@ -152,8 +152,8 @@ static void make_water_msaa(void)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
-    stages[0].pSpecializationInfo = reversed_depth_shaders();   /* as msaa_make_twins' stages */
-    stages[1].pSpecializationInfo = reversed_depth_shaders();
+    stages[0].pSpecializationInfo = renderer.depth_direction.shader_constants();   /* as msaa_make_twins' stages */
+    stages[1].pSpecializationInfo = renderer.depth_direction.shader_constants();
     raster.cullMode = VK_CULL_MODE_NONE;
     multisample.rasterizationSamples = (VkSampleCountFlagBits)vk.msaa_samples;
     blend_attachment.blendEnable = VK_TRUE;
@@ -184,8 +184,8 @@ static void make_water_msaa(void)
     }
     if (!vk.water_msaa_pipeline[0] || !vk.water_msaa_pipeline[1])
         fprintf(stderr, "[ngl_vk] oldclasses batch 11: a water MSAA pipeline couldn't be made: no tail under MSAA\n");
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
 }
 
 /* [acct2-bro] 2026-11-28 proven1128 (3): the second layers' pipeline for the multisampled first half
@@ -194,7 +194,7 @@ static void make_water_msaa(void)
  * writing depth, no culling (as the blended pipeline), at vk.msaa_samples into vk.msaa_opaque_pass, with the twins'
  * fragment shader (mesh.frag's coverage build with the fabric's sets: every sample, a blended draw being no
  * cut-out; the four-sets build without them). Not made without MSAA or the kept state: the layers then go into the
- * blended half, as before. Made with the camo twins (make_camo_pipelines), kept aside with them while MSAA steps
+ * blended half, as before. Made after the camos' (make_camo_paint), kept aside with them while MSAA steps
  * down (msaa_parts), let go with MSAA (msaa_free) and at shutdown. */
 static void make_layer_msaa(void)
 {
@@ -212,17 +212,18 @@ static void make_layer_msaa(void)
     /* [acct2-bro] 2026-11-28 rz-on-popv: and, reversed, REVERSED_DEPTH after the samples, as msaa_twin's
      * coverage stage takes them; standard Z: the samples alone, as before */
     VkSpecializationMapEntry entries[2] = { { 0, 0, sizeof(int32_t) },
-                                            { REVERSED_DEPTH_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
+                                            { DepthDirection::SHADER_CONSTANT_ID, sizeof(int32_t), sizeof(int32_t) } };
     int32_t values[2] = { (int32_t)vk.msaa_samples, 1 };
-    const uint32_t entry_count = reversed_depth_built ? 2u : 1u;
+    const uint32_t entry_count = renderer.depth_direction.is_reversed() ? 2u : 1u;
     VkSpecializationInfo special = { entry_count, entries, entry_count * sizeof(int32_t), values };
 
     make_water_msaa();  /* oldclasses batch 11: with it, whatever happens to it below */
-    if (vk.layer_msaa_pipeline || !vk.device || vk.msaa_samples < 2u || !vk.msaa_opaque_pass || !msaa_recipe.kept)
+    if (vk.layer_msaa_pipeline || !renderer.gpu.device() || vk.msaa_samples < 2u || !vk.msaa_opaque_pass ||
+        !msaa_recipe.kept)
         return;
     if (make_mesh_vertex(&vertex_shader) ||     /* [rexglue-native thread2] 2026-12-01 weapon-p1: the builds */
-        make_mesh_fragment(vk.fabric_sets ? MESH_COVERAGE : MESH_FOUR_SETS, &fragment_shader)) {
-        vkDestroyShaderModule(vk.device, vertex_shader, NULL);
+        make_mesh_fragment(renderer.material_kinds.fabric_sets() ? MESH_COVERAGE : MESH_FOUR_SETS, &fragment_shader)) {
+        vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
         fprintf(stderr, "[ngl_vk] proven1128: the second layers' MSAA shaders couldn't be made: they stay in the "
                 "blended half\n");
         return;
@@ -234,9 +235,10 @@ static void make_layer_msaa(void)
     stages[1].module = fragment_shader;
     stages[1].pName = "main";
     /* [acct2-bro] 2026-11-28 rz-on-popv: the vertex stage and the four-sets build as the twins' (rz's
-     * reversed_depth_shaders: NULL in standard Z, as before) */
-    stages[0].pSpecializationInfo = reversed_depth_shaders();
-    stages[1].pSpecializationInfo = vk.fabric_sets ? &special : reversed_depth_shaders();
+     * constants: NULL in standard Z, as before) */
+    stages[0].pSpecializationInfo = renderer.depth_direction.shader_constants();
+    stages[1].pSpecializationInfo = renderer.material_kinds.fabric_sets() ? &special
+                                                                          : renderer.depth_direction.shader_constants();
     raster.cullMode = VK_CULL_MODE_NONE;
     multisample.rasterizationSamples = (VkSampleCountFlagBits)vk.msaa_samples;
     blend_attachment.blendEnable = VK_TRUE;
@@ -266,8 +268,8 @@ static void make_layer_msaa(void)
         fprintf(stderr, "[ngl_vk] proven1128: the second layers' MSAA pipeline couldn't be made: they stay in the "
                 "blended half\n");
     }
-    vkDestroyShaderModule(vk.device, vertex_shader, NULL);
-    vkDestroyShaderModule(vk.device, fragment_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), vertex_shader, NULL);
+    vkDestroyShaderModule(renderer.gpu.device(), fragment_shader, NULL);
 }
 
 /* [acct2-bro] 2026-11-28 proven1128 (3): a world's second layer (ngl_vk.h ngl_vk_set_msaa_layers): blended by its

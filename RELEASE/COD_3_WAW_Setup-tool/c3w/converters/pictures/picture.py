@@ -1,9 +1,10 @@
 """One picture read from a source file, in a form our own files can store."""
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 from ..errors import ConversionError
+from .finish import Finish
 from .pixel_format import PixelFormat, full_level_count
 from ..safety_limits import SafetyLimits
 
@@ -34,6 +35,8 @@ class Picture:
             raise ConversionError("a level of the wrong size")
         if sum(size[2] for size in sizes) > SafetyLimits.LARGEST_MAP_BYTES:
             raise ConversionError(f"over {SafetyLimits.LARGEST_MAP_BYTES >> 20} MB")
+
+    finish: Optional[Finish] = None       # set for a pattern that has to be put on the gun in a way of its own
 
     @property
     def stored_bytes(self) -> int:

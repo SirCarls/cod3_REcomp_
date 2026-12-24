@@ -1,2 +1,46 @@
 # Codegen overrides for CoD Classic's game_sp.xdl (from its Xbox Live Arcade package). [acct2-uo]
 # How each one was found: dev/agents/acct2-uo/NOTES.md.
+
+# [codclassic] 2026-12-08 Function starts the codegen missed, found before a run reached them
+# (W/codclassic/scripts/missed_starts.py: code addresses the module takes as values, each right after an
+# unconditional branch or bctr). Run codclassic r1 hit the first one at `devmap training`: "[FATAL] Call to invalid or
+# unregistered function at guest address 0x8706AE18".
+[functions]
+0x8706AE18 = {}  # lis+addi from 0x8706AFE4 and 0x8706B058 (passed as a callback); run r1
+0x8707CA50 = {}  # in the function table at 0x8700E180 (twice)
+0x87085BB0 = {}  # in the function table at 0x8700E180 (0x8700E1F8)
+0x87049FA8 = {}  # in the function table at 0x870C27F0
+0x8703CEE0 = {}  # in the function table at 0x870C27F0 (a one-branch stub)
+# [codclassic] 2026-12-08 engine-call stubs (lis r11 / li r3,N / lwz r11 / mtctr / bctr), each right after the previous
+# stub's bctr, reached only through tables (run r5: cgame 0x85036D68). Found by W/codclassic/scripts/stub_starts.py.
+0x87062678 = {}
+0x87062810 = {}
+0x87062B10 = {}
+0x87062B40 = {}
+0x87062B58 = {}
+0x87062B70 = {}
+0x87063950 = {}
+0x8706AD98 = {}
+0x8706ADC8 = {}
+0x8706ADD8 = {}
+0x8706ADE8 = {}
+0x8706ADF8 = {}
+0x8706AE08 = {}
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x8703B980 = {}  # in data at 0x87004B5C
+0x8703BA88 = {}  # in data at 0x87004B70
+0x8703BB90 = {}  # in data at 0x87004B84
+0x87095238 = {}  # in data at 0x87013358
+0x870952E0 = {}  # in data at 0x870165E0
+0x870956CC = {}  # in data at 0x87016608
+0x870A2C14 = {}  # in data at 0x870133D0
+0x870AACB8 = {}  # in data at 0x870134B0
+0x870AAF0C = {}  # in data at 0x870134D8
+0x870AE594 = {}  # in data at 0x870135E0
+0x870AE5A4 = {}  # in data at 0x870135E8
+0x870B02B0 = {}  # in data at 0x87013610
+0x870B19A4 = {}  # in data at 0x87013640
+0x870B1F94 = {}  # in data at 0x87013680
+0x870B26DC = {}  # in data at 0x870136A8
+0x870B2854 = {}  # in data at 0x870136B8

@@ -33,6 +33,7 @@
 #include <rex/logging.h>
 
 #include "game/addresses.h"
+#include "game/fov.h"  // ViewReference: what the game compares this view's FOV with
 #include "game/guest.h"
 #include "game/hud_area.h"  // [thread2 hudarea] 2026-12-01 the shape cgame's fov_x is for follows the player's HUD area
 #include "game/ultrawide.h"
@@ -73,6 +74,15 @@ constexpr uint32_t kCgStride = 0x16D0;
 constexpr uint32_t kWidescreen = 0x82A0DEDC;  // vmCvar 0x82A0DED0 (addresses.h ultrawide) + 0xC
 constexpr uint32_t kScreenScale = 0x82A98D70;  // CG_FillRect 0x82433810 and 0x82439530: [client x 0x2F] floats
 constexpr uint32_t kScreenScaleStride = 0xBC;
+#endif
+// What CG_CalcFov makes of the zoom (for the log): the controller's look speed, per client in the refdef's block, and
+// the models' detail distance, one for the view being drawn.
+#if defined(COD3_MP)
+constexpr uint32_t kLookSpeed = 0x82C7E870;
+constexpr uint32_t kDetailDistance = 0x825D74E8;
+#else
+constexpr uint32_t kLookSpeed = 0x82A99F90;
+constexpr uint32_t kDetailDistance = 0x825CE5F8;
 #endif
 constexpr uint32_t kRefX = 0, kRefY = 4, kRefW = 8, kRefH = 12, kRefFovX = 16, kRefFovY = 20;
 
@@ -129,9 +139,10 @@ double FovXFor(double fov_y, double shape) {
 }
 
 // Once a second per view (cod3_debug_view_shape).
+constexpr uint32_t kLogShape = 0, kLogMountedBar = 1, kLogZoom = 2, kLogKinds = 3;
 bool LogNow(uint32_t client, uint32_t what) {
-  if (!REXCVAR_GET(cod3_debug_view_shape) || client >= 4 || what >= 2) return false;
-  static std::chrono::steady_clock::time_point next[2][4];
+  if (!REXCVAR_GET(cod3_debug_view_shape) || client >= 4 || what >= kLogKinds) return false;
+  static std::chrono::steady_clock::time_point next[kLogKinds][4];
   const auto now = std::chrono::steady_clock::now();
   if (now < next[what][client]) return false;
   next[what][client] = now + std::chrono::seconds(1);
@@ -155,10 +166,17 @@ thread_local bool t_in_mounted_crosshair = false;
 #endif
 REX_EXTERN(COD3_CG_CALC_FOV_IMP);
 REX_HOOK_RAW(COD3_CG_CALC_FOV) {
-  COD3_CG_CALC_FOV_IMP(ctx, base);
-  if (REXCVAR_GET(cod3_debug_cgame_fov_x_game)) return;
+  {
+    cod3::fov::ViewReference reference(base);  // 2026-12-23: this view's own un-zoomed FOV while the game compares
+    COD3_CG_CALC_FOV_IMP(ctx, base);
+  }
   const View v = CurrentView(base);
   if (!v.ok) return;
+  if (LogNow(v.client, kLogZoom))
+    REXLOG_INFO("cod3: view zoom: view {} fov_x {:.2f} fov_y {:.2f}, look speed {:.3f}, model detail distance {:.3f}",
+                v.client, g::ReadF32(base, v.refdef + kRefFovX), g::ReadF32(base, v.refdef + kRefFovY),
+                g::ReadF32(base, kLookSpeed + v.client * kCgStride), g::ReadF32(base, kDetailDistance));
+  if (REXCVAR_GET(cod3_debug_cgame_fov_x_game)) return;
   const float fov_x = g::ReadF32(base, v.refdef + kRefFovX), fov_y = g::ReadF32(base, v.refdef + kRefFovY);
   if (!(fov_y > 1.0f && fov_y < 179.0f) || !std::isfinite(fov_x)) return;
   const double game = GameShape(base, v), hud = HudShape(base, v);
@@ -169,7 +187,7 @@ REX_HOOK_RAW(COD3_CG_CALC_FOV) {
   const double wanted = FovXFor(fov_y, hud) + wobble;
   if (!(wanted > 1.0 && wanted < 179.0)) return;
   g::WriteF32(base, v.refdef + kRefFovX, float(wanted));
-  if (LogNow(v.client, 0))
+  if (LogNow(v.client, kLogShape))
     REXLOG_INFO("cod3: view shape: view {} game {:.3f} drawn {:.3f} HUD {:.3f}{}; fov_y {:.2f}, fov_x {:.2f} -> "
                 "{:.2f}",
                 v.client, game, DrawnShape(base, v), hud, HudSqueezed() ? " (HUD kept 16:9)" : "", fov_y, fov_x,
@@ -221,7 +239,7 @@ REX_HOOK_RAW(COD3_FILL_RECT) {
   const double x0 = ctx.f1.f64, y0 = ctx.f2.f64;
   ctx.f1.f64 = x0 + dx;
   ctx.f2.f64 = y0 + dy;
-  if ((dx != 0.0 || dy != 0.0) && LogNow(v.client, 1))
+  if ((dx != 0.0 || dy != 0.0) && LogNow(v.client, kLogMountedBar))
     REXLOG_INFO("cod3: view shape: view {} mounted crosshair bar {:.1f},{:.1f} -> {:.1f},{:.1f} (view {} {} {}x{})",
                 v.client, x0, y0, ctx.f1.f64, ctx.f2.f64, v.x, v.y, v.w, v.h);
   COD3_FILL_RECT_IMP(ctx, base);

@@ -233,6 +233,7 @@ Clang 19 or newer is needed. Clang 18 can't build the SDK against GCC's C++ libr
 - [CoD3Recomp](https://github.com/FrankHUN88453/CoD3Recomp), for cross-checks and the script-thread approach.
 - [OpenAssetTools](https://github.com/Laupetin/OpenAssetTools), for World at War formats.
 - [Barlow](https://github.com/jpt/barlow) (SIL Open Font License), the settings window's font.
+- [tkinterdnd2](https://github.com/Eliav2/tkinterdnd2) (MIT, Copyright (c) 2020 Philippe Gagné) and the [tkdnd](https://github.com/petasis/tkdnd) library in it (Tcl/Tk style licence, George Petasis and the National Centre for Scientific Research "Demokritos"): dropping files onto the **Camos & gloves** page. The setup tool downloads them when you ask for it.
 - [waifu2x](https://github.com/nagadomi/waifu2x) and [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan) (MIT), the optional texture upscaling.
 - Everything else used is listed in [docs/SOURCES.md](docs/SOURCES.md).
 

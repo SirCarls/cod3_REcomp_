@@ -21,6 +21,7 @@ namespace split_screen {
 // A view's rectangle in the scene: x, y, width, height.
 using ViewRect = std::array<int32_t, 4>;
 
+// A width and height in pixels.
 struct PictureSize {
   int32_t width = 0, height = 0;
 };
@@ -32,6 +33,7 @@ struct PicturePart {
   bool operator==(const PicturePart&) const = default;
 };
 
+// Where each player's view is in the picture, from its rectangle in the scene.
 class ViewPlaces {
  public:
   ViewPlaces(PictureSize scene, PictureSize picture) : scene_(scene), picture_(picture) {}
@@ -82,10 +84,19 @@ class ViewPlaces {
   // The view's left, top, right and bottom edge as fractions of the picture.
   std::array<float, 4> Fractions(const ViewRect& view) const;
 
+  // The parts of the picture where the view is seen, each as left, top, right and bottom in fractions of the picture:
+  // what a post effect of this view may cover. None for a rectangle that isn't a player's view, or a covered one.
+  std::vector<std::array<float, 4>> SeenFractions(const ViewRect& view) const;
+
+  // The parts of the picture that no view shows, each as left, top, right and bottom in fractions of the picture: the
+  // consoles leave these black. None when the frame is one view over all of it.
+  std::vector<std::array<float, 4>> BarFractions() const;
+
   // For the log: every view's rectangle and the scene's size, the same text whatever order the views came in.
   std::string Text() const;
 
  private:
+  // A view's rectangle and the parts of the picture where it shows.
   struct Place {
     ViewRect view;
     std::vector<PicturePart> seen;

@@ -15,8 +15,19 @@ bool SameRules(const PrepareRules& a, const PrepareRules& b) {
 
 }  // namespace
 
-CamoStore::CamoStore(TextureMaker* maker, const std::filesystem::path& folder, Log log, PictureUse use)
-    : maker_(maker), log_(std::move(log)), reader_(folder, use) {}
+CamoLayer LiveCamo::LayerNow() const {
+  CamoLayer layer;
+  layer.colour = ColourNow();
+  layer.specular = maps.specular, layer.environment = maps.environment, layer.glow = maps.glow;
+  layer.scale = scale;
+  layer.pattern = motion.pattern().so_far();
+  layer.glow_first = motion.glow_first().so_far(), layer.glow_second = motion.glow_second().so_far();
+  layer.is_paint = maps.specular == 0;
+  return layer;
+}
+
+CamoStore::CamoStore(TextureMaker* maker, const std::filesystem::path& folder, Log log)
+    : maker_(maker), log_(std::move(log)), reader_(folder) {}
 
 // The player's cap and the GPU's limit, whichever is smaller (0 means no limit); blocks only while the GPU takes them.
 PrepareRules CamoStore::RulesNow(const StoreSettings& settings) const {
@@ -60,18 +71,23 @@ void CamoStore::BeginFrame(const StoreSettings& settings, double seconds_since_l
 
 // Debug: where each moving camo a gun wears stands, with the real time it has moved for. A check made from two of
 // these lines (place against time) holds at any frame rate, whenever the lines happen to be written. The count of
-// drawn frames lets the same two lines say what the frame rate was while the camo moved.
+// drawn frames lets the same two lines say what the frame rate was while the camo moved. A glow's two copies have
+// places of their own.
 void CamoStore::LogMotion(double speed_scale) {
   seconds_since_motion_lines_ = 0;
   for (const auto& [id, camo] : live_) {
     if (!WornLately(camo) || !camo.motion.is_moving()) continue;
-    char place[200];
+    const CamoLayer layer = camo.LayerNow();
+    char place[200], glow[120] = "";
     std::snprintf(place, sizeof place,
                   " moving: %.4f s, offset %.4f %.4f, frame %u of %zu, speed %.2f, drawn frame %llu",
-                  camo.motion.seconds_advanced(), double(camo.motion.offset_u()), double(camo.motion.offset_v()),
-                  camo.motion.frame(), camo.colour_frames.size(), speed_scale,
+                  camo.motion.seconds_advanced(), double(layer.pattern.right), double(layer.pattern.down),
+                  camo.motion.frame(), camo.maps.colour_frames.size(), speed_scale,
                   static_cast<unsigned long long>(frame_));
-    log_(id + place);
+    if (layer.glow)
+      std::snprintf(glow, sizeof glow, ", glow at %.4f %.4f and %.4f %.4f", double(layer.glow_first.right),
+                    double(layer.glow_first.down), double(layer.glow_second.right), double(layer.glow_second.down));
+    log_(id + place + glow);
   }
 }
 
@@ -122,15 +138,17 @@ void CamoStore::StartNextUpload(uint64_t cache_bytes) {
   upload_->id = std::move(outcome->id);
   upload_->prepared = std::move(*outcome->camo);
   upload_->description = upload_->prepared.Description();
+  upload_->made.maps.colour_frames.resize(upload_->prepared.maps.colour_frames.size());
 }
 
 // Hands the next pictures to the renderer, as many as this frame's allowance lets through.
 void CamoStore::ContinueUpload() {
-  std::vector<GpuPicture>& frames = upload_->prepared.colour_frames;
+  CamoMaps<GpuPicture>& pictures = upload_->prepared.maps;
   LiveCamo& made = upload_->made;
-  while (made.colour_frames.size() < frames.size()) {
-    GpuPicture& picture = frames[made.colour_frames.size()];
+  for (; upload_->next_map < pictures.size(); ++upload_->next_map) {
+    GpuPicture& picture = pictures.At(upload_->next_map);
     const uint64_t bytes = picture.Bytes();
+    if (bytes == 0) continue;   // the camo has no such map
     if (!pacer_.Allows(bytes)) return;
     const MakeOutcome outcome = maker_->Make(picture);
     pacer_.Spent(bytes);
@@ -138,7 +156,7 @@ void CamoStore::ContinueUpload() {
       AbandonUpload(WhyItFailed(outcome, picture), std::max(picture.width, picture.height));
       return;
     }
-    made.colour_frames.push_back(outcome.texture);
+    made.maps.At(upload_->next_map) = outcome.texture;
     made.bytes += bytes;
     picture = GpuPicture();   // the renderer has its own copy now
   }
@@ -148,10 +166,8 @@ void CamoStore::ContinueUpload() {
 void CamoStore::FinishUpload() {
   const PreparedCamo& prepared = upload_->prepared;
   LiveCamo& made = upload_->made;
-  made.mean = prepared.mean;
   made.scale = prepared.scale;
-  made.motion = CamoMotion(prepared.crawl_u, prepared.crawl_v, uint32_t(made.colour_frames.size()),
-                           prepared.frames_per_second);
+  made.motion = CamoMotion(prepared.speeds, uint32_t(made.maps.colour_frames.size()));
   made.last_worn_frame = frame_;
   live_[upload_->id] = std::move(made);
   ++counts_.made;
@@ -238,7 +254,8 @@ void CamoStore::GiveBackUnwornPastCache(uint64_t cache_bytes) {
 }
 
 void CamoStore::GiveBack(const LiveCamo& camo) {
-  for (uint32_t texture : camo.colour_frames) maker_->Free(texture);
+  for (size_t place = 0; place < camo.maps.size(); ++place)
+    if (const uint32_t texture = camo.maps.At(place)) maker_->Free(texture);
 }
 
 void CamoStore::GiveBackEverything() {

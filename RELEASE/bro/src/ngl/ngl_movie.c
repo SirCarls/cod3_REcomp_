@@ -68,6 +68,7 @@
 #include "ngl_frame_clock.h"
 #include "ngl_texture.h"            /* the locked picture the decoder writes into */
 #include "ngl_movie.h"
+#include "bro_viewstate.h"          /* [waw-decomp/bro1] 2026-12-01 P9 (BRO_VIEWSTATE_CHECK=1) */
 
 /* The game's code and data (the campaign program). */
 #define MOVIE_DECODER        0x000CE210u    /* the movie's vtable +8: decode the next picture */
@@ -106,6 +107,8 @@ static int64_t last_lead;       /* the lead the last early picture got (for the 
 static uint32_t recent[RECENT]; /* the last decodes' times (us), all films */
 static unsigned recent_count, recent_next;
 static int64_t show_at;         /* the decoded picture goes on the screen at this host time (0: none waiting) */
+/* [waw-decomp/bro1] 2026-12-01 P9: the frame show_at was last set in */
+static struct bro_viewstate_slot vs_show = { .name = "movie picture show time (ngl_movie.c)" };
 static int picture_new;         /* a picture has been decoded since the last frame was drawn */
 /* the picture before it, copied before the decoder wrote over it, shown until show_at (bb3) */
 static struct {
@@ -265,7 +268,7 @@ static void decode_when_due(void)
     int gated = setting && !ngl_frame_clock_paced(), extra;
     /* [acct2-bro] 2026-11-14: in the full-screen film loop, with the port pacing the frames, decode ahead of the
      * picture's time and hold the frame's picture until then (see the top of the file) */
-    int64_t lead = gated && back == FULL_SCREEN_RETURN ? picture_lead() : 0, picture_due, started;
+    int64_t lead = gated && back == FULL_SCREEN_RETURN ? picture_lead() : 0, picture_due, started, pending;
 
     if (skip) {
         static unsigned skipped_calls;
@@ -290,6 +293,7 @@ static void decode_when_due(void)
         return;
     }
     picture_due = due;                      /* [acct2-bro] 2026-11-14: this picture's time (0: the first) */
+    pending = show_at;                      /* [waw-decomp/bro1] 2026-12-01 P9: a picture not on the screen yet */
     before.valid = 0;
     if (lead && picture_due > now) {        /* early: keep the picture on the screen until the new one's time */
         uint32_t buffer, width, height, pitch;
@@ -328,7 +332,20 @@ static void decode_when_due(void)
         if (recent_count < RECENT)
             recent_count++;
     }
+    if (pending && bro_viewstate_on()) {
+        /* [waw-decomp/bro1] 2026-12-01 P9 cross-frame: the picture decoded in an earlier frame for its own time was
+         * still waiting when this frame decoded the next one, which takes over show_at: shown late from the copy
+         * (before) when this one is early, never shown when it is late */
+        char what[200];
+
+        snprintf(what, sizeof what, "movie 0x%08X: the picture decoded in frame %lu, due in %.1f ms, not shown yet "
+                 "when the next was decoded: %s", movie, bro_viewstate_written_frame(&vs_show),
+                 (double)(pending - now_ns()) / 1e6, before.valid ? "shown late from the copy" : "never shown");
+        bro_viewstate_mismatch_kind(&vs_show, BRO_MISMATCH_FRAME, what);
+    }
     if (lead && picture_due) {
+        if (bro_viewstate_on())
+            bro_viewstate_write(&vs_show, movie, BRO_PASS_GAME);
         show_at = picture_due;              /* the frame shows it at its time (ngl_movie_show_at), if still ahead */
         last_lead = lead;
         if (picture_due > now_ns())

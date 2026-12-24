@@ -13,6 +13,7 @@ from ...byte_cursor import ByteCursor
 
 
 class DdsReader:
+    """Reads a .dds picture, block-compressed or not."""
     MAGIC = b"DDS "
     HEADER_BYTES = 128            # the magic and the 124-byte header
     EXTRA_HEADER_BYTES = 20       # the "DX10" header that follows it in newer files

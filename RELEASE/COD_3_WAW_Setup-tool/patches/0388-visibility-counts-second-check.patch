@@ -1,0 +1,709 @@
+Visibility counts and cube pictures: seven faults that a code check found in 0383, 0385 and 0386. [exact math] 2026-12-23
+
+Counts (SampleCounter, Vulkan and Direct3D 12 unless said otherwise):
+- A new drawing resolution in play left the divisor of the old one, so each count was off by the ratio of the two until the
+  game was started again. The counter is now told, and keeps what it counted before in the console's own samples.
+- Vulkan: a submission that could not be closed stays open for more drawing, but counting had stopped for the rest of it.
+  ClosingSubmission lets it go on, whichever way EndSubmission returns.
+- Tests stayed open for good when the counts were switched off in the middle of them, or when a game left a level before
+  their end; the card then counted without a reader. They are forgotten when switched off, and once other data lies where
+  their begin report was. Direct3D writes nothing there between begin and end (Call of Duty 2's library, sub_820A9958).
+- Vulkan without the compute step for gamma: its full-screen draw was counted if a test was open over the end of a frame.
+Pictures (Vulkan):
+- 2D pictures read with the gradients of a register got the horizontal and the vertical one in each other's place.
+- anisotropic_override (4x by default) also took 3D and cube pictures, which are read at a level of detail since 0385 and
+  0386. Anisotropic filtering does nothing there, but the setting that comes with it blended between levels where the game
+  asks for one level. Such pictures now keep the filter that the game sets.
+Unit tests: tests/unit/graphics/sample_counter_test.cpp. Proof: P/dev/agents/nglvk-oop/LIGHT-FLARES.md, "Second check".
+
+diff --git a/include/rex/graphics/sample_counter.h b/include/rex/graphics/sample_counter.h
+--- a/include/rex/graphics/sample_counter.h
++++ b/include/rex/graphics/sample_counter.h
+@@ -19,6 +19,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include <rex/memory.h>
+@@ -59,6 +60,14 @@
+   // open.
+   void RequestReport(uint32_t address);
+ 
++  // Another drawing resolution. Every submission must have completed: what was
++  // counted so far belongs to the old resolution.
++  void SetHostSamplesPerSample(uint32_t host_samples_per_sample);
++
++  // For reports that somebody else answers: the ends of the open tests won't
++  // come here. A submission must be open if one was when counting began.
++  void ForgetOpenTests();
++
+   // What happens to the submissions that the commands go to.
+   void SubmissionStarted(uint64_t submission);
+   void SubmissionEnding();
+@@ -91,7 +100,28 @@
+     SampleCounter* interrupted_counter_;  // null if it wasn't counting
+   };
+ 
++  // The attempt to close a submission, which can fail and leave it open for more
++  // drawing. Counting stops when the attempt begins and goes on after a failed
++  // one. `counter` may be null; `submission_open` is read again at the end.
++  class ClosingSubmission {
++   public:
++    ClosingSubmission(SampleCounter* counter, const bool& submission_open);
++    ~ClosingSubmission();
++    ClosingSubmission(const ClosingSubmission&) = delete;
++    ClosingSubmission& operator=(const ClosingSubmission&) = delete;
++
++   private:
++    SampleCounter* counter_;
++    const bool& submission_open_;
++  };
++
+  private:
++  // A test that has begun and not ended.
++  struct OpenTest {
++    uint32_t begin_report;                    // its address
++    std::optional<uint32_t> samples_written;  // what the report says, once it has arrived
++  };
++
+   // Something to do once a submission has completed.
+   struct Step {
+     enum class Kind { kAddQuery, kWriteReport };
+@@ -103,26 +133,34 @@
+   // Asking takes about a microsecond, a frame several thousand.
+   static constexpr std::chrono::microseconds kTimeBetweenLooks{250};
+ 
++  void CountForOpenTests();
+   void StartCounting();
+   void StopCounting();
+   // Keeps `open_tests_` up to date. Returns whether a test ends with this
+   // report.
+   bool FollowTests(uint32_t address);
++  std::vector<OpenTest>::iterator FindOpenTest(uint32_t begin_report);
++  // A game may never end a test, for one when it leaves a level. Direct3D keeps
++  // the begin report until it has read the end, so once other data is in its
++  // place no end will come.
++  void ForgetAbandonedTests();
+   bool IsMarkedUnfinished(uint32_t address) const;
+-  void WriteReport(uint32_t address) const;
++  uint32_t samples_so_far() const;
++  void WriteReport(uint32_t address);
+ 
+   memory::Memory& memory_;
+   std::unique_ptr<HostSampleQueries> queries_;
+   uint32_t host_samples_per_sample_;
+ 
+-  std::vector<uint32_t> open_tests_;  // the addresses of their begin reports
+-  bool counting_ = false;             // `next_query_` is counting now
++  std::vector<OpenTest> open_tests_;
++  bool counting_ = false;  // `next_query_` is counting now
+   uint32_t next_query_ = 0;
+   uint32_t queries_in_use_ = 0;  // started and not read yet
+   bool out_of_queries_logged_ = false;
+ 
+   std::deque<Step> steps_;
+-  uint64_t host_samples_ = 0;  // of all queries read so far
++  uint64_t samples_before_ = 0;  // the console's, from before the last change of resolution
++  uint64_t host_samples_ = 0;    // of all queries read since
+   uint64_t current_submission_ = 0;
+   uint64_t last_completed_submission_ = 0;
+   uint64_t last_ended_test_submission_ = 0;
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -157,8 +157,11 @@
+ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                uint32_t packet, uint32_t count) {
+   // gpu_skip_drawing: nothing is drawn, so the tests get the made-up count.
+-  if (!REXCVAR_GET(occlusion_query_enable) || !sample_counter_ || census::SkipDrawing() ||
+-      !BeginSubmission(true)) {
++  const bool use_real_counts = REXCVAR_GET(occlusion_query_enable) && !census::SkipDrawing();
++  if (sample_counter_ && !use_real_counts) {
++    sample_counter_->ForgetOpenTests();
++  }
++  if (!use_real_counts || !sample_counter_ || !BeginSubmission(true)) {
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+   assert_true(count == 1);
+@@ -3633,6 +3636,9 @@
+   // Ranges written by scaled resolves have been invalidated in the shared
+   // memory, request vertex buffers again.
+   InvalidateAllVertexBufferResidency();
++  if (sample_counter_) {
++    sample_counter_->SetHostSamplesPerSample(new_scale_x * new_scale_y);
++  }
+   // Only used for downscaling scaled resolves for readback, recreated when
+   // needed. The resolve readback buffers themselves contain unscaled data, and
+   // are kept.
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -1508,7 +1508,7 @@
+               if (instr.attributes.use_register_gradients) {
+                 for (uint32_t i = 0; i < 2; ++i) {
+                   spv::Id register_gradient_3d = builder_->createLoad(
+-                      i ? var_main_tfetch_gradients_h_ : var_main_tfetch_gradients_v_,
++                      i ? var_main_tfetch_gradients_v_ : var_main_tfetch_gradients_h_,
+                       spv::NoPrecision);
+                   spv::Id register_gradient_x =
+                       builder_->createCompositeExtract(register_gradient_3d, type_float_, 0);
+diff --git a/src/graphics/sample_counter.cpp b/src/graphics/sample_counter.cpp
+--- a/src/graphics/sample_counter.cpp
++++ b/src/graphics/sample_counter.cpp
+@@ -14,6 +14,7 @@
+ #include <cstring>
+ #include <utility>
+ 
++#include <rex/assert.h>
+ #include <rex/graphics/gpu_progress.h>
+ #include <rex/graphics/gpu_stats.h>
+ #include <rex/graphics/xenos.h>
+@@ -28,6 +29,14 @@
+ // one from the begin this far behind the one from the end.
+ constexpr uint32_t kBeginReportOffset = sizeof(xenos::xe_gpu_depth_sample_counts);
+ 
++// The console's GPU counts in two halves, A and B, which Direct3D adds up. Half
++// of the sum in each can never look like the "unfinished" mark.
++struct SampleHalves {
++  explicit SampleHalves(uint32_t samples) : a(samples / 2), b(samples - samples / 2) {}
++  le<uint32_t> a;
++  le<uint32_t> b;
++};
++
+ }  // namespace
+ 
+ SampleCounter::SampleCounter(memory::Memory& memory, std::unique_ptr<HostSampleQueries> queries,
+@@ -36,6 +45,18 @@
+       queries_(std::move(queries)),
+       host_samples_per_sample_(std::max(host_samples_per_sample, uint32_t(1))) {}
+ 
++void SampleCounter::SetHostSamplesPerSample(uint32_t host_samples_per_sample) {
++  assert_true(steps_.empty());
++  samples_before_ += host_samples_ / host_samples_per_sample_;
++  host_samples_ = 0;
++  host_samples_per_sample_ = std::max(host_samples_per_sample, uint32_t(1));
++}
++
++void SampleCounter::ForgetOpenTests() {
++  StopCounting();
++  open_tests_.clear();
++}
++
+ void SampleCounter::RequestReport(uint32_t address) {
+   const bool test_ends = FollowTests(address);
+   StopCounting();
+@@ -44,16 +65,13 @@
+     last_ended_test_submission_ = current_submission_;
+     stats::Add(stats::Counter::kOcclusionQueries);
+   }
+-  if (!open_tests_.empty()) {
+-    StartCounting();
+-  }
++  CountForOpenTests();
+ }
+ 
+ void SampleCounter::SubmissionStarted(uint64_t submission) {
+   current_submission_ = submission;
+-  if (!open_tests_.empty()) {
+-    StartCounting();
+-  }
++  ForgetAbandonedTests();
++  CountForOpenTests();
+ }
+ 
+ void SampleCounter::SubmissionEnding() { StopCounting(); }
+@@ -92,6 +110,12 @@
+   return true;
+ }
+ 
++void SampleCounter::CountForOpenTests() {
++  if (!open_tests_.empty()) {
++    StartCounting();
++  }
++}
++
+ void SampleCounter::StartCounting() {
+   if (counting_) {
+     return;
+@@ -120,8 +144,7 @@
+ }
+ 
+ bool SampleCounter::FollowTests(uint32_t address) {
+-  const uint32_t begin_report = address + kBeginReportOffset;
+-  const auto begun = std::find(open_tests_.begin(), open_tests_.end(), begin_report);
++  const auto begun = FindOpenTest(address + kBeginReportOffset);
+   if (begun != open_tests_.end()) {
+     open_tests_.erase(begun);
+     return true;
+@@ -129,12 +152,30 @@
+   if (IsMarkedUnfinished(address)) {
+     return true;
+   }
+-  if (std::find(open_tests_.begin(), open_tests_.end(), address) == open_tests_.end()) {
+-    open_tests_.push_back(address);
++  if (FindOpenTest(address) == open_tests_.end()) {
++    open_tests_.push_back({address, std::nullopt});
+   }
+   return false;
+ }
+ 
++std::vector<SampleCounter::OpenTest>::iterator SampleCounter::FindOpenTest(uint32_t begin_report) {
++  return std::find_if(open_tests_.begin(), open_tests_.end(), [begin_report](const OpenTest& test) {
++    return test.begin_report == begin_report;
++  });
++}
++
++void SampleCounter::ForgetAbandonedTests() {
++  std::erase_if(open_tests_, [this](const OpenTest& test) {
++    if (!test.samples_written) {
++      return false;  // its report is still on the way
++    }
++    const auto* report =
++        memory_.TranslatePhysical<const xenos::xe_gpu_depth_sample_counts*>(test.begin_report);
++    const SampleHalves written(*test.samples_written);
++    return report->ZPass_A != written.a || report->ZPass_B != written.b;
++  });
++}
++
+ bool SampleCounter::IsMarkedUnfinished(uint32_t address) const {
+   // Direct3D writes this mark into the end report before asking for it, to see
+   // when it has arrived. Its bytes are the other way round than in the counts.
+@@ -145,21 +186,27 @@
+          report->ZFail_A == kUnfinished || report->ZFail_B == kUnfinished;
+ }
+ 
+-void SampleCounter::WriteReport(uint32_t address) const {
+-  const uint32_t samples = uint32_t(host_samples_ / host_samples_per_sample_);
+-  // The console's GPU counts in two halves, A and B, which Direct3D adds up.
+-  // Half of the sum in each can never look like the "unfinished" mark.
+-  const le<uint32_t> halves[] = {samples / 2, samples - samples / 2};
++uint32_t SampleCounter::samples_so_far() const {
++  return uint32_t(samples_before_ + host_samples_ / host_samples_per_sample_);
++}
++
++void SampleCounter::WriteReport(uint32_t address) {
++  const uint32_t samples = samples_so_far();
++  const SampleHalves halves(samples);
+   auto* report = memory_.TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address);
+   // Direct3D takes the report for finished once any mark in it is gone, so the
+   // pair that it adds up comes first, and both halves in one write.
+-  std::memcpy(&report->ZPass_A, halves, sizeof(halves));
++  std::memcpy(&report->ZPass_A, &halves, sizeof(halves));
+   std::atomic_thread_fence(std::memory_order_release);
+-  std::memcpy(&report->Total_A, halves, sizeof(halves));
++  std::memcpy(&report->Total_A, &halves, sizeof(halves));
+   report->ZFail_A = 0;
+   report->ZFail_B = 0;
+   report->StencilFail_A = 0;
+   report->StencilFail_B = 0;
++  const auto test = FindOpenTest(address);
++  if (test != open_tests_.end()) {
++    test->samples_written = samples;
++  }
+ }
+ 
+ SampleCounter::UncountedDraws::UncountedDraws(SampleCounter* counter)
+@@ -175,4 +222,18 @@
+   }
+ }
+ 
++SampleCounter::ClosingSubmission::ClosingSubmission(SampleCounter* counter,
++                                                    const bool& submission_open)
++    : counter_(counter), submission_open_(submission_open) {
++  if (counter_) {
++    counter_->SubmissionEnding();
++  }
++}
++
++SampleCounter::ClosingSubmission::~ClosingSubmission() {
++  if (counter_ && submission_open_) {
++    counter_->CountForOpenTests();
++  }
++}
++
+ }  // namespace rex::graphics
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <tuple>
+@@ -737,8 +738,11 @@
+ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                 uint32_t packet, uint32_t count) {
+   // gpu_skip_drawing: nothing is drawn, so the tests get the made-up count.
+-  if (!REXCVAR_GET(occlusion_query_enable) || !sample_counter_ || census::SkipDrawing() ||
+-      !BeginSubmission(true)) {
++  const bool use_real_counts = REXCVAR_GET(occlusion_query_enable) && !census::SkipDrawing();
++  if (sample_counter_ && !use_real_counts) {
++    sample_counter_->ForgetOpenTests();
++  }
++  if (!use_real_counts || !sample_counter_ || !BeginSubmission(true)) {
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+   assert_true(count == 1);
+@@ -3153,6 +3157,9 @@
+           // a new one, and insert the barrier.
+           SubmitBarriers(true);
+ 
++          // A visibility test may be open over the end of the frame.
++          SampleCounter::UncountedDraws uncounted_gamma_draw(sample_counter_.get());
++
+           SwapFramebuffer& swap_framebuffer = swap_framebuffers_[swap_framebuffer_index];
+           swap_framebuffer.last_submission = GetCurrentSubmission();
+ 
+@@ -6247,12 +6254,12 @@
+     primitive_processor_->EndFrame();
+   }
+ 
++  // Any return below may leave the submission open.
++  std::optional<SampleCounter::ClosingSubmission> closing_submission;
+   if (submission_open_) {
+     assert_false(scratch_buffer_used_);
+ 
+-    if (sample_counter_) {
+-      sample_counter_->SubmissionEnding();
+-    }
++    closing_submission.emplace(sample_counter_.get(), submission_open_);
+ 
+     EndRenderPass();
+ 
+@@ -6925,6 +6932,9 @@
+   // Ranges written by scaled resolves have been invalidated in the shared
+   // memory, request vertex buffers again.
+   InvalidateAllVertexBufferResidency();
++  if (sample_counter_) {
++    sample_counter_->SetHostSamplesPerSample(new_scale_x * new_scale_y);
++  }
+   // Only used for downscaling scaled resolves for readback, recreated when
+   // needed. The resolve readback buffers themselves contain unscaled data, and
+   // are kept.
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -778,8 +778,13 @@
+                                                  &mip_min_level, &mip_max_level);
+   parameters.mip_min_level = mip_min_level;
+   bool has_mips = mip_max_level > mip_min_level;
++  // 3D and cube pictures are read at a level of detail, where anisotropic
++  // filtering does nothing and would only blend between levels against the
++  // game's wish (SpirvShaderTranslator, GetLodOfCubeGradients).
++  const bool read_with_gradients = fetch.dimension != xenos::DataDimension::k3D &&
++                                   fetch.dimension != xenos::DataDimension::kCube;
+   int32_t anisotropic_override = REXCVAR_GET(anisotropic_override);
+-  if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
++  if (read_with_gradients && anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
+       !parameters.mip_base_map && min_mag_linear && mip_filter_bilinear_or_trilinear) {
+     aniso_filter = xenos::AnisoFilter(anisotropic_override);
+   }
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -18,12 +18,15 @@
+     system/function_dispatcher_test.cpp
+     input/input_assignment_test.cpp
+     input/mnk_button_remap_test.cpp
++    graphics/sample_counter_test.cpp
+     codegen/codegen_writer_test.cpp
+     codegen/output_partition_test.cpp
+     codegen/output_stamp_test.cpp
+ )
+ 
+ target_sources(unit_tests PRIVATE
++    # Its library doesn't offer it to other programs.
++    ${PROJECT_SOURCE_DIR}/src/graphics/sample_counter.cpp
+     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
+     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
+ )
+diff --git a/tests/unit/graphics/sample_counter_test.cpp b/tests/unit/graphics/sample_counter_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/graphics/sample_counter_test.cpp
+@@ -0,0 +1,280 @@
++/**
++ * @file        sample_counter_test.cpp
++ * @brief       Unit tests for the console's running count of drawn samples
++ *
++ * A made-up graphics card stands in for the real one: the tests say how many
++ * samples each piece of drawing covers.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstring>
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include <rex/graphics/sample_counter.h>
++#include <rex/graphics/xenos.h>
++
++#include "test_memory.h"
++
++namespace {
++
++using rex::graphics::HostSampleQueries;
++using rex::graphics::SampleCounter;
++using Report = rex::graphics::xenos::xe_gpu_depth_sample_counts;
++
++// Queries that count what Draw is told.
++class MadeUpQueries : public HostSampleQueries {
++ public:
++  uint32_t count() const override { return uint32_t(samples_.size()); }
++
++  void Start(uint32_t query) override {
++    REQUIRE(!counting_);
++    counting_ = query;
++    samples_[query] = 0;
++  }
++
++  void Stop(uint32_t query) override {
++    REQUIRE(counting_ == query);
++    counting_.reset();
++  }
++
++  uint64_t Read(uint32_t query) override { return samples_[query]; }
++
++  void Draw(uint64_t samples) {
++    if (counting_) {
++      samples_[*counting_] += samples;
++    }
++  }
++
++  bool counting() const { return counting_.has_value(); }
++
++ private:
++  std::vector<uint64_t> samples_ = std::vector<uint64_t>(16);
++  std::optional<uint32_t> counting_;
++};
++
++// Where the game's Direct3D library keeps the two reports of one test.
++class TestSlot {
++ public:
++  TestSlot()
++      : memory_(rex::testing::GetTestMemory()),
++        address_(
++            memory_.SystemHeapAlloc(2 * sizeof(Report), 0x20, rex::memory::kSystemHeapPhysical)) {
++    REQUIRE(address_ != 0);
++    std::memset(end(), 0, 2 * sizeof(Report));
++  }
++  ~TestSlot() { memory_.SystemHeapFree(address_); }
++  TestSlot(const TestSlot&) = delete;
++  TestSlot& operator=(const TestSlot&) = delete;
++
++  uint32_t end_address() const { return memory_.GetPhysicalAddress(address_); }
++  uint32_t begin_address() const { return end_address() + uint32_t(sizeof(Report)); }
++
++  // What the library does before it asks for the end report.
++  void MarkUnfinished() {
++    std::memset(end(), 0, sizeof(Report));
++    end()->ZPass_A = kUnfinished;
++  }
++  bool finished() const { return end()->ZPass_A != kUnfinished; }
++
++  void PutOtherDataInItsPlace() { std::memset(end(), 0x5A, 2 * sizeof(Report)); }
++
++  // The answer that the game gets.
++  uint32_t samples() const { return Sum(end()) - Sum(end() + 1); }
++
++ private:
++  static constexpr uint32_t kUnfinished = 0xEDFEFFFF;
++
++  Report* end() const { return memory_.TranslatePhysical<Report*>(end_address()); }
++  static uint32_t Sum(const Report* report) { return report->ZPass_A + report->ZPass_B; }
++
++  rex::memory::Memory& memory_;
++  uint32_t address_;
++};
++
++// A command processor with nothing but submissions.
++class Card {
++ public:
++  explicit Card(uint32_t host_samples_per_sample = 1) {
++    auto queries = std::make_unique<MadeUpQueries>();
++    queries_ = queries.get();
++    counter_ = std::make_unique<SampleCounter>(rex::testing::GetTestMemory(), std::move(queries),
++                                               host_samples_per_sample);
++    OpenSubmission();
++  }
++
++  SampleCounter& counter() { return *counter_; }
++  bool counting() const { return queries_->counting(); }
++  void Draw(uint64_t samples) { queries_->Draw(samples); }
++
++  void Begin(TestSlot& slot) { counter_->RequestReport(slot.begin_address()); }
++  void End(TestSlot& slot) {
++    slot.MarkUnfinished();
++    counter_->RequestReport(slot.end_address());
++  }
++
++  void OpenSubmission() {
++    submission_open_ = true;
++    counter_->SubmissionStarted(++submission_);
++  }
++  void CloseSubmission(bool card_takes_it = true) {
++    SampleCounter::ClosingSubmission closing(counter_.get(), submission_open_);
++    submission_open_ = !card_takes_it;
++  }
++  void Finish() { counter_->SubmissionsCompleted(submission_); }
++
++  // One submission after the other, with the card keeping up.
++  void NextSubmission() {
++    CloseSubmission();
++    Finish();
++    OpenSubmission();
++  }
++
++ private:
++  MadeUpQueries* queries_;
++  std::unique_ptr<SampleCounter> counter_;
++  uint64_t submission_ = 0;
++  bool submission_open_ = false;
++};
++
++}  // namespace
++
++TEST_CASE("A visibility test gets the samples drawn between its begin and its end",
++          "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  card.Draw(1000);
++  card.Begin(slot);
++  card.Draw(70);
++  card.NextSubmission();
++  card.Draw(7);
++  card.End(slot);
++  card.Draw(1000);
++  CHECK_FALSE(slot.finished());
++  card.NextSubmission();
++  CHECK(slot.finished());
++  CHECK(slot.samples() == 77);
++  CHECK_FALSE(card.counting());
++}
++
++TEST_CASE("A test that is open while the drawing resolution changes counts both parts right",
++          "[graphics][sample_counter]") {
++  Card card(1);
++  TestSlot earlier, slot;
++  card.Begin(earlier);
++  card.Draw(100000);
++  card.End(earlier);
++  card.Begin(slot);
++  card.Draw(100);
++  card.CloseSubmission();
++  card.Finish();
++  card.counter().SetHostSamplesPerSample(4);
++  card.OpenSubmission();
++  card.Draw(200);
++  card.End(slot);
++  card.NextSubmission();
++  CHECK(earlier.samples() == 100000);
++  CHECK(slot.samples() == 150);
++}
++
++TEST_CASE("Counting goes on in a submission that could not be closed",
++          "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  card.Begin(slot);
++  card.Draw(10);
++  card.CloseSubmission(false);
++  CHECK(card.counting());
++  card.Draw(5);
++  card.End(slot);
++  card.NextSubmission();
++  CHECK(slot.samples() == 15);
++}
++
++TEST_CASE("A closed submission counts nothing more", "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  card.Begin(slot);
++  card.CloseSubmission();
++  CHECK_FALSE(card.counting());
++}
++
++TEST_CASE("Forgotten tests are not counted for", "[graphics][sample_counter]") {
++  Card card;
++  TestSlot forgotten, slot;
++  card.Begin(forgotten);
++  card.counter().ForgetOpenTests();
++  CHECK_FALSE(card.counting());
++  card.NextSubmission();
++  CHECK_FALSE(card.counting());
++
++  card.Begin(slot);
++  card.Draw(3);
++  card.End(slot);
++  card.NextSubmission();
++  CHECK(slot.samples() == 3);
++  CHECK_FALSE(card.counting());
++}
++
++TEST_CASE("A test that never ends is dropped once other data is in its place",
++          "[graphics][sample_counter]") {
++  Card card;
++  TestSlot abandoned;
++  card.Begin(abandoned);
++  card.Draw(40);
++  card.NextSubmission();
++  card.NextSubmission();
++  CHECK(card.counting());  // it may still end
++  abandoned.PutOtherDataInItsPlace();
++  card.NextSubmission();
++  CHECK_FALSE(card.counting());
++}
++
++TEST_CASE("A test is not dropped while its begin report is on its way",
++          "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  slot.PutOtherDataInItsPlace();
++  card.Begin(slot);
++  card.CloseSubmission();
++  card.OpenSubmission();  // the card is still busy with the first one
++  CHECK(card.counting());
++  card.Draw(9);
++  card.End(slot);
++  card.NextSubmission();
++  CHECK(slot.samples() == 9);
++}
++
++TEST_CASE("A slot that is used again begins a new test", "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  for (uint32_t samples : {12u, 0u, 5u}) {
++    card.Begin(slot);
++    card.Draw(samples);
++    card.NextSubmission();
++    card.End(slot);
++    card.NextSubmission();
++    CHECK(slot.samples() == samples);
++  }
++}
++
++TEST_CASE("The engine's own draws are not counted", "[graphics][sample_counter]") {
++  Card card;
++  TestSlot slot;
++  card.Begin(slot);
++  card.Draw(8);
++  {
++    SampleCounter::UncountedDraws uncounted(&card.counter());
++    card.Draw(921600);
++  }
++  card.Draw(1);
++  card.End(slot);
++  card.NextSubmission();
++  CHECK(slot.samples() == 9);
++}

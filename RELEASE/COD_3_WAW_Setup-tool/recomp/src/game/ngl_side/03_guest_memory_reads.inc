@@ -308,6 +308,8 @@ float ScreenSqueeze() { return g_screen_height / 480.0f; }
 // [rexglue-native] 2026-11-09: the native picture's size, chosen when ngl_vk starts (ChooseTargetSize, before any
 // frame is drawn) and, since 2026-11-24 (thread2), again between frames when the window's picture changes
 // (FollowWindowPicture). Was a fixed 1280x720, which stays the size when nothing better is known.
+// 2026-12-23: the 3D world's own size: the shown picture's times the Resolution scale (cod3_render_percent,
+// SceneScale). Everything given to ngl_vk in the world's pixels (a player's part of the screen, the probes) uses it.
 uint32_t g_target_width = 1280;
 uint32_t g_target_height = 720;
 // [win-builds] 2026-11-30 res-fix: ngl_vk has started (StartNglVk), so its limit and the drawn size are known

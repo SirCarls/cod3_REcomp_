@@ -76,6 +76,9 @@
 #include <rex/ui/presenter.h>
 
 #include "game/guest.h"
+#if defined(COD3_MP)
+#include "game/mp/split_screen_lights.h"
+#endif
 
 REXCVAR_DEFINE_BOOL(cod3_debug_fx_frames, false, "cod3",
                     "Log once a second how the game's effects (smoke, dust, sparks) change from one drawn frame to "
@@ -585,7 +588,7 @@ REX_HOOK_RAW(sub_824481C0) {
   }
   MaybeStartGuestClock();
   const bool counted = FxStepBegin();
-  __imp__sub_824481C0(ctx, base);
+  cod3::SplitScreenLights::Shared().StepView(ctx, base, __imp__sub_824481C0);
   if (counted) FxStepEnd();
 }
 #else

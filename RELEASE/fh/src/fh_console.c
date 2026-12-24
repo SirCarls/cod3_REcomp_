@@ -1226,23 +1226,24 @@ static void hits_step(void)
 static void run_weapons(int count, char **words)
 {
     char name[40];
-    float damage;
+    float damage, view;
     int i, shown = 0;
 
     (void)count;
     (void)words;
-    for (i = 0; fh_game_weapon_damage(i, &damage) == 0; i++) {
-        if (damage == 0.0f)
+    for (i = 0; fh_game_weapon_damage(i, &damage) == 0 && fh_game_weapon_view(i, &view) == 0; i++) {
+        if (damage == 0.0f && view == 0.0f)
             continue;
         if (fh_game_weapon_name(i, name, sizeof name) != 0)
             strcpy(name, "no name");
-        fh_console_printf("weapons: %d (%s): %.1f a bullet", i, name, (double)damage);
+        fh_console_printf("weapons: %d (%s): %.1f a bullet, drawn %.1f degrees across on a 4:3 screen", i, name,
+                          (double)damage, 2.0 * atan(view) * 57.29578);
         shown++;
     }
     if (shown == 0)
-        fh_console_printf("weapons: none has a bullet damage (no level loaded yet?)");
+        fh_console_printf("weapons: none has its data yet (no level loaded yet?)");
     else
-        fh_console_printf("weapons: %d with a bullet damage, before the difficulty's scale", shown);
+        fh_console_printf("weapons: %d with their data; the damage is before the difficulty's scale", shown);
 }
 
 static void run_hits(int count, char **words)
@@ -1591,8 +1592,8 @@ static void run_give(int count, char **words)
     long number;
 
     if (count > 2) {
-        fh_console_printf("give [<weapon>|<name>|next]: a weapon this level loaded into your hand (give alone lists "
-                          "them)");
+        fh_console_printf("give [<weapon>|<name>|next]: a weapon into your hand (give alone lists the loaded "
+                          "ones)");
         return;
     }
     if (fh_game_player_weapons(carried, &in_hand, loaded) != 0) {
@@ -1630,9 +1631,11 @@ static void run_give(int count, char **words)
         }
     }
     done = fh_game_player_give(weapon);
-    if (done == -2)
-        fh_console_printf("give: this level didn't load weapon %s (its weapons: %s)",
+    if (done == -2 && fh_game_player_load_weapon(weapon) == 0)
+        fh_console_printf("give: weapon %s isn't loaded (loaded: %s); the game loads it now, give it again in a moment",
                           weapon_said(weapon, said[0], sizeof said[0]), list);
+    else if (done == -2)
+        fh_console_printf("give: there is no weapon %s", weapon_said(weapon, said[0], sizeof said[0]));
     else if (done == -3)
         fh_console_printf("give: the game's function for it isn't in the port");
     else if (done != 0)
@@ -1895,7 +1898,7 @@ static const struct command commands[] = {
     {"hurt", "hurt [<damage>]", "a hit on the player as the game makes one (100 alone; god stops it, enough kills)",
      run_hurt},
     {"hits", "hits [on|off]", "a line for each change of the player's health, as it comes (read only)", run_hits},
-    {"weapons", "weapons", "the damage each weapon's bullet does, from the game's weapon data (read only)",
+    {"weapons", "weapons", "each weapon's bullet damage and the view it is drawn with, from the game's data (read only)",
      run_weapons},
     {"hitcalls", "hitcalls [on|off]", "a line for each hit the game hands the player, taken or not: where from, its "
      "damage and shooter (read only)", run_hitcalls},
@@ -1903,8 +1906,8 @@ static const struct command commands[] = {
      "select does, and for the level being played)", run_difficulty},
     {"noclip", "noclip [on|off|<speed>]", "the player goes through anything, by the left stick, A up and B down",
      run_noclip},
-    {"give", "give [<weapon>|<name>|next]", "a weapon this level loaded into your hand (alone: lists them, with the "
-     "game's names)", run_give},
+    {"give", "give [<weapon>|<name>|next]", "a weapon into your hand; one that isn't loaded yet is loaded first (alone: "
+     "lists the loaded ones, with the game's names)", run_give},
     {"map", "map [<level>]", "another level, by number or name (alone: lists them and says which is played)", run_map},
     {"unlockall", "unlockall", "unlocklevels, unlockcheats and the three campaigns' films", run_unlockall},
     {"save", "save", "writes the changed settings into fh.toml (closing F2 does too)", run_save},

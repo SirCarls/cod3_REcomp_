@@ -52,6 +52,7 @@
 #include "game/guest.h"
 #include "game/ngl_side.h"
 #include "game/server_step.h"
+#include "game/tracer_start.h"
 
 REXCVAR_DEFINE_BOOL(cod3_draw_tracers_at_frame, false, "cod3/Game",
                     "Not finished (off by default until it matches the console: the alpha-only pass and tracers started "
@@ -344,6 +345,7 @@ void FrameTracers(uint8_t* base) {
       --g_live;
       continue;
     }
+    if (!cod3::TracerStart::Started(at, t.tr_time)) continue;  // nor before its start, as the game's draw
     if (out.count >= tn::kMaxTracers) {
       ++g_counts.dropped;
       continue;
@@ -582,6 +584,9 @@ REX_HOOK_RAW(sub_8214D4F8) {
 
 REX_EXTERN(__imp__sub_8243AAB8);
 REX_HOOK_RAW(sub_8243AAB8) {
+  // A tracer isn't drawn before its flight starts (tracer_start.h). cod3mp's twin of this draw is hooked in
+  // split_screen/tracer_views.cpp.
+  if (!cod3::TracerStart::Started(base, ctx.r3.u32)) return;
   const int32_t to_check = REXCVAR_GET(cod3_debug_tracer_match);
   if (to_check > 0 && !t_match.on) {
     // The game's own draw runs (its mesh only goes into the render list, which nothing reads natively), checked.

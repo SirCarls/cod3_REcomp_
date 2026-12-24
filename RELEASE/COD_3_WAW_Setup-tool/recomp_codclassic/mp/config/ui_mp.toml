@@ -7,3 +7,50 @@
 # ---------------------------------------------------------------------------
 [functions]
 0x89035F38 = {}  # b from 0x89018838
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x89036BC8 = {}  # in data at 0x89005E68
+0x890374BC = {}  # in data at 0x89007088
+0x89037560 = {}  # in data at 0x89007098
+0x89041914 = {}  # in data at 0x89005F10
+0x890493D8 = {}  # in data at 0x89005FD8
+0x8904962C = {}  # in data at 0x89006000
+0x8904C6E4 = {}  # in data at 0x890060F0
+0x8904C6F4 = {}  # in data at 0x890060F8
+0x8904E400 = {}  # in data at 0x89006120
+0x8904FAF4 = {}  # in data at 0x89006150
+0x890500E4 = {}  # in data at 0x89006190
+0x8905082C = {}  # in data at 0x890061B8
+0x890509A4 = {}  # in data at 0x890061C8
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x890164F8 = {}
+0x89016508 = {}
+0x89016518 = {}
+0x89016528 = {}
+0x89016538 = {}
+0x89016548 = {}
+0x89016558 = {}
+0x89016568 = {}
+0x89016578 = {}
+0x89016588 = {}
+0x89035960 = {}
+0x89035980 = {}
+0x890359A0 = {}
+0x89035A38 = {}
+0x89035A58 = {}
+0x89035AD0 = {}
+0x89035D00 = {}
+0x89035FE0 = {}
+0x89036000 = {}
+0x89036038 = {}
+0x890360B0 = {}
+0x89036140 = {}
+0x89036178 = {}
+0x890361B0 = {}
+0x890361E0 = {}
+0x890363F8 = {}
+0x89036428 = {}
+0x890365C8 = {}
+0x890365E0 = {}

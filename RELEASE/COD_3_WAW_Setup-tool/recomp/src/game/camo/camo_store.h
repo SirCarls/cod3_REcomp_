@@ -17,6 +17,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "game/camo/camo_layer.h"
+#include "game/camo/camo_maps.h"
 #include "game/camo/camo_motion.h"
 #include "game/camo/camo_reading_thread.h"
 #include "game/camo/texture_maker.h"
@@ -24,19 +26,20 @@
 
 namespace cod3::camo {
 
-// One camo as textures. Texture numbers are the renderer's.
+// One camo as textures.
 struct LiveCamo {
-  std::vector<uint32_t> colour_frames;   // one, or a flip book's frames in order
-  MeanColour mean;
+  CamoMaps<uint32_t> maps;               // the renderer's texture numbers; 0 for a map the camo has not
   float scale = 1.0f;
   CamoMotion motion;
   uint64_t bytes = 0;
   uint64_t last_worn_frame = 0;
 
-  // The texture to draw with now: the only one, or the flip book's current frame.
+  // The colour map to draw with now: the only one, or the flip book's current frame.
   uint32_t ColourNow() const {
-    return colour_frames.empty() ? 0 : colour_frames[motion.frame() % colour_frames.size()];
+    return maps.colour_frames.empty() ? 0 : maps.colour_frames[motion.frame() % maps.colour_frames.size()];
   }
+  // The camo as it is drawn now, at full strength.
+  CamoLayer LayerNow() const;
 };
 
 struct StoreSettings {
@@ -59,8 +62,7 @@ class CamoStore {
  public:
   using Log = std::function<void(const std::string&)>;
 
-  CamoStore(TextureMaker* maker, const std::filesystem::path& folder, Log log,
-            PictureUse use = PictureUse::GunPattern);
+  CamoStore(TextureMaker* maker, const std::filesystem::path& folder, Log log);
 
   // Once a frame, before any gun is drawn: moves the moving camos on, asks for the camos worn last frame, makes
   // the next textures and gives back what no longer fits the cache.
@@ -80,6 +82,8 @@ class CamoStore {
 
  private:
   struct Upload {            // the camo being turned into textures, a few pictures a frame
+    Upload() : next_map(0) {}  // "size_t next_map = 0;" can't be used inside CamoStore by std::optional (clang)
+    size_t next_map;           // the place of the next picture in both sets of maps
     std::string id;
     std::string description;   // what the renderer is given, for the log line when it is done
     PreparedCamo prepared;

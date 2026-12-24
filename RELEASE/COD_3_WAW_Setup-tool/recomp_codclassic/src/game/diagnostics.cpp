@@ -16,6 +16,8 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 
+#include "guest_addr.h"  // (same folder: this file is also built into the game modules)
+
 #if defined(CODCLASSIC_MP)
 #define CODCLASSIC_COM_ERROR sub_82086C20
 #else
@@ -33,7 +35,7 @@ constexpr size_t kMaxText = 512;
 // A guest string, at most kMaxText bytes; empty for a null or out-of-range pointer.
 std::string GuestString(const uint8_t* base, uint32_t address) {
   if (address < 0x10000u) return {};
-  const char* text = reinterpret_cast<const char*>(base + address);
+  const char* text = reinterpret_cast<const char*>(codclassic::guest::At(base, address));
   return std::string(text, strnlen(text, kMaxText));
 }
 

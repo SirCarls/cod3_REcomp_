@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -37,6 +38,7 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include "game/thread_places.h"
 #else
 #include <dirent.h>
 #include <pthread.h>
@@ -81,6 +83,7 @@ struct OsThread {
   uint64_t runq_ns = 0;  // Linux: time ready to run but waiting for a core
   uint64_t created = 0;  // Windows: creation time; the earliest is the window thread
   std::string name;
+  std::string started_in;  // Windows, a thread without a name: the file its first function is in, and where there
 };
 
 #if defined(_WIN32)
@@ -125,6 +128,7 @@ std::vector<OsThread> ReadOsThreads() {
       }
     }
     CloseHandle(thread);
+    if (t.name.empty()) t.started_in = ThreadStart::PlaceOf(t.id);
     threads.push_back(std::move(t));
   }
   CloseHandle(snapshot);
@@ -283,6 +287,7 @@ void ThreadProfiler::WorkerLoop() {
   // every other thread does meanwhile: the GPU thread busy or idle, the job
   // workers working or waiting, a lock held.
   uint64_t seen_marks = 0;
+  std::set<uint32_t> described_threads;  // Windows: busy unnamed threads whose calls are in the log
   Clock::time_point marks_since{};
   Clock::time_point last_stall_table{};
   int stall_tables = 0;
@@ -364,6 +369,16 @@ void ThreadProfiler::WorkerLoop() {
         if (end == std::string::npos) break;
         start = end + 1;
       }
+#if defined(_WIN32)
+      // What a busy thread without a name is doing, the first time a table shows it: a few looks, since one can
+      // fall anywhere.
+      for (const ThreadRow& row : r.rows) {
+        if (row.cpu_pct < 50.0f || !StartsWith(row.role, "unnamed") || !described_threads.insert(row.id).second)
+          continue;
+        for (int look = 0; look < 3; ++look)
+          REXLOG_INFO("cod3: profiler: thread {} is in {}", row.id, ThreadCalls::Of(row.id));
+      }
+#endif
     };
 
     // Stalls first, at the watchdog's limit, so its lines (where the game
@@ -635,6 +650,7 @@ void ThreadProfiler::Compute(const FrameCosts& costs) {
       if (const size_t paren = row.name.find(" ("); paren != std::string::npos && paren > 0)
         row.name.resize(paren);
       row.role = RoleOf(t.name, t.id, main_thread_id, ui_thread_id);
+      if (!t.started_in.empty() && StartsWith(row.role, "unnamed")) row.role = "unnamed, started in " + t.started_in;
       const double period = double(period_us);
       row.cpu_pct = float(double(cur.cpu_ns - std::min(cur.cpu_ns, prev->second.cpu_ns)) / 1000.0 /
                           period * 100.0);

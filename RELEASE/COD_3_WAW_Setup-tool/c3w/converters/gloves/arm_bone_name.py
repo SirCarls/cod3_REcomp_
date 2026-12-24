@@ -8,16 +8,22 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from ..format_tables import FormatTables
+
 
 class ArmBoneName:
+    """Reads what an arm bone is from its name: the part, the side and its number."""
     LEFT, RIGHT = "le", "ri"
     CLAVICLE, SHOULDER, ELBOW, WRIST = "clavicle", "shoulder", "elbow", "wrist"
     THUMB = "thumb"
     FINGERS = (THUMB, "index", "mid", "ring", "pinky")
 
-    _LATER_GAMES = re.compile(r"j_(clavicle|shoulder|elbow|wrist|thumb|index|mid|middle|ring|pinky)_(le|ri)(?:_(\d))?")
-    _FIRST_GAMES = re.compile(r"bip01 ([lr]) (clavicle|upperarm|forearm|hand|finger([0-4])(\d?))")
-    _FIRST_GAMES_PARTS = {"clavicle": CLAVICLE, "upperarm": SHOULDER, "forearm": ELBOW, "hand": WRIST}
+    # word -> what it means; the lists are in tables/names.json.
+    _LATER_GAMES_PARTS, _FIRST_GAMES_PARTS, _SIDES = (
+        {word: meaning for meaning, words in FormatTables.read("names")["arms"][one].items() for word in words}
+        for one in ("later_games", "first_games", "sides"))
+    _LATER_GAMES = re.compile(rf"j_({'|'.join(_LATER_GAMES_PARTS)})_({'|'.join(_SIDES)})(?:_(\d))?")
+    _FIRST_GAMES = re.compile(rf"bip01 ({'|'.join(_SIDES)}) ({'|'.join(_FIRST_GAMES_PARTS)}|finger([0-4])(\d?))")
 
     def __init__(self, side: str, part: str) -> None:
         self.side = side
@@ -30,13 +36,13 @@ class ArmBoneName:
         match = cls._LATER_GAMES.fullmatch(name)
         if match:
             part, side, number = match.groups()
-            part = "mid" if part == "middle" else part
+            part = cls._LATER_GAMES_PARTS[part]
             if (number is not None) != (part in cls.FINGERS):
                 return None
-            return cls(side, part)
+            return cls(cls._SIDES[side], part)
         match = cls._FIRST_GAMES.fullmatch(name.replace("_", " "))
         if match:
             side, part, finger, _joint = match.groups()
             part = cls.FINGERS[int(finger)] if finger else cls._FIRST_GAMES_PARTS[part]
-            return cls(cls.LEFT if side == "l" else cls.RIGHT, part)
+            return cls(cls._SIDES[side], part)
         return None

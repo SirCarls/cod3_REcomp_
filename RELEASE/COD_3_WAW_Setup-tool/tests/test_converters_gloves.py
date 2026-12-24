@@ -1,12 +1,14 @@
 """Gloves: finding the joints of any game's arms, fitting them to the game, their file, their pictures, the import."""
 import random
 import struct
+import shutil
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 
 from c3w.converters.camos.camo_file import CamoFile
+from c3w.converters.converter import Take
 from c3w.converters.errors import ConversionError
 from c3w.converters.gloves.arm_bone_name import ArmBoneName
 from c3w.converters.gloves.arm_joint import ArmJoint
@@ -217,7 +219,24 @@ class ArmsFileTest(unittest.TestCase):
             ArmsFile().read(ArmsFile.OLDER_MAGIC + bytes(100))
 
 
-class GloveConverterTest(unittest.TestCase):
+class PictureFolderTest(unittest.TestCase):
+    def test_nothing_is_written_through_a_link(self):
+        with tempfile.TemporaryDirectory() as folder:
+            game, elsewhere = Path(folder) / "game", Path(folder) / "elsewhere"
+            elsewhere.mkdir()
+            library = ArmsLibrary.in_game_folder(game)
+            picture_folder = library._picture_folder("arms_0123456789ab")
+            picture_folder.parent.mkdir(parents=True)
+            picture_folder.symlink_to(elsewhere, target_is_directory=True)
+            arms = ArmsFitter().fit(TestArms("no tips").model(materials=[Material("bare")]))
+            with self.assertRaisesRegex(ConversionError, "is a link"):
+                library.store("arms_0123456789ab", "Arms", arms, {})
+            self.assertEqual([], list(elsewhere.iterdir()))
+
+
+class ImportTest(unittest.TestCase):
+    """A folder of exported files, and a game to import them into."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -245,10 +264,12 @@ class GloveConverterTest(unittest.TestCase):
     def arms_wearing(picture: str, style: str = "knuckle") -> Model:
         return TestArms(style).model(materials=[Material("skin", {Material.COLOUR: picture})])
 
+
+class GloveConverterTest(ImportTest):
     def test_an_exported_model_and_the_picture_beside_it(self):
         self.put("vh/vh_lod0.semodel", TestSemodel.file(self.arms_wearing("_images\\skin\\~-ghands_c.png")))
         self.put("vh/_images/skin/~-ghands_c.png", TestPng.of_pixels(64, 32, TestPixels.rgba(64, 32)))
-        report = self.convert(take_everything=True)
+        report = self.convert(take=Take.ALL)
         self.assertEqual(len(report.stored), 1, self.said)
         arms, pictures = self.stored(report.stored[0])
         self.assertEqual(arms.surfaces[0].material.colour_picture, "hands_c")
@@ -256,6 +277,15 @@ class GloveConverterTest(unittest.TestCase):
         self.assertEqual((picture.width, picture.height), (64, 32))
         index = (self.game / "data/cod3/arms/index.tsv").read_text()
         self.assertIn(f"{report.stored[0]}\tvh\t", index)
+
+    def test_what_an_exporter_writes_beside_a_model_is_no_model(self):
+        """OpenAssetTools: "xmodel/hands.json" says which files the model is in. (Call of Duty 1 and 2 keep their own
+        models in a folder of that name.)"""
+        self.put("model_export/hands_lod0.xmodel_export", TestXmodelExport.file(self.arms_wearing("skin.png")))
+        self.put("xmodel/hands.json", b'{\n    "lods": [{"file": "model_export/hands_lod0.xmodel_export"}]\n}')
+        report = self.convert()
+        self.assertEqual((report.found, len(report.stored)), (1, 1), self.said)
+        self.assertFalse(any("json" in line for line in self.said), self.said)
 
     def test_the_finest_detail_is_taken_once(self):
         for level in range(3):
@@ -336,8 +366,11 @@ class GloveConverterTest(unittest.TestCase):
         self.assertEqual(material.pictures, {Material.COLOUR: "skin_c"})
         self.assertTrue(any("gone.png isn't in the folder: drawn without its bumps" in line for line in self.said))
         self.assertFalse(any("skin_s" in line for line in self.said), self.said)      # black: nothing to say about it
-        self.dressed(Material("skin", {Material.COLOUR: "skin_c.png", Material.NORMAL: "$identitynormalmap"}))
-        self.assertFalse(any("identitynormalmap" in line for line in self.said), self.said)
+        # as the levels of a console name the engine's own, and as a ripper writes a row without a picture
+        for name in ("$identitynormalmap", "images/$identitynormalmap", "../images/.dds"):
+            with self.subTest(name):
+                self.dressed(Material("skin", {Material.COLOUR: "skin_c.png", Material.NORMAL: name}))
+                self.assertFalse(any("identitynormalmap" in line for line in self.said), self.said)
 
     def test_a_shine_picture_that_holds_no_colour_is_left_out(self):
         self.put("skin_c.png", TestPng.of_pixels(8, 8, TestPixels.rgba(8, 8)))
@@ -358,7 +391,8 @@ class GloveConverterTest(unittest.TestCase):
         self.put("handgun.semodel", TestSemodel.file(gun))
         self.put("weapon_m16.semodel", TestSemodel.file(self.arms_wearing("x.png")))
         report = self.convert()
-        self.assertEqual((report.found, report.no_arms, report.stored, report.failed), (1, 1, [], []))
+        self.assertEqual((report.no_arms, report.stored, report.failed), (1, [], []))
+        self.assertEqual(sum(report.unsure_from.values()), 1)         # named like a gun, but it has two hands
         self.assertIn("1 other models with such names are no arms", self.said[-1])
         # Picked by hand a model is opened whatever its name, and the player is told what is wrong with it.
         self.assertEqual(len(self.convert(self.exports / "weapon_m16.semodel").stored), 1)
@@ -381,6 +415,15 @@ class GloveConverterTest(unittest.TestCase):
         self.assertEqual(self.convert().stored, first)
         self.assertEqual(list(self.stored(first[0])[1]), ["b"])
 
+    def test_the_same_model_from_two_places_is_there_once_and_the_log_says_so(self):
+        for place in ("one", "two"):
+            self.put(f"{place}/arms.semodel", TestSemodel.file(self.arms_wearing(f"{place}.png")))
+            self.put(f"{place}/{place}.png", TestPng.of_pixels(8, 8, TestPixels.rgba(8, 8)))
+        report = self.convert(self.exports / "one", self.exports / "two")
+        self.assertEqual(len(set(report.stored)), 1, self.said)
+        self.assertEqual(list(self.stored(report.stored[0])[1]), ["two"])
+        self.assertTrue(any("takes the place of the same model from" in line for line in self.said), self.said)
+
     def test_removing_arms_removes_their_pictures(self):
         self.put("arms.semodel", TestSemodel.file(self.arms_wearing("a.png")))
         self.put("a.png", TestPng.of_pixels(8, 8, TestPixels.rgba(8, 8)))
@@ -390,6 +433,111 @@ class GloveConverterTest(unittest.TestCase):
         library.remove(arms_id)
         library.save_index()
         self.assertEqual([path.name for path in (self.game / "data/cod3/arms").iterdir()], ["index.tsv"])
+
+
+class GloveSkinsTest(ImportTest):
+    """New pictures for arms that the game has already."""
+    OWN, NEW = TestPixels.rgba(8, 8), bytes((200, 30, 30, 255)) * 64
+
+    def setUp(self):
+        super().setUp()
+        self.pack = self.exports.parent / "My pack"
+        worn = {Material.COLOUR: "viewarm_rus_c.png", Material.NORMAL: "viewarm_rus_n.png",
+                Material.SPECULAR: "viewarm_rus_s.png"}
+        self.put("viewmodel_rus_arms.semodel", TestSemodel.file(TestArms().model(materials=[Material("skin", worn)])))
+        for name in worn.values():
+            self.put(name, TestPng.of_pixels(8, 8, self.OWN))
+
+    def put_in_pack(self, path: str, pixels: bytes = NEW) -> None:
+        self.put(f"../My pack/{path}.png", TestPng.of_pixels(8, 8, pixels))
+
+    def colour_in(self, arms_id: str) -> bytes:
+        return self.stored(arms_id)[1]["viewarm_rus_c"].colour_frames[0].levels[0]
+
+    def test_a_skin_becomes_another_pair_of_the_same_arms(self):
+        arms_id, = self.convert().stored
+        self.put_in_pack("Red gloves/~-gviewarm_rus_c")
+        report = self.convert(self.pack)
+        self.assertEqual(report.summary(), "1 pair of arms made from 1 skin, 0 not usable")
+        skin_id, = report.stored
+        (own, own_pictures), (new, new_pictures) = self.stored(arms_id), self.stored(skin_id)
+        self.assertEqual(self.colour_in(arms_id), self.OWN)
+        self.assertEqual(self.colour_in(skin_id), self.NEW)
+        self.assertEqual(set(new_pictures), set(own_pictures))
+        self.assertEqual(new_pictures["viewarm_rus_n"].maps[0].picture.levels,
+                         own_pictures["viewarm_rus_n"].maps[0].picture.levels)
+        self.assertEqual((new.joints, new.triangle_count), (own.joints, own.triangle_count))
+        names = {entry.asset_id: entry.name for entry in ArmsLibrary.in_game_folder(self.game).entries()}
+        self.assertEqual(names, {arms_id: "rus", skin_id: "My pack / Red gloves / rus"})
+        # the same pack again changes nothing, and no skin is made from a skin
+        self.assertEqual(self.convert(self.pack).stored, [skin_id])
+        self.assertEqual(len(ArmsLibrary.in_game_folder(self.game).ids()), 2)
+
+    def test_a_picture_left_in_the_arms_folder_does_no_harm(self):
+        arms_id, = self.convert().stored
+        folder = ArmsLibrary.in_game_folder(self.game).folder / arms_id
+        worn = next(folder.rglob("viewarm_rus_c*"))
+        shutil.copy(worn, worn.with_name(worn.name.replace("rus_c", "old_c")))
+        self.put_in_pack("Red gloves/viewarm_rus_c")
+        self.put_in_pack("Red gloves/viewarm_old_c")
+        report = self.convert(self.pack)
+        self.assertEqual((1, []), (len(report.stored), report.failed))
+
+    def test_arms_and_their_skins_can_come_together(self):
+        self.put("Red/viewarm_rus_c.png", TestPng.of_pixels(8, 8, self.NEW))
+        report = self.convert()
+        self.assertEqual(report.summary(), "2 pairs of arms made from 1 model and 1 skin, 0 not usable")
+
+    def test_the_arms_own_pictures_are_no_skin(self):
+        self.convert()
+        self.put_in_pack("Backup of the game's own/viewarm_rus_c", self.OWN)
+        report = self.convert(self.pack)
+        self.assertEqual((report.found, report.stored, report.failed), (0, [], []))
+
+    def test_a_skin_for_arms_that_are_not_there_says_what_to_do(self):
+        self.put_in_pack("Red gloves/viewarm_vtn_c")
+        self.put_in_pack("A wall/brick_c")
+        report = self.convert(self.pack)
+        self.assertEqual(report.found, 0)
+        self.assertEqual(len(report.advice), 1)
+        self.assertIn("1 skin left out", report.advice[0])
+
+    def test_a_games_own_pictures_are_not_taken_for_skins(self):
+        """Two games can use one name for the pictures of different arms."""
+        self.convert()
+        self.put_in_pack("main/viewarm_rus_c")
+        program = self.pack / "BlackOps.exe"
+        program.touch()
+        self.assertEqual(self.convert(self.pack).found, 0)
+        program.unlink()
+        self.assertEqual(self.convert(self.pack).found, 1)
+
+    def test_the_arms_named_like_the_picture_are_meant(self):
+        first, = self.convert().stored
+        library = ArmsLibrary.in_game_folder(self.game)
+        pictures = {name: library.read_picture(first, name) for name in library.picture_names(first)}
+        library.store("viewmodel_cub_arms_00000000", "cub", library.read(first), pictures)
+        library.save_index()
+        self.put_in_pack("Red gloves/viewarm_rus_c")
+        self.convert(self.pack)
+        self.assertTrue(any(f"new pictures for {first}" in line for line in self.said), self.said)
+
+    def test_a_damaged_picture(self):
+        self.convert()
+        self.put("../My pack/One/viewarm_rus_c.png", b"no picture")
+        self.put_in_pack("Two/viewarm_rus_c")
+        self.put("../My pack/Two/viewarm_rus_n.png", b"no picture")
+        report = self.convert(self.pack)
+        self.assertEqual((len(report.stored), len(report.failed)), (1, 1))
+        self.assertTrue(any("the arms keep their own" in line for line in self.said), self.said)
+
+    def test_a_black_shine_takes_the_shine_away(self):
+        self.convert()
+        self.put_in_pack("Dull/viewarm_rus_c")
+        self.put_in_pack("Dull/viewarm_rus_s", bytes((0, 0, 0, 255)) * 64)
+        arms, pictures = self.stored(self.convert(self.pack).stored[0])
+        self.assertEqual(set(pictures), {"viewarm_rus_c", "viewarm_rus_n"})
+        self.assertFalse(arms.surfaces[0].material.pictures.get(Material.SPECULAR))
 
 
 class GlovePicturesTest(unittest.TestCase):

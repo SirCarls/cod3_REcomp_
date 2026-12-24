@@ -572,8 +572,9 @@ uint64_t HandleBits(Handle handle) {
 // (FitSixteenByNine), chosen once at start: a 2560x1080 window got a 1920x1080 picture with bars, 75% got 1440x810
 // stretched, a resize was stretched until the next start. The picture's shape is the game's (game/ultrawide.cpp: the
 // 3D view widened or narrowed by the aspect math, Hor+, the 2D placed for it), which the native side takes with each
-// scene's projection, so only the size is chosen here. The render plan (resolution, percentage) is what the emulated
-// GPU draws; the native picture doesn't use it (cod3_render_percent is greyed in F2 while it is on).
+// scene's projection, so only the size is chosen here. The render plan is what the emulated GPU draws; the native
+// picture doesn't use it. The Resolution scale (cod3_render_percent) changes the size of the 3D world in this picture,
+// never the picture's own (SceneScale).
 struct NativePicture {
   uint32_t width = 0, height = 0;    // the drawn picture (before cod3_native_antialiasing)
   uint32_t shape_x = 16, shape_y = 9;
@@ -658,12 +659,49 @@ void ApplyWindowFit(int fit) {
 #endif
 }
 
+// The size ngl_vk draws the 3D world at now (g_target_*). Before ngl_vk has started there is no such answer, and the
+// size stays the picture's.
+void TakeSceneSize() {
+#if defined(NGL_VK_SCENE_SCALE)
+  ngl_vk_scene_size(&g_target_width, &g_target_height);
+#endif
+}
+
+// The Resolution scale, cod3_render_percent: the share of the shown picture's width and height the 3D world is drawn at.
+// The HUD, the menus, the text and the films keep every pixel of the picture; ngl_vk scales the world
+// (ngl_vk_set_scene_scale). Added 2026-12-23: until then only the emulated plan followed the setting.
+class SceneScale {
+ public:
+  // Between two frames: a changed setting is drawn from the next one on. A size that can't be made is said once and
+  // tried again only when the setting changes.
+  void Follow() {
+#if defined(NGL_VK_SCENE_SCALE)
+    const uint32_t percent = cod3::RenderPercentSetting();
+    if (percent == percent_) return;
+    percent_ = percent;
+    if (ngl_vk_set_scene_scale(percent) != 0) {
+      REXLOG_WARN("cod3: ngl side: Resolution scale {}%: that size can't be made; the 3D world stays {}x{}", percent,
+                  g_target_width, g_target_height);
+      return;
+    }
+    TakeSceneSize();
+    REXLOG_INFO("cod3: ngl side: Resolution scale {}%: the 3D world is drawn at {}x{}, shown at {}x{}", percent,
+                g_target_width, g_target_height, g_shown_width, g_shown_height);
+#endif
+  }
+
+ private:
+  uint32_t percent_ = 100;  // the setting last given to ngl_vk, which starts at 100
+};
+SceneScale g_scene_scale;
+
 // Sets the sizes that follow the shown picture (g_shown_*, g_target_*, g_screen_height, g_shape_*)
 void SetShownPicture(const NativePicture& n) {
   g_shown_width = n.width;
   g_shown_height = n.height;
   g_target_width = n.width * g_target_scale;
   g_target_height = n.height * g_target_scale;
+  TakeSceneSize();
   g_screen_height = ScreenHeightFor(n.width, n.height);
   g_shape_x = n.shape_x;
   g_shape_y = n.shape_y;
@@ -740,7 +778,9 @@ void ChooseTargetSize() {
 // becomes its size (ngl_vk_set_target_size), so the next picture is again drawn at exactly the size it is shown at.
 // The game's own projection and 2D follow the window at once (game/ultrawide.cpp), so the picture's shape and its
 // contents change together. On failure (said once a size) the old target stays and the presenter scales it.
+// The Resolution scale is followed here too: it is the same kind of change, at the same moment.
 void FollowWindowPicture() {
+  g_scene_scale.Follow();
   cod3::WindowPicture now;
   if (!cod3::GetWindowPicture(&now)) return;
   const cod3::WindowPicture& was = g_window_picture_now;
@@ -764,15 +804,16 @@ void FollowWindowPicture() {
       failed_size = size_key;
       REXLOG_WARN("cod3: ngl side: the native picture can't be remade at {}x{} for the window; it stays {}x{} and "
                   "the presenter scales it",
-                  n.width * g_target_scale, n.height * g_target_scale, g_target_width, g_target_height);
+                  n.width * g_target_scale, n.height * g_target_scale, was_width, was_height);
     }
     g_window_picture_now = n.window;  // not tried again until the window's picture changes again
     return;
   }
   failed_size = 0;
   SetShownPicture(n);
-  REXLOG_INFO("cod3: ngl side: the native picture follows the window: drawn at {}x{} (was {}x{})", g_target_width,
-              g_target_height, was_width * g_target_scale, was_height * g_target_scale);
+  REXLOG_INFO("cod3: ngl side: the native picture follows the window: drawn at {}x{} (was {}x{}), the 3D world "
+              "at {}x{}",
+              g_shown_width, g_shown_height, was_width, was_height, g_target_width, g_target_height);
   LogPlacement("resize");
 }
 #endif

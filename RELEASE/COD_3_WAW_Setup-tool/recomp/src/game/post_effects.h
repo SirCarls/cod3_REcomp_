@@ -25,7 +25,11 @@
 //   cod3_motion_blur     OPTIONS (game/menu_video.h), the setup tool's Play
 //                        page, the ~ console; saved in cod3.toml, and
 //                        multiplayer takes the campaign's (cod3mp_app.cpp).
-// Off skips that one pass and nothing else, so the picture is the frame the
+// Motion blur has a second trail besides that pass: a concussion's echo (hit, fall, explosion), the last screen
+// picture drawn back over itself as a 2D quad. The native renderer (ngl_side) draws both, so it asks MotionBlurOn()
+// for both: ngl_side's MotionBlur and ScreenEchoOption.
+//
+// Off skips those and nothing else, so the picture is the frame the
 // game draws whenever the pass doesn't run (depth of field: as while you
 // aren't aiming; motion blur: as while no moment runs one). The game's own
 // values (what a level or an effect set, what it hands its materials) stay
@@ -64,34 +68,9 @@ inline constexpr const char* kMotionBlur = "cod3_motion_blur";
 bool DepthOfFieldOn();
 bool MotionBlurOn();
 
-// [rexglue-native thread2] 2026-12-01 P16 root (owner-video/P16-SWEEP.md section 9): the menus' blur arm, held until
-// its list is sent. A menu arms its player's blur once a frame (state 4; cod3mp 0x82BCC8C0 + 4 x player, campaign
-// 0x82A2ABE4) while the game thread builds the next list; the scene end of the next render job to reach that view
-// draws the blur and clears it (0x8242F390 / 0x82420DE8). The render job of the list before runs at the same time and
-// could take the arm, leaving this list's job none (the view's blur gone for a frame). Around each menu update that
-// arms, MenuBlurArmGuard takes the new arm back and holds it; ReleaseMenuBlurArms, at the list send after the last
-// list's render job is done and before this list's job is queued, puts it back: each list's job sees its own arm,
-// and the game's own scene end still clears it. Game thread only.
-class MenuBlurArmGuard {
- public:
-  // player: the view the menu arms (its own field), or -1: any view whose word the update changed to the arm
-  explicit MenuBlurArmGuard(uint8_t* base, int player = -1);  // the arm words before the menu's update
-  ~MenuBlurArmGuard();                       // an arm the update wrote is taken back and held
-  MenuBlurArmGuard(const MenuBlurArmGuard&) = delete;
-  MenuBlurArmGuard& operator=(const MenuBlurArmGuard&) = delete;
-
- private:
-  uint8_t* base_;
-  int player_;
-  uint32_t before_[4];
-};
 // [rexglue-native thread2] 2026-12-01 P16 #10: the post-effect dispatcher's hook (ngl_side.cpp, the render job): the
 // motion blur's queued words scaled for the frame's time inside this thread's scene end, not the game's globals
 void ScaleQueuedEffect(uint8_t* base, uint32_t type, uint32_t parameters);
-// Whether an arm is held (the list send then waits for the last list's render job first)
-bool MenuBlurArmsHeld();
-// The list send (game thread), after the last list's render job is done, before this list's job is queued
-void ReleaseMenuBlurArms(uint8_t* base);
 // The scene's view the end of the scene is drawing (its r3 + 40; the campaign 0), -1 outside one: the render job's
 // thread only (thread_local; the effect hooks it calls are nested in it)
 int SceneView();

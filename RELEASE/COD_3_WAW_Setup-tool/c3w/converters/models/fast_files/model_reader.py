@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
+from ...errors import ConversionError
 from ..material import Material
 from ..model import Model
 from .memory_plan import MemoryPlan
@@ -16,6 +17,8 @@ from .zone import Zone, ZoneModel
 
 
 class ZoneModelReader:
+    """Reads one model of a zone: its joints, its surfaces and its materials."""
+
     def __init__(self, zone: Zone, place: ZoneModel) -> None:
         """Walks over the whole model. What is wrong with it shows here; read() then only fetches the numbers."""
         self.name = place.name
@@ -44,6 +47,11 @@ class ZoneModelReader:
         return all(part.value is not None for part in self._joints.parts + self._surfaces.parts)
 
     @property
+    def bone_names(self) -> List[str]:
+        """None at all when their list is an earlier model's that was not found."""
+        return self._joints.names() if self.has_all_numbers else []
+
+    @property
     def materials(self) -> List[Material]:
         """One for each surface. One that is an earlier model's and wasn't found has no name and no pictures."""
         return self._materials.of_surfaces()[self._near]
@@ -54,4 +62,13 @@ class ZoneModelReader:
         return self._surfaces.sizes
 
     def read(self) -> Model:
-        return Model(self.name, self._joints.skeleton(), self._surfaces.meshes(), self.materials)
+        skeleton = self._joints.skeleton(allow_zero_origin=True)
+        meshes = self._surfaces.meshes()
+        if self._joints.zeroed_joints:
+            zeroed = set(self._joints.zeroed_joints)
+            for mesh in meshes:
+                for corner in mesh.vertices:
+                    for joint, _share in corner.weights:
+                        if joint in zeroed:
+                            raise ConversionError(f"joint {skeleton.bones[joint].name} is not turned like a joint")
+        return Model(self.name, skeleton, meshes, self.materials)

@@ -9,9 +9,11 @@
 // campaign, default.xex) and, with COD2_MP, cod2mp (default_mp.xex; mp/).
 
 #include "cod2_app.h"
+#include <xplat/game_title.h>  // [pkg-1215] 2026-12-15 the window title every game shares
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -62,10 +64,16 @@ constexpr const char* kXex = "default.xex";
 #endif
 
 // The folder that holds assets/<this program's xex>: the program's own, or the one
-// above it (the setup tool puts the program in bin/).
+// above it (the setup tool puts the program in bin/), or, started from an AppImage,
+// the folder the AppImage is in (never inside the read-only image), as Call of Duty 4's
+// and World at War's ports do ([pkg-1215] 2026-12-15).
 std::filesystem::path FindRoot() {
   const auto exe_dir = rex::filesystem::GetExecutableFolder();
-  const std::vector<std::filesystem::path> candidates = {exe_dir, exe_dir.parent_path()};
+  std::vector<std::filesystem::path> candidates;
+  if (const char* appimage = std::getenv("APPIMAGE"); appimage && *appimage)
+    candidates.push_back(std::filesystem::path(appimage).parent_path());
+  candidates.push_back(exe_dir);
+  candidates.push_back(exe_dir.parent_path());
   for (const auto& c : candidates) {
     std::error_code ec;
     if (std::filesystem::exists(c / "assets" / kXex, ec)) return c;
@@ -209,6 +217,10 @@ void Cod2App::OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style
 }
 
 void Cod2App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
+  // [pkg-1215] 2026-12-15 (owner: "the window's name for each game needs to just be the title of the game. This
+  // includes launching MP"): the SDK titles the window "<program> <build stamp>" when it makes it; from here on it
+  // is only the game's title (xplat/game_title.h), the same for the campaign and multiplayer.
+  if (auto* win = window()) win->SetTitle(xplat_game_title(kProgram));
   // The window is made and closed after the frame that asks for it, outside the drawer's loop over its windows.
   cod2::f2ui::Attach(drawer, window(), config_path_,
                      [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); });

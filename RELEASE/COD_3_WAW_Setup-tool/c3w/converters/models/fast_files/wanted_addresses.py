@@ -9,6 +9,7 @@ from .model_reader import ZoneModelReader
 
 
 class Wanted(NamedTuple):
+    """One address that a model has instead of the thing itself."""
     address: int
     model: int                        # the first model that has it (its number in the file's order): the thing itself
                                       # is in this model or in an earlier one, never in a later one
@@ -16,6 +17,8 @@ class Wanted(NamedTuple):
 
 
 class WantedAddresses:
+    """All such addresses in one block of memory, in order."""
+
     def __init__(self, models: Sequence[ZoneModelReader], block: int) -> None:
         first_ones: Dict[int, Wanted] = {}
         for number, model in enumerate(models):

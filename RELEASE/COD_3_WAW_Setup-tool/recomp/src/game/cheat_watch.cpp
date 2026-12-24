@@ -1,7 +1,6 @@
 // cod3 - "CHEATS USED" watermark (see cheat_watch.h).
 
 #include "game/cheat_watch.h"
-#include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 root: MenuBlurArmGuard
 
 #include <cstring>
 #include <string_view>
@@ -370,12 +369,7 @@ REX_HOOK_RAW(SV_SpawnServer) {
   cod3::fov::OnLevelStart(ctx, base);  // the player's cg_fov / cg_fovScale again (game/fov.h)
   cod3::diag::LevelLoadBegin(cod3::guest::ReadString(base, ctx.r3.u32, 64));
   cod3::GameTime().BeginLoad();  // the load takes no game time
-  {  // [rexglue-native thread2] 2026-12-01 P16 root: cod3mp's SV_SpawnServer arms the menus' blur (state 4 at
-     // 0x82BCC8C0 + 4 x player, GM cod3mp_recomp.37.cpp:29458): held until its list is sent, like the menus' own arms
-     // (post_effects.h; any word it changes to the arm; the campaign's writes none)
-    cod3::post_effects::MenuBlurArmGuard arm_guard(base);
-    __imp__SV_SpawnServer(ctx, base);
-  }
+  __imp__SV_SpawnServer(ctx, base);
   cod3::diag::LevelLoadEnd();
   cod3::GameTime().EndLoad();
 #if defined(REX_GRAPHICS_STATS_VERSION) && REX_GRAPHICS_STATS_VERSION >= 10

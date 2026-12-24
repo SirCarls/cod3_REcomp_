@@ -13,3 +13,5 @@ address	name	wrapper	why
 000DC320	screen fade step	fh/src/fh_fade.c	[waw-decomp/fh13] 2026-11-24: the fade run once per whole 60th of game time, so it lasts 4.25 s at every frame rate (FRAMERATE-AUDIT.md F10)
 00138F9A	XFONT_TextOut	fh/src/fh_text.c	[waw-decomp-fh2 r19] 2026-11-24: the game's text (subtitles, messages) drawn with its own XFONT code at the picture's size, into a layer over the frame, not into the 640 x 480 back buffer
 000CE790	player control update	fh/src/fh_mouse_look.c	[fh-native] 2026-12-08: mouse look, 1:1 on pitch and yaw rate (from the port thread's 12-01 mv2)
+0016C3D0	Rt2dDeviceSetCamera	fh/src/fh_screen_layer.c	[glyphs-1221] 2026-12-21: the 2D layer reads the camera's view window as the game set it, not widened, so words and button pictures share the 4:3 screen they are drawn on
+000621B0	animation bank table	fh/src/fh_weapon_animations.c	[fh-rocket] 2026-12-22: made with three places more, for the animations of weapons the level's own banks leave out

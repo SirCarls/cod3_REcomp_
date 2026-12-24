@@ -268,7 +268,9 @@ bool StartNativeVulkan(rex::RuntimeConfig& config) {
   return true;
 #else
   (void)config;
-  REXLOG_WARN("cod4: native Vulkan: this build has no ngl_vk (Vulkan headers or glslc missing); the emulated GPU "
+  // [waw-decomp] 2026-12-08 native-gaps a0: an error, not a warning (the run counts it): asked for native and
+  // drawn by the emulated GPU must never pass silently (HANDOFF-WAW rule 40)
+  REXLOG_ERROR("cod4: native Vulkan: this build has no ngl_vk (Vulkan headers or glslc missing); the emulated GPU "
               "draws");
   return false;
 #endif

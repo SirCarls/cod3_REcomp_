@@ -1,0 +1,152 @@
+Vulkan: cube pictures are read at the level of detail of their gradients too. [nglvk-oop] 2026-12-22
+
+The same driver fault as in patch 0385, for cube pictures (reflections). On an NVIDIA card a test program without any game gets
+wrong places in up to three of the four pixels of a 2 x 2 block when they don't run such a read in step and look in
+unrelated directions; the same place read at a level of detail is always right. No wrong pixel was seen in a game: of 3783
+recorded draws of Black Ops with a cube picture, 12 use the console's computed level of detail, the others name the level.
+Fix: the translator works out the level of detail that the gradients of a direction stand for (Vulkan specification, "Cube
+Map Derivative Transformation") and reads at that level. In the test program that level is right to 0.01; the card's own is
+up to 0.07 off.
+Anisotropic filtering works with gradients only, so a cube picture loses it. No recorded draw asks for it on one, but
+anisotropic_override did for every game: see patch 0388.
+Direct3D 12 was right and is unchanged. Proof: P/dev/agents/nglvk-oop/BO1-COLORS.md.
+
+diff --git a/include/rex/graphics/pipeline/shader/spirv_translator.h b/include/rex/graphics/pipeline/shader/spirv_translator.h
+--- a/include/rex/graphics/pipeline/shader/spirv_translator.h
++++ b/include/rex/graphics/pipeline/shader/spirv_translator.h
+@@ -701,6 +701,12 @@
+   // The level of detail that gradients of normalized coordinates stand for in a
+   // 3D image.
+   spv::Id GetLodOf3DGradients(spv::Id image_3d, spv::Id gradient_h, spv::Id gradient_v);
++  // The same in a cube image, for a direction and its gradients.
++  spv::Id GetLodOfCubeGradients(spv::Id image_cube, spv::Id direction, spv::Id gradient_h,
++                                spv::Id gradient_v);
++  // The level of detail for the steps to the next pixel to the right and down,
++  // in texels of the largest level.
++  spv::Id GetLodOfTexelSteps(spv::Id step_h, spv::Id step_v);
+   // `texture_parameters` need to be set up except for `sampler`, which will be
+   // set internally.
+   spv::Id QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -2236,16 +2236,22 @@
+       spv::Id image = i ? image_signed : image_unsigned;
+       spv::Builder::TextureParameters sign_parameters = texture_parameters;
+       spv::ImageOperandsMask sign_operands_mask = image_operands_mask;
++      spv::Dim image_dimension = builder_->getTypeDimensionality(builder_->getTypeId(image));
+       if (texture_parameters.gradX != spv::NoResult &&
+-          builder_->getTypeDimensionality(builder_->getTypeId(image)) == spv::Dim3D) {
+-        // A 3D image is read at the level of detail its gradients stand for, not
+-        // with the gradients themselves. On NVIDIA cards the read with gradients
+-        // gives wrong texels in up to three pixels of a 2x2 block, seen on the
+-        // Vulkan driver of two generations of them, desktop and laptop (violet guns
+-        // and people in Black Ops), while the same place read in other ways is
+-        // right.
+-        sign_parameters.lod = GetLodOf3DGradients(image, texture_parameters.gradX,
+-                                                  texture_parameters.gradY);
++          (image_dimension == spv::Dim3D || image_dimension == spv::DimCube)) {
++        // A 3D or cube image is read at the level of detail its gradients stand
++        // for, not with the gradients themselves. On NVIDIA cards the read with
++        // gradients gives wrong texels in up to three pixels of a 2x2 block when
++        // the four don't run it in step, as can happen in the main loop. Seen on
++        // the Vulkan driver of two generations of them, desktop and laptop (violet
++        // guns and people in Black Ops), while the same place read in other ways
++        // is right.
++        sign_parameters.lod = image_dimension == spv::DimCube
++                                  ? GetLodOfCubeGradients(image, texture_parameters.coords,
++                                                          texture_parameters.gradX,
++                                                          texture_parameters.gradY)
++                                  : GetLodOf3DGradients(image, texture_parameters.gradX,
++                                                        texture_parameters.gradY);
+         sign_parameters.gradX = spv::NoResult;
+         sign_parameters.gradY = spv::NoResult;
+         sign_operands_mask = spv::ImageOperandsLodMask;
+@@ -2280,22 +2286,79 @@
+ 
+ spv::Id SpirvShaderTranslator::GetLodOf3DGradients(spv::Id image_3d, spv::Id gradient_h,
+                                                    spv::Id gradient_v) {
+-  // As the Vulkan specification defines it ("Scale Factor Operation" and
+-  // "Level-of-Detail Operation"): log2 of the longer one of the two steps to the
+-  // next pixels, in texels of the largest level.
+   spv::Builder::TextureParameters size_parameters = {};
+   size_parameters.sampler = image_3d;
+   size_parameters.lod = const_int_0_;
+   spv::Id size = builder_->createUnaryOp(
+       spv::OpConvertSToF, type_float3_,
+       builder_->createTextureQueryCall(spv::OpImageQuerySizeLod, size_parameters, false));
+-  auto get_squared_length = [&](spv::Id gradient) {
+-    spv::Id step = builder_->createBinOp(spv::OpFMul, type_float3_, gradient, size);
+-    return builder_->createBinOp(spv::OpDot, type_float_, step, step);
++  return GetLodOfTexelSteps(builder_->createBinOp(spv::OpFMul, type_float3_, gradient_h, size),
++                            builder_->createBinOp(spv::OpFMul, type_float3_, gradient_v, size));
++}
++
++spv::Id SpirvShaderTranslator::GetLodOfCubeGradients(spv::Id image_cube, spv::Id direction,
++                                                     spv::Id gradient_h, spv::Id gradient_v) {
++  // A direction meets the side of the cube that its largest component points at.
++  // Its place on that side is the direction divided by the largest component's
++  // magnitude. That place's step to the next pixel is the derivative of the
++  // quotient (Vulkan specification, "Cube Map Derivative Transformation").
++  auto get_component = [&](spv::Id vector, uint32_t component) {
++    return builder_->createCompositeExtract(vector, type_float_, component);
++  };
++  spv::Id magnitudes = builder_->createUnaryBuiltinCall(type_float3_, ext_inst_glsl_std_450_,
++                                                        GLSLstd450FAbs, direction);
++  // With equal components, Z goes before Y, and Y before X, as in Vulkan.
++  spv::Id is_y_before_x =
++      builder_->createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_, get_component(magnitudes, 1),
++                            get_component(magnitudes, 0));
++  spv::Id is_z_largest = builder_->createBinOp(
++      spv::OpFOrdGreaterThanEqual, type_bool_, get_component(magnitudes, 2),
++      builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax,
++                                     get_component(magnitudes, 0), get_component(magnitudes, 1)));
++  auto get_on_largest_axis = [&](spv::Id vector) {
++    spv::Id x_or_y = builder_->createTriOp(spv::OpSelect, type_float_, is_y_before_x,
++                                           get_component(vector, 1), get_component(vector, 0));
++    return builder_->createTriOp(spv::OpSelect, type_float_, is_z_largest,
++                                 get_component(vector, 2), x_or_y);
++  };
++  spv::Id largest = get_on_largest_axis(direction);
++  // The side is 2 long, from -1 to 1, so half its size in texels is the unit.
++  spv::Builder::TextureParameters size_parameters = {};
++  size_parameters.sampler = image_cube;
++  size_parameters.lod = const_int_0_;
++  spv::Id half_size = builder_->createBinOp(
++      spv::OpFMul, type_float_,
++      builder_->createUnaryOp(
++          spv::OpConvertSToF, type_float_,
++          builder_->createCompositeExtract(
++              builder_->createTextureQueryCall(spv::OpImageQuerySizeLod, size_parameters, false),
++              type_int_, 0)),
++      builder_->makeFloatConstant(0.5f));
++  // d(direction / largest) = (d(direction) - direction / largest * d(largest)) / largest.
++  // It is 0 along the largest axis itself. The sign of the largest component
++  // changes only the sign of the step, not its length.
++  spv::Id texels_per_unit = builder_->createBinOp(spv::OpFDiv, type_float_, half_size, largest);
++  spv::Id place_on_side = builder_->createBinOp(
++      spv::OpVectorTimesScalar, type_float3_, direction,
++      builder_->createBinOp(spv::OpFDiv, type_float_, const_float_1_, largest));
++  auto get_texel_step = [&](spv::Id gradient) {
++    spv::Id step = builder_->createBinOp(
++        spv::OpFSub, type_float3_, gradient,
++        builder_->createBinOp(spv::OpVectorTimesScalar, type_float3_, place_on_side,
++                              get_on_largest_axis(gradient)));
++    return builder_->createBinOp(spv::OpVectorTimesScalar, type_float3_, step, texels_per_unit);
+   };
++  return GetLodOfTexelSteps(get_texel_step(gradient_h), get_texel_step(gradient_v));
++}
++
++spv::Id SpirvShaderTranslator::GetLodOfTexelSteps(spv::Id step_h, spv::Id step_v) {
++  // As the Vulkan specification defines it ("Scale Factor Operation" and
++  // "Level-of-Detail Operation"): log2 of the longer one of the two steps to the
++  // next pixels, in texels of the largest level.
+   spv::Id longer_squared = builder_->createBinBuiltinCall(
+-      type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax, get_squared_length(gradient_h),
+-      get_squared_length(gradient_v));
++      type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax,
++      builder_->createBinOp(spv::OpDot, type_float_, step_h, step_h),
++      builder_->createBinOp(spv::OpDot, type_float_, step_v, step_v));
+   // log2 needs a number above 0, also for a place that doesn't change (or a
+   // gradient that isn't a number): 2^-32 is far on the magnifying side.
+   longer_squared =

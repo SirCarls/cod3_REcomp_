@@ -37,6 +37,15 @@ struct ngl_mesh_draw {
      * section cdWorld's, F7) */
     float view_z[4];
     uint32_t is_world;
+    /* [waw-decomp/bro1] 2026-12-07 B2: cdSimpleUVAnim's texture shift for this draw (c18.xy: the UV-anim param's row 3,
+     * else 0x007B5B80's; its vertex program adds it to the base texture's u, v) */
+    float uv_shift[2];
+    /* [waw-decomp/bro1] 2026-12-08 B3: the light set nglSelectMeshLightSet gives the draw (read_lights' choice), whose
+     * ring cdWorld_Draw's dynamic-light passes read; 0 for none */
+    uint32_t dyn_set;
+    /* [waw-decomp/bro1] 2026-12-01 P9, only with BRO_VIEWSTATE_CHECK=1 (else not set): the scene's own light set
+     * (+0x314) when it was added, which the Xbox's nglSelectMeshLightSet reads when the draw is rendered */
+    uint32_t scene_light_set;
 };
 
 /* This frame's shadow projector (the light set's first, +0x30, as cdWorld_Draw 0x00053440 reads it), when there is
@@ -63,6 +72,10 @@ unsigned ngl_mesh_frame(const struct ngl_mesh_draw **list);
 
 /* The frame is over (after it is drawn): starts the next frame's list. */
 void ngl_mesh_end_frame(void);
+
+/* [waw-decomp/bro1] 2026-12-01 P9 (BRO_VIEWSTATE_CHECK=1, bro_viewstate.h): before the frame is drawn, each draw's
+ * camera, fog and light set as they were when it was added, against its scene's now (what the Xbox renders with). */
+void ngl_mesh_viewstate_check(void);
 
 /* [acct2-bro] 2026-11-08 The field of view of the scene the world (cdWorld sections) was last drawn in, as the scene
  * keeps it (+0x3BC: aspect, field of view, near, far), for the mouse's zoom sensitivity (bro_pad.c); 0 before any. */
@@ -101,6 +114,7 @@ enum {
  * NGL_VK_ALPHA_*): kept as they are, kept only above one half (alpha test), or blended over what's behind. */
 enum { NGL_ALPHA_OPAQUE, NGL_ALPHA_TEST, NGL_ALPHA_BLEND };
 int ngl_mesh_section_alpha(uint32_t section);
+int ngl_mesh_section_cut(uint32_t section, float *ref, unsigned *func, int *final);   /* [waw-decomp/bro1] 12-01 */
 
 /* Where a section goes among its mesh's sections, lowest first: a cdSky section's layer (its material's +0x30), 0 for
  * any other. */
@@ -150,6 +164,24 @@ uint32_t ngl_mesh_skinned_corners(const struct ngl_mesh_draw *d, uint32_t sectio
 /* A cdSky layer's corners this frame (NGL_CORNER_FLOATS each, as ngl_mesh_section_triangles makes them), its texture
  * coordinates moved by its drift. Returns the corner count written to out, or 0 when the section doesn't drift. */
 uint32_t ngl_mesh_drifted_corners(uint32_t section, float *out, uint32_t max);
+
+/* [waw-decomp/bro1] 2026-12-07 B2 (BRO_UVANIM, 1 default): a cdSimpleUVAnim section's corners with the draw's uv_shift
+ * added (cdSimpleUVAnim_Draw 0x0004D610, its vertex program's oT0 = v2 + c18). count: the corners already in out (a
+ * skinned draw's), or 0 to read the section's own. Returns the corner count in out, count as it was when the section
+ * isn't cdSimpleUVAnim's or its shift is 0. */
+/* [waw-decomp/bro1] 2026-12-08 B3 (BRO_DYNLIGHT, 1 default): cdWorld_Draw's (0x00053440) dynamic-light passes for a
+ * cdWorld section: the first four lights of the draw's light set's ring, two a pass, as the game draws them (one
+ * light: one pass; two: one pass of both; three: light 0 alone twice; four: lights 0 and 1 twice; the passes' vertex
+ * programs read c18 and c19 only). Each pass's corners go to out one after the other (corner_count each): the
+ * section's positions, the first light's disc coordinates as the base texture's, the second's as the lightmap's, the
+ * two lights' weights in the normal's x and y, the color white with alpha 0. Returns the passes (0 to 2). */
+int ngl_mesh_dynlight_passes(const struct ngl_mesh_draw *d, uint32_t section, float *out, uint32_t max,
+                             uint32_t *corner_count);
+/* The game's "dynamiclight" texture (nglTexture at 0x00901F6C, made by cdWorld_Draw's first call), 0 before then. */
+uint32_t ngl_mesh_dynlight_texture(void);
+
+uint32_t ngl_mesh_uv_anim_corners(const struct ngl_mesh_draw *d, uint32_t section, float *out, uint32_t count,
+                                  uint32_t max);
 
 /* A cdOcean section's corners for this frame (into out, at most max): its waves' height and its texture coordinates
  * as its vertex program makes them, for a node whose matrix is world; and, when foam isn't NULL, the same corners for

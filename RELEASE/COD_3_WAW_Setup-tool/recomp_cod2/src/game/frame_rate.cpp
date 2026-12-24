@@ -29,7 +29,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>    // [acct2-main] 2026-11-28 cod2_stick_turn_subms
 #include <cstdint>
+#include <cstring>  // [acct2-main] 2026-11-28 cod2_stick_turn_subms
 #include <string>
 #include <thread>
 
@@ -47,6 +49,20 @@ REXCVAR_DEFINE_INT32(cod2_max_fps, 60, "cod2/Display",
                      "Frame limit, frames a second (0: none). 60 until the fixed movement step "
                      "keeps jumps the same at any rate")
     .range(0, 1000);
+// [acct2-main] 2026-11-28 (owner 14:26 "you should be able to run any of these at any framerate without problems"): the
+// stick's turn by each frame's real time, as Call of Duty 3's cod3_server_client_subms_dt and World at War's
+// waw_stick_turn_subms. The game's frame time is whole milliseconds (Com_Frame's msec), so at 144 fps its frames are
+// 7, 7, 7, 6 ms and the right stick's turn (CL_GamepadMove gives the aim assist's update deltaTime = msec x 0.001)
+// jolts by a seventh from frame to frame while the pictures come evenly: a quarter at 240 fps, a third at 300.
+REXCVAR_DEFINE_BOOL(cod2_stick_turn_subms, true, "cod2",
+                    "The right stick's turn (and the aim assist's pull) by each frame's real time to a fraction of a "
+                    "millisecond, so the view turns evenly at any frame rate; over time it adds up to the game's own "
+                    "milliseconds. Every player's stick in split screen. Off: the game's whole milliseconds (up to a "
+                    "third more or less from one frame to the next above 144 fps)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(cod2_debug_stick_time, 0, "cod2/Debug",
+                     "Debug: every this many seconds, how far the stick's frame time was from each frame's real time "
+                     "with the game's whole milliseconds and with cod2_stick_turn_subms (0: off)");
 
 namespace cod2::frame_rate {
 
@@ -111,6 +127,92 @@ std::string ShortNumber(std::string text) {
   return text;
 }
 
+// [acct2-main] 2026-11-28 cod2_stick_turn_subms (see its definition). Each frame's real time is from one frame start
+// to the next (BeginFrame, right after the frame limit's wait, so it is the limiter's even spacing); the stick's
+// deltaTime is scaled from the game's whole milliseconds to it. The difference between the two clocks is carried from
+// frame to frame and kept within a millisecond either way, so over any stretch the stick turns as far as the game's
+// own milliseconds would have turned it. A frame after one without a stick update (a menu, a load) or after a hitch
+// longer than 250 ms takes the game's own time. Every local player's update in one frame gets the same factor (split
+// screen). Only the main thread runs these. (World at War's waw_hooks.cpp has the same.)
+namespace stick_time {
+Clock::time_point g_start{}, g_prev_start{};  // this frame's start and the last one's
+uint64_t g_frame = 0;                         // frames started
+uint64_t g_scaled_frame = ~0ull;              // the frame g_factor was worked out for
+uint64_t g_used_frame = ~0ull;                // the last frame that asked for the stick's time
+double g_carry_ms = 0.0;                      // the real time less the game's, carried (within +-1 ms)
+double g_factor = 1.0;
+struct Window {                               // cod2_debug_stick_time
+  Clock::time_point since{};
+  uint64_t frames = 0;
+  double game_ms = 0.0, ours_ms = 0.0, real_ms = 0.0, game_off = 0.0, ours_off = 0.0;
+} g_window;
+
+void FrameStart(Clock::time_point now) {
+  g_prev_start = g_start;
+  g_start = now;
+  ++g_frame;
+}
+
+void Note(double game_ms, double ours_ms, double real_ms) {
+  const int32_t every = REXCVAR_GET(cod2_debug_stick_time);
+  if (every <= 0) return;
+  Window& w = g_window;
+  if (w.since == Clock::time_point{}) w.since = g_start;
+  ++w.frames;
+  w.game_ms += game_ms;
+  w.ours_ms += ours_ms;
+  w.real_ms += real_ms;
+  w.game_off = std::max(w.game_off, std::fabs(game_ms - real_ms));
+  w.ours_off = std::max(w.ours_off, std::fabs(ours_ms - real_ms));
+  if (g_start - w.since < std::chrono::seconds(every)) return;
+  const double mean = w.real_ms / double(w.frames);
+  REXLOG_INFO("cod2: stick time: {} frames, {:.2f} ms a frame; the game's ms {:.0f}, ours {:.1f}, real {:.1f}; a "
+              "frame's time off its real time by up to {:.2f} ms ({:.0f} %) with the game's, {:.2f} ms ({:.0f} %) "
+              "with cod2_stick_turn_subms {}",
+              w.frames, mean, w.game_ms, w.ours_ms, w.real_ms, w.game_off, 100.0 * w.game_off / mean, w.ours_off,
+              100.0 * w.ours_off / mean, REXCVAR_GET(cod2_stick_turn_subms) ? "on" : "off");
+  w = Window{};
+  w.since = g_start;
+}
+
+// The stick's deltaTime (seconds; the game's msec x 0.001) for this frame
+float Scaled(float delta_time) {
+  const double game_ms = double(delta_time) * 1000.0;
+  const double msec = std::round(game_ms);
+  if (msec < 1.0 || msec > 250.0 || std::fabs(game_ms - msec) > 0.01) return delta_time;  // not whole ms: as it is
+  if (g_scaled_frame != g_frame) {  // the frame's first stick update
+    const double real_ms = std::chrono::duration<double, std::milli>(g_start - g_prev_start).count();
+    double frame_ms = msec;
+    if (g_used_frame + 1 != g_frame || g_prev_start == Clock::time_point{} || real_ms <= 0.0 || real_ms > 250.0) {
+      g_carry_ms = 0.0;  // the first frame after a pause in the stick's updates, a load or a hitch: the game's time
+    } else {
+      const double before = g_carry_ms;
+      g_carry_ms = std::clamp(g_carry_ms + real_ms - msec, -0.999, 0.999);
+      frame_ms = msec + (g_carry_ms - before);  // the real time, unless the carry is at its limit
+    }
+    g_factor = (REXCVAR_GET(cod2_stick_turn_subms) && frame_ms > 0.0) ? frame_ms / msec : 1.0;
+    g_scaled_frame = g_frame;
+    Note(msec, msec * g_factor, real_ms);
+  }
+  g_used_frame = g_frame;
+  return float(double(delta_time) * g_factor);
+}
+
+// The input's deltaTime (its first float, guest memory, big-endian) by Scaled
+void ScaleInput(uint8_t* base, uint32_t input) {
+  uint32_t bits;
+  std::memcpy(&bits, base + input, sizeof(bits));
+  bits = __builtin_bswap32(bits);
+  float delta_time;
+  std::memcpy(&delta_time, &bits, sizeof(delta_time));
+  const float scaled = Scaled(delta_time);
+  if (scaled == delta_time) return;
+  std::memcpy(&bits, &scaled, sizeof(bits));
+  bits = __builtin_bswap32(bits);
+  std::memcpy(base + input, &bits, sizeof(bits));
+}
+}  // namespace stick_time
+
 }  // namespace
 
 void ApplyGpuDefaults() {
@@ -133,6 +235,7 @@ void BeginFrame() {
   if (max_fps <= 0) {
     g_paced_fps = 0;
     g_next_frame = {};
+    stick_time::FrameStart(Clock::now());  // [acct2-main] 2026-11-28 cod2_stick_turn_subms: the frame's real time
     return;
   }
   const auto period = std::chrono::duration_cast<Clock::duration>(
@@ -146,6 +249,7 @@ void BeginFrame() {
   g_paced_fps = max_fps;
   if (now < g_next_frame) WaitUntil(g_next_frame);
   g_next_frame += period;
+  stick_time::FrameStart(Clock::now());  // [acct2-main] 2026-11-28 cod2_stick_turn_subms: the frame's real time
 }
 
 }  // namespace cod2::frame_rate
@@ -160,6 +264,15 @@ REX_HOOK_RAW(sub_82368E00) {
   __imp__sub_82368E00(ctx, base);
 }
 
+// [acct2-main] 2026-11-28 cod2_stick_turn_subms: the aim assist's update (input r3, output r4), called once a usercmd
+// for each local player by CL_GamepadMove 0x8241B858 (its only caller, right after CL_MouseMove in CL_CreateCmd);
+// the input's first float is deltaTime (cls.frametime x 0.001).
+REX_EXTERN(__imp__sub_8246BC30);
+REX_HOOK_RAW(sub_8246BC30) {
+  cod2::frame_rate::stick_time::ScaleInput(base, ctx.r3.u32);
+  __imp__sub_8246BC30(ctx, base);
+}
+
 #else
 
 // Com_Frame, once a frame on the game's main thread: the frame limit, then
@@ -170,6 +283,16 @@ REX_HOOK_RAW(sub_8233CEF8) {
   const int64_t timed = cod2::frame_time::FrameStart();
   __imp__sub_8233CEF8(ctx, base);
   cod2::frame_time::FrameEnd(timed);
+}
+
+// [acct2-main] 2026-11-28 cod2_stick_turn_subms: the aim assist's update (input r3, output r4), called once a usercmd
+// for each local player by CL_GamepadMove 0x8242C410 (its only caller, right after CL_MouseMove 0x8242B4D0 in
+// CL_CreateCmd 0x8242C6B8); the input's first float is deltaTime (cls.frametime x 0.001, stored at 0x8242C678); the
+// update turns the view by the stick (pitch +4, yaw +12 copied to the output first) and the aim assist's pulls by it.
+REX_EXTERN(__imp__sub_82472108);
+REX_HOOK_RAW(sub_82472108) {
+  cod2::frame_rate::stick_time::ScaleInput(base, ctx.r3.u32);
+  __imp__sub_82472108(ctx, base);
 }
 
 #endif  // COD2_MP

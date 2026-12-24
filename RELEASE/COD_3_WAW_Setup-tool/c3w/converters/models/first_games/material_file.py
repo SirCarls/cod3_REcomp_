@@ -10,6 +10,7 @@ from ..material import Material
 
 
 class MaterialFile:
+    """Reads materials/<material> of Call of Duty 2: which pictures it uses."""
     PICTURE_COUNT_AT, PICTURES_AT = 0x34, 0x3C        # how many, and where in the file they start
     MOST_PICTURES = 64
     USES = {"colormap": Material.COLOUR, "normalmap": Material.NORMAL, "specularmap": Material.SPECULAR}

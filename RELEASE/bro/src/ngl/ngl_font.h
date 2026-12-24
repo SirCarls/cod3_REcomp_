@@ -24,3 +24,10 @@ void ngl_text_extentf(uint32_t args);
 
 /* nglGetTextSizef(font, &width, &height, scale_x, scale_y, format, ...); args: guest address of font. */
 void ngl_text_sizef(uint32_t args);
+
+/* [waw-decomp/bro1] 2026-12-01 glyphkit G6 (menu footers): with input.glyphkit on, a game quad showing one of the
+ * menus' footer button pictures (xbox_abutton / _bbutton / _xbutton / _ybutton) is drawn as glyphkit's picture of that
+ * button (or the key, on the keyboard), centered in the quad's box at its height and fade; returns 1 then (the caller
+ * drops the quad), else 0 (always 0 off, or in a build without glyphkit). */
+struct ngl_quad;
+int ngl_font_footer_picture(const struct ngl_quad *quad);

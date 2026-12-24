@@ -14,6 +14,7 @@
 
 namespace cod3 {
 
+// Logs once a second whether the mixer keeps up with the sound output.
 class SoundPaceLog {
  public:
   static SoundPaceLog& Get();

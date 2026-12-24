@@ -9,6 +9,7 @@ from ...byte_cursor import ByteCursor
 
 
 class BmpReader:
+    """Reads a .bmp picture of 24 or 32 bits a pixel."""
     MAGIC = b"BM"
     PLAIN, WITH_CHANNEL_MASKS = 0, 3
     # The channel masks of blue, green, red, alpha pixels: the one order written with masks in practice.

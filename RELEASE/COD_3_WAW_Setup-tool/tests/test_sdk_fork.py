@@ -22,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from c3w import common, pipeline  # noqa: E402
+from c3w.pinned_files import PinnedSource  # noqa: E402
 
 GIT = shutil.which("git")
 SHADERS = "s" * 40   # stands in for sdk_shaders.version()
@@ -167,6 +168,8 @@ class CheckoutTests(unittest.TestCase):
         self.work.mkdir()
         self.mocks = [mock.patch.object(pipeline, "SDK_COMMIT", self.official_commit),
                       mock.patch.object(pipeline, "SDK_REPO", self.official.as_uri()),
+                      mock.patch.object(pipeline.pinned_sources, "SDK",
+                                        PinnedSource("rexglue-sdk", self.official_commit, (self.official.as_uri(),))),
                       mock.patch.object(pipeline, "_GITHUB_REPO_URL", re.compile(r"^file://")),
                       mock.patch.object(pipeline.sdk_shaders, "edit_sdk", return_value=0),
                       mock.patch.object(pipeline.sdk_shaders, "version", return_value=SHADERS)]
@@ -194,15 +197,15 @@ class CheckoutTests(unittest.TestCase):
         log = common.Log()
         runner = common.Runner(log, threading.Event())
         p = SimpleNamespace(log=log, runner=runner, sdk_src=self.work / "rexglue-sdk", work=self.work,
-                            work_real=self.work, protected=[], patches=self.patches,
+                            work_real=self.work, tools_dir=self.work / "tools", protected=[], patches=self.patches,
                             tc=SimpleNamespace(git=Path(GIT), env=self.env, cxx=None),
                             native=True, cross_windows=False, _sdk_built=lambda: False,
                             FORK_REMOTE=pipeline.Pipeline.FORK_REMOTE,
                             _SUBMODULE_ERROR=pipeline.Pipeline._SUBMODULE_ERROR)
         for name in ("_git", "_git_config", "_repair_submodules", "_fetch_submodules", "_clean_checkout",
-                     "_apply_patches", "_sdk_source", "_sdk_has_commit", "_fetch_fork", "_checkout_sdk",
-                     "_checkout_sdk_source", "_start_submodules_over",
-                     "_sdk_install", "_ask_sdk_download_early"):
+                     "_apply_patches", "_apply_submodule_parts", "_sdk_source", "_sdk_has_commit", "_fetch_fork", "_checkout_sdk",
+                     "_checkout_sdk_source", "_start_submodules_over", "_source_fetcher",
+                     "_sdk_install", "_sdk_parts_approval", "_ask_sdk_download_early"):
             setattr(p, name, getattr(pipeline.Pipeline, name).__get__(p))
         return p
 
@@ -216,6 +219,23 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(p._checkout_sdk(p._sdk_source()), self.fork_commit)
         self.assertEqual(self.tree(p), {"a.txt": "a, patched\n",
                                         "b.txt": "b, from a patch file the fork doesn't hold yet\n"})
+
+    def test_what_a_held_patch_changes_in_a_submodule_comes_from_the_file(self):
+        """The fork can't hold that part (patch 0316 changes the SDK and SDL3)."""
+        inside = "thirdparty/sdl3/a.txt"
+        (self.patches / "0001-a.patch").write_text(PATCH_A + PATCH_A.replace("a/a.txt", "a/" + inside).replace(
+            "b/a.txt", "b/" + inside), newline="\n")
+        for repository in (self.official, self.fork):
+            (repository / inside).parent.mkdir(parents=True)
+            (repository / inside).write_text("a\n", newline="\n")
+            git("add", ".", cwd=repository)
+            git("commit", "-q", "-m", "a submodule's file, not patched", cwd=repository)
+        self.fork_commit = git("rev-parse", "HEAD", cwd=self.fork, out=True)
+        self.write_fork(self.fork.as_uri())
+        p = self.fake_pipeline()
+        self.assertEqual(p._checkout_sdk(p._sdk_source()), self.fork_commit)
+        self.assertEqual((p.sdk_src / inside).read_text(), "a, patched\n")
+        self.assertEqual(self.tree(p), {"a.txt": "a, patched\n"})
 
     def test_fork_unreachable_falls_back_to_the_same_tree(self):
         self.write_fork((self.tmp / "no-such-fork").as_uri())

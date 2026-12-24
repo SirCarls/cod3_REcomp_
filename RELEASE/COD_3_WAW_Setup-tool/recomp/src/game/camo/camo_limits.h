@@ -8,7 +8,7 @@ namespace cod3::camo {
 
 struct CamoLimits {
   uint32_t largest_side;        // pixels, of a map's full picture
-  uint64_t largest_map_bytes;   // version 1 and 2: of a map's full picture; version 3: of a map with all its levels
+  uint64_t largest_map_bytes;   // version 1 and 2: of a map's full picture; from version 3: of a map with all levels
   uint64_t largest_file_bytes;
   uint32_t most_levels;
   uint32_t most_frames;         // flip-book frames; each is a texture of its own (0: this version has no flip books)
@@ -25,17 +25,11 @@ struct CamoLimits {
 
 // Limits of the settings every version carries.
 struct MotionLimits {
-  static constexpr float kFastestCrawl = 16.0f;        // pattern widths a second, either way
+  static constexpr float kFastestCrawl = 16.0f;        // widths a second, either way; the glow's copies too
   static constexpr float kSmallestScale = 1.0f / 16.0f;
   static constexpr float kLargestScale = 64.0f;
   static constexpr float kSlowestFrames = 0.1f;        // flip-book frames a second
   static constexpr float kFastestFrames = 120.0f;
-};
-
-// A colour map whose mean is darker than this in every channel is refused: the camo pass multiplies the gun by the
-// colour map over its mean, so an all but black map would turn the gun black.
-struct ColourLimits {
-  static constexpr float kDarkestMean = 4.0f / 255.0f;
 };
 
 }  // namespace cod3::camo

@@ -597,3 +597,16 @@ int bro_binds_aim_held(void)
     }
     return 0;
 }
+
+/* [waw-decomp/bro1] 2026-12-01 key prompts (bro_key_prompts.c): an action's first key by inputkit's name ("F",
+ * "MOUSE1", "SPACE"), "" when it has none, the binds are off or not read yet. */
+const char *bro_binds_action_key(const char *id)
+{
+    static char name[32];
+    int a = action_by_id(id);
+
+    if (!b.ready || !b.on || a < 0 || b.keys[a][0] <= 0)
+        return "";
+    snprintf(name, sizeof name, "%s", ik_key_name((uint16_t)b.keys[a][0]));
+    return name;
+}

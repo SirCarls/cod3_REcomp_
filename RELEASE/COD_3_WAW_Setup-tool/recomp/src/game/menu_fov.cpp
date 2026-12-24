@@ -48,7 +48,6 @@
 #include "game/fov.h"
 #include "game/guest.h"
 #include "game/menu_video.h"
-#include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 root: MenuBlurArmGuard
 #include "game/movement/menu_movement.h"  // [movement]
 #include "game/menu_aim.h"  // [claude-9b] the AIM page
 #include "game/menu_slider.h"  // [claude-9b] slider rows: the number box
@@ -2355,15 +2354,7 @@ REX_HOOK_RAW(sub_824E6588) {
 REX_EXTERN(__imp__sub_824EE128);
 REX_HOOK_RAW(sub_824EE128) {
   const uint32_t self = ctx.r3.u32;
-#if !defined(COD3_MP)
-  {  // [rexglue-native thread2] 2026-12-01 P16 root: this update arms the menus' blur (0x82A2ABE4 = 4, G
-     // cod3_recomp.42.cpp:24954): the arm is held until its list is sent (post_effects.h MenuBlurArmGuard)
-    cod3::post_effects::MenuBlurArmGuard arm_guard(base, 0);
-    __imp__sub_824EE128(ctx, base);
-  }
-#else
   __imp__sub_824EE128(ctx, base);
-#endif
   AdvRows r;
   if (!GetAdv(base, self, r)) return;
   EnforceMoved(ctx, base, self, r);  // [menus-native]

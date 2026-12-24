@@ -1,19 +1,32 @@
-/* Part of ngl_vk.c (included there, in order; lines 9054-9356 of the one-file version): starting the renderer on its own device or a borrowed one. */
+/* Part of ngl_vk.cpp (included there, in order; lines 9054-9356 of the one-file version): starting the renderer on its own device or a borrowed one. */
+
+/* What every draw reads its pictures through: the samplers, the layout of the sets of one picture each, and a pool for
+ * all of those sets. */
+static int make_picture_sets(void)
+{
+    const uint32_t most = GamePicture::SETS + MAX_TEXTURES + DOF_SETS + POST_SETS + ColorTablePass::SETS +
+                          EMPTY_CUBE_SETS + WindowSharpening::SETS + ShownPicture::SETS;
+
+    if (renderer.samplers.make(renderer.anisotropy.chosen()) || renderer.picture_set_layout.make())
+        return -1;
+    CHECK(renderer.picture_sets.make(most));
+    return 0;
+}
 
 static int make_drawing(void)
 {
-    reversed_depth_built = reversed_depth_wanted;   /* [rexglue-native thread2] 2026-11-24 rz: made as asked */
+    renderer.depth_direction.use_the_choice();      /* [rexglue-native thread2] 2026-11-24 rz: made as asked */
     loose_positions_built = loose_positions_wanted; /* [rexglue-native thread2] 2026-12-01 weapon-p1: the same */
-    zprobe_built = 0;   /* (the probe needs its buffer: turned on by apply_reversed_depth at the first draw) */
+    renderer.pixel_probe.set_in_use(false);     /* (it needs its buffer: apply_reversed_depth turns it on at the first draw) */
     /* [rexglue-native thread2] 2026-12-01 vkstart: one step line before each part (the calls and their order as before) */
     renderer.startup_log.step("the drawing setup: the target");
     if (make_target())
         return -1;
     renderer.startup_log.step("the drawing setup: the picture's pipeline");
-    if (make_pipeline())
+    if (renderer.textures.make() || make_picture_sets() || renderer.game_picture.make(vk.render_pass))
         return -1;
     renderer.startup_log.step("the drawing setup: the quads' pipelines");
-    if (make_quad_pipeline())
+    if (renderer.quads.make(vk.render_pass))
         return -1;
     renderer.startup_log.step("the drawing setup: the shadow");
     if (make_shadow())
@@ -21,7 +34,7 @@ static int make_drawing(void)
     renderer.startup_log.step("the drawing setup: the meshes' pipelines");
     if (make_mesh_pipeline())
         return -1;
-    if (vk.fabric_sets) {      /* [rexglue-native] rn34 */
+    if (renderer.material_kinds.fabric_sets()) {      /* [rexglue-native] rn34 */
         renderer.startup_log.step("the drawing setup: the empty cube (a submit and its fence)");
         if (make_empty_cube())
             return -1;
@@ -47,7 +60,8 @@ static int make_drawing(void)
     renderer.startup_log.step("the drawing setup: MSAA, the effect count, camo");
     msaa_finish();          /* [acct2-bro] 2026-11-22 rn113: every twin made, or MSAA let go */
     make_effect_count();    /* [acct2-bro] 2026-11-22 rn114: the effect layer's samples, when asked */
-    make_camo();            /* [acct2-bro] 2026-11-22 Camo lane: after msaa_finish (its twins need MSAA kept) */
+    make_camo_paint(0);     /* after msaa_finish (its multisampled pipelines need MSAA kept) */
+    make_layer_msaa();      /* [acct2-bro] 2026-11-28 proven1128 (3): with MSAA's other blended twins */
     return 0;
 }
 
@@ -83,7 +97,7 @@ static int fit_first_target(void)
     uint32_t most_width, most_height;
     double shrink;
 
-    device_target_limit(vk.gpu, &most_width, &most_height);
+    device_target_limit(renderer.gpu.physical_device(), &most_width, &most_height);
     if (vk.width <= most_width && vk.height <= most_height)
         return 0;
     shrink = (double)most_width / vk.width < (double)most_height / vk.height ? (double)most_width / vk.width
@@ -97,14 +111,29 @@ static int fit_first_target(void)
     return 0;
 }
 
+/* The GPU to draw on; when none can show on the window's surface, the surface goes and the drawing is offscreen. */
+static int choose_gpu(void)
+{
+    int none_fits = renderer.gpu.choose_gpu(renderer.swapchain.surface());
+
+    if (none_fits > 0 && renderer.swapchain.surface()) {
+        fprintf(stderr, "[ngl_vk] no GPU can show on the window: drawing offscreen\n");
+        renderer.swapchain.destroy_surface();
+        none_fits = renderer.gpu.choose_gpu(VK_NULL_HANDLE);
+    }
+    if (none_fits > 0)
+        fprintf(stderr, "[ngl_vk] no GPU that can draw\n");
+    return none_fits ? -1 : 0;
+}
+
 /* [rexglue-native thread2] 2026-12-01 vkstart: ngl_vk_init's body as it was, with the step lines (ngl_vk_init, after it, logs its start
  * and its end, so every way out of here, CHECK's too, ends the start log) */
 static int start_own_device(uint32_t width, uint32_t height)
 {
-    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    VkInstanceCreateInfo info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    const Swapchain::Window &window = renderer.swapchain.window();
+    GpuDevice::Features asked;
 
-    if (vk.device)
+    if (renderer.gpu.device())
         return 0;
     if (!width || !height)
         return -1;
@@ -113,33 +142,22 @@ static int start_own_device(uint32_t width, uint32_t height)
     renderer.startup_log.step("the loader opened; vkCreateInstance");
     vk.width = width;
     vk.height = height;
-    app.pApplicationName = "ngl_vk";
-    app.pEngineName = "ngl_vk";
-    app.apiVersion = VK_API_VERSION_1_0;
-    info.pApplicationInfo = &app;
-    f1_instance(&info, &app, NULL, 0);     /* [thread2] tr7 F1: the layer (none without it) */
     if (window.make_surface) {      /* with the window system's extensions, then without them if that fails */
-        f1_instance(&info, &app, window.extensions, window.extension_count);   /* (the window's alone without it) */
-        if (vkCreateInstance(&info, NULL, &vk.instance) != VK_SUCCESS) {
+        if (renderer.gpu.make_instance(window.extensions, window.extension_count) != VK_SUCCESS) {
             fprintf(stderr, "[ngl_vk] no instance with the window's extensions: drawing offscreen\n");
-            vk.instance = VK_NULL_HANDLE;
-            f1_instance(&info, &app, NULL, 0);     /* (none, as before, without it) */
             renderer.startup_log.step("vkCreateInstance again, without the window's extensions");
         } else {
             renderer.startup_log.step("the instance made; the window's surface");
-            if (window.make_surface(vk.instance, &vk.surface, window.user) || !vk.surface) {
-                fprintf(stderr, "[ngl_vk] the window gave no surface: drawing offscreen\n");
-                vk.surface = VK_NULL_HANDLE;
-            }
+            renderer.swapchain.make_surface();
         }
     }
-    if (!vk.instance)
-        CHECK(vkCreateInstance(&info, NULL, &vk.instance));
-    f1_after_instance();        /* [thread2] tr7 F1: "layer loaded", the messenger */
+    if (!renderer.gpu.instance())
+        CHECK(renderer.gpu.make_instance(NULL, 0));
+    renderer.device_loss_probe.instance_made(renderer.gpu.instance());
     /* [rexglue-native] 2026-11-09: the instance's functions first */
     /* ([rexglue-native thread2] 2026-12-01 vkstart: the same calls in the same order, one step line before each) */
     renderer.startup_log.step("the instance's functions");
-    if (ngl_vk_load_instance(vk.instance)) {
+    if (ngl_vk_load_instance(renderer.gpu.instance())) {
         ngl_vk_shutdown();
         return -1;
     }
@@ -149,24 +167,33 @@ static int start_own_device(uint32_t width, uint32_t height)
         ngl_vk_shutdown();
         return -1;
     }
+    /* [acct2-bro] 2026-11-12: more than one sample along a slope asked for (ngl_vk_set_anisotropy); [rexglue-native
+     * thread2] 2026-12-01 weapon-p1: or ngl_vk_set_anisotropy_floor called (the game's own per-texture anisotropy,
+     * and the player's setting followed live) */
+    asked.anisotropy = renderer.anisotropy.chosen() > 1.0f || renderer.draw_sampling.wants_anisotropy();
+    asked.exact_counts = effect_count_wanted;       /* [acct2-bro] 2026-11-22 rn114 */
+    /* [acct2-bro] 2026-11-23 c3camo v2: ngl_vk_set_block_textures */
+    asked.block_textures = renderer.textures.blocks_asked_for();
+    asked.fragment_stores = renderer.pixel_probe.was_asked_before_start();      /* (debug) */
     renderer.startup_log.step("making the device");    /* vkCreateDevice */
-    if (make_device() || fit_first_target()) {     /* rev 3.2: fit_first_target */
+    if (renderer.gpu.make_device(asked, renderer.swapchain.surface() != VK_NULL_HANDLE, renderer.startup_log) ||
+        renderer.commands.make() || fit_first_target()) {   /* rev 3.2: fit_first_target */
         ngl_vk_shutdown();
         return -1;
     }
     renderer.startup_log.step("the pipeline cache");  /* [rexglue-native thread2] 2026-12-07 vkcache */
-    renderer.pipeline_cache.begin(vk.gpu, vk.device, vk.borrowed != 0);
+    renderer.pipeline_cache.begin(renderer.gpu.physical_device(), renderer.gpu.device(), renderer.gpu.is_borrowed());
     renderer.startup_log.step("the drawing setup (pipelines, targets)");
     if (make_drawing()) {
         ngl_vk_shutdown();
         return -1;
     }
-    /* [rexglue-native] 2026-11-09: (the swapchain's functions are there: the device was made with the extension) */
-    if (vk.surface)
+    if (renderer.swapchain.surface()) {
         renderer.startup_log.step("the swapchain");
-    if (vk.surface && (!vkCreateSwapchainKHR || make_swapchain())) {
-        fprintf(stderr, "[ngl_vk] no swapchain for the window: drawing offscreen\n");
-        drop_window();
+        if (renderer.swapchain.make()) {
+            fprintf(stderr, "[ngl_vk] no swapchain for the window: drawing offscreen\n");
+            renderer.swapchain.give_up_the_window();
+        }
     }
     return 0;
 }
@@ -175,7 +202,7 @@ int ngl_vk_init(uint32_t width, uint32_t height)
 {
     int result;
 
-    if (vk.device)      /* (start_own_device's own first check: an already started ngl_vk logs no start) */
+    if (renderer.gpu.device())      /* (start_own_device's own first check: an already started ngl_vk logs no start) */
         return 0;
     renderer.startup_log.begin("ngl_vk_init", width, height);
     result = start_own_device(width, height);
@@ -191,9 +218,10 @@ static int start_on_device(uint32_t width, uint32_t height, void *instance, void
                            uint32_t queue_family, uint32_t queue_index, ngl_vk_queue_lock lock,
                            ngl_vk_queue_unlock unlock, void *user)
 {
-    VkPhysicalDeviceProperties properties;
+    GpuDevice::QueueOwner owner;
+    GpuDevice::Features features;
 
-    if (vk.device)
+    if (renderer.gpu.device())
         return 0;
     if (!width || !height || !instance || !gpu || !device || !lock || !unlock)
         return -1;
@@ -205,32 +233,26 @@ static int start_on_device(uint32_t width, uint32_t height, void *instance, void
         return -1;
     vk.width = width;
     vk.height = height;
-    vk.borrowed = 1;
-    f1_on_borrowed();           /* [thread2] tr7 F1 */
-    vk.instance = (VkInstance)instance;
-    vk.gpu = (VkPhysicalDevice)gpu;
-    vk.device = (VkDevice)device;
-    vk.queue_family = queue_family;
-    vk.queue_lock = lock;
-    vk.queue_unlock = unlock;
-    vk.queue_user = user;
-    vk.anisotropy_feature = anisotropy_on_borrowed_device;     /* [acct2-bro] 2026-11-12: as its owner made it */
-    vk.effect_query_flags = effect_precise_on_borrowed_device ? VK_QUERY_CONTROL_PRECISE_BIT : 0;  /* rn114 */
-    /* [acct2-bro] 2026-11-23 c3camo v2: block textures on a borrowed device only when asked for and its owner turned
-     * textureCompressionBC on (ngl_vk_set_block_textures), and the GPU samples BC7 */
-    vk.block_textures = block_textures_asked && block_textures_on_borrowed_device &&
-                        block_format_sampled(VK_FORMAT_BC7_UNORM_BLOCK);
-    vkGetDeviceQueue(vk.device, queue_family, queue_index, &vk.queue);
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
-    snprintf(device_name, sizeof device_name, "%s", properties.deviceName);
+    renderer.device_loss_probe.say_what_a_borrowed_device_lacks();
+    owner.lock = lock;
+    owner.unlock = unlock;
+    owner.user = user;
+    /* as its owner made it (the one-pixel probe is told by the caller each time: ngl_vk_debug_zprobe) */
+    features.anisotropy = renderer.anisotropy.borrowed_device_has_it();     /* [acct2-bro] 2026-11-12 */
+    features.exact_counts = effect_precise_on_borrowed_device;      /* [acct2-bro] 2026-11-22 rn114 */
+    /* [acct2-bro] 2026-11-23 c3camo v2: only when asked for and its owner turned textureCompressionBC on
+     * (ngl_vk_set_block_textures) */
+    features.block_textures = renderer.textures.blocks_on_borrowed_device();
+    renderer.gpu.borrow((VkInstance)instance, (VkPhysicalDevice)gpu, (VkDevice)device, queue_family, queue_index,
+                        owner, features);
     fit_first_target();     /* [win-builds] 2026-11-30 res-fix rev 3.2: before any of the target is made */
     renderer.startup_log.step("the commands (pool, buffer, fence)");
-    if (make_commands()) {
+    if (renderer.commands.make()) {
         ngl_vk_shutdown();
         return -1;
     }
     renderer.startup_log.step("the pipeline cache");  /* [rexglue-native thread2] 2026-12-07 vkcache */
-    renderer.pipeline_cache.begin(vk.gpu, vk.device, vk.borrowed != 0);
+    renderer.pipeline_cache.begin(renderer.gpu.physical_device(), renderer.gpu.device(), renderer.gpu.is_borrowed());
     renderer.startup_log.step("the drawing setup (pipelines, targets)");
     if (make_drawing()) {
         ngl_vk_shutdown();
@@ -245,7 +267,7 @@ int ngl_vk_init_on_device(uint32_t width, uint32_t height, void *instance, void 
 {
     int result;
 
-    if (vk.device)      /* (start_on_device's own first check) */
+    if (renderer.gpu.device())      /* (start_on_device's own first check) */
         return 0;
     renderer.startup_log.begin("ngl_vk_init_on_device", width, height);
     result = start_on_device(width, height, instance, gpu, device, queue_family, queue_index, lock, unlock, user);
@@ -274,7 +296,7 @@ int ngl_vk_save_pipeline_cache(void)
 {
     int saved;
 
-    if (!vk.device)
+    if (!renderer.gpu.device())
         return -1;
     saved = renderer.pipeline_cache.save();
     if (saved != 1)
@@ -284,7 +306,7 @@ int ngl_vk_save_pipeline_cache(void)
 
 const char *ngl_vk_device_name(void)
 {
-    return device_name;
+    return renderer.gpu.name();
 }
 
 /* [rexglue-native] 2026-11-09 */

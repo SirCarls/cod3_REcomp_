@@ -47,7 +47,7 @@ Reset puts every video subtab back, Renderer, GPU speed-ups and Native code too.
 |---|---|---|
 | Render resolution | How many pixels the game draws: native (the game's own up to 1920x1080), match the screen, or a size; a custom size can be typed ("Use this size"). | `cod3_render_resolution` |
 | How it is drawn | The method used for the render resolution. | `cod3_render_method` |
-| Resolution scale | 25-200%: below 100 fewer pixels, stretched (for speed); above 100 more, shrunk (smoother edges). Greyed with the native renderer, which always draws the window's size. | `cod3_render_percent` |
+| Resolution scale | 25-200%: the size the 3D world is drawn at. Below 100 fewer pixels, scaled up (for speed); above 100 more, scaled down (smoother edges, 200% is 4x the pixels). The HUD, menus and text stay at full size. Applies at once. | `cod3_render_percent` |
 | Change the resolution without restarting | On: a new resolution, way of drawing, scale or aspect ratio applies between two frames; off, at the next start. | `cod3_live_resolution` |
 | Aspect ratio | The picture's shape (custom shapes can be typed: "Use this shape"); the view up and down stays the game's. | `cod3_aspect_ratio` |
 

@@ -97,8 +97,12 @@ class TextPart(Part):
         self._wrap = TextWrap(widget)
         self._around = look.around_text(widget)
         text = str(widget.cget("text"))
-        self._line = look.text_width(widget, text)
-        word = look.text_width(widget, "\n".join(text.split()) or " ")
+        if text:
+            self._line = look.text_width(widget, text)
+            word = look.text_width(widget, "\n".join(text.split()) or " ")
+        else:
+            self._line = 0
+            word = look.text_width(widget, " ")
         self._narrowest = max(px(self.NARROWEST), min(word, px(self.LONGEST_WORD)))
         self._limit = self._wrap.limit()
         self.natural = self._around + min(self._line, self._limit or self._line)

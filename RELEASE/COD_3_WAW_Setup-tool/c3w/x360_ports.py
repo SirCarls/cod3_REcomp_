@@ -604,7 +604,7 @@ class PortPipeline(Pipeline):
             if not rip:
                 assert self.tc
                 rip = rippers.install_copy(rippers.get_rip(self.tool_root, self.work / "rust-target",
-                                                           self.tc.cargo, self.o.jobs, self.runner, self.log,
+                                                           self.tools_dir, self.tc.cargo, self.o.jobs, self.runner, self.log,
                                                            env=self.tc.env), self.out)
             tool = deps.fetch_portable(upscale.portable_key(), self.tools_dir, self.runner, self.log, self.cancel)
             settings = upscale.Settings(self.o.upscale_model, self.o.upscale_noise, self.o.upscale_scale)

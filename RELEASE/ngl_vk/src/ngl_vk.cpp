@@ -51,55 +51,104 @@
 #include <vulkan/vulkan.h>
 
 #include "ngl_vk.h"
-#include "ngl_vk_meshpool.h"  /* [native1201] 2026-12-01 H2c: mesh numbers and room, meshes given back one by one */
 #include "ngl_vk_backend.h"  /* [acct2-bro] 2026-11-08: a lower layer records frames on ngl_vk's device */
 #include "ngl_vk_functions.h"  /* [rexglue-native] 2026-11-09: the Vulkan loader, opened at run time */
 #include "ngl_vk_pcache.h"     /* [rexglue-native thread2] 2026-12-07 vkcache: the pipeline cache's file */
 
-/* The renderer's code is in the parts below. They are one translation unit, read in this order, exactly as
- * the single file was: nothing was reordered or rewritten when it was cut up (step 1 of the conversion to C++
- * classes; the plan is ngl_vk/docs/MODULE-MAP.md).
+/* The renderer's code is the files below: one translation unit, read in this order (the plan and the state of the
+ * conversion to C++ classes: ngl_vk/docs/MODULE-MAP.md).
  *
- * Since step 2 this file is compiled as C++ (it was ngl_vk.c). The code is still the C it was: step 2 changed
- * the language it is compiled as and nothing else. What games call stays C (ngl_vk.h is extern "C"). */
+ * renderer.h names the classes; each has its header and its .cpp in a folder for its subject (device/). The parts are
+ * what the one-file version was cut into in step 1: a part's code moves into classes one step at a time, and what is
+ * left of it is still the C it was, compiled as C++ since step 2. What games call stays C (ngl_vk.h is extern "C"). */
 #include "parts/01_shader_code.inc"                              /* the SPIR-V of every shader */
-#include "parts/02_limits_and_formats.inc"                       /* the sizes, formats and bit layouts used throughout, and the CHECK macro */
-#include "parts/03_renderer_state.inc"                           /* all of the renderer's state: the big `vk` block and the settings kept across a restart */
-#include "parts/04_depth_direction.inc"                          /* which way depth runs (normal or reversed) and what follows from it */
-#include "parts/05_gpu_resources.inc"                            /* making buffers, images and shaders, choosing the GPU, the command buffer */
-#include "parts/06_startup_log.inc"                              /* the wall clock two later parts time their waits with */
+#include "picture_formats.h"                                     /* the formats of the renderer's pictures */
+#include "vulkan_check.h"                                        /* the CHECK macro */
+#include "vulkan_handles.h"                                      /* Vulkan handles as the numbers ngl_vk.h passes them as */
+#include "parts/02_limits_and_formats.inc"                       /* the sizes and bit layouts used throughout */
 #include "renderer.h"                                            /* the Renderer and the classes it is made of */
 namespace { Renderer renderer; }                                 /* the one renderer of this process */
 #include "device/monotonic_clock.cpp"                            /* a clock that only runs forward */
 #include "device/startup_log.cpp"                                /* the timed log of the renderer's start */
+#include "device/gpu_device.cpp"                                 /* the GPU, the device and its queue */
+#include "device/gpu_device_resources.cpp"                       /* buffers, images and shaders made from the device */
+#include "device/gpu_frame_timer.cpp"                            /* the GPU's time on each frame */
+#include "device/frame_commands.cpp"                             /* the command buffer: record, submit, wait */
 #include "device/pipeline_cache_file.cpp"                        /* the pipeline cache kept in a file between runs */
-#include "parts/08_device_loss_probe.inc"                        /* the F1 debug probe that reports why a device was lost */
-#include "parts/09_frame_submit.inc"                             /* submitting a frame, waiting for the GPU, making the device */
-#include "parts/10_window_swapchain.inc"                         /* the window: its surface, swapchain and present mode */
+#include "device/growing_buffer.cpp"                             /* a buffer the CPU fills for each frame, as large as it needs */
+#include "scene/depth_direction.cpp"                             /* which way the scene's depth runs, and what follows from it */
+#include "post/fullscreen_pipelines.cpp"                         /* pipelines that draw one triangle over a whole picture */
+#include "probes/depth_probe.cpp"                                /* the picture's depth read back at chosen points */
+#include "probes/pixel_probe.cpp"                                /* debug: every fragment of one pixel noted down */
+#include "probes/device_loss_probe.cpp"                          /* debug: why a device was lost */
+#include "probes/grass_twin.cpp"                                 /* debug: the grass with several samples, tried by it */
+#include "device/last_frame.cpp"                                 /* the last frame waited for, and what is done then */
+#include "textures/picture_sets.cpp"                             /* descriptor sets of one picture each, their layout and pool */
+#include "textures/samplers.cpp"                                 /* how a texture is read between texels and past its edge */
+#include "textures/texture_numbers.cpp"                          /* which texture numbers are in use, given back or free */
+#include "textures/texture_pixels.cpp"                           /* a new texture's levels, laid out for the copy into it */
+#include "textures/staging_buffer.cpp"                           /* memory a texture's pixels are copied through at once */
+#include "textures/texture_uploads.cpp"                          /* the pixels' way into the images, at once or batched */
+#include "textures/solid_picture.cpp"                            /* a picture of one texel for draws without their own */
+#include "textures/texture_store.cpp"                            /* the textures themselves */
+#include "textures/texture_set_table.cpp"                        /* further sets for textures read in another way */
+#include "textures/draw_filters.cpp"                             /* the filter a draw chooses for its textures */
+#include "textures/draw_addressing.cpp"                          /* what a draw chooses past its textures' edges */
+#include "textures/draw_sampling.cpp"                            /* the game's own sampling of each texture of a draw */
+#include "textures/anisotropy.cpp"                               /* the player's anisotropic filtering, changed live */
+#include "meshes/geometry_buffers.cpp"                           /* the meshes' memory on the GPU, and the copies into it */
+#include "meshes/mesh_room.cpp"                                  /* the room in them: blocks taken and given back */
+#include "meshes/mesh_numbers.cpp"                               /* which mesh numbers are in use, and where each mesh is */
+#include "meshes/mesh_store.cpp"                                 /* the meshes themselves */
+#include "meshes/frame_corners.cpp"                              /* corners for one frame alone: the skinned meshes' */
+#include "scene/material_kinds.cpp"                              /* what a mesh draw is made of, by the maps it names */
+#include "scene/camo_paint.cpp"                                  /* a gun painted with a weapon camo before the light falls on it */
+#include "scene/lamp_lights.cpp"                                 /* lamps: their rows for the shader and their shadow maps */
+#include "quads/quad_batch.cpp"                                  /* a frame's 2D quads */
+#include "scene/scene_copy.cpp"                                  /* the opaque scene's picture, for what shows it through itself */
+#include "scene/cut_outs.cpp"                                    /* the closed shapes that the sea stays out of */
+#include "scene/sea_water.cpp"                                   /* the sea: the far sheet and the moving tiles */
+#include "scene/height_fog.cpp"                              /* a draw's fog that thins with height */
+#include "quads/game_picture.cpp"                                /* the picture a game hands over as pixels */
+#include "window/window_fit.cpp"                                 /* where the picture goes in the window, and how it is scaled */
+#include "window/window_overlay.cpp"                             /* what a game draws over its window itself */
+#include "window/window_readback.cpp"                            /* the picture the window shows, copied out for the host */
+#include "window/swapchain.cpp"                                  /* the window's surface, and its pictures shown in turn */
+#include "window/color_table_pass.cpp"                           /* a picture drawn through a color table (a game's gamma ramp) */
+#include "window/window_color_table.cpp"                         /* the window's color table */
+#include "window/window_sharpening.cpp"                          /* the window's AMD CAS and FSR 1 */
+#include "post/shown_picture.cpp"                                /* the picture shown, when the scene is drawn at another size */
+#include "window/window_copy.cpp"                                /* the finished picture copied into the window */
+#include "window/picture_output.cpp"                             /* the finished picture drawn into another program's image */
+#include "parts/03_renderer_state.inc"                           /* the state of what is not a class yet (`vk`) and the settings */
+#include "parts/04_depth_direction.inc"                          /* proof switches that change the pipelines' shaders */
+#include "parts/05_gpu_resources.inc"                            /* which build of the mesh shaders a pipeline uses */
+#include "parts/08_device_loss_probe.inc"                        /* what a game calls to switch the device-loss probe on */
+#include "parts/09_frame_submit.inc"                             /* how long the CPU waited for the GPU */
+#include "parts/10_window_swapchain.inc"                         /* what a game says about its window */
 #include "parts/11_target_passes.inc"                            /* the render passes of the picture's two halves */
 #include "parts/12_msaa_target.inc"                              /* multisampling: its images, passes and depth resolve */
 #include "parts/13_render_target.inc"                            /* the picture being drawn into and its depth */
-#include "parts/14_pipeline_builders.inc"                        /* building a pipeline, and the 2D quad pipelines */
+#include "parts/14_pipeline_builders.inc"                        /* what a draw without a texture reads */
 #include "parts/15_sun_shadow_build.inc"                         /* the sun's shadow maps: images, pass and sets */
-#include "parts/16_geometry_staging.inc"                         /* vertex and index memory on the GPU and the copies into it */
+#include "parts/16_geometry_staging.inc"                         /* how the meshes are drawn (a comment) */
 #include "parts/17_startup_settings.inc"                         /* settings a game chooses before or between frames (anisotropy, MSAA, scale) */
 #include "parts/18_msaa_pipeline_twins.inc"                      /* the multisampled twins of the mesh, water and layer pipelines */
 #include "parts/19_mesh_pipelines.inc"                           /* the mesh pipelines */
 #include "parts/20_grass.inc"                                    /* grass: pipelines, patches and drawing */
-#include "parts/21_mesh_store.inc"                               /* mesh numbers and their room in the vertex and index memory */
-#include "parts/22_material_kinds.inc"                           /* questions about one draw: is it skin, metal, water, glass and so on */
+#include "parts/21_mesh_store.inc"                               /* what a game calls to make meshes and give them back */
 #include "parts/23_draw_lights.inc"                              /* each draw's lights, tint, wind and alpha tests written for the shader */
 #include "parts/24_mesh_list.inc"                                /* taking the frame's list of mesh draws from the game */
 #include "parts/25_sun_shadow_maps.inc"                          /* the sun's shadow maps per view, the far fade and related settings */
-#include "parts/26_mesh_draw_push.inc"                           /* what one mesh draw pushes to the shader; the shadow, camo and grass draws */
-#include "parts/27_samplers.inc"                                 /* samplers by filter, address mode and anisotropy */
+#include "parts/26_mesh_draw_push.inc"                           /* what one mesh draw pushes to the shader; the shadow and grass draws */
+#include "parts/26b_lamp_shadow_draws.inc"                       /* drawing the lamps' shadow maps */
+#include "parts/27_samplers.inc"                                 /* what a game calls for the anisotropy of its draws */
 #include "parts/28_mesh_draw_pass.inc"                           /* drawing the frame's meshes */
-#include "parts/29_pictures_and_texture_pool.inc"                /* the whole-screen picture, and reuse of freed texture numbers */
-#include "parts/30_textures.inc"                                 /* textures: making, uploading, rewriting, cube maps, forgetting */
-#include "parts/31_effect_count_and_camo.inc"                    /* the empty cube map, the effect pixel count and the camo pipelines */
+#include "parts/30_textures.inc"                                 /* what a game calls to make textures, and forgetting them */
+#include "parts/31_effect_count_and_camo.inc"                    /* the empty cube map, the effect pixel count and the camos' pipelines */
 #include "parts/32_startup.inc"                                  /* starting the renderer on its own device or a borrowed one */
-#include "parts/33_window_copy.inc"                              /* image layout changes, and copying the picture to the window */
-#include "parts/34_depth_probe.inc"                              /* reading depth back at chosen points */
+#include "parts/33_window_copy.inc"                              /* what a game chooses for the way its picture is shown in the window */
+#include "parts/34_depth_probe.inc"                              /* what a game calls to read depth back */
 #include "parts/35_depth_of_field.inc"                           /* depth of field and the menus' blur */
 #include "parts/36_tint_and_effect_layer.inc"                    /* the tint pass's images and the effect layer */
 #include "parts/37_glow_bloom_warp.inc"                          /* sky glow, bloom and the heat warp */
@@ -109,7 +158,6 @@ namespace { Renderer renderer; }                                 /* the one rend
 #include "parts/41_zprobe_and_depth_direction.inc"               /* the one-pixel debug probe and switching the depth direction */
 #include "parts/42_frame_recording.inc"                          /* recording one whole frame */
 #include "parts/43_frame_calls.inc"                              /* the frame calls a game makes (begin, end, draw quads) and the backend */
-#include "parts/44_output_pass.inc"                              /* the final picture drawn into an image owned by someone else */
-#include "parts/45_window_ramp_and_sharpening.inc"               /* the window's colour table and its sharpening passes */
+#include "parts/44_output_pass.inc"                              /* what a game calls to have the final picture drawn into its own image */
 #include "parts/46_target_resize.inc"                            /* changing the picture's size while running */
 #include "parts/47_shutdown.inc"                                 /* shutting the renderer down */

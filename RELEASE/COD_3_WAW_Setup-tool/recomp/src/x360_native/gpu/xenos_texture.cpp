@@ -1,5 +1,6 @@
 // x360_native/gpu/xenos_texture.cpp - Shared Xbox 360 Xenos texture fetch-constant decoder.
 
+#include "stored_level.h"
 #include "xenos_texture.h"
 
 #include <algorithm>
@@ -363,7 +364,7 @@ bool XenosTexture::DecodeTopLevel(const PhysicalSpan& phys, const std::array<uin
   uint32_t pitch_blocks = std::max(info.pitch_texels / f.block, blocks_x + offset_x);
   if (info.tiled) pitch_blocks = (pitch_blocks + 31u) & ~31u;
   const uint32_t rows = info.tiled ? ((blocks_y + offset_y + 31u) & ~31u) : (blocks_y + offset_y);
-  const size_t bytes = static_cast<size_t>(pitch_blocks) * rows * f.bytes;
+  const size_t bytes = StoredLevel(pitch_blocks, rows, f.bytes, info.tiled).Bytes();
   if (bytes > kMaxTextureBytes || info.physical_address == 0u || phys.Room(info.physical_address) == 0u) {
     why = "size or address out of range";
     return false;
@@ -372,6 +373,24 @@ bool XenosTexture::DecodeTopLevel(const PhysicalSpan& phys, const std::array<uin
                 f, info.format, info.endian, info.swizzle, info.tiled, pitch_blocks,
                 offset_x, offset_y, width, height, bgra);
   return true;
+}
+
+uint32_t XenosTexture::CubeFaceBytes(const std::array<uint32_t, 6>& fetch) {
+  FormatLayout f{};
+  if (!LookupFormat(fetch[1] & 0x3Fu, &f)) return 0u;
+  const bool tiled = (fetch[0] >> 31) != 0u;
+  const uint32_t width = (fetch[2] & 0x1FFFu) + 1u;
+  const uint32_t height = ((fetch[2] >> 13) & 0x1FFFu) + 1u;
+  const uint32_t blocks_x = (width + f.block - 1u) / f.block;
+  const uint32_t blocks_y = (height + f.block - 1u) / f.block;
+  uint32_t pitch_blocks = std::max(((fetch[0] >> 22) & 0x1FFu) * 32u / f.block, blocks_x);
+  uint32_t rows = blocks_y;
+  if (tiled) {
+    pitch_blocks = (pitch_blocks + 31u) & ~31u;
+    rows = (rows + 31u) & ~31u;
+  }
+  // Faces are rounded up to 4 KB even when the texture isn't tiled.
+  return static_cast<uint32_t>(StoredLevel(pitch_blocks, rows, f.bytes, true).Bytes());
 }
 
 void XenosTexture::DecodeMipLevels(const PhysicalSpan& phys, const std::array<uint32_t, 6>& fetch,
@@ -406,7 +425,7 @@ void XenosTexture::DecodeMipLevels(const PhysicalSpan& phys, const std::array<ui
         shared_at = next;
         shared_pitch = round32(blocks_x);
         shared_rows = round32(blocks_y);
-        next += static_cast<size_t>(shared_pitch) * shared_rows * f.bytes;
+        next += StoredLevel(shared_pitch, shared_rows, f.bytes, true).Bytes();
       }
       const uint32_t step = level - first_packed;
       const bool wider = log2_w > log2_h;
@@ -422,11 +441,11 @@ void XenosTexture::DecodeMipLevels(const PhysicalSpan& phys, const std::array<ui
       at = next;
       pitch = round32(blocks_x);
       rows = round32(blocks_y);
-      next += static_cast<size_t>(pitch) * rows * f.bytes;
+      next += StoredLevel(pitch, rows, f.bytes, true).Bytes();
       if (level == 0u) top_bytes = next;
     }
     if (level == 0u) continue;
-    const size_t bytes = static_cast<size_t>(pitch) * rows * f.bytes;
+    const size_t bytes = StoredLevel(pitch, rows, f.bytes, true).Bytes();
     const bool with_top = shared && first_packed == 0u;
     const uint32_t start = with_top ? info.physical_address
                                     : (info.mip_address ? info.mip_address

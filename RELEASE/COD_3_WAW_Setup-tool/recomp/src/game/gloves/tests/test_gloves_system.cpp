@@ -55,9 +55,11 @@ TEST_CASE(chosen_arms_are_worn_with_all_their_pictures) {
   CHECK(run, test.drawn.size() == 1);
   if (test.drawn.empty()) return;
   const WornSurface surface = test.drawn[0];
-  CHECK(run, test.textures.live().count(surface.colour) == 1 && test.textures.live().count(surface.normal) == 1 &&
+  const uint32_t colour = surface.picture.colour;
+  CHECK(run, test.textures.live().count(colour) == 1 && test.textures.live().count(surface.normal) == 1 &&
                  test.textures.live().count(surface.shine) == 1);
-  CHECK(run, surface.colour != surface.normal && surface.normal != surface.shine && surface.look == ArmsLook::Solid);
+  CHECK(run, colour != surface.normal && surface.normal != surface.shine && surface.look == ArmsLook::Solid);
+  CHECK(run, !surface.picture.glow && !surface.picture.is_paint);
   // The skeleton is the arms' own shape, so at rest the corners stand where the file has them.
   const ArmsModel made = MadeUpArms::Of({});
   const std::vector<DrawnCorner>& corners = test.meshes.CornersOf(surface.corners);
@@ -159,7 +161,8 @@ TEST_CASE(look_again_reads_a_pair_whose_pictures_changed) {
   test.BeginFrame();
   CHECK(run, test.meshes.live().empty() && test.textures.live().empty());
   CHECK(run, test.FramesUntilWorn(1, "garand", game, kMarine));
-  CHECK(run, test.drawn.size() == 1 && test.drawn[0].colour != 0 && test.drawn[0].normal != 0 && test.drawn[0].shine == 0);
+  CHECK(run, test.drawn.size() == 1 && test.drawn[0].picture.colour != 0 && test.drawn[0].normal != 0 &&
+                 test.drawn[0].shine == 0);
   CHECK(run, test.meshes.wrong_frees() == 0 && test.textures.wrong_frees() == 0);
 }
 
@@ -181,7 +184,8 @@ TEST_CASE(a_damaged_picture_is_done_without) {
   test.settings.choices_text = "p1 *=" + kMarine;
   const MadeUpGameArms game(1);
   CHECK(run, test.FramesUntilWorn(1, "garand", game, kMarine));
-  CHECK(run, test.drawn.size() == 1 && test.drawn[0].colour != 0 && test.drawn[0].normal == 0 && test.drawn[0].shine == 0);
+  CHECK(run, test.drawn.size() == 1 && test.drawn[0].picture.colour != 0 && test.drawn[0].normal == 0 &&
+                 test.drawn[0].shine == 0);
 }
 
 TEST_CASE(an_object_is_drawn_as_ours_or_as_the_games_never_as_both) {
@@ -282,7 +286,8 @@ TEST_CASE(only_a_few_unworn_pairs_stay_in_memory) {
   CHECK(run, test.meshes.wrong_frees() == 0);
 }
 
-// The picture of a moving pair slides by real time: the same after two seconds at every frame rate.
+// The picture of a moving pair slides by real time: the same after two seconds at every frame rate. A picture slides
+// to the right when every corner of the arms moves to the left on it.
 TEST_CASE(a_moving_picture_slides_alike_at_every_frame_rate) {
   for (int frames_a_second : {5, 10, 20, 30, 60, 144, 1000}) {
     GlovesUnderTest test;
@@ -297,8 +302,34 @@ TEST_CASE(a_moving_picture_slides_alike_at_every_frame_rate) {
       test.drawn.clear();
       CHECK(run, test.system->Draw(1, "garand", test.Arms(), game, 100, &test.drawn) == Instead::Ours);
     }
-    CHECK(run, std::fabs(slide() - before - 0.4f) < 1e-4f);
+    CHECK(run, std::fabs(slide() - before + 0.4f) < 1e-4f);
+    CHECK(run, test.drawn[0].picture.pattern.right == 0.0f);   // the corners carry it: the renderer adds nothing
   }
+}
+
+// A picture with a glow behind it: the renderer gets the glow and where its two copies have slid to.
+TEST_CASE(a_glowing_picture_brings_its_glow) {
+  GlovesUnderTest test;
+  test.WriteArms(kMarine);
+  using camo::tests::TestPictures;
+  camo::tests::CamoFileBuilder glowing;
+  glowing.version = 4;
+  glowing.speeds.glow_first = {0.1f, 0.0f}, glowing.speeds.glow_second = {0.0f, -0.2f};
+  glowing.maps.push_back(TestPictures::Map(camo::MapKind::Colour, camo::PixelFormat::Rgba8, 16, 16, 5, 7));
+  glowing.maps.push_back(TestPictures::Map(camo::MapKind::Glow, camo::PixelFormat::Rgba8, 32, 32, 6, 8));
+  test.folder.Write(kMarine + "/made_up_c.c3camo", glowing.Bytes());
+  test.settings.choices_text = "p1 *=" + kMarine;
+  const MadeUpGameArms game(1);
+  CHECK(run, test.FramesUntilWorn(1, "garand", game, kMarine));
+  if (test.drawn.empty()) return;
+  const camo::CamoLayer before = test.drawn[0].picture;
+  CHECK(run, before.glow != 0 && before.glow != before.colour && !before.is_paint);
+  test.BeginFrame(0.5);
+  test.drawn.clear();
+  CHECK(run, test.system->Draw(1, "garand", test.Arms(), game, 100, &test.drawn) == Instead::Ours);
+  const camo::CamoLayer after = test.drawn.at(0).picture;
+  CHECK(run, std::fabs(after.glow_first.right - before.glow_first.right - 0.05f) < 1e-5f);
+  CHECK(run, std::fabs(after.glow_second.down - before.glow_second.down + 0.1f) < 1e-5f);
 }
 
 TEST_CASE(the_menu_lists_the_pairs) {

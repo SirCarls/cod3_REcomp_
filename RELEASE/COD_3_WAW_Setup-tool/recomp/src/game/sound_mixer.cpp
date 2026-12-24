@@ -76,6 +76,7 @@ constexpr int InRing(int block) { return ((block % kRingBlocks) + kRingBlocks) %
 // Set on the thread that polls, until the poll has read the play position.
 thread_local bool poll_reads_position = false;
 
+// Mixes as many blocks as are due by real time, with the library's own code.
 class SoundMixer {
  public:
   // The library's poll: look at the play position, mix. All that is due is mixed when this returns. It runs on the

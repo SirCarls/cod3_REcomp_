@@ -15,6 +15,7 @@ from ..skeleton import Bone, Skeleton
 
 
 class SemodelReader:
+    """Reads a .semodel file, the format Greyhound and other exporters write."""
     MAGIC = b"SEModel"
     HEADER_AT = 9                                         # after the magic and the version
     # What the file holds, as bits in its header.
@@ -73,15 +74,14 @@ class SemodelReader:
             self._stream.take(f"{4 * corner_count}B")
         ties = ()
         if parts & self.HAS_WEIGHTS and ties_a_corner:
-            ties = self._stream.take((self._bone_number + "f") * ties_a_corner * corner_count)
+            ties = self._stream.rows(self._bone_number + "f", ties_a_corner * corner_count)
         vertices = []
         for corner in range(corner_count):
             uv = uvs[2 * uv_layers * corner:2 * uv_layers * corner + 2] if uvs else (0.0, 0.0)
             normal = normals[3 * corner:3 * corner + 3] if normals else (0.0, 0.0, 1.0)
-            own = ties[2 * ties_a_corner * corner:2 * ties_a_corner * (corner + 1)]
-            shares = ((bone, share) for bone, share in zip(own[0::2], own[1::2]) if share)
+            own = ties[ties_a_corner * corner:ties_a_corner * (corner + 1)]
             try:
-                weights = Vertex.shares((new_numbers[bone], share) for bone, share in shares)
+                weights = Vertex.shares((new_numbers[bone], share) for bone, share in own if share)
             except IndexError:
                 raise ConversionError("a corner tied to a bone that isn't there")
             vertices.append(Vertex(positions[3 * corner:3 * corner + 3], normal, uv, weights))

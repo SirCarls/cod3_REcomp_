@@ -6,7 +6,7 @@
 // is the call it hangs in), with the time since the start began on a monotonic clock and the wall time (local, to
 // line up with the game's own log). One line each, flushed at once: a hung start never returns to flush.
 //
-// Lines are printed only between begin() and end(): the same functions called later (make_swapchain when the window
+// Lines are printed only between begin() and end(): the same functions called later (Swapchain::make when the window
 // changes) print nothing. NGL_VK_START_LOG=0 turns the log off: then the only thing done is one getenv per start;
 // no clock is read, nothing is allocated, and no Vulkan call is made differently.
 #pragma once

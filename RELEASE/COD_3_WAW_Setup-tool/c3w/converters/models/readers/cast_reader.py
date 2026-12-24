@@ -14,6 +14,7 @@ from .cast_file import CastFile, CastNode
 
 
 class CastReader:
+    """Reads a model out of a .cast file, the format newer exporters write."""
     # What a material's pictures are for -> the names the file can give them, the best first.
     PICTURE_NAMES = {Material.COLOUR: ("albedo", "diffuse"), Material.NORMAL: ("normal",),
                      Material.SPECULAR: ("specular",)}
@@ -38,11 +39,13 @@ class CastReader:
     def _skeleton(self, model: CastNode):
         bones, only_local = [], False
         for node in (bone for skeleton in model.children_of(b"skel") for bone in skeleton.children_of(b"bone")):
-            parent = node.number("p", 0xFFFFFFFF)
+            parent = node.whole_number("p", 0xFFFFFFFF)
             in_model = "wp" in node.values and "wr" in node.values
             only_local = only_local or not in_model
             position = node.values.get("wp" if in_model else "lp", (0.0, 0.0, 0.0))
             turned = node.values.get("wr" if in_model else "lr", (0.0, 0.0, 0.0, 1.0))
+            if len(position) < 3 or len(turned) < 4:
+                raise ConversionError("a bone without its whole place")
             bones.append(Bone(node.texts.get("n", ""), Bone.NO_PARENT if parent >= 0x80000000 else parent,
                               tuple(position[:3]), Rotation(*turned[:4])))
         if only_local and any("wp" in bone.values for skeleton in model.children_of(b"skel")
@@ -61,8 +64,8 @@ class CastReader:
             raise ConversionError(f"a surface of {corner_count} corners")
         normals = self._one_each(node, "vn", 3, corner_count) or (0.0, 0.0, 1.0) * corner_count
         uvs = self._one_each(node, "u0", 2, corner_count) or (0.0, 0.0) * corner_count
-        ties = node.number("mi", 0)
-        bones = self._one_each(node, "wb", ties, corner_count) if ties else ()
+        ties = node.whole_number("mi", 0)
+        bones = self._one_each(node, "wb", ties, corner_count) and node.whole_numbers("wb") if ties else ()
         shares = self._one_each(node, "wv", ties, corner_count) if ties else ()
         if len(bones) != len(shares):
             raise ConversionError("a surface with a different number of bones and shares")
@@ -77,7 +80,7 @@ class CastReader:
             vertices.append(Vertex(tuple(positions[3 * corner:3 * corner + 3]),
                                    tuple(normals[3 * corner:3 * corner + 3]), tuple(uvs[2 * corner:2 * corner + 2]),
                                    weights))
-        faces = node.values.get("f", ())
+        faces = node.whole_numbers("f")
         material = material_numbers.get(node.number("m"))
         if material is None:
             material = len(materials)

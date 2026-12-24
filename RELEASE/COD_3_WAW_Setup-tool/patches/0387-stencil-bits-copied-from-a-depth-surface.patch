@@ -1,0 +1,28 @@
+Vulkan: a stencil buffer keeps its values when a surface moves in the emulated EDRAM. [nglvk-oop] 2026-12-23
+
+With host render targets (the default), a surface's contents are copied when another surface takes its place in the
+EDRAM. Where the graphics driver can't write stencil from a shader (VK_EXT_shader_stencil_export), the stencil is set to 0
+and written one bit at a time: eight draws, each of which discards the samples whose bit is 0. For a source that is itself
+a depth / stencil surface the shader had no value to test: this copy loads only the stencil, but the value was put
+together only where the depth had been loaded. So nothing was discarded, every bit was written, and every copied stencil
+became 0xFF. The stencil is now the value. A color source and Direct3D 12 had it right.
+
+Seen in World at War: the sea is drawn where the stencil is 0, so it was missing (Makin, on an NVIDIA card).
+
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -3951,6 +3951,13 @@
+           }
+         } break;
+       }
++    } else if (mode.output == TransferOutput::kStencilBit) {
++      // [rexglue-native] SDK 0387: a stencil bit needs only the stencil, so no
++      // depth is loaded for it (source_depth_float is empty) and the stencil is
++      // the value to test. Left without a value, the bit draws discarded nothing
++      // and every copied stencil became 0xFF.
++      assert_true(source_stencil[0] != spv::NoResult);
++      packed = source_stencil[0];
+     } else if (source_depth_float[0] != spv::NoResult) {
+       if (mode.output == TransferOutput::kDepth && dest_depth_format == source_depth_format) {
+         builder.createStore(source_depth_float[0], output_fragment_depth);

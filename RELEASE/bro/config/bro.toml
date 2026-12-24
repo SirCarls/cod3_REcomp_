@@ -23,6 +23,11 @@ fullscreen = false
 # made there, so it never shows on another screen first. One that isn't connected counts as empty. [BRO_MONITOR]
 # [rexglue-native-monitor] 2026-11-16
 # monitor = ""
+# [waw-decomp/bro1] 2026-12-07 monitor = "auto" is the system's choice too.
+# [waw-decomp/bro1] 2026-12-07 The refresh rate full screen runs at: "desktop" (the desktop's own mode, borderless, as
+# before) or a number in Hz (exclusive full screen at the desktop's size and the display's nearest rate; a display
+# without one stays borderless). Takes effect at the next start. [BRO_REFRESH]
+# refresh = "desktop"
 # A window at all; false draws offscreen (tests). [BRO_WINDOW]
 window = true
 # The window opens below the window in use without taking the focus (or the mouse), and on X11 it stays under the
@@ -53,11 +58,31 @@ skip_movies = false
 # [waw-decomp/bro1] The game's text says PC where it said Xbox (not in Xbox Live), and "Press ENTER or START".
 # [BRO_PC_WORDING]
 # pc_wording = false
-# [waw-decomp/bro1] The game's own 16:9 mode (as an Xbox set to widescreen): more view at the sides, the HUD's
-# widescreen layout; menus, loading screens and films stay 4:3. [BRO_WIDESCREEN]
-# widescreen = false
+# [waw-decomp/bro1] 2026-12-01 The world drawn at the picture's own shape (Hor+): the game's height of view kept, more
+# to the sides at 16:9, 21:9, 32:9 (never cropped), culled at the same angle (nothing appears late at the sides); the
+# HUD placed as hud_safe_area says. A 4:3 picture is the game's 4:3, as before; menus, loading screens and films stay
+# 4:3 in the middle. false: the game's 4:3 in the middle of a wider picture (black at the sides). [BRO_WIDESCREEN]
+# widescreen = true
+# [waw-decomp/bro1] 2026-12-01 With widescreen: the old way instead, the game's own 16:9 mode (as an Xbox set to
+# widescreen) stretched across the largest 16:9 picture. [BRO_WIDESCREEN_ANAMORPHIC]
+# widescreen_anamorphic = false
+# [waw-decomp/bro1] 2026-12-07 With widescreen: the world's shape, as Call of Duty 3's Aspect ratio row has them:
+# "auto" (the window's shape, as before), "render" (the render size's: the same here, since the picture is drawn at
+# that size), "4:3" (the game's own), "16:10", "16:9", "21:9", "32:9", or a custom one from 4:3 to 48:9 ("2.37" or
+# "64:27"). A shape other than the picture's is boxed in it (black bars, nothing stretched). Applies at the next frame.
+# [BRO_ASPECT]
+# aspect = "auto"
+# [waw-decomp/bro1] 2026-12-01 Where the HUD sits on a picture of another shape than the game's: "16:9" (in the largest
+# 16:9 in the middle, as on a 16:9 TV; the whole picture at 16:9), "4:3" (in the largest 4:3 in the middle, as on a
+# 4:3 TV) or "edges" (each element at its own edge of the whole picture). Menus stay in the middle either way; it
+# applies at the next frame. [BRO_HUD_SAFE_AREA]
+# hud_safe_area = "16:9"
+# [waw-decomp/bro1] 2026-12-01 Which of the game's own HUD layouts goes in that place: "auto" (its 16:9 one in a 16:9
+# or wider place, else its 4:3 one), "16:9" or "4:3". Its elements keep their shapes and margins; the left ones stay at
+# the place's left edge, the right ones at its right edge. [BRO_HUD_LAYOUT]
+# hud_layout = "auto"
 # [waw-decomp/bro1] With widescreen: the original's own 16:9 bugs fixed (the tank health bar's fill no longer runs past
-# its frame). [BRO_WIDESCREEN_FIXES]
+# its frame; 2026-12-01 aiming down the sights turns as slowly as at 4:3). [BRO_WIDESCREEN_FIXES]
 # widescreen_fixes = true
 # [waw-decomp/bro1] Full-screen quads (fades, bars) reach the picture's edges: the Xbox's TV hid the few pixels they
 # left at the edges. [BRO_FILL_EDGES]
@@ -69,6 +94,9 @@ skip_movies = false
 # [waw-decomp/bro1] A screenshot every this many seconds into userdata/logs/screenshots (auto-*.png, the newest 100
 # kept); 0: none. BRO_SCREENSHOT_EVERY.
 # screenshot_every = 0
+# [waw-decomp/bro1] 2026-12-07 The shadow quality: "original" (the soldiers' shadows on the ground, as before) or
+# [waw-decomp/bro1] 2026-12-07 "off" (no shadow pass; the rest of the picture as before). [BRO_SHADOWS]
+# shadows = "original"  # [waw-decomp/bro1] 2026-12-07
 
 [input]
 # The sticks' dead zone, 0 to 0.9 of their travel: inside it a stick is at rest, and the rest of its travel is
@@ -100,6 +128,10 @@ binds = true
 # The same binds in CoD3's own text (cod3.toml's cod3_binds_kbm_p1), so a line from CoD3 works here:
 # "fire=MOUSE1;aim=MOUSE2;use=F;...". [binds] below wins over it. [BRO_BINDS_KBM]
 # binds_kbm = ""
+# [waw-decomp/bro1] 2026-12-01 While the keyboard or the mouse was used last, the game's button prompts ("Press [A] to
+# use") show your key in a cap ([binds], or [keys] in the menus); the controller's buttons come back when you use
+# it. false: always the game's own controller buttons. [BRO_KEY_PROMPTS]
+# key_prompts = true
 
 # [f2-menus] 2026-11-11 The mouse inside this game only: Raw Accel's acceleration curves (no driver, nothing outside
 # the game), a sensitivity randomizer, and the sensitivity as another game counts it. All off as shipped; F2's
@@ -293,9 +325,16 @@ rthumb = "V"
 # master_volume = 1.0
 # effects_volume = 1.0
 # music_volume = 1.0
+# [waw-decomp/bro1] 2026-12-08 The speakers the sound is mixed for: "auto" (the output device's own channels),
+# "stereo", "5.1" or "7.1". In 5.1 and 7.1 sounds in the world come from all around. Changes at once. [BRO_SPEAKERS]
+# speakers = "auto"
 
 [game]
 # [waw-decomp/bro1] The game's language on a disc with several (the European disc: French, Spanish, Italian):
 # english, german, french, spanish or italian. Empty: the Xbox dashboard's (English), and a disc without it uses its
 # own. BRO_LANGUAGE.
 # language = ""
+[crosshair]  # [waw-decomp/bro1] 2026-12-07
+# [waw-decomp/bro1] 2026-12-07 The port's own crosshair (F2 > CROSSHAIR) as one line the F2 window writes. Empty: off,
+# [waw-decomp/bro1] 2026-12-07 the game's own crosshair as before. [BRO_CROSSHAIR]
+# player1 = ""  # [waw-decomp/bro1] 2026-12-07

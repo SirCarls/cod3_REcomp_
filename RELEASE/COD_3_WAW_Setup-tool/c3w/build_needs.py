@@ -78,7 +78,7 @@ def check(opts: BuildOptions, tc: Optional[deps.Toolchain] = None, runner: Optio
     problems = tc.problems(recomp=recomp)
     if not rust:
         problems = [x for x in problems if x not in tc.rust_problems()]
-    installs = list(dict.fromkeys(short(i.what) for i in p.install_plan(recomp)))
+    installs = list(dict.fromkeys(short(i.what) for i in p.install_plan(recomp, tc=tc)))
     rows = []
     for key, what in _option_tools(p):
         found = deps._portable_ok(p.tools_dir, key)

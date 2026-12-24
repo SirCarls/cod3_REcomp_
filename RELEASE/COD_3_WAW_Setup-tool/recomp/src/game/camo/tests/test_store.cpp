@@ -27,9 +27,8 @@ std::vector<uint8_t> SimpleCamo(uint32_t side, uint32_t seed, PixelFormat format
 // A flip book of plain-pixel frames that also crawls.
 std::vector<uint8_t> FlipBookCamo(uint32_t frames, uint32_t side, float frames_per_second, float crawl_u) {
   CamoFileBuilder builder;
-  builder.version = 3, builder.frame_count = frames, builder.frames_per_second = frames_per_second;
-  builder.crawl_u = crawl_u;
-  builder.mean = {0.5f, 0.5f, 0.5f};
+  builder.version = 3, builder.frame_count = frames, builder.speeds.frames_per_second = frames_per_second;
+  builder.speeds.pattern.u = crawl_u;
   for (uint32_t frame = 0; frame < frames; ++frame) {
     TestMap map = TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8,
                                       TestPictures::Flat(side, side, uint8_t(frame + 1), 128, 128), side, side, 1);
@@ -200,10 +199,10 @@ TEST_CASE(a_live_camo_moves_by_real_time_at_every_frame_rate) {
     for (long step = 0; step < steps; ++step) camo = driver.Frame({kCamoA})[0];
     CHECK(run, camo != nullptr);
     if (!camo) continue;
-    CHECK(run, std::fabs(camo->motion.offset_u() - 0.03f) < 1e-4f);
+    CHECK(run, std::fabs(camo->LayerNow().pattern.right - 0.03f) < 1e-4f);
     CHECK(run, camo->motion.frame() == 4);
-    // The texture drawn is the fifth frame's: the frames were made in order, numbered from 2.
-    CHECK(run, camo->ColourNow() == camo->colour_frames[4]);
+    // The texture drawn is the fifth frame's.
+    CHECK(run, camo->ColourNow() == camo->maps.colour_frames[4] && camo->LayerNow().colour == camo->ColourNow());
   }
 }
 
@@ -258,7 +257,84 @@ TEST_CASE(the_speed_setting_reaches_the_motion) {
   CHECK(run, driver.FramesUntilWorn({kCamoA}));
   const LiveCamo* camo = nullptr;
   for (int frame = 0; frame < 100; ++frame) camo = driver.Frame({kCamoA})[0];
-  CHECK(run, camo && camo->motion.offset_u() == 0.0f && camo->motion.frame() == 0);
+  CHECK(run, camo && camo->LayerNow().pattern.right == 0.0f && camo->motion.frame() == 0);
+}
+
+// A still picture with a shine and a glow: the glow's two copies slide behind it.
+std::vector<uint8_t> GlowingCamo() {
+  CamoFileBuilder builder;
+  builder.version = 4;
+  builder.speeds.glow_first = {0.02f, 0.12f}, builder.speeds.glow_second = {0.24f, -0.06f};
+  builder.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc3, 32, 32, 6, 70));
+  builder.maps.push_back(TestPictures::Map(MapKind::Specular, PixelFormat::Bc3, 32, 32, 6, 71));
+  builder.maps.push_back(TestPictures::Map(MapKind::Glow, PixelFormat::Bc1, 64, 64, 7, 72));
+  return builder.Bytes();
+}
+
+TEST_CASE(every_map_of_a_camo_becomes_a_texture_and_is_given_back) {
+  TestFolder folder("store_every_map");
+  folder.WriteCamo(kCamoA, GlowingCamo());
+  CountingTextureMaker maker;
+  StoreDriver driver(&maker, folder.path());
+  driver.settings.cache_bytes = 0;
+  CHECK(run, driver.FramesUntilWorn({kCamoA}));
+  CHECK(run, maker.made_count() == 3 && maker.live().size() == 3);
+  const LiveCamo* camo = driver.Frame({kCamoA})[0];
+  CHECK(run, camo != nullptr);
+  if (!camo) return;
+  const CamoLayer layer = camo->LayerNow();
+  const auto width_of = [&](uint32_t texture) {
+    const auto made = maker.live().find(texture);
+    return made == maker.live().end() ? 0u : made->second.width;
+  };
+  CHECK(run, width_of(layer.colour) == 32 && width_of(layer.specular) == 32 && width_of(layer.glow) == 64);
+  CHECK(run, layer.colour != layer.specular && layer.environment == 0 && !layer.is_paint);
+  CHECK(run, camo->bytes == maker.live_bytes() && driver.store().counts().live_bytes == maker.live_bytes());
+  // No gun wears it any more and nothing may be cached: all three go back, each once.
+  driver.Frame({});
+  driver.Frame({});
+  CHECK(run, maker.live().empty() && maker.freed_count() == 3 && maker.wrong_frees() == 0);
+}
+
+// The glow's two copies slide by real time, each at its own speed and in its own direction, at every frame rate.
+TEST_CASE(a_glow_moves_by_real_time_at_every_frame_rate) {
+  TestFolder folder("store_glow");
+  folder.WriteCamo(kCamoA, GlowingCamo());
+  for (double frames_a_second : {5.0, 10.0, 20.0, 30.0, 60.0, 144.0, 1000.0}) {
+    CountingTextureMaker maker;
+    StoreDriver driver(&maker, folder.path());
+    driver.settings.log_motion = true;
+    driver.seconds_a_frame = 1.0 / frames_a_second;
+    CHECK(run, driver.FramesUntilWorn({kCamoA}));
+    const long steps = std::lround(10.1 * frames_a_second);
+    driver.seconds_a_frame = 10.1 / double(steps);
+    const LiveCamo* camo = nullptr;
+    for (long step = 0; step < steps; ++step) camo = driver.Frame({kCamoA})[0];
+    CHECK(run, camo != nullptr);
+    if (!camo) continue;
+    const CamoLayer layer = camo->LayerNow();
+    CHECK(run, layer.pattern.right == 0.0f && layer.pattern.down == 0.0f);
+    CHECK(run, std::fabs(layer.glow_first.right - 0.202f) < 1e-4f && std::fabs(layer.glow_first.down - 0.212f) < 1e-4f);
+    CHECK(run, std::fabs(layer.glow_second.right - 0.424f) < 1e-4f &&
+                        std::fabs(layer.glow_second.down - -0.606f) < 1e-4f);
+    // The debug motion log names both places.
+    int lines = 0;
+    for (const std::string& line : driver.log()) {
+      double seconds = 0, first_right = 0, first_down = 0, second_right = 0, second_down = 0;
+      const size_t glow = line.find(", glow at ");
+      if (glow == std::string::npos ||
+          std::sscanf(line.c_str(), "%*s moving: %lf s", &seconds) != 1 ||
+          std::sscanf(line.c_str() + glow, ", glow at %lf %lf and %lf %lf", &first_right, &first_down, &second_right,
+                      &second_down) != 4)
+        continue;
+      ++lines;
+      CHECK(run, std::fabs(first_right - std::fmod(0.02 * seconds, 1.0)) < 2e-4);
+      CHECK(run, std::fabs(first_down - std::fmod(0.12 * seconds, 1.0)) < 2e-4);
+      CHECK(run, std::fabs(second_right - std::fmod(0.24 * seconds, 1.0)) < 2e-4);
+      CHECK(run, std::fabs(second_down - std::fmod(-0.06 * seconds, 1.0)) < 2e-4);
+    }
+    CHECK(run, lines >= 9);   // one a second
+  }
 }
 
 TEST_CASE(a_full_texture_table_is_waited_out) {

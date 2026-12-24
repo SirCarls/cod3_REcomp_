@@ -1,4 +1,5 @@
-// NGL on Vulkan: a shadow caster's pixels in the sun's shadow map (ngl_vk_set_sun_shadow), depth only. Alpha-tested
+// NGL on Vulkan: a shadow caster's pixels in a shadow map, the sun's (ngl_vk_set_sun_shadow) or a lamp's
+// (ngl_vk_set_lamps), depth only. Alpha-tested
 // casters keep only the pixels mesh.frag keeps (alpha above one half, or by the draw's own tests: [acct2-bro] rn115a;
 // [rexglue-native thread2] 2026-12-01 drawcut), so a tree's leaves cast their own shapes.
 #version 450
@@ -15,8 +16,9 @@ layout(location = 2) in vec2 texture_uv;
 layout(location = 7) flat in uvec4 light_toward;    // [thread2 weapon-p1] bits 30-31 of [0]: the base texture's
                                                     // address code (ngl_vk.c push_mesh_draw, as mesh.frag reads it)
 layout(location = 4) in vec4 vertex_color;  // drawcut: the corners' alpha, for the fixed-function test (shadow_alpha)
+layout(location = 11) flat in uint flags;   // ngl_vk.c's PUSH_*: which of a lamp's caster's sides cast no shadow
 
-const uint DRAW_LIGHT_VEC4S = 30u;          // mesh.frag's (ngl_vk.c's DRAW_LIGHT_FLOATS / 4; f1-wind: was 23)
+const uint DRAW_LIGHT_VEC4S = 32u;          // mesh.frag's (ngl_vk.c's DRAW_LIGHT_FLOATS / 4; f1-wind: was 23)
 const uint TINT_AT = 22u;                   // ngl_vk.c's TINT_FLOATS_AT / 4
 const uint SHADOW_TINT_TEXTURED = 1u, SHADOW_TINT_ALPHA_TEST = 2u;  // ngl_vk.c's: the shadow pass's two bits
 const uint CUT_AT = 20u;                    // mesh.frag's (ngl_vk.c's CUT_FLOATS_AT / 4)
@@ -24,6 +26,7 @@ const uint TEST_AT = 21u;                   // mesh.frag's (ngl_vk.c's TEST_FLOA
 const uint CUT_NONE = 0u, CUT_NEVER = 1u, CUT_LESS = 2u, CUT_EQUAL = 3u, CUT_LEQUAL = 4u, CUT_GREATER = 5u,
            CUT_NOTEQUAL = 6u, CUT_GEQUAL = 7u, CUT_ALWAYS = 8u;     // ngl_vk.h NGL_VK_CUT_*
 const uint CUT_ANY_MODE = 2u, CUT_ROUND_8BIT = 4u;                  // ngl_vk.h's cut_flags, alpha_test_flags
+const uint DROP_CW = 0x00100000u, DROP_CCW = 0x00200000u;           // mesh.frag's (ngl_vk.c's PUSH_DROP_*)
 // ngl_vk.c's SHADOW_ALPHA_*: the alpha the fixed-function test is made on here
 const uint SHADOW_ALPHA_NONE = 0u, SHADOW_ALPHA_TEXTURE = 1u, SHADOW_ALPHA_TEXTURE_CORNERS = 2u,
            SHADOW_ALPHA_CORNERS = 3u;
@@ -80,6 +83,8 @@ bool cut_keeps(float alpha, vec3 cut)
 
 void main()
 {
+    if (((flags & DROP_CW) != 0u && gl_FrontFacing) || ((flags & DROP_CCW) != 0u && !gl_FrontFacing))
+        discard;    // (never the sun's casters: only blended draws have these, and those cast no sun shadow)
     // drawcut: the kill on the texture's alpha as mesh.frag's (an untextured caster's alpha is 1, as mesh.frag's tint
     // color's); the fixed-function test on the alpha ngl_vk.c says this pass can make as mesh.frag's final alpha (the
     // texture's, the corners', or both multiplied), none where only the picture's shading makes it

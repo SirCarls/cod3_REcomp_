@@ -1,0 +1,779 @@
+{
+  "about": [
+    "Everything the setup tool downloads: one version of each program, with the size and SHA-256 of every file, and",
+    "every place that hands out that same file. The code reads this and has no versions, addresses or checksums of its own.",
+    "Change it with tools/update_dependency.py, which downloads from every place and compares before it writes anything.",
+    "For whoever builds a game it is fixed: nothing here is ever fetched or updated by the setup tool itself.",
+    "A file is used only when its SHA-256 is the one here, whichever place it came from. The macos entries aren't used or tested yet."
+  ],
+  "sites": {
+    "github.com": {
+      "run_by": "GitHub (Microsoft)",
+      "reason": "the makers' own project pages publish their releases there"
+    },
+    "downloads.sourceforge.net": {
+      "run_by": "SourceForge (Slashdot Media)",
+      "reason": "7-Zip's own second home, and SourceForge's copies of other projects' GitHub releases"
+    },
+    "static.rust-lang.org": {
+      "run_by": "the Rust project",
+      "reason": "the official home of every Rust release"
+    },
+    "static.crates.io": {
+      "run_by": "the Rust project",
+      "reason": "the official home of Rust libraries; a published version can't be replaced there"
+    },
+    "files.pythonhosted.org": {
+      "run_by": "the Python Software Foundation (PyPI)",
+      "reason": "the official home of Python packages; a published file can't be replaced there"
+    },
+    "releases.ubuntu.com": {
+      "run_by": "Canonical, Ubuntu's maker",
+      "reason": "the official home of Ubuntu's images"
+    },
+    "cmake.org": {
+      "run_by": "Kitware, CMake's maker",
+      "reason": "CMake's own site keeps every release"
+    },
+    "constexpr.org": {
+      "run_by": "innoextract's author",
+      "reason": "innoextract's own site"
+    },
+    "download.libsodium.org": {
+      "run_by": "libsodium's author",
+      "reason": "libsodium's own site"
+    },
+    "releases.astral.sh": {
+      "run_by": "Astral, the maker of these Python builds",
+      "reason": "Astral's own copy of its GitHub releases"
+    },
+    "chromium.googlesource.com": {
+      "run_by": "Google (the Chromium project)",
+      "reason": "Chrome is built from these copies; git checks every file against the commit id"
+    },
+    "skia.googlesource.com": {
+      "run_by": "Google (the Skia project)",
+      "reason": "Skia is built from these copies; git checks every file against the commit id"
+    },
+    "mirrors.tuna.tsinghua.edu.cn": {
+      "run_by": "TUNA, the open source mirror of Tsinghua University (China)",
+      "reason": "a long-running university mirror of Ubuntu, PyPI, Debian, Gentoo and MacPorts files"
+    }
+  },
+  "programs": {
+    "cmake": {
+      "what": "CMake {version} (build tool)",
+      "licence": "BSD-3-Clause",
+      "version": "3.31.6",
+      "values": {
+        "series": "3.31"
+      },
+      "places": [
+        "https://github.com/Kitware/CMake/releases/download/v{version}/{name}",
+        "https://cmake.org/files/v{series}/{name}"
+      ],
+      "checksum_list": "https://github.com/Kitware/CMake/releases/download/v{version}/cmake-{version}-SHA-256.txt",
+      "files": {
+        "linux x86_64": {
+          "name": "cmake-{version}-linux-x86_64.tar.gz",
+          "folder": "cmake-{version}-linux-x86_64/bin",
+          "size": 55010959,
+          "sha256": "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf"
+        },
+        "windows x86_64": {
+          "name": "cmake-{version}-windows-x86_64.zip",
+          "folder": "cmake-{version}-windows-x86_64/bin",
+          "size": 46473549,
+          "sha256": "d163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836"
+        },
+        "macos any": {
+          "name": "cmake-{version}-macos-universal.tar.gz",
+          "size": 78374480,
+          "sha256": "330b9514f5112e5ed4fb08b8b05803b776fd9b539a6ae12927d14dcc0ee2ba8d"
+        }
+      }
+    },
+    "ninja": {
+      "what": "Ninja {version} (build tool)",
+      "licence": "Apache-2.0",
+      "version": "1.12.1",
+      "places": [
+        "https://github.com/ninja-build/ninja/releases/download/v{version}/{name}",
+        "https://downloads.sourceforge.net/project/ninja.mirror/v{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "ninja-linux.zip",
+          "size": 123084,
+          "sha256": "6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255"
+        },
+        "windows x86_64": {
+          "name": "ninja-win.zip",
+          "size": 275425,
+          "sha256": "f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a"
+        },
+        "macos any": {
+          "name": "ninja-mac.zip",
+          "size": 281130,
+          "sha256": "89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9"
+        }
+      }
+    },
+    "7zip": {
+      "what": "7-Zip {version} (opens discs and archives)",
+      "licence": "LGPL-2.1 with the unRAR restriction",
+      "version": "24.09",
+      "values": {
+        "digits": "2409"
+      },
+      "places": [
+        "https://github.com/ip7z/7zip/releases/download/{version}/{name}",
+        "https://downloads.sourceforge.net/project/sevenzip/7-Zip/{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "7z{digits}-linux-x64.tar.xz",
+          "size": 1565344,
+          "sha256": "914c7e20ad5ef8e4d3cf08620ff8894b28fe11b7eb99809d6930870fbe48a281"
+        },
+        "windows x86_64": {
+          "name": "7z{digits}-x64.exe",
+          "size": 1637343,
+          "sha256": "bdd1a33de78618d16ee4ce148b849932c05d0015491c34887846d431d29f308e"
+        },
+        "windows x86_64, unpacker": {
+          "name": "7zr.exe",
+          "what": "7-Zip {version} unpacker (7zr)",
+          "size": 593408,
+          "sha256": "d2c0045523cf053a6b43f9315e9672fc2535f06aeadd4ffa53c729cd8b2b6dfe"
+        },
+        "macos any": {
+          "name": "7z{digits}-mac.tar.xz",
+          "size": 1867264,
+          "sha256": "073b6fa8dc5d9adb6f742888d0d75f5767406b503199b9704ccbf61133a21ded"
+        }
+      }
+    },
+    "innoextract": {
+      "what": "innoextract {version} (opens map pack installers; optional)",
+      "licence": "zlib",
+      "version": "1.9",
+      "places": [
+        "https://github.com/dscharrer/innoextract/releases/download/{version}/{name}",
+        "https://constexpr.org/innoextract/files/innoextract-{version}/{name}"
+      ],
+      "files": {
+        "windows x86_64": {
+          "name": "innoextract-{version}-windows.zip",
+          "size": 520705,
+          "sha256": "6989342c9b026a00a72a38f23b62a8e6a22cc5de69805cf47d68ac2fec993065"
+        }
+      }
+    },
+    "llvm": {
+      "what": "LLVM/clang {version} (C++ compiler)",
+      "licence": "Apache-2.0 with LLVM exceptions",
+      "version": "20.1.8",
+      "places": [
+        "https://github.com/llvm/llvm-project/releases/download/llvmorg-{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "LLVM-{version}-Linux-X64.tar.xz",
+          "folder": "LLVM-{version}-Linux-X64/bin",
+          "size": 2021269412,
+          "sha256": "1ead36b3dfcb774b57be530df42bec70ab2d239fbce9889447c7a29a4ddc1ae6"
+        }
+      }
+    },
+    "llvm-mingw": {
+      "what": "llvm-mingw {version} (C++ compiler with the Windows headers and libraries)",
+      "licence": "Apache-2.0 with LLVM exceptions, and mingw-w64's",
+      "version": "20260908",
+      "places": [
+        "https://github.com/mstorsjo/llvm-mingw/releases/download/{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "llvm-mingw-{version}-ucrt-ubuntu-22.04-x86_64.tar.xz",
+          "folder": "llvm-mingw-{version}-ucrt-ubuntu-22.04-x86_64/bin",
+          "what": "llvm-mingw {version} (compiles the Windows version on Linux)",
+          "unpacked": "1 GB",
+          "size": 83887116,
+          "sha256": "2258c745e3155870c80793f3e8c80b28fbde11b9ff73c4c78783635b3440b092"
+        },
+        "windows x86_64": {
+          "name": "llvm-mingw-{version}-ucrt-x86_64.zip",
+          "folder": "llvm-mingw-{version}-ucrt-x86_64/bin",
+          "unpacked": "750 MB",
+          "size": 190677197,
+          "sha256": "1bcf74d06b724aeecaa6412ca85f5b26fb1da770e7cdcefa9263c9c5c3ad34b6"
+        },
+        "macos any": {
+          "name": "llvm-mingw-{version}-ucrt-macos-universal.tar.xz",
+          "size": 124244100,
+          "sha256": "d1dc5d1ecf3a3ced5ed5544c72f1acd0c8e84eb3024d520ecc6b143eec62a149"
+        }
+      }
+    },
+    "appimagetool": {
+      "what": "appimagetool {version} (makes the Linux AppImage)",
+      "licence": "MIT, with GPL parts inside",
+      "version": "1.9.1",
+      "places": [
+        "https://github.com/AppImage/appimagetool/releases/download/{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "appimagetool-x86_64.AppImage",
+          "size": 15092216,
+          "sha256": "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        }
+      }
+    },
+    "waifu2x": {
+      "what": "waifu2x-ncnn-vulkan {version} (texture upscaling)",
+      "licence": "MIT",
+      "version": "20220728",
+      "places": [
+        "https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/{version}/{name}",
+        "https://downloads.sourceforge.net/project/waifu2x-ncnn-vulkan.mirror/{version}/{name}"
+      ],
+      "files": {
+        "linux x86_64": {
+          "name": "waifu2x-ncnn-vulkan-{version}-ubuntu.zip",
+          "folder": "waifu2x-ncnn-vulkan-{version}-ubuntu",
+          "size": 36037181,
+          "sha256": "f2244412aeaf474d58e262f636737abca24ee24cd632d86eb8f0a4c4f9649aaa"
+        },
+        "windows x86_64": {
+          "name": "waifu2x-ncnn-vulkan-{version}-windows.zip",
+          "folder": "waifu2x-ncnn-vulkan-{version}-windows",
+          "size": 35528876,
+          "sha256": "3f60ba0b26763c602cb75178c2051bf0c46f3cc9d13975a052a902773988a34b"
+        },
+        "macos any": {
+          "name": "waifu2x-ncnn-vulkan-{version}-macos.zip",
+          "size": 41001597,
+          "sha256": "9801839aa1a73a3a22e86d05f09a9b7412c289d1a03215e1b2713cc969690ba4"
+        }
+      }
+    },
+    "git": {
+      "what": "MinGit {version} (downloads the SDK source)",
+      "licence": "GPL-2.0",
+      "version": "2.48.1",
+      "places": [
+        "https://github.com/git-for-windows/git/releases/download/v{version}.windows.1/{name}"
+      ],
+      "files": {
+        "windows x86_64": {
+          "name": "MinGit-{version}-64-bit.zip",
+          "folder": "cmd",
+          "size": 47453267,
+          "sha256": "11e8f462726827acccc7ecdad541f2544cbe5506d70fef4fa1ffac7c16288709"
+        }
+      }
+    },
+    "glslang": {
+      "what": "glslang {version}, Khronos' shader compiler (turns the graphics shaders into SPIR-V)",
+      "licence": "BSD-3-Clause and others",
+      "version": "16.6.0",
+      "places": [
+        "https://github.com/KhronosGroup/glslang/releases/download/{version}/{name}",
+        "https://downloads.sourceforge.net/project/glslang.mirror/{version}/{name}"
+      ],
+      "files": {
+        "windows x86_64": {
+          "name": "glslang-{version}-windows-x86_64-release.zip",
+          "size": 13734779,
+          "sha256": "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
+        },
+        "macos any": {
+          "name": "glslang-{version}-macos-universal-release.tar.gz",
+          "size": 14356510,
+          "sha256": "4f8c05f2888a73ed0b7b274bc524af9130e09ae94b43c0f3f9ed83cfae852834"
+        }
+      }
+    },
+    "libsodium": {
+      "what": "libsodium {version} (ISC licence): encryption for Big Red One's multiplayer",
+      "licence": "ISC",
+      "version": "1.0.22",
+      "places": [
+        "https://github.com/jedisct1/libsodium/releases/download/{version}-RELEASE/{name}",
+        "https://downloads.sourceforge.net/project/libsodium.mirror/{version}-RELEASE/{name}",
+        "https://download.libsodium.org/libsodium/releases/{name}"
+      ],
+      "note": "The version, and the library numbers from its configure.ac, are in xplat/cmake/Libsodium.cmake as well: change them there too.",
+      "files": {
+        "any": {
+          "name": "libsodium-{version}.tar.gz",
+          "folder": "libsodium-{version}",
+          "size": 2008529,
+          "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"
+        }
+      }
+    },
+    "python": {
+      "what": "Python {version}, as a folder that runs from anywhere",
+      "licence": "PSF-2.0 and those of its libraries",
+      "version": "3.12.16",
+      "values": {
+        "release": "20261215"
+      },
+      "places": [
+        "https://github.com/astral-sh/python-build-standalone/releases/download/{release}/{name}",
+        "https://releases.astral.sh/github/python-build-standalone/releases/download/{release}/{name}"
+      ],
+      "checksum_list": "https://github.com/astral-sh/python-build-standalone/releases/download/{release}/SHA256SUMS",
+      "files": {
+        "windows x86_64": {
+          "name": "cpython-{version}+{release}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+          "size": 22404750,
+          "sha256": "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da"
+        },
+        "macos x86_64": {
+          "name": "cpython-{version}+{release}-x86_64-apple-darwin-install_only_stripped.tar.gz",
+          "size": 22298272,
+          "sha256": "c6383b7e07bfda82bde259e716b1a66b57e794601bc883c4a60a14d5685fa995"
+        },
+        "macos aarch64": {
+          "name": "cpython-{version}+{release}-aarch64-apple-darwin-install_only_stripped.tar.gz",
+          "size": 22754654,
+          "sha256": "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255"
+        }
+      }
+    },
+    "ubuntu": {
+      "what": "Ubuntu {version} for the Linux build inside WSL 2",
+      "licence": "those of its packages",
+      "version": "24.04.5",
+      "places": [
+        "https://releases.ubuntu.com/noble/{name}",
+        "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/{version}/{name}"
+      ],
+      "checksum_list": "https://releases.ubuntu.com/noble/SHA256SUMS",
+      "files": {
+        "windows x86_64": {
+          "name": "ubuntu-{version}-wsl-amd64.wsl",
+          "size": 388975696,
+          "sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e"
+        }
+      }
+    },
+    "rust": {
+      "what": "Rust {version} (compiles the ripper)",
+      "licence": "MIT or Apache-2.0",
+      "version": "1.92.0",
+      "values": {
+        "date": "2025-12-11"
+      },
+      "places": [
+        "https://static.rust-lang.org/dist/{date}/{name}"
+      ],
+      "checksum_list": "https://static.rust-lang.org/dist/{date}/channel-rust-{version}.toml",
+      "note": "rust-mingw holds parts of GCC and mingw-w64 (GPL with exceptions), so the project keeps no copy of it.",
+      "files": {
+        "rustc x86_64-unknown-linux-gnu": {
+          "name": "rustc-{version}-x86_64-unknown-linux-gnu.tar.xz",
+          "size": 77960740,
+          "sha256": "78b2dd9c6b1fcd2621fa81c611cf5e2d6950690775038b585c64f364422886e0"
+        },
+        "cargo x86_64-unknown-linux-gnu": {
+          "name": "cargo-{version}-x86_64-unknown-linux-gnu.tar.xz",
+          "size": 10788340,
+          "sha256": "e5e12be2c7126a7036c8adf573078a28b92611f5767cc9bd0a6f7c83081df103"
+        },
+        "rust-std x86_64-unknown-linux-gnu": {
+          "name": "rust-std-{version}-x86_64-unknown-linux-gnu.tar.xz",
+          "size": 29330388,
+          "sha256": "5f106805ed86ebf8df287039e53a45cf974391ef4d088c2760776b05b8e48b5d"
+        },
+        "rustc x86_64-pc-windows-gnu": {
+          "name": "rustc-{version}-x86_64-pc-windows-gnu.tar.xz",
+          "size": 99735848,
+          "sha256": "fa0cbdf49f267f316433f054ca99951177827d0d406ddbaba9a0bbdcb093b56d"
+        },
+        "cargo x86_64-pc-windows-gnu": {
+          "name": "cargo-{version}-x86_64-pc-windows-gnu.tar.xz",
+          "size": 11566324,
+          "sha256": "962e0350346b417719cc36db333424a03e368d602fb411676c901f15487ea29c"
+        },
+        "rust-std x86_64-pc-windows-gnu": {
+          "name": "rust-std-{version}-x86_64-pc-windows-gnu.tar.xz",
+          "size": 26121352,
+          "sha256": "d4043304ef0e4792fb79a1153cbeca41308aac37cb1af3aa6bc3f0bb6d2276e1"
+        },
+        "rust-mingw x86_64-pc-windows-gnu": {
+          "name": "rust-mingw-{version}-x86_64-pc-windows-gnu.tar.xz",
+          "size": 5471412,
+          "sha256": "2487737162915cf6f5addec5e3c472ed89e801bf163c6f6733d87806af44294e"
+        },
+        "rustc x86_64-apple-darwin": {
+          "name": "rustc-{version}-x86_64-apple-darwin.tar.xz",
+          "size": 77645836,
+          "sha256": "0facbd5d2742c8e97c53d59c9b5b81db6088cfc285d9ecb99523a50d6765fc5c"
+        },
+        "cargo x86_64-apple-darwin": {
+          "name": "cargo-{version}-x86_64-apple-darwin.tar.xz",
+          "size": 9205628,
+          "sha256": "b033a7c33aba8af947c9d0ab2785f9696347cded228ffe731897f1c627466262"
+        },
+        "rust-std x86_64-apple-darwin": {
+          "name": "rust-std-{version}-x86_64-apple-darwin.tar.xz",
+          "size": 28325240,
+          "sha256": "6ce143bf9e83c71e200f4180e8774ab22c8c8c2351c88484b13ff13be82c8d57"
+        },
+        "rustc aarch64-apple-darwin": {
+          "name": "rustc-{version}-aarch64-apple-darwin.tar.xz",
+          "size": 63819652,
+          "sha256": "15dee753c9217dff4cf45d734b29dc13ce6017d8a55fe34eed75022b39a63ff0"
+        },
+        "cargo aarch64-apple-darwin": {
+          "name": "cargo-{version}-aarch64-apple-darwin.tar.xz",
+          "size": 8574608,
+          "sha256": "bce6e7def37240c5a63115828017a9fc0ebcb31e64115382f5943b62b71aa34a"
+        },
+        "rust-std aarch64-apple-darwin": {
+          "name": "rust-std-{version}-aarch64-apple-darwin.tar.xz",
+          "size": 27221324,
+          "sha256": "ea619984fcb8e24b05dbd568d599b8e10d904435ab458dfba6469e03e0fd69aa"
+        }
+      }
+    },
+    "openassettools": {
+      "what": "OpenAssetTools {version} (reads Black Ops 2's files for camos and gloves)",
+      "licence": "GPL-3.0",
+      "version": "0.34.1",
+      "places": [
+        "https://github.com/Laupetin/OpenAssetTools/releases/download/v{version}/{name}",
+        "https://downloads.sourceforge.net/project/openassettools.mirror/v{version}/{name}"
+      ],
+      "note": "started as a separate program on the user's own game files, never part of ours. The makers don't sign their Windows files. Source: commit 4aa783b31f251d1201ede2a261d0bc188e4793c7 of github.com/Laupetin/OpenAssetTools.",
+      "files": {
+        "linux x86_64": {
+          "name": "oat-linux.tar.gz",
+          "size": 8032750,
+          "sha256": "6cb3c6eaddfa6e55e8e6094964531c12ed1f1460f3ac0dbab965ba27caa1c772"
+        },
+        "windows x86_64": {
+          "name": "oat-windows.zip",
+          "size": 3766254,
+          "sha256": "5475af58be8d9c22e20dab9d4a626925261033daab78bcfc087a925e35ecfa3a"
+        }
+      }
+    },
+    "atian-cod-tools": {
+      "what": "Atian's tools {version} (a spare reader for Black Ops 3, Black Ops 4 and Cold War)",
+      "licence": "GPL-3.0 or MIT",
+      "version": "3.4.0",
+      "places": [
+        "https://github.com/ate47/atian-cod-tools/releases/download/{version}/{name}"
+      ],
+      "note": "started as a separate program on the user's own game files, never part of ours. Its makers don't sign their own files. Its acts-updater.exe fetches the newest version, so it must not be started. Source: commit afb5713da123a04c137ed2160f39b0c0e0f5ceaa of github.com/ate47/atian-cod-tools.",
+      "files": {
+        "windows x86_64": {
+          "name": "acts.zip",
+          "size": 25488824,
+          "sha256": "b763ee8b83baaa5bec9421cfee5201e618c89595ec994ecb07b1a916d65eb3cd"
+        }
+      }
+    },
+    "capstone": {
+      "what": "Capstone {version} (the disassembler xboxrecomp uses)",
+      "licence": "BSD-3-Clause",
+      "version": "5.0.9",
+      "places": [],
+      "checksum_list": "https://pypi.org/pypi/capstone/{version}/json",
+      "files": {
+        "windows x86_64": {
+          "name": "capstone-{version}-py3-none-win_amd64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/50/e6/6f06fdb6a9ed32b2f7cd9c036b92d5324112c3ef7080f2c71efc367d40dd/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/50/e6/6f06fdb6a9ed32b2f7cd9c036b92d5324112c3ef7080f2c71efc367d40dd/{name}"
+          ],
+          "size": 1273459,
+          "sha256": "732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0"
+        },
+        "linux x86_64": {
+          "name": "capstone-{version}-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/d1/39/17747862222bb062e86b501f1f148d5ff589b77908b080d30f7f085cbfb7/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/d1/39/17747862222bb062e86b501f1f148d5ff589b77908b080d30f7f085cbfb7/{name}"
+          ],
+          "size": 1485316,
+          "sha256": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e"
+        },
+        "linux aarch64": {
+          "name": "capstone-{version}-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/45/d9/dbeadb9fcd461e608ce79b1cb647fed6baa812fa6e1c68b0ba5ef81291af/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/45/d9/dbeadb9fcd461e608ce79b1cb647fed6baa812fa6e1c68b0ba5ef81291af/{name}"
+          ],
+          "size": 1461016,
+          "sha256": "41772ad0c71aa5d3e97d541e802593c2e71fb94ac7e20d4202f97ce2a3eb8ed5"
+        },
+        "linux musl x86_64": {
+          "name": "capstone-{version}-py3-none-musllinux_1_2_x86_64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/09/a1/39a575aa27a35b43b0ad93065a1803dba39038060eccfb29031d82e3fb2c/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/09/a1/39a575aa27a35b43b0ad93065a1803dba39038060eccfb29031d82e3fb2c/{name}"
+          ],
+          "size": 1488865,
+          "sha256": "cfec34e6e01472fe60850c87c5bea9918c274fa2a605b510e6489bf87c0c9960"
+        },
+        "linux musl aarch64": {
+          "name": "capstone-{version}-py3-none-musllinux_1_2_aarch64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/b9/74/c178ac241892bb3668b633065bdbe6dc719c2aa54668d68a8e23a6753525/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/b9/74/c178ac241892bb3668b633065bdbe6dc719c2aa54668d68a8e23a6753525/{name}"
+          ],
+          "size": 1459140,
+          "sha256": "69064219c814ad64af35469a7c4ddd19b730cacb96a1a796435ccde0e1567d05"
+        },
+        "macos x86_64": {
+          "name": "capstone-{version}-py3-none-macosx_10_9_x86_64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/70/74/d00de02c62ce864c6b43796c524516ea064e3e6fc1327d452f78270e8323/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/70/74/d00de02c62ce864c6b43796c524516ea064e3e6fc1327d452f78270e8323/{name}"
+          ],
+          "size": 1190392,
+          "sha256": "8c4a1d7134d7d5290e5d77066500385f2c7a4bf66835ccbfde5180042d508b3c"
+        },
+        "macos aarch64": {
+          "name": "capstone-{version}-py3-none-macosx_11_0_arm64.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/42/9a/4eecfbc94961cda70301fd13de69042be1943bee456e37bc1369840601b1/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/42/9a/4eecfbc94961cda70301fd13de69042be1943bee456e37bc1369840601b1/{name}"
+          ],
+          "size": 1202361,
+          "sha256": "fc269c5082e17d7f9f265cd6980e2fdc6ab572df913951d76db0357e06b8001d"
+        }
+      }
+    },
+    "tkinterdnd2": {
+      "what": "tkinterdnd2 {version} (lets you drop files onto the Camos & gloves page)",
+      "licence": "MIT; the tkdnd library in it has the Tcl/Tk licence (BSD-style)",
+      "version": "0.7.0",
+      "places": [],
+      "checksum_list": "https://pypi.org/pypi/tkinterdnd2/{version}/json",
+      "files": {
+        "any": {
+          "name": "tkinterdnd2-{version}-py3-none-any.whl",
+          "places": [
+            "https://files.pythonhosted.org/packages/eb/13/73054a55222b55604846d78c2e5e0c84bbe9f35bc7d6d9697a289c905b3a/{name}",
+            "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/eb/13/73054a55222b55604846d78c2e5e0c84bbe9f35bc7d6d9697a289c905b3a/{name}"
+          ],
+          "size": 819285,
+          "sha256": "f93d4f5ad439648ba1673f15db3e271cdd08f075c87f43553ffcdde4e634a717"
+        }
+      }
+    }
+  },
+  "sources": {
+    "rexglue-sdk": {
+      "version": "0.10.0",
+      "commit": "c94f5ebdcb3c9d1a460ca48e04f9758448f8d518",
+      "places": [
+        "https://github.com/rexglue/rexglue-sdk.git",
+        "https://github.com/SirCarls/COD3-rexglue-sdk.git"
+      ]
+    },
+    "xboxrecomp": {
+      "version": "0.16.0",
+      "commit": "f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b",
+      "places": [
+        "https://github.com/sp00nznet/xboxrecomp.git"
+      ]
+    }
+  },
+  "sdk_parts": {
+    "catch2": {
+      "commit": "88abf9bf325c798c33f54f6b9220ef885b267f4f",
+      "places": [
+        "https://github.com/catchorg/Catch2.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/macports/distfiles/catch2/Catch2-3.12.0.tar.gz",
+          "size": 1416567,
+          "sha256": "e077079f214afc99fee940d91c14cf1a8c1d378212226bb9f50efff75fe07b23"
+        }
+      ]
+    },
+    "cli11": {
+      "commit": "bfffd37e1f804ca4fae1caae106935791696b6a9",
+      "places": [
+        "https://github.com/CLIUtils/CLI11.git"
+      ]
+    },
+    "FFmpeg": {
+      "commit": "0604b464c7cb4ebc94940cf1f324a3b26b87717c",
+      "places": [
+        "https://github.com/wmarti/FFmpeg.git",
+        "https://github.com/FFmpeg/FFmpeg.git"
+      ]
+    },
+    "fmt": {
+      "commit": "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f",
+      "places": [
+        "https://github.com/fmtlib/fmt.git",
+        "https://chromium.googlesource.com/external/github.com/fmtlib/fmt.git"
+      ]
+    },
+    "glslang": {
+      "commit": "f4f1d8a352ca1908943aea2ad8c54b39b4879080",
+      "places": [
+        "https://github.com/KhronosGroup/glslang.git",
+        "https://chromium.googlesource.com/external/github.com/KhronosGroup/glslang.git"
+      ]
+    },
+    "imgui": {
+      "commit": "6d910d5487d11ca567b61c7824b0c78c569d62f0",
+      "places": [
+        "https://github.com/ocornut/imgui.git",
+        "https://skia.googlesource.com/external/github.com/ocornut/imgui.git"
+      ]
+    },
+    "inja": {
+      "commit": "7d1b4600b68595085a949743331c2e5673f511ea",
+      "places": [
+        "https://github.com/pantor/inja.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/i/inja/inja_3.5.0.orig.tar.gz",
+          "size": 387387,
+          "sha256": "a5f0266673c59028eab6ceeddd8b862c70abfeb32fb7a5387c16bf46f3269ab2"
+        }
+      ]
+    },
+    "libmspack": {
+      "commit": "305907723a4e7ab2018e58040059ffb5e77db837",
+      "places": [
+        "https://github.com/kyz/libmspack.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/macports/distfiles/libmspack/libmspack-1.11.tar.gz",
+          "size": 408982,
+          "sha256": "284e0e51fee991c40e8cbbc0f5e635f99722796a3642a14397989fc00b862f72"
+        }
+      ]
+    },
+    "moltenvk": {
+      "commit": "db445ff2042d9ce348c439ad8451112f354b8d2a",
+      "places": [
+        "https://github.com/KhronosGroup/MoltenVK.git",
+        "https://skia.googlesource.com/external/github.com/KhronosGroup/MoltenVK.git"
+      ]
+    },
+    "o1heap": {
+      "commit": "388a73fd9007300e5130c5fe352d9ce3288b6dde",
+      "places": [
+        "https://github.com/pavel-kirienko/o1heap.git"
+      ]
+    },
+    "sdl3": {
+      "commit": "8bf3b7215ad9fc3deb583c6a3a37c6c67f2e24e4",
+      "places": [
+        "https://github.com/libsdl-org/SDL.git",
+        "https://skia.googlesource.com/external/github.com/libsdl-org/SDL.git"
+      ]
+    },
+    "simde": {
+      "commit": "71fd833d9666141edcd1d3c109a80e228303d8d7",
+      "places": [
+        "https://github.com/simd-everywhere/simde.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/gentoo/distfiles/d8/simde-0.8.2.tar.gz",
+          "size": 7468969,
+          "sha256": "ed2a3268658f2f2a9b5367628a85ccd4cf9516460ed8604eed369653d49b25fb"
+        }
+      ]
+    },
+    "spdlog": {
+      "commit": "79524ddd08a4ec981b7fea76afd08ee05f83755d",
+      "places": [
+        "https://github.com/gabime/spdlog.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/macports/distfiles/spdlog/spdlog-1.17.0.tar.gz",
+          "size": 281801,
+          "sha256": "d8862955c6d74e5846b3f580b1605d2428b11d97a410d86e2fb13e857cd3a744"
+        }
+      ]
+    },
+    "spirv-headers": {
+      "commit": "29981f65241605e08b0ede4cfeb999fe3b723c6a",
+      "places": [
+        "https://github.com/KhronosGroup/SPIRV-Headers.git",
+        "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Headers.git"
+      ]
+    },
+    "spirv-tools": {
+      "commit": "9a49b0883b9b635689a85b5647dbfcb223268151",
+      "places": [
+        "https://github.com/KhronosGroup/SPIRV-Tools.git",
+        "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools.git"
+      ]
+    },
+    "tomlplusplus": {
+      "commit": "30172438cee64926dc41fdd9c11fb3ba5b2ba9de",
+      "places": [
+        "https://github.com/marzer/tomlplusplus.git"
+      ],
+      "archives": [
+        {
+          "address": "https://mirrors.tuna.tsinghua.edu.cn/gentoo/distfiles/a7/tomlplusplus-3.4.0.gh.tar.gz",
+          "size": 1294731,
+          "sha256": "8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155"
+        }
+      ]
+    },
+    "tracy": {
+      "commit": "05cceee0df3b8d7c6fa87e9638af311dbabc63cb",
+      "places": [
+        "https://github.com/wolfpld/tracy.git"
+      ]
+    },
+    "utfcpp": {
+      "commit": "63d64de49fd6b829f7c8694df5ab2ee625cb7134",
+      "places": [
+        "https://github.com/nemtrif/utfcpp.git"
+      ]
+    },
+    "vulkan-headers": {
+      "commit": "e3b1eec08173d6b825cd3ac88c885a63b621504a",
+      "places": [
+        "https://github.com/KhronosGroup/Vulkan-Headers.git",
+        "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers.git"
+      ]
+    },
+    "vulkan-loader": {
+      "commit": "5f157b62e333c63260d05d81bf66faa216ab0fb8",
+      "places": [
+        "https://github.com/KhronosGroup/Vulkan-Loader.git",
+        "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Loader.git"
+      ]
+    },
+    "vulkan-memory-allocator": {
+      "commit": "1d8f600fd424278486eade7ed3e877c99f0846b1",
+      "places": [
+        "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git",
+        "https://chromium.googlesource.com/external/github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git"
+      ]
+    },
+    "xxHash": {
+      "commit": "e626a72bc2321cd320e953a0ccf1584cad60f363",
+      "places": [
+        "https://github.com/Cyan4973/xxHash.git",
+        "https://chromium.googlesource.com/external/github.com/Cyan4973/xxHash.git"
+      ]
+    }
+  }
+}

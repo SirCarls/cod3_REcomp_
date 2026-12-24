@@ -60,7 +60,7 @@ void ngl_vk_forget_meshes(void);
  * is given back and the one after it both finished), not a count of time or frames, so it holds at any frame rate.
  * Never waits. 0, numbers not made and numbers already given back are ignored (counted in free_ignored). Room given
  * back is kept by size: a new mesh takes a given-back block that fits (an exact size first), so a level that streams
- * the same meshes out and in again reuses the same room and doesn't grow (ngl_vk_meshpool.h).
+ * the same meshes out and in again reuses the same room and doesn't grow (src/meshes/mesh_room.h).
  *
  * Thread and timing: call it on the thread that draws, between frames (as ngl_vk_forget_meshes); ngl_vk takes no
  * lock for its meshes. A mesh given back after a frame's draws were handed to ngl_vk but before that frame is drawn

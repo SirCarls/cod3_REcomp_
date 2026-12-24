@@ -558,50 +558,6 @@ class LowEndPresetTests(unittest.TestCase):
         self.assertEqual(tool_side, set(gs.LOW_END_PRESET))
 
 
-class F2WindowSources:
-    """The files Call of Duty 3's F2 window draws from: its own, and every one it includes (or that those include) that
-    draws too. A row that moves to a file of its own is found there without a change here."""
-
-    WINDOW = Path("ui") / "hud_overlay.cpp"
-    INCLUDED = re.compile(r'^\s*#\s*include\s+"([^"]+)\.h"', re.M)
-    NAMED_SETTING = re.compile(r'inline constexpr const char\* (k\w+) = "([a-z0-9_]+)";')
-    NAMESPACE = re.compile(r"^namespace (?:\w+::)*(\w+) \{", re.M)
-
-    def __init__(self, source: Path) -> None:
-        self.source = source
-        self.headers = set()
-        self.files = self._drawing_files()
-
-    def text(self) -> str:
-        """All of them as one text. F2 passes some names as constants (post_effects::kDepthOfField): each counts as
-        its string, read from the header that defines it."""
-        text = "\n".join(self._read(file) for file in self.files)
-        for header in sorted(self.headers):
-            code = self._read(header)
-            space = self.NAMESPACE.search(code)
-            for name, value in self.NAMED_SETTING.findall(code) if space else ():
-                text = re.sub(rf"\b(?:\w+::)*{space.group(1)}::{name}\b", f'"{value}"', text)
-        return text
-
-    def _drawing_files(self) -> list:
-        found, waiting = [], [self.source / self.WINDOW]
-        while waiting:
-            file = waiting.pop()
-            if file in found or not file.is_file() or "ImGui::" not in self._read(file):
-                continue
-            found.append(file)
-            for name in self.INCLUDED.findall(self._read(file)):
-                for folder in (self.source, file.parent):
-                    waiting.append(folder / f"{name}.cpp")
-                    if (folder / f"{name}.h").is_file():
-                        self.headers.add(folder / f"{name}.h")
-        return sorted(found)
-
-    @staticmethod
-    def _read(file: Path) -> str:
-        return file.read_text(encoding="utf-8", errors="replace")
-
-
 class F2ReflectsTheSetupTool(unittest.TestCase):
     """[acct2-main] 2026-11-28 (owner 12:22 "Make sure the f2 menu reflects setup-tool changes"): every setting the
     setup tool edits is in Call of Duty 3's F2 window, and a row F2 draws with one Cvar call has the setup tool's name
@@ -609,10 +565,21 @@ class F2ReflectsTheSetupTool(unittest.TestCase):
     five rows had other names in the two."""
 
     def setUp(self):
-        source = TOOL / "recomp" / "src"
-        if not (source / F2WindowSources.WINDOW).is_file():
+        src = TOOL / "recomp" / "src"
+        files = [src / "ui" / "hud_overlay.cpp", src / "game" / "text_language.cpp",
+                 src / "game" / "voice_language.cpp"] + sorted((src / "f2").glob("*.cpp")) + sorted(
+            (src / "ui").glob("f2_*.cpp"))  # sections of F2 that have files of their own, such as "Hold or press"
+        if not files[0].is_file():
             self.skipTest("the tool's copy of the game source has no F2 window")
-        self.text = F2WindowSources(source).text()
+        self.text = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files if f.is_file())
+        # [rexglue-native thread2] 2026-12-07 lowspec: F2 passes some names as constants (post_effects::kDepthOfField);
+        # each use of such a constant counts as its string, read from the header that defines it
+        for space in ("post_effects", "use_hold"):  # each is a header in game/ and the namespace of its constants
+            header = src / "game" / f"{space}.h"
+            if header.is_file():
+                for name, value in re.findall(r'inline constexpr const char\* (k\w+) = "([a-z0-9_]+)";',
+                                              header.read_text(encoding="utf-8")):
+                    self.text = re.sub(rf"\b(?:\w+::)*{space}::{name}\b", f'"{value}"', self.text)
 
     def test_post_effect_rows_through_their_constants(self):
         # [rexglue-native thread2] 2026-12-07 lowspec: the rows themselves, not only the low-end preset's table

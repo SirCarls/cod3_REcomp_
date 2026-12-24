@@ -60,24 +60,21 @@ class WhereItBuildsTests(unittest.TestCase):
 
 class PinsTests(unittest.TestCase):
     def test_downloads_are_pinned(self):
-        for key, (url, sub, sha) in bro_windows.DOWNLOADS.items():
-            # [bro1-native1] 2026-12-15 libsodium: its own release site (docs/SOURCES.md)
-            self.assertTrue(url.startswith(("https://github.com/", "https://download.libsodium.org/")), key)
-            self.assertRegex(sha, r"^[0-9a-f]{64}$")
-            self.assertIn(key, bro_windows.DOWNLOAD_INFO)
+        for key, tool in bro_windows.DOWNLOADS.items():
+            self.assertRegex(tool.file.sha256, r"^[0-9a-f]{64}$")
+            self.assertGreaterEqual(len(tool.file.addresses), 2, key)
         # [portable-1221] 2026-12-22 one compiler for every game's Windows version (deps.PORTABLE): the same release
         # of llvm-mingw on Linux and on Windows, so both make the same programs
-        releases = {re.search(r"/download/(\d+)/", deps.PORTABLE[key][0]).group(1)
-                    for key in ("llvm-mingw-linux", "llvm-mingw-win")}
+        releases = {deps.PORTABLE[key].release for key in ("llvm-mingw-linux", "llvm-mingw-win")}
         self.assertEqual(len(releases), 1)
         self.assertFalse([key for key in bro_windows.DOWNLOADS if "llvm" in key])
 
     def test_sources_are_pinned_commits(self):
         self.assertEqual(set(bro_windows.COMMON_SOURCES), {"sdl3", "vulkan-headers", "vulkan-loader", "imgui"})
         self.assertEqual(set(bro_windows.SOURCES), {*bro_windows.COMMON_SOURCES, "FFmpeg"})   # Finest Hour's films
-        for name, (url, commit) in bro_windows.SOURCES.items():
-            self.assertTrue(url.startswith("https://github.com/"), name)
-            self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        for name, source in bro_windows.SOURCES.items():
+            self.assertTrue(source.addresses[0].startswith("https://github.com/"), name)
+            self.assertRegex(source.commit, r"^[0-9a-f]{40}$")
             self.assertIn(name, bro_windows.SOURCE_INFO)
 
 
@@ -343,7 +340,8 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(len(asked), 2)
 
     def test_call_of_duty_3s_sdk_has_the_sources(self):
-        commits = {str(bro_windows.sdk_thirdparty(self.lay.tools) / n): c for n, (_, c) in bro_windows.SOURCES.items()}
+        commits = {str(bro_windows.sdk_thirdparty(self.lay.tools) / name): source.commit
+                   for name, source in bro_windows.SOURCES.items()}
         for folder in commits:
             (Path(folder) / ".git").mkdir(parents=True)
 
@@ -381,9 +379,9 @@ class ApprovalTests(unittest.TestCase):
     def test_a_download_says_where_it_goes(self):
         item = bro_windows.download_install("bro-glslang-win", self.lay.tools)
         self.assertEqual(item.where, str(self.lay.tools / "bro-glslang-win"))
-        self.assertEqual(item.source, "github.com")
+        self.assertEqual(item.source, "github.com, or downloads.sourceforge.net if that fails")
         src = bro_windows.source_install("sdl3", self.lay.tools)
-        self.assertIn(bro_windows.SOURCES["sdl3"][1][:12], src.what)
+        self.assertIn(bro_windows.SOURCES["sdl3"].commit[:12], src.what)
 
 
 class BuildStepTests(unittest.TestCase):

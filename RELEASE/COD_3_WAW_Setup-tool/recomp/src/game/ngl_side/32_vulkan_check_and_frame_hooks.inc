@@ -183,11 +183,27 @@ void OnLevelExit(const char* why) {
   // once per exit: a second exit with no frame between (SV_Map_f, then its SV_SpawnServer) has nothing to forget
   if (REXCVAR_GET(cod3_native_forget_level) && g_frame_since_exit_fence.exchange(false, std::memory_order_relaxed)) {
     ForgetEverything();
+    HdPictures::Shared().LevelEnds();
     forgot = true;
   }
 #endif
   REXLOG_INFO("cod3: ngl side: level exit ({}): the native worker waited for ({} us){}", why, waited_us,
               forgot ? ", the level's native textures, meshes and caches forgotten" : "");
+}
+
+void OnTextureArrived(uint8_t* base, uint32_t texture) {
+#if defined(COD3_NGL_VK)
+  if (NativeStarted()) HdPictures::Shared().Arrived(base, texture);
+#else
+  (void)base, (void)texture;
+#endif
+}
+void OnTextureLeaves(uint32_t texture) {
+#if defined(COD3_NGL_VK)
+  if (NativeStarted()) HdPictures::Shared().Left(texture);
+#else
+  (void)texture;
+#endif
 }
 
 // [rexglue-native thread2] 2026-12-01 addmesh-wire (ngl_side.h): WaitForWorker, for callers outside this file.

@@ -14,7 +14,7 @@
 
 namespace cod3 {
 
-// The thread that runs the library's update only.
+// Logs how far each playing sound is from its scene. Only for the thread that runs the library's update.
 class SoundSyncLog {
  public:
   static SoundSyncLog& Get();

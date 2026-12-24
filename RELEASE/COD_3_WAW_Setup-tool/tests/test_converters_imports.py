@@ -10,6 +10,7 @@ from c3w.converters.camos.camo_animation import CamoAnimation
 from c3w.converters.camos.camo_converter import CamoConverter
 from c3w.converters.camos.camo_file import Camo, CamoMap
 from c3w.converters.camos.camo_library import CamoLibrary
+from c3w.converters.converter import Take
 from c3w.converters.gloves.arms_library import ArmsLibrary
 from c3w.converters.gloves.glove_converter import GloveConverter
 from c3w.converters.pictures import pixel_format
@@ -27,14 +28,14 @@ class ImportTest(unittest.TestCase):
         self.pack, self.game = Path(folder.name) / "pack", Path(folder.name) / "game"
         self.pack.mkdir()
         self.steps = []
-        for name in ("a", "b", "c", "d"):
-            (self.pack / f"{name}.png").write_bytes(TestPng.of_pixels(8, 8, TestPixels.rgba(8, 8)))
+        for shade, name in enumerate(("a", "b", "c", "d")):                  # (equal ones would be one camo)
+            (self.pack / f"{name}.png").write_bytes(TestPng.of_pixels(8, 8, bytes((shade * 60, 80, 20, 255)) * 64))
 
     def camos(self) -> CamoLibrary:
         return CamoLibrary.in_game_folder(self.game)
 
     def import_camos(self, **options):
-        return CamoConverter(self.camos()).convert([self.pack], take_everything=True,
+        return CamoConverter(self.camos()).convert([self.pack], Take.ALL,
                                                    progress=lambda *step: self.steps.append(step), **options)
 
     def assert_what_is_stored_is_listed(self, count: int) -> None:
@@ -80,7 +81,7 @@ class ImportTest(unittest.TestCase):
             if step[0] == 3:
                 raise KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
-            CamoConverter(self.camos()).convert([self.pack], take_everything=True, progress=fail_at_the_third)
+            CamoConverter(self.camos()).convert([self.pack], Take.ALL, progress=fail_at_the_third)
         self.assert_what_is_stored_is_listed(3)
 
     def test_gloves_can_be_stopped_too(self):

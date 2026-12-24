@@ -1,0 +1,45 @@
+{
+  "about": [
+    "How the picture files of the games are laid out.",
+    "iwi: pictures/readers/iwi_reader.py. Each layout: the header's bytes, then where the format byte, the width and the table of",
+    "sizes are in it. A version that isn't here is tried with every layout; one is taken when all numbers in the file fit it.",
+    "vtf: pictures/readers/vtf_reader.py. Valve's numbers of the formats; those that aren't here (pixels of 16 bits, light brighter",
+    "than white) are refused. vtex: the same for pictures/readers/vtex_reader.py.",
+    "xpak: sources/xpak_source.py, the containers of Black Ops III's mod tools.",
+    "pixels: BC1 to BC7 are blocks, \"two channels\" is a normal map in blocks (BC5), anything else is the order of the bytes."
+  ],
+  "iwi": {
+    "layouts": [
+      {"versions": [5, 6], "header_bytes": 28, "format_at": 4, "size_at": 6, "table_at": 12},
+      {"versions": [8], "header_bytes": 32, "format_at": 8, "size_at": 10, "table_at": 16},
+      {"versions": [13], "header_bytes": 48, "format_at": 4, "size_at": 6, "table_at": 16},
+      {"versions": [27], "header_bytes": 64, "format_at": 4, "size_at": 6, "table_at": 32}
+    ],
+    "formats": {
+      "1": "BGRA",
+      "2": "BGR",
+      "3": "LA",
+      "4": "L",
+      "5": "A",
+      "11": "BC1",
+      "12": "BC2",
+      "13": "BC3",
+      "14": "two channels"
+    }
+  },
+  "vtf": {
+    "formats": {
+      "0": "RGBA", "1": "ABGR", "2": "RGB", "3": "BGR", "5": "L", "6": "LA", "8": "A",
+      "12": "BGRA", "13": "BC1", "14": "BC2", "15": "BC3", "16": "BGRX", "20": "BC1"
+    }
+  },
+  "vtex": {
+    "formats": {"1": "BC1", "2": "BC3", "3": "L", "4": "RGBA", "20": "BC7", "21": "two channels", "28": "BGRA"}
+  },
+  "xpak": {
+    "version": 10,
+    "colour_maps": ["diffuseMap", "colorMap"],
+    "formats": {"BC7": "BC7", "BC1": "BC1", "BC3": "BC3", "R8G8B8A8": "RGBA8"},
+    "format_endings": ["_SRGB", "_UNORM"]
+  }
+}

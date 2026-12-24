@@ -2,27 +2,41 @@
 
 #include <cstdio>
 #include <fstream>
+#include <utility>
 
 #include "game/camo/camo_limits.h"
 
 namespace cod3::camo {
+namespace {
+
+// The size and form of one map, or of a flip book's frames, which are all alike. `bytes` is what they take together.
+std::string FormOf(const GpuPicture& picture, size_t frames, uint64_t bytes) {
+  char megabytes[32];
+  std::snprintf(megabytes, sizeof megabytes, "%.1f MB", double(bytes) / (1024.0 * 1024.0));
+  std::string text = std::to_string(picture.width) + " x " + std::to_string(picture.height) + " as ";
+  text += picture.blocks ? std::string(NameOf(picture.format)) + " blocks" : std::string("plain pixels");
+  text += ", " + std::to_string(picture.levels.size()) + " levels";
+  if (frames > 1) text += ", " + std::to_string(frames) + " frames";
+  return text + ", " + megabytes;
+}
+
+}  // namespace
 
 uint64_t PreparedCamo::Bytes() const {
   uint64_t total = 0;
-  for (const GpuPicture& frame : colour_frames) total += frame.Bytes();
+  for (size_t place = 0; place < maps.size(); ++place) total += maps.At(place).Bytes();
   return total;
 }
 
 std::string PreparedCamo::Description() const {
-  if (colour_frames.empty()) return "no picture";
-  const GpuPicture& first = colour_frames.front();
-  char megabytes[32];
-  std::snprintf(megabytes, sizeof megabytes, "%.1f MB", double(Bytes()) / (1024.0 * 1024.0));
-  std::string text = std::to_string(first.width) + " x " + std::to_string(first.height) + " as ";
-  text += first.blocks ? std::string(NameOf(first.format)) + " blocks" : std::string("plain pixels");
-  text += ", " + std::to_string(first.levels.size()) + " levels";
-  if (colour_frames.size() > 1) text += ", " + std::to_string(colour_frames.size()) + " frames";
-  return text + ", " + megabytes;
+  const std::vector<GpuPicture>& frames = maps.colour_frames;
+  if (frames.empty()) return "no picture";
+  uint64_t frame_bytes = 0;
+  for (const GpuPicture& frame : frames) frame_bytes += frame.Bytes();
+  std::string text = FormOf(frames.front(), frames.size(), frame_bytes);
+  for (const GpuPicture* map : {&maps.specular, &maps.environment, &maps.glow})
+    if (!map->levels.empty()) text += std::string("; ") + NameOf(map->kind) + " " + FormOf(*map, 1, map->Bytes());
+  return text;
 }
 
 bool CamoLoader::ReadWholeFile(const std::filesystem::path& path, uint64_t most_bytes, std::vector<uint8_t>* bytes,
@@ -44,35 +58,24 @@ bool CamoLoader::LoadFile(const std::filesystem::path& path, PreparedCamo* camo,
   return ReadWholeFile(path, CamoLimits::kLargestFileBytes, &bytes, why) && LoadBytes(bytes, camo, why);
 }
 
-// A file that carries its mean is believed; an older file's mean is worked out from its stored pixels.
-MeanColour CamoLoader::MeanOfColourMaps(const CamoFile& file) {
-  if (file.stored_mean()) return *file.stored_mean();
-  for (const StoredMap& map : file.maps())
-    if (map.kind == MapKind::Colour) return PicturePreparer::MeanOf(map);
-  return {};
-}
-
 bool CamoLoader::LoadBytes(std::span<const uint8_t> bytes, PreparedCamo* camo, std::string* why) const {
   *camo = PreparedCamo();
   CamoFile file;
   if (!file.Parse(bytes, why)) return false;
-
-  bool has_colour = false;
-  for (const StoredMap& map : file.maps()) has_colour = has_colour || map.kind == MapKind::Colour;
-  if (!has_colour) return *why = "it has no colour map", false;
-  camo->mean = MeanOfColourMaps(file);
-  if (use_ == PictureUse::GunPattern && camo->mean.Brightest() < ColourLimits::kDarkestMean)
-    return *why = "its colour map is black", false;
+  if (!file.HasMap(MapKind::Colour)) return *why = "it has no colour map", false;
 
   const PicturePreparer preparer(rules_);
   for (const StoredMap& map : file.maps()) {
-    if (map.kind != MapKind::Colour) continue;
     GpuPicture picture = preparer.Prepare(map);
-    if (picture.levels.empty()) return *why = "its colour map has no pixels", false;
-    camo->colour_frames.push_back(std::move(picture));
+    switch (map.kind) {
+      case MapKind::Colour: camo->maps.colour_frames.push_back(std::move(picture)); break;
+      case MapKind::Specular: camo->maps.specular = std::move(picture); break;
+      case MapKind::Environment: camo->maps.environment = std::move(picture); break;
+      case MapKind::Glow: camo->maps.glow = std::move(picture); break;
+    }
   }
-  camo->crawl_u = file.crawl_u(), camo->crawl_v = file.crawl_v(), camo->scale = file.scale();
-  camo->frames_per_second = file.frames_per_second();
+  camo->speeds = file.speeds();
+  camo->scale = file.scale();
   return true;
 }
 

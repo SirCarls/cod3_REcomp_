@@ -85,6 +85,10 @@ REXCVAR_DEFINE_BOOL(cod2_mouse_resample, true, "cod2/Controls",
 
 REXCVAR_DECLARE(bool, mnk_mode);
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the 8 kHz proof's log (MouseAudit below; console or toml only, no F2 row)
+REXCVAR_DEFINE_BOOL(cod2_debug_mouse_audit, false, "cod2/Debug",
+                    "Debug: log the mouse counts added, taken and handed to the game once a second (no F2 row)");
+
 namespace cod2::pc_input {
 
 namespace {
@@ -172,6 +176,48 @@ bool KeysOn() {
 // [input-port] 2026-11-24
 inputkit::mouse::MotionQueue g_motion;
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the mouse's counts in and out, for the 8 kHz proof (console or toml only, no
+// F2 row): added (each event, after f2_accel, into the queue), taken (what the queue gave each read), written (whole
+// counts handed to the game, the test mouse's included) and the carry; once a second while anything moves. Sum in,
+// sum out: added = taken + what the queue still holds, taken = written + carry.
+namespace {
+struct MouseAudit {
+  std::mutex lock;
+  double added_x = 0.0, added_y = 0.0, taken_x = 0.0, taken_y = 0.0, carry_x = 0.0, carry_y = 0.0;
+  int64_t written_x = 0, written_y = 0, events = 0, reads = 0, last_log_ns = 0, logged_events = -1;
+};
+MouseAudit g_audit;
+void AuditAdd(float dx, float dy) {
+  if (!REXCVAR_GET(cod2_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.added_x += dx;
+  g_audit.added_y += dy;
+  ++g_audit.events;
+}
+void AuditTake(float fx, float fy, float carry_x, float carry_y) {
+  if (!REXCVAR_GET(cod2_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.taken_x += fx;
+  g_audit.taken_y += fy;
+  g_audit.carry_x = carry_x;
+  g_audit.carry_y = carry_y;
+  ++g_audit.reads;
+}
+void AuditWritten(int32_t dx, int32_t dy, int64_t now_ns) {
+  if (!REXCVAR_GET(cod2_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  MouseAudit& a = g_audit;
+  a.written_x += dx;
+  a.written_y += dy;
+  if (now_ns - a.last_log_ns < 1000000000 || a.events == a.logged_events) return;
+  a.last_log_ns = now_ns;
+  a.logged_events = a.events;
+  REXLOG_INFO("cod2: mouse audit: added {:.3f},{:.3f} ({} events) taken {:.3f},{:.3f} written {},{} carry "
+              "{:.3f},{:.3f} reads {}", a.added_x, a.added_y, a.events, a.taken_x, a.taken_y, a.written_x,
+              a.written_y, a.carry_x, a.carry_y, a.reads);
+}
+}  // namespace
+
 void AddMotion(float dx, float dy) {
   // [f2-menus] 2026-11-11 03:10 mouse acceleration and the sensitivity randomizer inside the game (f2_accel,
   // f2_sens_random; both off by default): each mouse event's counts with the time since the event before it, as a
@@ -187,6 +233,7 @@ void AddMotion(float dx, float dy) {
     (void)ms;
 #endif
   }
+  AuditAdd(dx, dy);  // [waw-decomp] 2026-12-08 mouse8k m1
   g_motion.Add(dx, dy, NowNs(), REXCVAR_GET(cod2_mouse_resample));
 }
 
@@ -601,6 +648,7 @@ void MouseMove(Ctx& ctx, uint8_t* base, Game game) {
   if ((MouseLookOn() && g_playing.load(std::memory_order_relaxed)) || test_mouse) {
     g_motion.Take(now, &fx, &fy);  // the motion due now (cod2_mouse_resample)
   }
+  const float taken_x = fx, taken_y = fy;  // [waw-decomp] 2026-12-08 mouse8k m1
   const DebugCounts debug = ReadDebugCounts();
   if (debug.on) {
     fx += float(debug.dx);
@@ -633,16 +681,27 @@ void MouseMove(Ctx& ctx, uint8_t* base, Game game) {
   const int32_t dy = static_cast<int32_t>(std::trunc(fy));
   carry_x = fx - float(dx);
   carry_y = fy - float(dy);
+  AuditTake(taken_x, taken_y, carry_x, carry_y);  // [waw-decomp] 2026-12-08 mouse8k m1
+  // [waw-decomp] 2026-12-08 mouse8k m1: counts that can't be written now (the game's addresses not checked yet, or a
+  // slot index other than 0 or 1) stay in the carry for the next read instead of being lost; leaving the game
+  // (capture change) clears the carry as before.
+  bool written = false;
   if (a.ok && (dx != 0 || dy != 0)) {
     const uint32_t index = LoadBe32(base, a.index);
     if (index <= 1) {  // the game only ever has 0 or 1 here: anything else isn't the place this file thinks it is
       const uint32_t slot = index * 4u;
       StoreBe32(base, a.dx + slot, LoadBe32(base, a.dx + slot) + uint32_t(dx));
       StoreBe32(base, a.dy + slot, LoadBe32(base, a.dy + slot) + uint32_t(dy));
+      written = true;
+      AuditWritten(dx, dy, now);
     } else if (!bad_index_logged) {
       bad_index_logged = true;
-      REXLOG_WARN("cod2: mouse look: the game's mouse slot index is {:#x}, not 0 or 1: nothing written", index);
+      REXLOG_WARN("cod2: mouse look: the game's mouse slot index is {:#x}, not 0 or 1: kept for the next read", index);
     }
+  }
+  if (!written) {
+    carry_x += float(dx);
+    carry_y += float(dy);
   }
 
   const bool log = a.ok && (debug.on || test_mouse || g_key_script_on.load(std::memory_order_relaxed));

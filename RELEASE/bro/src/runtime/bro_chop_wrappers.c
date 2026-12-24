@@ -35,6 +35,9 @@
 #include <xmmintrin.h>
 
 #include "recomp_types.h"
+#include "ngl_log.h"
+#include "xbox_memory_layout.h"     /* xbox_HeapAlloc */
+#include "bro_sys_time.h"          /* [waw-decomp/bro1] 2026-12-01 jitter: the exact time of each call */
 #include "xplat/rz_float.h"
 #include "bro_chop_native.h"
 
@@ -647,6 +650,7 @@ void bro_sys_milliseconds(void)
         MEM8(SYS_TSC_NEED_BASE) = 0;
     }
     base = (uint64_t)MEM32(SYS_TSC_BASE) | ((uint64_t)MEM32(SYS_TSC_BASE + 4) << 32);
+    bro_sys_time_record(now - base);     /* [waw-decomp/bro1] 2026-12-01 jitter (bro_sys_time.c) */
     ms = (int64_t)((double)(int64_t)(now - base) * (double)MEMF(SYS_MS_PER_TICK));    /* truncated, as _ftol */
     g_eax = (uint32_t)ms;
     g_edx = (uint32_t)((uint64_t)ms >> 32);

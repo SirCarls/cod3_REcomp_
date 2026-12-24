@@ -21,6 +21,7 @@ from .arms_limits import ArmsLimits
 
 
 class ArmsFile:
+    """Writes and reads a .c3arms file: a pair of first-person arms as Call of Duty 3 loads them."""
     ENDING = ".c3arms"
     MAGIC, OLDER_MAGIC = b"C3ARMS2\0", b"C3ARMS1\0"
     # Magic, surfaces, corners, triangle corners, bytes and CRC-32 of all that follows the header, name.
@@ -85,7 +86,7 @@ class ArmsFile:
 
     def _read_joint(self, stream: ByteStream) -> Optional[Vector]:
         is_there, *place = self.JOINT.unpack(stream.bytes(self.JOINT.size))
-        if is_there > 1 or not self._within(place, ArmsLimits.LARGEST_PLACE):
+        if is_there > 1 or not ArmsLimits.within(place, ArmsLimits.LARGEST_PLACE):
             raise ConversionError("a joint out of place in an arms file")
         return tuple(place) if is_there else None
 
@@ -108,14 +109,14 @@ class ArmsFile:
     def _read_corner(self, stream: ByteStream, joints: List[Optional[Vector]]) -> Vertex:
         values = self.CORNER.unpack(stream.bytes(self.CORNER.size))
         place, normal, uv, tied_to, shares = values[0:3], values[3:6], values[6:8], values[8:12], values[12:16]
-        if not (self._within(place, ArmsLimits.LARGEST_PLACE) and self._within(normal, 2.0)
-                and self._within(uv, ArmsLimits.LARGEST_UV) and all(0.0 <= share <= 1.0002 for share in shares)):
-            raise ConversionError("a corner out of place in an arms file")
         weights = [(joint, share) for joint, share in zip(tied_to, shares) if share > 0]
+        corner = Vertex(place, normal, uv, weights)
+        if not ArmsLimits.take(corner) or not all(0.0 <= share <= 1.0002 for share in shares):
+            raise ConversionError("a corner out of place in an arms file")
         if abs(sum(shares) - 1.0) > 0.002 or any(joint >= len(joints) or joints[joint] is None
                                                  for joint, _share in weights):
             raise ConversionError("a corner with wrong shares in an arms file")
-        return Vertex(place, normal, uv, weights)
+        return corner
 
     @staticmethod
     def _read_name(field: bytes) -> str:
@@ -123,7 +124,3 @@ class ArmsFile:
         if not end or any(not 0x20 <= letter <= 0x7E for letter in name):
             raise ConversionError("a name that isn't one in an arms file")
         return name.decode("ascii")
-
-    @staticmethod
-    def _within(numbers, largest: float) -> bool:
-        return all(abs(number) <= largest for number in numbers)      # False for a number that isn't one, too

@@ -43,8 +43,14 @@ void RenderJob::ListSent(uint8_t* base) {
 }
 
 void RenderJob::WaitUntilDone(PPCContext& ctx, uint8_t* base) {
+  if (!RenderLock::HeldHere()) Wait(ctx, base);
+}
+
+void RenderJob::WaitBeforeSend(PPCContext& ctx, uint8_t* base) { Wait(ctx, base); }
+
+void RenderJob::Wait(PPCContext& ctx, uint8_t* base) {
   const uint32_t group = JobGroup(base);
-  if (!group || Busy::Here() || RenderLock::HeldHere()) return;
+  if (!group || Busy::Here()) return;
   const Busy busy;
   const auto start = Clock::now();
   game::WaitJobGroup(ctx, base, group);

@@ -74,6 +74,8 @@
 #define __imp__sub_821151B8 __imp__sub_82126F98
 #define sub_82116248 sub_82128028  // 0x82116248 -> 0x82128028
 #define __imp__sub_82116248 __imp__sub_82128028
+#define sub_82117710 sub_82129560  // 0x82117710 -> 0x82129560
+#define __imp__sub_82117710 __imp__sub_82129560
 #define sub_8211A250 sub_8212C5A0  // 0x8211A250 -> 0x8212C5A0
 #define __imp__sub_8211A250 __imp__sub_8212C5A0
 #define sub_821258C8 sub_82137910  // 0x821258C8 -> 0x82137910
@@ -260,6 +262,8 @@
 #define __imp__sub_82426500 __imp__sub_824311E0
 #define sub_82445118 sub_8245E3A8  // 0x82445118 -> 0x8245E3A8
 #define __imp__sub_82445118 __imp__sub_8245E3A8
+#define sub_8245A818 sub_82478320  // 0x8245A818 -> 0x82478320
+#define __imp__sub_8245A818 __imp__sub_82478320
 #define sub_8245D7F0 sub_82479448  // 0x8245D7F0 -> 0x82479448
 #define __imp__sub_8245D7F0 __imp__sub_82479448
 #define sub_82462FB0 sub_8247D700  // 0x82462FB0 -> 0x8247D700
@@ -298,6 +302,8 @@
 #define __imp__sub_82525190 __imp__sub_82545F88
 #define sub_82526240 sub_82546FF0  // 0x82526240 -> 0x82546FF0
 #define __imp__sub_82526240 __imp__sub_82546FF0
+#define sub_8253D110 sub_8255E1E8  // 0x8253D110 -> 0x8255E1E8
+#define __imp__sub_8253D110 __imp__sub_8255E1E8
 #define tolower_guest sub_8231BBF0  // 0x8234BFC0 -> 0x8231BBF0
 #define __imp__tolower_guest __imp__sub_8231BBF0
 #define toupper_guest sub_8231D160  // 0x8234D410 -> 0x8231D160

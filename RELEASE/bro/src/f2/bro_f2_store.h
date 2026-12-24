@@ -13,6 +13,7 @@ void SetWindow(SDL_Window* window);
 
 // The window's look, read from bro.toml's [interface] (f2_theme reads them every frame through f2::SetLook).
 std::string& ThemeStorage();
+std::string& ColorsStorage();  // [menus-native] f2colors
 int32_t& TextSizeStorage();
 double& OpacityStorage();
 

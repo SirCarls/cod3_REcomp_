@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 13710-14147 of the one-file version): changing the picture's size while running. */
+/* Part of ngl_vk.cpp (included there, in order; lines 13710-14147 of the one-file version): changing the picture's size while running. */
 
 /* ---------------------------------------------------------------------------------------------------------------
  * [rexglue-native thread2] 2026-11-24: ngl_vk_set_target_size (ngl_vk.h; owner 07:48: "make sure we are getting all
@@ -84,16 +84,16 @@ static void sized_put(const struct sized_set *set)
 /* Everything in *set freed (empty handles are skipped by Vulkan); the GPU must be done with it */
 static void sized_free(struct sized_set *set)
 {
-#define SIZED_DESTROY_FRAMEBUFFER(name) vkDestroyFramebuffer(vk.device, set->name, NULL);
-#define SIZED_DESTROY_VIEW(name) vkDestroyImageView(vk.device, set->name, NULL);
-#define SIZED_DESTROY_IMAGE(name) vkDestroyImage(vk.device, set->name, NULL);
-#define SIZED_FREE_MEMORY(name) vkFreeMemory(vk.device, set->name, NULL);
+#define SIZED_DESTROY_FRAMEBUFFER(name) vkDestroyFramebuffer(renderer.gpu.device(), set->name, NULL);
+#define SIZED_DESTROY_VIEW(name) vkDestroyImageView(renderer.gpu.device(), set->name, NULL);
+#define SIZED_DESTROY_IMAGE(name) vkDestroyImage(renderer.gpu.device(), set->name, NULL);
+#define SIZED_FREE_MEMORY(name) vkFreeMemory(renderer.gpu.device(), set->name, NULL);
     SIZED_FRAMEBUFFERS(SIZED_DESTROY_FRAMEBUFFER)
     SIZED_VIEWS(SIZED_DESTROY_VIEW)
     SIZED_IMAGES(SIZED_DESTROY_IMAGE)
     if (set->readback_pixels)
-        vkUnmapMemory(vk.device, set->readback_memory);
-    vkDestroyBuffer(vk.device, set->readback, NULL);
+        vkUnmapMemory(renderer.gpu.device(), set->readback_memory);
+    vkDestroyBuffer(renderer.gpu.device(), set->readback, NULL);
     SIZED_MEMORY(SIZED_FREE_MEMORY)
 #undef SIZED_DESTROY_FRAMEBUFFER
 #undef SIZED_DESTROY_VIEW
@@ -105,30 +105,33 @@ static void sized_free(struct sized_set *set)
  * moved out). A group that isn't in use (its init failed part way) isn't made again; its leftovers go with the old
  * set, and nothing reads them (each is checked where it is drawn). */
 struct sized_groups {   /* (the target's own group, make_target_sized, is always made: the init needs all of it) */
-    int msaa;   /* 1: made again; -1: let go (not even 2 samples fit the new size); 0: not in use */
-    uint32_t samples;   /* with msaa 1: the samples it settles on (fewer than now: stepped down) */
+    int msaa;   /* 1: made again; -1: put to rest (not even 2 samples fit the new size); 0: not in use */
+    uint32_t samples;   /* the samples it settles on: as many of those asked for at the start as fit (1 at rest) */
     int dof_images, dof_framebuffers, post, after, after_small, effect, heat;
 };
 
 static void sized_groups_in_use(struct sized_groups *groups, uint32_t width, uint32_t height)
 {
     memset(groups, 0, sizeof *groups);
-    groups->msaa = vk.msaa_samples >= 2u && vk.msaa_framebuffer;
-    groups->samples = vk.msaa_samples;
+    groups->msaa = vk.msaa_depth_pipeline != VK_NULL_HANDLE;    /* (made at the start, at work or at rest) */
+    groups->samples = groups->msaa ? vk.msaa_asked : vk.msaa_samples;
     if (groups->msaa) {
         /* as make_msaa_target chooses at init: halved until the device can draw and sample that many and the
-         * picture's samples are within ngl_vk's budget (MSAA_MOST_SAMPLES); never more than now (the setting's) */
+         * picture's samples are within ngl_vk's budget (MSAA_MOST_SAMPLES). From the samples asked for at the start,
+         * not from those of now: a picture that gets smaller again gets its samples back */
         VkPhysicalDeviceProperties properties;
         VkSampleCountFlags can;
 
-        vkGetPhysicalDeviceProperties(vk.gpu, &properties);
+        vkGetPhysicalDeviceProperties(renderer.gpu.physical_device(), &properties);
         can = properties.limits.framebufferColorSampleCounts & properties.limits.framebufferDepthSampleCounts &
               properties.limits.sampledImageDepthSampleCounts;
         while (groups->samples >= 2u &&
                (!(can & groups->samples) || (uint64_t)width * height * groups->samples > MSAA_MOST_SAMPLES))
             groups->samples /= 2u;
-        if (groups->samples < 2u)
+        if (groups->samples < 2u) {
             groups->msaa = -1;
+            groups->samples = 1u;
+        }
     }
     groups->dof_images = vk.dof_half != VK_NULL_HANDLE;
     groups->dof_framebuffers = vk.dof_quarter_framebuffer && vk.dof_temp_framebuffer;
@@ -172,17 +175,17 @@ static void sized_point(void)
     post_point();
     effect_point();
     heat_point();
-    point_image(vk.output_target_set, 0, vk.sampler, vk.target_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    renderer.color_table_pass.point_at(finished_picture().view);
 }
 
 /* [rexglue-native thread2] 2026-11-24: MSAA's parts made for its sample count (the size-free ones: the multisampled
- * pass, the mesh twins, the camo twins), kept aside while a stepped-down set is made */
+ * pass, the mesh twins, the guns' with a camo), kept aside while a set for another count is made */
 struct msaa_parts {
     uint32_t samples;
     int coverage;
     VkRenderPass opaque_pass;
     VkPipeline twins[MSAA_TWINS];
-    VkPipeline camo[3];
+    CamoPaint::Pipelines camo;
     VkPipeline layer;           /* [acct2-bro] 2026-11-28 proven1128 (3) */
     VkPipeline water[2];        /* oldclasses batch 11 */
 };
@@ -197,10 +200,7 @@ static void msaa_parts_take(struct msaa_parts *parts)
         parts->twins[i] = vk.msaa_twin[i];
         vk.msaa_twin[i] = VK_NULL_HANDLE;
     }
-    for (int k = 0; k < 3; k++) {
-        parts->camo[k] = vk.camo_msaa_pipeline[k];
-        vk.camo_msaa_pipeline[k] = VK_NULL_HANDLE;
-    }
+    parts->camo = renderer.camo_paint.exchange_multisampled(CamoPaint::Pipelines());
     parts->layer = vk.layer_msaa_pipeline;     /* [acct2-bro] 2026-11-28 proven1128 (3) */
     vk.layer_msaa_pipeline = VK_NULL_HANDLE;
     for (int k = 0; k < 2; k++) {   /* oldclasses batch 11 */
@@ -216,8 +216,7 @@ static void msaa_parts_put(const struct msaa_parts *parts)
     vk.msaa_opaque_pass = parts->opaque_pass;
     for (int i = 0; i < MSAA_TWINS; i++)
         vk.msaa_twin[i] = parts->twins[i];
-    for (int k = 0; k < 3; k++)
-        vk.camo_msaa_pipeline[k] = parts->camo[k];
+    renderer.camo_paint.exchange_multisampled(parts->camo);     /* (what it gives back was emptied before) */
     vk.layer_msaa_pipeline = parts->layer;     /* [acct2-bro] 2026-11-28 proven1128 (3) */
     for (int k = 0; k < 2; k++)     /* oldclasses batch 11 */
         vk.water_msaa_pipeline[k] = parts->water[k];
@@ -225,17 +224,16 @@ static void msaa_parts_put(const struct msaa_parts *parts)
 
 static void msaa_parts_free(struct msaa_parts *parts)
 {
-    vkDestroyRenderPass(vk.device, parts->opaque_pass, NULL);
+    vkDestroyRenderPass(renderer.gpu.device(), parts->opaque_pass, NULL);
     for (int i = 0; i < MSAA_TWINS; i++)
-        vkDestroyPipeline(vk.device, parts->twins[i], NULL);
-    for (int k = 0; k < 3; k++)
-        vkDestroyPipeline(vk.device, parts->camo[k], NULL);
-    vkDestroyPipeline(vk.device, parts->layer, NULL);  /* [acct2-bro] 2026-11-28 proven1128 (3) */
+        vkDestroyPipeline(renderer.gpu.device(), parts->twins[i], NULL);
+    renderer.camo_paint.destroy(&parts->camo);
+    vkDestroyPipeline(renderer.gpu.device(), parts->layer, NULL);  /* [acct2-bro] 2026-11-28 proven1128 (3) */
     for (int k = 0; k < 2; k++)     /* oldclasses batch 11 */
-        vkDestroyPipeline(vk.device, parts->water[k], NULL);
+        vkDestroyPipeline(renderer.gpu.device(), parts->water[k], NULL);
 }
 
-/* the stepped-down parts made so far freed (vk's fields emptied for msaa_parts_put) */
+/* the parts for another count made so far freed (vk's fields emptied for msaa_parts_put) */
 static void msaa_parts_free_new(void)
 {
     struct msaa_parts made;
@@ -247,16 +245,17 @@ static void msaa_parts_free_new(void)
 /* [win-builds] 2026-11-30 res-fix (ngl_vk.h) */
 int ngl_vk_max_target_size(uint32_t *width, uint32_t *height)
 {
-    if (!vk.device || !vk.gpu)
+    if (!renderer.gpu.device() || !renderer.gpu.physical_device())
         return -1;
-    device_target_limit(vk.gpu, width, height);
+    device_target_limit(renderer.gpu.physical_device(), width, height);
     return 0;
 }
 
 /* [rexglue-native thread2] 2026-12-01 first frame (ngl_vk.h): the limit of the GPU ngl_vk_init would pick, before it
  * has started. Everything here is local: a temporary instance and its functions in local pointers (never ngl_vk's
  * own, which ngl_vk_init loads for its instance), destroyed before returning; no device is made. The GPU is
- * choose_gpu's without a window surface: the first of the best type (gpu_type_rank) with a queue that can draw. */
+ * GpuDevice::choose_gpu's without a window surface: the first of the best type (preference_of) with a queue that
+ * can draw. */
 int ngl_vk_query_target_limit(uint32_t *width, uint32_t *height)
 {
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -304,7 +303,7 @@ int ngl_vk_query_target_limit(uint32_t *width, uint32_t *height)
                 break;
         if (family == family_count)
             continue;
-        rank = gpu_type_rank(properties.deviceType);
+        rank = GpuDevice::preference_of(properties.deviceType);
         if (rank > best_rank) {  /* the first of the best type, as choose_gpu */
             best_rank = rank;
             target_limit_of(&properties, width, height);
@@ -314,114 +313,106 @@ int ngl_vk_query_target_limit(uint32_t *width, uint32_t *height)
     return best_rank < 0 ? -1 : 0;
 }
 
-/* [win-builds] 2026-11-30 res-fix rev 3.2 (ngl_vk.h): the target's size now (the first one may be smaller than asked,
+/* [win-builds] 2026-11-30 res-fix rev 3.2 (ngl_vk.h): the size of the picture shown now (the first one may be smaller than asked,
  * fit_first_target) */
 int ngl_vk_target_size(uint32_t *width, uint32_t *height)
 {
-    if (!vk.device)
+    if (!renderer.gpu.device())
         return -1;
-    *width = vk.width;
-    *height = vk.height;
+    *width = shown_size().width;
+    *height = shown_size().height;
     return 0;
 }
 
-int ngl_vk_set_target_size(uint32_t width, uint32_t height)
+/* The picture shown at this size and its scene drawn at this scale (percent): everything that is sized from either made
+ * again, or, when any of it can't be, all of it left as it was (-1, said on stderr). */
+static int change_sizes(VkExtent2D shown, uint32_t scale)
 {
-    VkPhysicalDeviceProperties properties;
+    const VkExtent2D old_shown = shown_size();
     struct sized_groups groups;
     struct sized_set old, failed;
     struct msaa_parts old_msaa;
-    uint32_t most_width, most_height, old_samples;
-    int stepped = 0;
+    VkExtent2D most, scene;
+    uint32_t old_samples;
+    int other_samples;
 
-    if (!vk.device) {
-        fprintf(stderr, "[ngl_vk] ngl_vk_set_target_size(%u, %u) before ngl_vk_init: the init's size is the "
-                "target's\n", width, height);
+    if (renderer.commands.recording_frame() || renderer.commands.game_frame_open()) {
+        fprintf(stderr, "[ngl_vk] warning: a %u x %u target asked for inside a frame: the target stays %u x %u (call "
+                "it between frames)\n", shown.width, shown.height, old_shown.width, old_shown.height);
         return -1;
     }
-    target_size_asked = 1;      /* (the port sizes the target: the window copy is one to one from now on) */
-    if (width == vk.width && height == vk.height)
-        return 0;
-    if (vk.recording || vk.low_frame_open) {
-        fprintf(stderr, "[ngl_vk] warning: ngl_vk_set_target_size(%u, %u) called inside a frame: the target stays "
-                "%u x %u (call it between frames)\n", width, height, vk.width, vk.height);
-        return -1;
-    }
-    vkGetPhysicalDeviceProperties(vk.gpu, &properties);
-    most_width = properties.limits.maxImageDimension2D < properties.limits.maxFramebufferWidth
-                     ? properties.limits.maxImageDimension2D
-                     : properties.limits.maxFramebufferWidth;
-    most_height = properties.limits.maxImageDimension2D < properties.limits.maxFramebufferHeight
-                      ? properties.limits.maxImageDimension2D
-                      : properties.limits.maxFramebufferHeight;
-    if (!width || !height || width > most_width || height > most_height) {
+    device_target_limit(renderer.gpu.physical_device(), &most.width, &most.height);
+    if (!shown.width || !shown.height || shown.width > most.width || shown.height > most.height) {
         fprintf(stderr, "[ngl_vk] a %u x %u target can't be made (the device allows 1 x 1 to %u x %u): it stays "
-                "%u x %u\n", width, height, most_width, most_height, vk.width, vk.height);
+                "%u x %u\n", shown.width, shown.height, most.width, most.height, old_shown.width, old_shown.height);
         return -1;
     }
+    scene = ShownPicture::scene_size(shown, scale, most);
 
     /* the frame in flight reads and writes the old set (and its window copy, in the same commands): its fence, and
      * the last ngl_vk_output's; nothing else of ngl_vk's is on the GPU (one frame in flight) */
-    finish_frame();
-    if (vk.output_pending) {
-        if (vkWaitForFences(vk.device, 1, &vk.output_done, VK_TRUE, WAIT_NS) != VK_SUCCESS) {
-            fprintf(stderr, "[ngl_vk] the last output didn't finish: the target stays %u x %u\n", vk.width,
-                    vk.height);
-            return -1;
-        }
-        vk.output_pending = 0;
+    renderer.last_frame.finish();
+    if (renderer.picture_output.wait_for_last() != VK_SUCCESS) {
+        fprintf(stderr, "[ngl_vk] the last output didn't finish: the target stays %u x %u\n", old_shown.width,
+                old_shown.height);
+        return -1;
     }
 
-    sized_groups_in_use(&groups, width, height);
+    sized_groups_in_use(&groups, scene.width, scene.height);
     old_samples = vk.msaa_samples;
-    /* MSAA stepped down: a multisampled pass, twins and camo twins at the new count first (the old ones kept aside
-     * until all of the new set is made) */
-    if (groups.msaa > 0 && groups.samples != vk.msaa_samples) {
+    other_samples = groups.msaa && groups.samples != vk.msaa_samples;
+    /* another count of samples: a multisampled pass, twins and the camos' for it first (none at rest); the old ones
+     * kept aside until all of the new set is made */
+    if (other_samples) {
         msaa_parts_take(&old_msaa);
-        stepped = 1;
         vk.msaa_samples = groups.samples;
-        if (make_msaa_opaque_pass() || msaa_make_twins()) {
-            msaa_parts_free_new();
-            msaa_parts_put(&old_msaa);
-            fprintf(stderr, "[ngl_vk] rn113: MSAA x%u's passes and pipelines couldn't be made for a %u x %u target: "
-                    "it stays %u x %u\n", groups.samples, width, height, vk.width, vk.height);
-            return -1;
+        vk.msaa_coverage = 0;
+        if (groups.msaa > 0) {
+            if (make_msaa_opaque_pass() || msaa_make_twins()) {
+                msaa_parts_free_new();
+                msaa_parts_put(&old_msaa);
+                fprintf(stderr, "[ngl_vk] rn113: MSAA x%u's passes and pipelines couldn't be made for a %u x %u "
+                        "scene: it stays %u x %u\n", groups.samples, scene.width, scene.height, vk.width, vk.height);
+                return -1;
+            }
+            make_camo_paint(1);     /* (one not made: that culling's camo is left out of the first half, as at init) */
+            make_layer_msaa();
         }
-        make_camo_pipelines(1);     /* (one not made: that culling's camo is left out of the first half, as at init) */
     }
     sized_take(&old);
-    vk.width = width;
-    vk.height = height;
-    if (make_sized(&groups)) {
+    vk.width = scene.width;
+    vk.height = scene.height;
+    if (renderer.shown_picture.begin_change(shown, scene, vk.render_pass) || make_sized(&groups)) {
         sized_take(&failed);
         sized_free(&failed);
         sized_put(&old);        /* (its sizes too: vk.width and vk.height are the old ones again) */
-        if (stepped) {
+        renderer.shown_picture.undo_change();
+        if (other_samples) {
             msaa_parts_free_new();
             msaa_parts_put(&old_msaa);
         }
-        fprintf(stderr, "[ngl_vk] a %u x %u target couldn't all be made: it stays %u x %u\n", width, height,
-                vk.width, vk.height);
+        fprintf(stderr, "[ngl_vk] a %u x %u target with a %u x %u scene couldn't all be made: it stays %u x %u\n",
+                shown.width, shown.height, scene.width, scene.height, old_shown.width, old_shown.height);
         return -1;
     }
+    renderer.shown_picture.keep_change(scale);
     sized_point();
     sized_free(&old);
-    if (stepped)
+    if (other_samples)
         msaa_parts_free(&old_msaa);
-    if (groups.msaa < 0)        /* (its images went with the old set; its passes, pipelines and set go now) */
-        msaa_free();
     /* the samples MSAA settled on, once a resize (the owner chose MSAA for Call of Duty 3's anti-aliasing: a size
      * too large for it is said, never silent) */
     if (groups.msaa > 0)
         fprintf(stderr, "[ngl_vk] rn113: MSAA x%u at %u x %u%s\n", vk.msaa_samples, vk.width, vk.height,
-                stepped ? " (stepped down: more samples are over the device's or ngl_vk's limit at this size)" : "");
-    else if (groups.msaa < 0)
-        fprintf(stderr, "[ngl_vk] rn113: MSAA x%u can't hold a %u x %u picture even at 2 samples: let go, drawn "
-                "with one sample\n", old_samples, vk.width, vk.height);
+                vk.msaa_samples < vk.msaa_asked
+                    ? " (stepped down: more samples are over the device's or ngl_vk's limit at this size)" : "");
+    else if (groups.msaa < 0 && other_samples)
+        fprintf(stderr, "[ngl_vk] rn113: MSAA x%u can't hold a %u x %u picture even at 2 samples: at rest, drawn "
+                "with one sample until the picture is smaller\n", old_samples, vk.width, vk.height);
 
     /* what pointed at the old set or held its pictures starts over */
-    window_ramp_free();                         /* remade at the next window copy, at the new size */
-    window_fx.target_view = VK_NULL_HANDLE;     /* its set pointed at the target again when next read */
+    renderer.window_color_table.free_image();   /* remade at the next window copy, at the new size */
+    renderer.window_sharpening.forget_pictures();       /* its set pointed at the target again when next read */
     vk.drawn = 0;               /* nothing to output or read back until the next draw (the new target is undefined) */
     vk.read_back = 0;
     vk.soft_ready = 0;          /* the new images' layouts are undefined: put in their sampled layouts again */
@@ -429,11 +420,49 @@ int ngl_vk_set_target_size(uint32_t width, uint32_t height)
     vk.heat_layout_ok = 0;
     vk.history_frame = 0;       /* no last frame (motion blur, NGL_VK_LAST_FRAME) */
     vk.after_frame = 0;         /* the afterimage's kept picture starts as the next frame's */
-    /* the depth probes: results not yet read were read at the old size; the points given for the next draw stay */
-    vk.probe_slot_state[0] = vk.probe_slot_state[1] = PROBE_FREE;
-    vk.probe_slot_count[0] = vk.probe_slot_count[1] = 0;
-    vk.probe_depth_count = 0;
-    fprintf(stderr, "[ngl_vk] the target is now %u x %u (was %u x %u)\n", vk.width, vk.height, old.width,
-            old.height);
+    renderer.depth_probe.forget_results();
+    fprintf(stderr, "[ngl_vk] the target is now %u x %u (was %u x %u)\n", shown.width, shown.height, old_shown.width,
+            old_shown.height);
+    if (renderer.shown_picture.is_apart())
+        fprintf(stderr, "[ngl_vk] the scene is drawn at %u x %u (%u %%)\n", vk.width, vk.height, scale);
+    return 0;
+}
+
+int ngl_vk_set_target_size(uint32_t width, uint32_t height)
+{
+    if (!renderer.gpu.device()) {
+        fprintf(stderr, "[ngl_vk] ngl_vk_set_target_size(%u, %u) before ngl_vk_init: the init's size is the "
+                "target's\n", width, height);
+        return -1;
+    }
+    renderer.window_fit.center_unless_chosen();     /* (the port sizes the target: the window copy is one to one now) */
+    if (same_size({ width, height }, shown_size()))
+        return 0;
+    return change_sizes({ width, height }, renderer.shown_picture.scale());
+}
+
+int ngl_vk_set_scene_scale(uint32_t percent)
+{
+    if (!renderer.gpu.device() || percent < NGL_VK_SCENE_SCALE_LEAST || percent > NGL_VK_SCENE_SCALE_MOST) {
+        fprintf(stderr, "[ngl_vk] ngl_vk_set_scene_scale(%u): from %u to %u, after ngl_vk_init\n", percent,
+                (unsigned)NGL_VK_SCENE_SCALE_LEAST, (unsigned)NGL_VK_SCENE_SCALE_MOST);
+        return -1;
+    }
+    if (percent == renderer.shown_picture.scale())
+        return 0;
+    if (!vk.overlay_pass || overlay_fn) {
+        fprintf(stderr, "[ngl_vk] the scene can't have a scale of its own %s\n",
+                overlay_fn ? "with ngl_vk_set_overlay in use" : "without the overlay pass");
+        return -1;
+    }
+    return change_sizes(shown_size(), percent);
+}
+
+int ngl_vk_scene_size(uint32_t *width, uint32_t *height)
+{
+    if (!renderer.gpu.device())
+        return -1;
+    *width = vk.width;
+    *height = vk.height;
     return 0;
 }

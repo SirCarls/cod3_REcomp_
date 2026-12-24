@@ -60,6 +60,7 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/game/coronas.cpp  # [claude-9b] light coronas fade at the same speed at any frame rate (cod3_fix_corona_fade)
     ${COD3_SRC}/game/fx_timing.cpp  # [acct2-cod3-fx] the effects frame by frame (cod3_debug_fx_frames), smoke flicker
     ${COD3_SRC}/game/muzzle_light.cpp  # [claude-9b-think] muzzle-flash lights held for a time, not one drawn frame (cod3_muzzle_light_ms)
+    ${COD3_SRC}/game/tracer_start.cpp  # [split-sky] 2026-12-23 a tracer is drawn only once its flight has started (cod3_fix_early_tracers)
     ${COD3_SRC}/game/fov.cpp
     ${COD3_SRC}/game/gun_approach.cpp  # [rexglue-native thread2] V2: the gun's stance offset at the console's speed at any fps (cod3_debug_gun_approach_old; both programs)
     ${COD3_SRC}/game/frame_rate.cpp
@@ -97,6 +98,7 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/f2/crosshair_cs2_code.cpp  # [acct2-decomp] CS2's share codes (copied in by acct2-ocr)
     ${COD3_SRC}/game/pc_menu.cpp  # [mp-menus] mouse and keyboard in the game's menus, shared with the campaign
     ${COD3_SRC}/game/perf_stats.cpp
+    ${COD3_SRC}/game/menu_blur.cpp  # [menu-flicker] the blurred picture behind an open menu, in both programs
     ${COD3_SRC}/game/post_effects.cpp  # [post-effects] depth of field and motion blur on or off, in both programs
     ${COD3_SRC}/game/menu_video_rows.cpp  # [menus-categories] the video rows of Pause > OPTIONS > VIDEO
     ${COD3_SRC}/game/options_pages.cpp  # [menus-categories] which rows each Options category page has
@@ -112,6 +114,10 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/game/ngl_side.cpp  # [acct2-bro] cod3_debug_ngl_side: the frame drawn by ngl_vk beside the GPU emulation (a check)
     ${COD3_SRC}/game/picture_queue.cpp  # [microstutter] 2026-12-22 finished pictures wait in line for their show time
     ${COD3_SRC}/game/window_pictures.cpp  # [microstutter] 2026-12-22 the images of the pictures the window shows
+    ${COD3_SRC}/game/texture_announcements.cpp  # [hd-textures] 2026-12-22 the game's word that a texture arrives or leaves
+    ${COD3_SRC}/game/texture_loading/texture_loader.cpp  # [hd-textures] 2026-12-22 reads and unpacks pictures on helper threads
+    ${COD3_SRC}/game/texture_loading/texture_memory.cpp  # [hd-textures] 2026-12-22 how much memory the loaded pictures may take
+    ${COD3_SRC}/game/texture_loading/worker_priority.cpp  # [hd-textures] 2026-12-22 helper threads give way to the game's own
     ${COD3_SRC}/game/model_light.cpp  # [rexglue-native thread2] 2026-12-01 fix A: the model light, with cod3mp's addresses (fixa-p1/MP-DIFF.md)
     ${COD3_SRC}/game/pass_values.cpp  # [rexglue-native thread2] 2026-12-01 fix A phase A2: cod3mp's per-pass fill (0x8215ACD8), pass_fill.inc made below
     ${COD3_SRC}/game/ngl_camo.cpp  # [acct2-bro] 2026-11-22 Camo lane: camos on the first-person guns (native)
@@ -175,9 +181,9 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/game/mp/menus_mp.cpp
     ${COD3_SRC}/game/mp/options_mp.cpp  # [mp-menus] FIELD OF VIEW and FOV SCALE on Options > Gameplay; [menus-categories] Pause > OPTIONS as category pages
     ${COD3_SRC}/game/mp/session.cpp
-    ${COD3_SRC}/game/mp/peer_guard_mp.cpp  # [acct2-main] peer messages the game's handlers don't check (a position update for another console's player)
     ${COD3_SRC}/game/mp/packet_sizes_mp.cpp  # [online-tests] damaged network packets are refused
     ${COD3_SRC}/game/mp/player_places_mp.cpp  # [online-tests] damaged network messages are refused
+    ${COD3_SRC}/game/mp/peer_guard_mp.cpp  # [acct2-main] peer messages the game's handlers don't check (a position update for another console's player)
     ${COD3_SRC}/game/mp/test_autojoin_mp.cpp  # [claude-9b] tests: each local player joins a team and picks a class (cod3_test_autojoin)
     ${COD3_SRC}/game/mp/test_team_gate_mp.cpp  # [mp-teamdeath] tests: nobody is in play before choosing a team, or hurt right after (cod3_test_team_gate)
     ${COD3_SRC}/game/mp/test_late_session_mp.cpp  # [mp-teamdeath] tests: a session that comes late, for the wait in round_start_mp.cpp (cod3_test_late_session)
@@ -200,6 +206,11 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/game/vehicle_camera.cpp  # [clock-effects-audit] the camera behind a vehicle at any frame rate (cod3_fix_vehicle_camera_speed)
     ${COD3_SRC}/game/flickering_lights.cpp  # [clock-effects-audit] lights flicker at one speed at any frame rate (cod3_fix_light_flicker)
     ${COD3_SRC}/game/split_screen/local_players.cpp  # [clock-effects-audit] who plays on this screen
+    ${COD3_SRC}/game/level_areas/loaded_areas.cpp  # [nglvk-classes] 2026-12-22 which areas of the level are in memory
+    ${COD3_SRC}/game/level_areas/area_assets.cpp  # [nglvk-classes] 2026-12-22 what one area of a level brought along
+    ${COD3_SRC}/game/level_areas/model_copies.cpp  # [nglvk-classes] 2026-12-22 the same model from an area that stays
+    ${COD3_SRC}/game/level_areas/model_user.cpp  # [nglvk-classes] 2026-12-22 a thing in the level and the models it uses
+    ${COD3_SRC}/game/level_areas/unloaded_area_models.cpp  # [nglvk-classes] 2026-12-22 nothing keeps using an unloaded area's models (cod3_fix_unloaded_models)
     ${COD3_SRC}/game/split_screen/own_value.cpp  # [clock-effects-audit] one value of the game, kept apart for each player
     ${COD3_SRC}/game/split_screen/view_clock_watch.cpp  # [clock-effects-audit] logs whether all views show one moment (cod3_debug_split_screen_values)
     ${COD3_SRC}/game/split_screen/view_values.cpp  # [clock-effects-audit] gun sprint, concussion fade and gun tint for each player (cod3_split_screen_own_values)
@@ -212,7 +223,11 @@ set(COD3MP_SOURCES
     ${COD3_SRC}/game/mp/refill_alive_mp.cpp  # [mp-teamdeath] a peer whose player was freed is no longer marked alive, so the next level start asks for a team
     ${COD3_SRC}/game/mp/new_gun_start_mp.cpp  # [world-gaps] 2026-12-22 a new first-person gun starts its animation (cod3_new_gun_starts_animation)
     ${COD3_SRC}/game/mp/running_gun_animation_mp.cpp  # [world-gaps] 2026-12-22 each player's gun waits only for its own animations (cod3_gun_animation_per_player)
+    ${COD3_SRC}/game/mp/split_screen_lights.cpp  # [split-speed] 2026-12-23 every split-screen view gets the light of shots (cod3_split_screen_lights)
     ${COD3_SRC}/game/test_player_mover.cpp  # [world-gaps] 2026-12-22 tests only: a player at an exact place
+    ${COD3_SRC}/game/split_screen/full_detail.cpp  # [world-gaps] 2026-12-22 what the console leaves out in split screen is drawn (cod3_split_screen_full_detail)
+    ${COD3_SRC}/game/split_screen/gun_effect_views.cpp  # [world-gaps] 2026-12-22 who sees a gun's flash and smoke in split screen (cod3_debug_split_screen_guns)
+    ${COD3_SRC}/game/split_screen/tracer_views.cpp  # [world-gaps] 2026-12-22 the tracers of the players' bullets in the views of the others
     ${COD3_SRC}/game/split_screen/test_meeting.cpp  # [world-gaps] 2026-12-22 tests only: cod3_test_meeting
     ${COD3_SRC}/game/split_screen/test_fall.cpp  # [world-gaps] 2026-12-22 tests only: cod3_test_fall
     ${COD3_SRC}/game/mp/round_start_mp.cpp  # [mp-teamdeath] a match's first round starts once this PC's players have their places in the session

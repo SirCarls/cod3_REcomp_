@@ -1,0 +1,578 @@
+{
+  "about": [
+    "How each game's fast files (.ff) are laid out: models/fast_files/zone_format.py reads this list.",
+    "version: the number in a file's head. A file with a number that isn't here is tried with every layout of the list.",
+    "title_number: Microsoft's number of a game for the Xbox 360, as in games.json.",
+    "file_head: what stands before the packed part (models/fast_files/file_head.py).",
+    "directions: how a corner keeps its direction (models/fast_files/packed_numbers.py).",
+    "byte_order: \"lowest first\" on a PC, \"highest first\" on the PS3 and Xbox 360. pointer_bytes: 4, or 8 in a 64-bit game.",
+    "fields: name: [where it starts in its structure, its numbers as Python's struct module writes them],",
+    "or, for a row of smaller structures, [where it starts, their layout, how many]."
+  ],
+  "games": [
+    {
+      "game": "Call of Duty 4",
+      "system": "PC",
+      "version": 5,
+      "file_head": "version",
+      "byte_order": "lowest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 16,
+      "directions": "bytes",
+      "blocks": {"count": 9, "address_bits": 28, "lists": 4, "corners": 7, "triangles": 8},
+      "structures": {
+        "model": {
+          "size": 220,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [8, "6I"],
+            "surfaces_part": [32, "I"],
+            "materials_part": [36, "I"],
+            "near_surfaces": [44, "2H"]
+          }
+        },
+        "surface": {
+          "size": 56,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [12, "I"],
+            "tied_corners": [16, "4H"],
+            "ties_part": [24, "I"],
+            "corners_part": [28, "I"],
+            "groups": [32, "I"],
+            "groups_part": [36, "I"]
+          }
+        },
+        "material": {
+          "size": 80,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "34B"],
+            "pictures": [58, "B"],
+            "constants": [59, "B"],
+            "states": [60, "B"],
+            "technique": [64, "I"],
+            "pictures_part": [68, "I"],
+            "constants_part": [72, "I"],
+            "states_part": [76, "I"]
+          }
+        },
+        "picture_row": {"size": 12, "fields": {"word": [0, "I"], "kind": [7, "B"], "picture": [8, "I"]}},
+        "image": {"size": 36, "fields": {"pixels_part": [4, "I"], "name": [32, "I"]}},
+        "pixel_head": {"size": 16, "fields": {"pixel_bytes": [12, "I"]}}
+      }
+    },
+    {
+      "game": "World at War",
+      "system": "PC",
+      "version": 387,
+      "file_head": "version",
+      "byte_order": "lowest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 16,
+      "directions": "bytes",
+      "blocks": {"count": 7, "address_bits": 29, "lists": 4, "corners": 4, "triangles": 4},
+      "structures": {
+        "model": {
+          "size": 228,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [8, "6I"],
+            "surfaces_part": [32, "I"],
+            "materials_part": [36, "I"],
+            "near_surfaces": [44, "2H"]
+          }
+        },
+        "surface": {
+          "size": 64,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [12, "I"],
+            "tied_corners": [16, "4H"],
+            "ties_part": [24, "I"],
+            "corners_part": [28, "I"],
+            "groups": [36, "I"],
+            "groups_part": [40, "I"]
+          }
+        },
+        "material": {
+          "size": 112,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [32, "59B"],
+            "pictures": [91, "B"],
+            "constants": [92, "B"],
+            "states": [93, "B"],
+            "technique": [96, "I"],
+            "pictures_part": [100, "I"],
+            "constants_part": [104, "I"],
+            "states_part": [108, "I"]
+          }
+        },
+        "picture_row": {"size": 16, "fields": {"word": [0, "I"], "kind": [7, "B"], "picture": [12, "I"]}},
+        "image": {"size": 36, "fields": {"pixels_part": [4, "I"], "name": [32, "I"]}},
+        "pixel_head": {"size": 16, "fields": {"pixel_bytes": [12, "I"]}}
+      }
+    },
+    {
+      "game": "Modern Warfare 2",
+      "system": "PC",
+      "version": 276,
+      "file_head": "version, date",
+      "byte_order": "lowest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 12,
+      "directions": "bytes",
+      "blocks": {"count": 8, "address_bits": 28, "lists": 3, "corners": 6, "triangles": 7},
+      "structures": {
+        "model": {
+          "size": 304,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [36, "6I"],
+            "materials_part": [60, "I"],
+            "near_surfaces": [68, "2H"],
+            "distances": [64, {"size": 44, "fields": {"surfaces": [4, "H"], "set_part": [8, "I"]}}, 4]
+          }
+        },
+        "surface_set": {"size": 36, "fields": {"name": [0, "I"], "surfaces_part": [4, "I"]}},
+        "surface": {
+          "size": 64,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [12, "I"],
+            "tied_corners": [16, "4H"],
+            "ties_part": [24, "I"],
+            "corners_part": [28, "I"],
+            "groups": [32, "I"],
+            "groups_part": [36, "I"]
+          }
+        },
+        "material": {
+          "size": 96,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "48B"],
+            "pictures": [72, "B"],
+            "constants": [73, "B"],
+            "states": [74, "B"],
+            "technique": [80, "I"],
+            "pictures_part": [84, "I"],
+            "constants_part": [88, "I"],
+            "states_part": [92, "I"]
+          }
+        },
+        "picture_row": {"size": 12, "fields": {"word": [0, "I"], "kind": [7, "B"], "picture": [8, "I"]}},
+        "image": {"size": 32, "fields": {"pixels_part": [0, "I"], "name": [28, "I"]}},
+        "pixel_head": {"size": 16, "fields": {"pixel_bytes": [12, "I"]}}
+      }
+    },
+    {
+      "game": "Black Ops",
+      "system": "PC",
+      "version": 473,
+      "file_head": "version",
+      "byte_order": "lowest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 16,
+      "directions": "bytes",
+      "blocks": {"count": 7, "address_bits": 29, "lists": 4, "corners": 4, "triangles": 4},
+      "structures": {
+        "model": {
+          "size": 252,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [8, "6I"],
+            "surfaces_part": [32, "I"],
+            "materials_part": [36, "I"],
+            "near_surfaces": [44, "2H"]
+          }
+        },
+        "surface": {
+          "size": 68,
+          "fields": {
+            "corners": [4, "H"],
+            "triangles": [6, "H"],
+            "triangles_part": [12, "I"],
+            "tied_corners": [16, "4H"],
+            "ties_part": [24, "I"],
+            "stretch_part": [28, "I"],
+            "corners_part": [32, "I"],
+            "groups": [1, "B"],
+            "groups_part": [40, "I"]
+          }
+        },
+        "material": {
+          "size": 192,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [40, "130B"],
+            "pictures": [170, "B"],
+            "constants": [171, "B"],
+            "states": [172, "B"],
+            "technique": [176, "I"],
+            "pictures_part": [180, "I"],
+            "constants_part": [184, "I"],
+            "states_part": [188, "I"]
+          }
+        },
+        "picture_row": {"size": 16, "fields": {"word": [0, "I"], "kind": [7, "B"], "picture": [12, "I"]}},
+        "image": {"size": 52, "fields": {"pixels_part": [0, "I"], "name": [44, "I"]}},
+        "pixel_head": {"size": 12, "fields": {"pixel_bytes": [8, "I"]}}
+      }
+    },
+    {
+      "game": "Modern Warfare 3",
+      "system": "PC",
+      "version": 1,
+      "file_head": "version, date",
+      "byte_order": "lowest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 12,
+      "directions": "bytes",
+      "blocks": {"count": 9, "address_bits": 28, "lists": 3, "corners": 6, "triangles": 7},
+      "structures": {
+        "model": {
+          "size": 308,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [36, "6I"],
+            "materials_part": [60, "I"],
+            "near_surfaces": [68, "2H"],
+            "distances": [64, {"size": 44, "fields": {"surfaces": [4, "H"], "set_part": [8, "I"]}}, 4]
+          }
+        },
+        "surface_set": {"size": 36, "fields": {"name": [0, "I"], "surfaces_part": [4, "I"]}},
+        "surface": {
+          "size": 68,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [16, "I"],
+            "tied_corners": [20, "4H"],
+            "ties_part": [28, "I"],
+            "corners_part": [32, "I"],
+            "groups": [36, "I"],
+            "groups_part": [40, "I"]
+          }
+        },
+        "material": {
+          "size": 104,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "54B"],
+            "pictures": [78, "B"],
+            "constants": [79, "B"],
+            "states": [80, "B"],
+            "technique": [84, "I"],
+            "pictures_part": [88, "I"],
+            "constants_part": [92, "I"],
+            "states_part": [96, "I"]
+          }
+        },
+        "picture_row": {"size": 12, "fields": {"word": [0, "I"], "kind": [7, "B"], "picture": [8, "I"]}},
+        "image": {"size": 32, "fields": {"pixels_part": [0, "I"], "name": [28, "I"]}},
+        "pixel_head": {"size": 16, "fields": {"pixel_bytes": [12, "I"]}}
+      }
+    },
+    {
+      "game": "Call of Duty 4",
+      "system": "Xbox 360",
+      "title_number": "415607e6",
+      "version": 1,
+      "file_head": "version",
+      "byte_order": "highest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 16,
+      "directions": "ten bits",
+      "blocks": {"count": 7, "address_bits": 29, "lists": 4, "corners": 4, "triangles": 4, "late": 2},
+      "structures": {
+        "model": {
+          "size": 204,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [8, "6I"],
+            "surfaces_part": [32, "I"],
+            "materials_part": [36, "I"],
+            "near_surfaces": [44, "2H"]
+          }
+        },
+        "surface": {
+          "size": 116,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [8, "I"],
+            "tied_corners": [12, "4H"],
+            "ties_part": [20, "I"],
+            "corners_part": [24, "I"],
+            "groups": [60, "I"],
+            "groups_part": [64, "I"]
+          }
+        },
+        "material": {
+          "size": 72,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "26B"],
+            "pictures": [50, "B"],
+            "constants": [51, "B"],
+            "states": [52, "B"],
+            "technique": [56, "I"],
+            "pictures_part": [60, "I"],
+            "constants_part": [64, "I"],
+            "states_part": [68, "I"]
+          }
+        },
+        "picture_row": {
+          "size": 12,
+          "fields": {
+            "word": [0, "I"],
+            "kind": [7, "B"],
+            "picture": [8, "I"]
+          }
+        },
+        "image": {
+          "size": 40,
+          "fields": {
+            "shape": [0, "I"],
+            "chip_part": [4, "I"],
+            "pixel_bytes": [12, "I"],
+            "width": [16, "H"],
+            "height": [18, "H"],
+            "comes_late": [23, "B"],
+            "pixels_part": [24, "I"],
+            "name": [36, "I"]
+          }
+        },
+        "chip_head": {
+          "size": 16,
+          "fields": {
+            "texture_part": [12, "I"]
+          }
+        },
+        "chip_texture": {
+          "size": 52,
+          "fields": {
+            "texture": [28, "6I"]
+          }
+        }
+      }
+    },
+    {
+      "game": "World at War",
+      "system": "Xbox 360",
+      "title_number": "4156081c",
+      "version": 387,
+      "file_head": "version",
+      "byte_order": "highest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 16,
+      "directions": "ten bits",
+      "blocks": {"count": 7, "address_bits": 29, "lists": 4, "corners": 4, "triangles": 4, "late": 2},
+      "structures": {
+        "model": {
+          "size": 212,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [8, "6I"],
+            "surfaces_part": [32, "I"],
+            "materials_part": [36, "I"],
+            "near_surfaces": [44, "2H"]
+          }
+        },
+        "surface": {
+          "size": 116,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [8, "I"],
+            "tied_corners": [12, "4H"],
+            "ties_part": [20, "I"],
+            "corners_part": [24, "I"],
+            "groups": [60, "I"],
+            "groups_part": [64, "I"]
+          }
+        },
+        "material": {
+          "size": 96,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "51B"],
+            "pictures": [75, "B"],
+            "constants": [76, "B"],
+            "states": [77, "B"],
+            "technique": [80, "I"],
+            "pictures_part": [84, "I"],
+            "constants_part": [88, "I"],
+            "states_part": [92, "I"]
+          }
+        },
+        "picture_row": {
+          "size": 16,
+          "fields": {
+            "word": [0, "I"],
+            "kind": [7, "B"],
+            "picture": [12, "I"]
+          }
+        },
+        "image": {
+          "size": 40,
+          "fields": {
+            "shape": [0, "I"],
+            "chip_part": [4, "I"],
+            "pixel_bytes": [12, "I"],
+            "width": [16, "H"],
+            "height": [18, "H"],
+            "comes_late": [23, "B"],
+            "pixels_part": [24, "I"],
+            "name": [36, "I"]
+          }
+        },
+        "chip_head": {
+          "size": 16,
+          "fields": {
+            "texture_part": [12, "I"]
+          }
+        },
+        "chip_texture": {
+          "size": 52,
+          "fields": {
+            "texture": [28, "6I"]
+          }
+        }
+      }
+    },
+    {
+      "game": "Modern Warfare 2",
+      "system": "Xbox 360",
+      "title_number": "41560817",
+      "version": 269,
+      "file_head": "version, date, picture parts",
+      "byte_order": "highest first",
+      "pointer_bytes": 4,
+      "joint_place_bytes": 12,
+      "directions": "ten bits",
+      "blocks": {"count": 6, "address_bits": 28, "lists": 3, "corners": 3, "triangles": 3},
+      "structures": {
+        "model": {
+          "size": 288,
+          "fields": {
+            "name": [0, "I"],
+            "joints": [4, "B"],
+            "roots": [5, "B"],
+            "surfaces": [6, "B"],
+            "joint_parts": [36, "6I"],
+            "materials_part": [60, "I"],
+            "near_surfaces": [68, "2H"],
+            "distances": [
+              64,
+              {
+                "size": 40,
+                "fields": {
+                  "surfaces": [4, "H"],
+                  "set_part": [8, "I"]
+                }
+              },
+              4
+            ]
+          }
+        },
+        "surface_set": {
+          "size": 36,
+          "fields": {
+            "name": [0, "I"],
+            "surfaces_part": [4, "I"]
+          }
+        },
+        "surface": {
+          "size": 124,
+          "fields": {
+            "corners": [2, "H"],
+            "triangles": [4, "H"],
+            "triangles_part": [8, "I"],
+            "tied_corners": [12, "4H"],
+            "ties_part": [20, "I"],
+            "corners_part": [24, "I"],
+            "groups": [60, "I"],
+            "groups_part": [64, "I"]
+          }
+        },
+        "material": {
+          "size": 88,
+          "fields": {
+            "name": [0, "I"],
+            "state_of_each_way": [24, "33B"],
+            "pictures": [57, "B"],
+            "constants": [58, "B"],
+            "states": [59, "B"],
+            "technique": [64, "I"],
+            "pictures_part": [68, "I"],
+            "constants_part": [72, "I"],
+            "states_part": [76, "I"],
+            "layers": [62, "B"],
+            "layers_part": [80, "I"]
+          }
+        },
+        "picture_row": {
+          "size": 12,
+          "fields": {
+            "word": [0, "I"],
+            "kind": [7, "B"],
+            "picture": [8, "I"]
+          }
+        },
+        "image": {
+          "size": 112,
+          "fields": {
+            "texture": [28, "6I"],
+            "d3d_format": [55, "B"],
+            "shape": [56, "B"],
+            "pixel_bytes": [60, "I"],
+            "width": [64, "H"],
+            "height": [66, "H"],
+            "is_in_parts": [71, "B"],
+            "pixels_part": [72, "I"],
+            "larger": [
+              76,
+              {
+                "size": 8,
+                "fields": {
+                  "width": [0, "H"],
+                  "height": [2, "H"],
+                  "levels_and_bytes": [4, "I"]
+                }
+              },
+              4
+            ],
+            "name": [108, "I"]
+          }
+        }
+      }
+    }
+  ]
+}

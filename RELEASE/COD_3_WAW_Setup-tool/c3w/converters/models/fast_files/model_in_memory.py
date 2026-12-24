@@ -25,6 +25,8 @@ class Choice(NamedTuple):
 
 
 class ModelInMemory:
+    """One model of a zone, and where in one block of the game's memory it may lie."""
+
     def __init__(self, number: int, reader: ZoneModelReader, block: int) -> None:
         self.number = number                          # in the file's order
         self.reader = reader
@@ -45,7 +47,7 @@ class ModelInMemory:
         have a size, which makes them hard to mistake for each other."""
         parts = defaultdict(list)
         for part in self._written_out:
-            if not lists_only or isinstance(part.kind, tuple):
+            if not lists_only or (isinstance(part.kind, tuple) and part.kind[0] != "surface_set"):
                 parts[part.kind].append(part)
         starts: Set[int] = set()
         for kind, of_kind in parts.items():

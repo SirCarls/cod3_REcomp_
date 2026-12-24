@@ -35,6 +35,8 @@
 #include <utility>
 #include <vector>
 
+#include <rex/system/xmemory.h>  // [waw-decomp] 2026-12-08 PhysicalHostOffset
+
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -85,21 +87,28 @@ constexpr uint32_t kPassFunctions[] = {0x823256C8, 0x8232F420, 0x8232F4C8, 0x823
 constexpr uint32_t kPasses = sizeof(kPassFunctions) / sizeof(kPassFunctions[0]);
 constexpr uint32_t kNoPass = kPasses;  // the last slot: outside the 14 passes
 
+// [waw-decomp] 2026-12-08 the census reads shader/material records, which can sit in the 0xE0000000 physical view:
+// on Windows the SDK maps that view 0x1000 further on (rex::memory::detail::PhysicalHostOffset, the generated code's
+// REX_PHYS_HOST_OFFSET), so every read here adds it.
+const uint8_t* CensusHost(const uint8_t* base, uint32_t address) {
+  return base + address + rex::memory::detail::PhysicalHostOffset(address);
+}
+
 uint32_t Load32(const uint8_t* base, uint32_t address) {
   uint32_t value;
-  std::memcpy(&value, base + address, sizeof(value));
+  std::memcpy(&value, CensusHost(base, address), sizeof(value));
   return __builtin_bswap32(value);
 }
 
 uint16_t Load16(const uint8_t* base, uint32_t address) {
   uint16_t value;
-  std::memcpy(&value, base + address, sizeof(value));
+  std::memcpy(&value, CensusHost(base, address), sizeof(value));
   return __builtin_bswap16(value);
 }
 
 std::string GuestName(const uint8_t* base, uint32_t address) {
   if (address < 0x10000) return "?";
-  const char* p = reinterpret_cast<const char*>(base + address);
+  const char* p = reinterpret_cast<const char*>(CensusHost(base, address));
   const size_t n = strnlen(p, 64);
   for (size_t i = 0; i < n; ++i) {
     if (p[i] < 0x20 || p[i] > 0x7E) return "?";

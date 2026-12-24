@@ -17,9 +17,20 @@
  *    of the file a packet comes back short (or empty), which is how the game sees the end.
  *  - A stream keeps each packet pending and completes it when its play time is over, from the stream format's
  *    average byte rate, checked on every DirectSoundDoWork and stream call, which is what the game times movies by.
- * A stream hands each packet to the mixer (bro_sound.c) as it is queued, so what a stream is given is heard. */
+ * A stream hands each packet to the mixer (bro_sound.c) as it is queued, so what a stream is given is heard.
+ *
+ * [waw-decomp/bro1] 2026-12-01 IDirectSoundStream_Pause (0x003C783B) and IDirectSound_SynchPlayback (0x003C76C3),
+ * native (proof/PROOF-stream-pause.md). The pause menu (CL_TogglePause), Com_Frame's pause screen and a pad unplug
+ * call S_PauseAllChannels 0x002B6BE0 -> SndVoice_Pause; SndHw_Update (0x000C7730) then calls Pause(1) on each
+ * playing streamed voice (0x000C796D, state 5) and, on resume, Pause(2) = DSSTREAMPAUSE_SYNCHPLAYBACK (0x000C7939,
+ * state 4): the stream starts again at the next SynchPlayback, which SndHw_Update calls after every 16 starts
+ * (0x000C7920) and once at its end (0x000C7D1B), right before DirectSoundDoWork (0x000C7D27). Both were stand-ins that
+ * did nothing, so music and speech played on under the pause menu. Now a paused stream completes no packets (its
+ * packet clock stops) and its mixer voice reads nothing; pause 0 resumes at once, 2 at the next SynchPlayback, and
+ * the clock goes on from where it stopped. BRO_STREAM_PAUSE=0: both do nothing again, as before. */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -27,6 +38,7 @@
 #include "xbox_memory_layout.h"     /* xbox_HeapAlloc */
 #include "bro_media.h"
 #include "bro_sound.h"
+#include "bro_debug.h"              /* [waw-decomp/bro1] 2026-12-07 the stall watchdog's notes: a stream's file read */
 
 #define FILE_METHOD_BASE    0xFEF00000u
 #define STREAM_METHOD_BASE  0xFEF00100u
@@ -84,6 +96,7 @@ struct pending {
 };
 
 static struct stream {
+    int used;               /* [waw-decomp/bro1] 2026-12-01 C3: 0 once its object's count reached 0 (a free slot) */
     uint32_t object;
     uint32_t byte_rate;
     uint32_t format;        /* its WAVEFORMATEX, for the mixer */
@@ -91,8 +104,61 @@ static struct stream {
     int head, count;
     double head_start;      /* seconds: when the packet at the head began playing */
     unsigned long packets_done;
+    uint32_t format_block;  /* [waw-decomp/bro1] 2026-12-01 the guest copy's block, kept for the slot's next stream */
+    int paused;             /* [waw-decomp/bro1] 2026-12-01 IDirectSoundStream_Pause: its packet clock stopped */
+    int synch_wait;         /* [waw-decomp/bro1] 2026-12-01 paused until the next SynchPlayback (DSSTREAMPAUSE 2) */
+    double paused_at;       /* [waw-decomp/bro1] 2026-12-01 seconds: when it paused */
+    double synch_asked;     /* [waw-decomp/bro1] 2026-12-01 seconds: when it was told to wait for SynchPlayback */
 } streams[MAX_STREAMS];
 static int stream_count;
+
+/* [waw-decomp/bro1] 2026-12-01 C3 (BRO-32BIT-AUDIT 3.1): a stream whose count Release takes to 0 gives its slot back
+ * (its queue dropped, its mixer voice stopped and reset) and DirectSoundCreateStream takes a free slot first; a full
+ * table is logged once, with the table. The released object keeps its memory (the guest heap block is 32 bytes) but
+ * its stream number becomes STREAM_GONE, so a stale pointer the game still holds finds no stream (and never the
+ * slot's next one). The game makes its streams once, in SndSys_CreateVoiceBuffers (0x000C68D0, from SndSys_Init at
+ * boot: 1+1+1+1+7+7 = 18 by its arguments at 0x000C7515); the only other maker is XHV voice chat
+ * (CRemoteTalker_InitializeStream, 0x000E4141). So this is a guard: the slots in use should stay at 18 all session.
+ * BRO_STREAM_REUSE=0: as before (a slot is never given back). */
+#define STREAM_GONE         0xFFFFFFFFu
+static int stream_reuse = -1;
+static int streams_in_use, streams_peak;
+static unsigned long streams_made, streams_given_back, streams_reused;
+
+static int reuse_streams(void)
+{
+    if (stream_reuse < 0) {
+        const char *v = getenv("BRO_STREAM_REUSE");
+
+        stream_reuse = !(v && v[0] == '0');
+        fprintf(stderr, "[media] stream slots: %s (BRO_STREAM_REUSE=%d)\n",
+                stream_reuse ? "given back on the last Release" : "never given back, as before", stream_reuse);
+    }
+    return stream_reuse;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 BRO_STREAM_PAUSE (1): IDirectSoundStream_Pause and SynchPlayback as the console's
+ * (see the top); 0: both do nothing, as before (streams play on under the pause menu). Read once. */
+#define DSSTREAMPAUSE_RESUME          0u
+#define DSSTREAMPAUSE_PAUSE           1u
+#define DSSTREAMPAUSE_SYNCHPLAYBACK   2u
+#define DSSTREAMPAUSE_PAUSENOACTIVATE 3u
+#define SYNCH_FALLBACK_SECONDS        1.0       /* no SynchPlayback that long after a pause 2: resumed by DoWork */
+static int stream_pause_on = -1;
+static unsigned long pauses_logged, synchs_logged;
+
+static int pause_streams(void)
+{
+    if (stream_pause_on < 0) {
+        const char *v = getenv("BRO_STREAM_PAUSE");
+
+        stream_pause_on = !(v && v[0] == '0');
+        fprintf(stderr, "[media] stream pause: %s (BRO_STREAM_PAUSE=%d)\n",
+                stream_pause_on ? "native (packets and mix held, resumed at SynchPlayback)"
+                                : "does nothing, as before (streams play on under the pause menu)", stream_pause_on);
+    }
+    return stream_pause_on;
+}
 
 static uint32_t file_vtable, stream_vtable;
 static int files_made;
@@ -131,12 +197,15 @@ static struct stream *stream_of(uint32_t object)
     if (!object || MEM32(object) != stream_vtable)
         return NULL;
     n = MEM32(object + 8);
-    return n < (uint32_t)stream_count ? &streams[n] : NULL;
+    /* [waw-decomp/bro1] 2026-12-01 C3: and the slot still holds this object */
+    return n < (uint32_t)stream_count && streams[n].used && streams[n].object == object ? &streams[n] : NULL;
 }
 
 /* Completes the stream's packets whose play time is over. */
 static void stream_play(struct stream *s, double now)
 {
+    if (s->paused)
+        return;     /* [waw-decomp/bro1] 2026-12-01 its clock stopped: nothing completes until it resumes */
     while (s->count) {
         struct pending *p = &s->queue[s->head];
         double length = (double)p->size / (s->byte_rate ? s->byte_rate : DEFAULT_BYTE_RATE);
@@ -153,13 +222,41 @@ static void stream_play(struct stream *s, double now)
         s->head_start = now;    /* nothing queued: the next packet starts when it arrives */
 }
 
+/* [waw-decomp/bro1] 2026-12-01 a paused stream goes on: its clock moved on by the time it was paused, so the packet
+ * at its head finishes as late as the pause lasted; the mixer's voice goes on from the frame it stopped at. */
+static void stream_resume(struct stream *s, double now, const char *how)
+{
+    double held = now - s->paused_at;
+
+    if (!s->paused)
+        return;
+    s->head_start += held;
+    s->paused = 0;
+    s->synch_wait = 0;
+    bro_sound_stream_pause((int)(s - streams), 0);
+    if (pauses_logged++ < 64)
+        fprintf(stderr, "[media] stream %d (0x%08X): resumed %s after %.2f s paused, %d packet(s) queued, %lu "
+                "played\n", (int)(s - streams), s->object, how, held, s->count, s->packets_done);
+}
+
 uint32_t bro_media_pump(void)
 {
     double now = now_seconds();
     int i;
 
+    /* [waw-decomp/bro1] 2026-12-01 a guard: a stream told to wait for SynchPlayback that never came is let go here */
     for (i = 0; i < stream_count; i++)
-        stream_play(&streams[i], now);
+        if (streams[i].used && streams[i].synch_wait && now - streams[i].synch_asked > SYNCH_FALLBACK_SECONDS) {
+            static int said;
+
+            if (!said++)
+                fprintf(stderr, "[media] stream %d: no SynchPlayback %.1f s after its pause 2; resumed by "
+                        "DirectSoundDoWork (logged once)\n", i, SYNCH_FALLBACK_SECONDS);
+            stream_resume(&streams[i], now, "by DirectSoundDoWork");
+        }
+    for (i = 0; i < stream_count; i++)
+        if (streams[i].used)                    /* [waw-decomp/bro1] 2026-12-01 C3 */
+            stream_play(&streams[i], now);
     bro_sound_pump();
     return S_OK;
 }
@@ -241,12 +338,17 @@ static uint32_t file_read(uint32_t self, uint32_t buffer, uint32_t bytes)
     args[2] = bytes;
     args[3] = scratch + SCRATCH_READ;
     args[4] = scratch;
+    BRO_STALL_LABEL(BRO_STALL_REFILL,                                               /* [waw-decomp/bro1] 2026-12-07 */
+                    "reading a stream packet (XAPI ReadFile, NtReadFile)");         /* [waw-decomp/bro1] 2026-12-07 */
     ok = call_game(XAPI_READ_FILE, 5, args);
     got = ok ? MEM32(scratch + SCRATCH_READ) : 0;
     if (!got)
         got = MEM32(scratch + SCRATCH_DONE);
     if (got > bytes)
         got = bytes;
+    bro_stall_read_done("a stream packet (bro_media.c file_read)",                  /* [waw-decomp/bro1] 2026-12-07 */
+                        MEM32(self + FILE_OFFSET), bytes, got);                     /* [waw-decomp/bro1] 2026-12-07 */
+    BRO_STALL_LABEL(BRO_STALL_REFILL, "idle: the last stream packet read");         /* [waw-decomp/bro1] 2026-12-07 */
     MEM32(self + FILE_OFFSET) += got;
     return got;
 }
@@ -261,13 +363,38 @@ static void media_add_ref(void)
     pop_args(1, MEM32(self + 4));
 }
 
+/* [waw-decomp/bro1] 2026-12-01 C3: a stream's last Release gives its slot back. Its queued packets are dropped
+ * without being completed: their XMEDIAPACKETs belong to the game, which may have let them go before the Release. */
+static void stream_give_back(uint32_t self)
+{
+    struct stream *s = stream_of(self);
+    int n;
+
+    if (!s)
+        return;
+    n = (int)(s - streams);
+    bro_sound_stream_reset(n);
+    s->count = 0;
+    s->head = 0;
+    s->used = 0;
+    s->object = 0;
+    MEM32(self + OBJECT_HANDLE) = STREAM_GONE;
+    streams_in_use--;
+    if (streams_given_back++ < 16)
+        fprintf(stderr, "[media] stream %d (0x%08X) released: slot free, %d in use (peak %d), %lu made, %lu given "
+                "back\n", n, self, streams_in_use, streams_peak, streams_made, streams_given_back);
+}
+
 /* the object stays allocated (the guest heap has no matching free here); it just stops counting */
 static void media_release(void)
 {
     uint32_t self = arg(0);
 
-    if (MEM32(self + 4))
+    if (MEM32(self + 4)) {
         MEM32(self + 4) -= 1;
+        if (!MEM32(self + 4) && stream_vtable && MEM32(self) == stream_vtable && reuse_streams())
+            stream_give_back(self);
+    }
     pop_args(1, MEM32(self + 4));
 }
 
@@ -386,8 +513,8 @@ static void stream_process(void)
         } else {
             struct pending *p = &s->queue[(s->head + s->count) % MAX_PENDING];
 
-            if (!s->count)
-                s->head_start = now_seconds();
+            if (!s->count)      /* [waw-decomp/bro1] 2026-12-01 paused: it starts when the stream resumes */
+                s->head_start = s->paused ? s->paused_at : now_seconds();
             p->completed_size = completed;
             p->status = status;
             p->size = size;
@@ -445,18 +572,56 @@ uint32_t bro_media_create(uint32_t file, uint32_t max_packets, uint32_t out)
 uint32_t bro_media_create_stream(uint32_t desc, uint32_t out)
 {
     struct stream *s;
-    uint32_t object;
+    uint32_t object, block;
+    int n = -1, i, reused;
 
-    if (stream_count == MAX_STREAMS)
+    /* [waw-decomp/bro1] 2026-12-01 C3: a free slot first; a full table is logged once */
+    if (reuse_streams())
+        for (i = 0; i < stream_count && n < 0; i++)
+            if (!streams[i].used)
+                n = i;
+    if (n < 0 && stream_count == MAX_STREAMS) {
+        static int said;
+
+        if (!said++) {
+            fprintf(stderr, "[media] DirectSoundCreateStream: ALL %d STREAM SLOTS IN USE (%lu made, %lu given back); "
+                    "this stream and any later one fail with E_OUTOFMEMORY. The table:\n", MAX_STREAMS,
+                    streams_made, streams_given_back);
+            for (i = 0; i < MAX_STREAMS; i++)
+                fprintf(stderr, "[media]   stream %2d: object 0x%08X, %s, %u bytes/s, %d queued, %lu packets played\n",
+                        i, streams[i].object, streams[i].used ? "in use" : "free", streams[i].byte_rate,
+                        streams[i].count, streams[i].packets_done);
+        }
         return E_OUTOFMEMORY;
+    }
+    if (n < 0)
+        n = stream_count;
     if (!stream_vtable && !(stream_vtable = make_vtable(STREAM_METHOD_BASE)))
         return E_OUTOFMEMORY;
-    if (!(object = make_object(stream_vtable, (uint32_t)stream_count)))
+    if (!(object = make_object(stream_vtable, (uint32_t)n)))
         return E_OUTOFMEMORY;
-    s = &streams[stream_count++];
+    reused = n < stream_count;
+    if (!reused)
+        stream_count++;
+    else
+        bro_sound_stream_reset(n);          /* a slot used before: the mixer's voice as new */
+    s = &streams[n];
+    block = s->format_block;
     memset(s, 0, sizeof *s);
+    s->format_block = block;
+    s->used = 1;
     s->object = object;
+    streams_made++;
+    if (++streams_in_use > streams_peak)
+        streams_peak = streams_in_use;
+    streams_reused += reused;
+    if (streams_made <= 40 || (reused && streams_reused <= 16))
+        fprintf(stderr, "[media] DirectSoundCreateStream: stream %d (0x%08X)%s, %d in use (peak %d), %lu made, "
+                "%lu given back\n", n, object, reused ? " in a slot given back" : "", streams_in_use, streams_peak,
+                streams_made, streams_given_back);
     s->byte_rate = DEFAULT_BYTE_RATE;
+    /* [waw-decomp/bro1] 2026-12-01 DSSTREAMDESC flags at +0: the stream's starting headroom (as the console's) */
+    bro_sound_stream_created((int)(s - streams), desc ? MEM32(desc) : 0);
     if (desc) {
         if (MEM32(desc + DESC_FORMAT))
             bro_media_stream_set_format(object, MEM32(desc + DESC_FORMAT));
@@ -478,8 +643,10 @@ uint32_t bro_media_stream_set_format(uint32_t stream, uint32_t format)
 
     if (!s || !format)
         return S_OK;
-    if (!s->format && !(s->format = xbox_HeapAlloc(FORMAT_COPY_BYTES, 16)))
+    /* [waw-decomp/bro1] 2026-12-01 C3: a reused slot's copy block is used again */
+    if (!s->format_block && !(s->format_block = xbox_HeapAlloc(FORMAT_COPY_BYTES, 16)))
         return E_OUTOFMEMORY;
+    s->format = s->format_block;
     memcpy((void *)XBOX_PTR(s->format), (const void *)XBOX_PTR(format), FORMAT_COPY_BYTES);
     if (MEM32(format + FORMAT_AVG_BYTES))
         s->byte_rate = MEM32(format + FORMAT_AVG_BYTES);
@@ -538,6 +705,104 @@ uint32_t bro_media_stream_headroom(uint32_t stream, uint32_t headroom)
 
     if (s)
         bro_sound_stream_headroom((int)(s - streams), headroom);
+    return S_OK;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 a 3D stream's SetAllParameters, SetMode and SetRolloffCurve, and its SetMixBins and
+ * SetMixBinVolumes, handed to the mixer by stream number (they were stand-ins that did nothing) */
+uint32_t bro_media_stream_3d(uint32_t stream, uint32_t params)
+{
+    struct stream *s = stream_of(stream);
+
+    if (s)
+        bro_sound_stream_set_3d((int)(s - streams), params);
+    return S_OK;
+}
+
+uint32_t bro_media_stream_mode(uint32_t stream, uint32_t mode)
+{
+    struct stream *s = stream_of(stream);
+
+    if (s)
+        bro_sound_stream_set_mode((int)(s - streams), mode);
+    return S_OK;
+}
+
+uint32_t bro_media_stream_rolloff(uint32_t stream, uint32_t points, uint32_t count)
+{
+    struct stream *s = stream_of(stream);
+
+    if (s)
+        bro_sound_stream_set_rolloff((int)(s - streams), points, count);
+    return S_OK;
+}
+
+uint32_t bro_media_stream_mix_bins(uint32_t stream, uint32_t bins)
+{
+    struct stream *s = stream_of(stream);
+
+    if (s)
+        bro_sound_stream_set_mix_bins((int)(s - streams), bins, 1);
+    return S_OK;
+}
+
+uint32_t bro_media_stream_mix_bin_volumes(uint32_t stream, uint32_t bins)
+{
+    struct stream *s = stream_of(stream);
+
+    if (s)
+        bro_sound_stream_set_mix_bins((int)(s - streams), bins, 0);
+    return S_OK;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 IDirectSoundStream_Pause(stream, pause): 1 (and 3, pause without activating) stop
+ * the stream's clock and its mixer voice where they are, after completing what is already over; 0 resumes at once;
+ * 2 (SYNCHPLAYBACK) holds it paused until the next IDirectSound_SynchPlayback. With BRO_STREAM_PAUSE=0 nothing. */
+uint32_t bro_media_stream_pause(uint32_t stream, uint32_t pause)
+{
+    struct stream *s = stream_of(stream);
+    double now;
+
+    if (!s || !pause_streams())
+        return S_OK;
+    now = now_seconds();
+    if (pause == DSSTREAMPAUSE_RESUME) {
+        stream_resume(s, now, "at once (pause 0)");
+        return S_OK;
+    }
+    if (!s->paused) {
+        stream_play(s, now);        /* what was over before the pause completes */
+        s->paused = 1;
+        s->paused_at = now;
+        bro_sound_stream_pause((int)(s - streams), 1);
+        if (pauses_logged++ < 64)
+            fprintf(stderr, "[media] stream %d (0x%08X): paused (pause %u), %d packet(s) held, %lu played\n",
+                    (int)(s - streams), stream, pause, s->count, s->packets_done);
+    }
+    if (pause == DSSTREAMPAUSE_SYNCHPLAYBACK && !s->synch_wait) {
+        s->synch_wait = 1;
+        s->synch_asked = now;
+    }
+    return S_OK;
+}
+
+/* [waw-decomp/bro1] 2026-12-01 IDirectSound_SynchPlayback(dsound): every stream waiting for it (pause 2) resumes now,
+ * together. Buffers played with DSBPLAY_SYNCHPLAYBACK start at once here (unchanged), so it has no buffer part. */
+uint32_t bro_media_synch_playback(void)
+{
+    double now;
+    int i, resumed = 0;
+
+    if (!pause_streams())
+        return S_OK;
+    now = now_seconds();
+    for (i = 0; i < stream_count; i++)
+        if (streams[i].used && streams[i].synch_wait) {
+            stream_resume(&streams[i], now, "at SynchPlayback");
+            resumed++;
+        }
+    if (resumed && synchs_logged++ < 32)
+        fprintf(stderr, "[media] SynchPlayback: %d stream(s) resumed together\n", resumed);
     return S_OK;
 }
 

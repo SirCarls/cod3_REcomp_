@@ -1,0 +1,32 @@
+Vulkan: two faults of the blend between the layers of a stacked picture. [nglvk-oop] 2026-12-22
+
+Both found by reading; Direct3D 12 has both right (dxbc_translator_fetch.cpp).
+1. A read between two layers is first + (second - first) x factor. The Vulkan shader translator added the difference to
+   the second layer, so it went past it: at the factor 0.5 the picture was 1.5 x second - 0.5 x first.
+2. The filter for small pictures ("minifying") is meant for steps of more than one layer from pixel to pixel. The Vulkan
+   comparison was the wrong way round and took it for steps of less than one. A step that isn't a number still counts as
+   magnifying.
+
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -1687,8 +1687,8 @@
+               }
+               // For NaN, considering that magnification is being done.
+               spv::Id is_minifying_z =
+-                  builder_->createBinOp(spv::OpFOrdLessThan, type_bool_, layer_max_gradient,
+-                                        builder_->makeFloatConstant(1.0f));
++                  builder_->createBinOp(spv::OpFOrdLessThan, type_bool_,
++                                        builder_->makeFloatConstant(1.0f), layer_max_gradient);
+               // Choose what filter is actually used, the minification or the
+               // magnification one.
+               spv::Id vol_mag_filter_is_linear_loaded =
+@@ -2249,7 +2249,7 @@
+               builder_->createNoContractionBinOp(spv::OpFSub, type_float4_, sign_result,
+                                                  lerp_first),
+               lerp_factor);
+-          sign_result = builder_->createNoContractionBinOp(spv::OpFAdd, type_float4_, sign_result,
++          sign_result = builder_->createNoContractionBinOp(spv::OpFAdd, type_float4_, lerp_first,
+                                                            lerp_difference);
+         }
+       }

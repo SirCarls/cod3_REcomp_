@@ -22,9 +22,7 @@ void ForgetEverything() {
   cod3::ngl_camo::Forget();  // [acct2-bro] 2026-11-22 Camo lane: its texture numbers went with the rest
   cod3::ngl_gloves::Forget();  // [acct2-bro] 2026-11-23 Camo lane: the gloves
 #endif
-  // [acct2-bro] 2026-11-14 (acct2-main's review, 18:05): the packs' pictures are forgotten with every other texture,
-  // so their budget starts again. It only grew, and after 1.5 GB in one session no pack picture was used any more.
-  g_pack_bytes = 0;
+  HdPictures::Shared().ForgetEverything();
   g_textures.clear();
   g_texture_owner.clear();  // [acct2-bro] 2026-11-28 pools1128
   g_cube_textures.clear();  // [rexglue-native] rn34
@@ -66,6 +64,12 @@ void ForgetEverything() {
 // numbers named with UsedTexture are taken, never one named in the frame being built. No ngl_vk call from here.
 void OnTextureReused(uint32_t id, void*) {
   ++g_pool_tally.reused;
+  HdPictures::Shared().Gone(id);
+  ForgetTexture(id);
+}
+
+// The cache that hands this number out forgets it.
+void ForgetTexture(uint32_t id) {
   g_cut_out.erase(id);
   const auto owner = g_texture_owner.find(id);
   if (owner != g_texture_owner.end()) {
@@ -88,6 +92,30 @@ void OnTextureReused(uint32_t id, void*) {
       }
     }
   }
+}
+
+// A texture takes another's place in the cache that hands it out, from the next draw on; the other is given back.
+// False when no cache holds it any more.
+bool PutInPlaceOf(uint32_t stand_in, uint32_t texture) {
+  uint32_t* place = nullptr;
+  if (const auto owner = g_texture_owner.find(stand_in); owner != g_texture_owner.end()) {
+    const auto entry = g_textures.find(owner->second);
+    if (entry != g_textures.end() && entry->second.id == stand_in) {
+      place = &entry->second.id;
+      g_texture_owner[texture] = entry->first;
+    }
+  } else {
+    for (std::unordered_map<uint64_t, uint32_t>* cache : {&g_sky_textures, &g_effect_textures, &g_rain_textures}) {
+      for (auto& [key, id] : *cache) {
+        if (id == stand_in) place = &id;
+      }
+    }
+  }
+  if (!place) return false;
+  *place = texture;
+  if (g_cut_out.count(stand_in)) g_cut_out.insert(texture);
+  GiveTextureBack(stand_in);
+  return true;
 }
 
 // [native1201] 2026-12-01 H2b: a targeted free. With Direct3D's bypass (d3d_bypass.cpp) the game's "unbind and idle"
@@ -526,6 +554,7 @@ void ForgetIfNewLevel(uint8_t* base) {
               world_new ? (load_new ? ", its world name and load" : ", told by its world name") : "", textures,
               texture_room, corners, corner_room);
   ForgetEverything();
+  HdPictures::Shared().LevelBegins();
 #else
   (void)base;
 #endif
@@ -607,6 +636,10 @@ void LiveFrame(uint8_t* base, uint32_t root, uint64_t frame, Taken* taken = null
   }
 #endif
 #endif
+#if defined(COD3_NGL_VK)
+  if (g_state == 1) HdPictures::Shared().BeginFrame();
+  const uint64_t solid_draws_before = g_parts.solid_draws;
+#endif
   static uint64_t live_frames = 0, live_since = 0;
   static double live_total_ms = 0.0, live_max_ms = 0.0;
 #if defined(COD3_NGL_VK)
@@ -623,6 +656,7 @@ void LiveFrame(uint8_t* base, uint32_t root, uint64_t frame, Taken* taken = null
   live_max_ms = std::max(live_max_ms, ms);
   ++live_since;
 #if defined(COD3_NGL_VK)
+  if (g_parts.solid_draws != solid_draws_before) HdPictures::Shared().WorldDrawn();
   made_since.textures += g_frame_made.textures;
   made_since.meshes += g_frame_made.meshes;
   made_since.texture_ms += g_frame_made.texture_ms;
@@ -658,6 +692,26 @@ void LiveFrame(uint8_t* base, uint32_t root, uint64_t frame, Taken* taken = null
                 g_parts.scene / n, g_parts.sky / n, g_parts.solids / n, g_parts.effects / n,
                 g_parts.shadow_and_grass / n, g_parts.quads / n, g_parts.drawing / n, gpu_wait_ms / n,
                 g_parts.hand_over / n, waited_ms / n, staged_mb / n, staging_flushes);
+#if defined(COD3_NGL_VK)
+    {  // the graphics card's own time, from its time stamps (no line on a card without them)
+      ngl_vk_gpu_times gpu = {};
+      ngl_vk_take_gpu_times(&gpu);
+      if (gpu.frames) {
+        double worked_ms = 0.0;
+        char by_part[512] = "";
+        size_t used = 0;
+        for (int part = 0; part < NGL_VK_GPU_PARTS; ++part) {
+          const double part_ms = static_cast<double>(gpu.part_ns[part]) / 1e6 / gpu.frames;
+          worked_ms += part_ms;
+          used += std::snprintf(by_part + used, sizeof by_part - used, " %s %.2f;",
+                                ngl_vk_gpu_part_name(static_cast<ngl_vk_gpu_part>(part)), part_ms);
+        }
+        REXLOG_INFO("cod3: ngl side: live: the graphics card worked {:.2f} ms a frame ({} frames timed)", worked_ms,
+                    gpu.frames);
+        REXLOG_INFO("cod3: ngl side: live: the graphics card's ms a frame by part:{}", by_part);
+      }
+    }
+#endif
     REXLOG_INFO("cod3: ngl side: live: {} of {} frames started at the list send; the worker waited {:.2f} ms a frame "
                 "for the game's render job", g_parts.at_send, live_since, g_parts.job_wait / n);
 #if defined(COD3_NGL_VK)  // [acct2-bro] 2026-11-21 ngl_vk only (a build without it: the 11-21 Windows log)
@@ -699,6 +753,7 @@ void LiveFrame(uint8_t* base, uint32_t root, uint64_t frame, Taken* taken = null
                   made_since.textures, made_since.texture_ms, made_since.handed_ms, batched, texture_flushes,
                   made_since.meshes);
       made_since = FrameMade{};
+      if (!TexturePack::InUse().empty()) REXLOG_INFO("cod3: ngl side: live: {}", HdPictures::Shared().Report());
     }
 #endif
     g_parts = FrameParts{};

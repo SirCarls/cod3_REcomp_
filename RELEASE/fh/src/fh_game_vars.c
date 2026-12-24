@@ -165,6 +165,8 @@
 #define SET_WEAPON_RETURN 0x00038740u /* where the scripts' SetPlayerWeapon (0x000386F0) comes back to after it */
 #define WEAPON_NO_GUN   32          /* 0x20: the number 0x000C7190 treats apart (in hand at the first level's start) */
 #define WEAPON_STREAMED 0x000C2DE0u /* the player's "is this weapon loaded": thiscall (weapon), ret 4; 1 or 0 */
+#define WEAPON_REQUEST  0x000C2D20u /* the player's "load this weapon": thiscall (weapon), ret 4; needs +0x2134 set */
+#define WEAPON_REQUEST_RETURN 0x000386C1u /* where the scripts' RequestToStreamPlayerWeapon (0x00038690) comes back to */
 #define WEAPON_STREAMED_RETURN 0x00038649u /* where the scripts' IsPlayerWeaponStreamed (0x00038610) comes back to */
 #define LEVEL_GOTO      0x000A42F0u /* QuitAndLoadNextLevel's: end this level and load level n (cdecl, one argument) */
 #define LEVEL_GOTO_RETURN 0x0004C37Fu /* where the scripts' QuitAndLoadNextLevel (0x0004C320) comes back to */
@@ -703,10 +705,7 @@ int fh_game_player_axes(float at[3], float right[3])
     return 0;
 }
 
-/* Calls one of the game's thiscall functions as its own code does: the arguments pushed last to first, then the
- * return address of a real call of it, ecx the object; its ret N takes them off. Every register is put back after
- * (the console runs inside the game's Present, on its thread). The function's eax, or ~0 when it isn't in the port. */
-static uint32_t call_game(uint32_t function, uint32_t self, uint32_t return_address, int count, const uint32_t *args)
+uint32_t fh_game_call(uint32_t function, uint32_t self, uint32_t return_address, int count, const uint32_t *args)
 {
     uint32_t eax_was = g_eax, ebx_was = g_ebx, ecx_was = g_ecx, edx_was = g_edx;
     uint32_t esi_was = g_esi, edi_was = g_edi, ebp_was = g_ebp, esp_was = g_esp, result;
@@ -738,7 +737,7 @@ static uint32_t call_game(uint32_t function, uint32_t self, uint32_t return_addr
  * weapon's model, 0x000D20D0(weapon)+0x24, and -1 is "not loaded"), 0 when not, -1 when the function is missing. */
 static int weapon_streamed(unsigned player, int weapon)
 {
-    uint32_t arg = (uint32_t)weapon, answer = call_game(WEAPON_STREAMED, player, WEAPON_STREAMED_RETURN, 1, &arg);
+    uint32_t arg = (uint32_t)weapon, answer = fh_game_call(WEAPON_STREAMED, player, WEAPON_STREAMED_RETURN, 1, &arg);
 
     return answer == ~0u ? -1 : answer != 0u;
 }
@@ -760,6 +759,22 @@ int fh_game_player_weapons(int carried[2], int *in_hand, unsigned loaded[2])
     carried[0] = (int)MEM32(player + PLAYER_CARRIED);
     carried[1] = (int)MEM32(player + PLAYER_CARRIED + 4u);
     *in_hand = (int)MEM32(player + PLAYER_IN_HAND);
+    return 0;
+}
+
+int fh_game_player_load_weapon(int weapon)
+{
+    unsigned player = fh_game_player();
+    uint32_t arg = (uint32_t)weapon;
+
+    if (player == 0u)
+        return -1;
+    if (weapon < 0 || weapon >= PLAYER_GUN_MOST || MEM32(player + PLAYER_GUNS + 4u * arg) == 0u)
+        return -2;
+    if (!recomp_lookup_manual(WEAPON_REQUEST) && !recomp_lookup(WEAPON_REQUEST))
+        return -3;
+    /* The game's function does nothing while +0x2134 is 0: a level script's own request then waits for its weapon. */
+    fh_game_call(WEAPON_REQUEST, player, WEAPON_REQUEST_RETURN, 1, &arg);
     return 0;
 }
 
@@ -787,7 +802,7 @@ int fh_game_player_give(int weapon)
     args[0] = (uint32_t)weapon;
     args[1] = 1u;
     args[2] = 0u;
-    call_game(SET_WEAPON, player, SET_WEAPON_RETURN, 3, args);
+    fh_game_call(SET_WEAPON, player, SET_WEAPON_RETURN, 3, args);
     MEM32(player + PLAYER_SCRIPT_WEAPON) = 1u;
     return 0;
 }
@@ -827,6 +842,7 @@ int fh_game_weapon_name(int weapon, char *out, size_t size)
 #define WEAPON_DATA       0x003BE348u
 #define WEAPON_DATA_SIZE  0x550u
 #define WEAPON_DAMAGE     0xDCu
+#define WEAPON_VIEW       0x324u    /* the half-width of the view the weapon in hand is drawn with (0x000DCB90) */
 
 int fh_game_weapon_damage(int weapon, float *damage)
 {
@@ -834,6 +850,15 @@ int fh_game_weapon_damage(int weapon, float *damage)
     if (weapon < 0 || weapon >= PLAYER_GUN_MOST)
         return -1;
     *damage = word_float(MEM32(WEAPON_DATA + WEAPON_DATA_SIZE * (unsigned)weapon + WEAPON_DAMAGE));
+    return 0;
+}
+
+int fh_game_weapon_view(int weapon, float *half_width)
+{
+    *half_width = 0.0f;
+    if (weapon < 0 || weapon >= PLAYER_GUN_MOST)
+        return -1;
+    *half_width = word_float(MEM32(WEAPON_DATA + WEAPON_DATA_SIZE * (unsigned)weapon + WEAPON_VIEW));
     return 0;
 }
 
@@ -866,7 +891,7 @@ int fh_game_level_now(void)
 
     if (fh_game_player() == 0u)
         return -1;
-    level = call_game(LEVEL_NOW, 0u, LEVEL_NOW_RETURN, 0, NULL);
+    level = fh_game_call(LEVEL_NOW, 0u, LEVEL_NOW_RETURN, 0, NULL);
     return level <= (uint32_t)LAST_LEVEL ? (int)level : -1;
 }
 
@@ -887,7 +912,7 @@ int fh_game_level_goto(int level)
      * one (12, 18); a jump from the console isn't finishing it, so the profile's word is put back after. */
     if (profile != 0u)
         unlocked = MEM32(profile + PROFILE_UNLOCKED);
-    call_game(LEVEL_GOTO, 0u, LEVEL_GOTO_RETURN, 1, &arg);
+    fh_game_call(LEVEL_GOTO, 0u, LEVEL_GOTO_RETURN, 1, &arg);
     if (profile != 0u)
         MEM32(profile + PROFILE_UNLOCKED) = unlocked;
     return 0;
@@ -962,7 +987,7 @@ int fh_game_player_hurt(float damage, float *before, float *after)
     MEM32(block + HIT_KIND_WORD) = HIT_KIND_GROUP << 16;
     MEM32(block + HIT_DAMAGE_TOO) = float_as_word(damage);
     MEM32(block + HIT_DAMAGE) = float_as_word(damage);
-    answer = call_game(target, player, TAKE_HIT_RETURN, 1, &block);
+    answer = fh_game_call(target, player, TAKE_HIT_RETURN, 1, &block);
     g_esp = esp_was;
     if (answer == ~0u)
         return -2;
@@ -1034,7 +1059,7 @@ int fh_game_difficulty_set(int level)
         return -1;
     if (MEM32(SETTINGS) == 0u)
         return -3;
-    if (call_game(DIFFICULTY_SET, 0u, DIFFICULTY_SET_RETURN, 1, &arg) == ~0u)
+    if (fh_game_call(DIFFICULTY_SET, 0u, DIFFICULTY_SET_RETURN, 1, &arg) == ~0u)
         return -2;
     MEM32(DIFFICULTY) = arg;
     return 0;

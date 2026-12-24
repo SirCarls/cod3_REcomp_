@@ -5,6 +5,7 @@ from typing import Dict
 
 
 class Material:
+    """What a surface of a model looks like: the pictures it uses, and how it is drawn."""
     # What a picture is for. A model file names more kinds; the rest are left out.
     COLOUR, NORMAL, SPECULAR = "colour", "normal", "specular"
     # How it is drawn. Solid: all of it. Cut-out: nothing where its colour picture's alpha is under a half, as with

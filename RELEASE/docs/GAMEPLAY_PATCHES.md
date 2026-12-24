@@ -1227,6 +1227,28 @@ back the console's behavior. Log: `cod3_debug_vehicles`. All three in
 - **Chat:** rexglue-native thread2 (2026-12-01).
 - **State:** UNTESTED.
 
+### 10.4 Nothing keeps using the models of an unloaded area
+
+- **What:** a level is loaded in areas, and the game finds models by name
+  over several of them. When an area is unloaded, the game removes the things
+  that belong to it, but a thing of another area can still use one of its
+  models: the next update reads memory that was given away, and the game
+  crashes (Saint-Lô: a rifle near the start, after a jump across the level).
+  Now each thing that stays takes the same model from an area that stays, or
+  lets go of it, before the memory is freed. The thing itself stays, so
+  scripts that hold it keep working; soldiers, vehicles and mounted guns
+  can't be without a model and are removed the way the game removes them.
+- **Not covered:** a thing whose model has no copy isn't drawn any more, also
+  when the area comes back. In multiplayer no match has unloaded an area of a
+  map in the tests, only the menu's and the loading screen's.
+- **Settings:** `cod3_fix_unloaded_models` on. Log:
+  `level areas: sp\saint_lo\zn01.cod goes`, and a line for each thing.
+- **Where:** both (campaign 0x8245A818, multiplayer 0x82478320).
+  `game/level_areas/`, see its README.md.
+- **Split screen:** areas and things are the whole program's, not one
+  player's, so one pass covers every view.
+- **Chat:** nglvk-classes (2026-12-23).
+
 ---
 
 ## 11. Sources

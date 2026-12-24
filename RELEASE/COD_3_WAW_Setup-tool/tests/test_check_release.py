@@ -6,6 +6,7 @@ the one that reached players in 2.55.1: a CMake file reading a file the release 
     python -m unittest discover -s COD_3_WAW_Setup-tool/tests
 """
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -87,23 +88,52 @@ class CheckReleaseTest(unittest.TestCase):
         self.assertFalse(any("optional_extra" in e for e in report.errors))
         self.assertFalse(any("json" in e for e in report.errors))
 
-    def test_unpinned_download(self):
-        self.write("COD_3_WAW_Setup-tool/c3w/deps.py",
-                   'PORTABLE = {\n'
-                   '    "ninja-linux": ("https://example.org/v1.12.1/ninja-linux.zip", ".",\n'
-                   '                    "' + "a" * 64 + '"),\n'
-                   '    "ninja-win": ("https://example.org/v1.12.1/ninja-win.zip", "."),\n'
-                   '}\n')
-        report = self.run_check()
-        self.assertTrue(any("ninja-win.zip" in e for e in report.errors), report.errors)
-        self.assertFalse(any("ninja-linux.zip" in e for e in report.errors), report.errors)
+    LIST = "COD_3_WAW_Setup-tool/data/dependencies.json"
 
-    def test_tool_for_one_platform_only(self):
-        self.write("COD_3_WAW_Setup-tool/c3w/deps.py",
-                   'PORTABLE = {\n    "cmake-linux": ("https://example.org/v3/cmake-linux.tar.gz", ".", "'
-                   + "b" * 64 + '"),\n}\n')
+    def write_list(self, **changes):
+        """A made-up list of downloads: one program and one source, both as they should be, then the changes."""
+        file = {"name": "ninja.zip", "size": 10, "sha256": "a" * 64}
+        program = {"version": "1.12.1", "places": ["https://example.org/v{version}/{name}"],
+                   "files": {"linux x86_64": dict(file), "windows x86_64": dict(file)}}
+        source = {"commit": "b" * 40, "places": ["https://example.org/project.git"]}
+        data = {"sites": {"example.org": {}}, "programs": {"ninja": {**program, **changes.get("program", {})}},
+                "sources": {"project": {**source, **changes.get("source", {})}}, "sdk_parts": {}}
+        self.write(self.LIST, json.dumps(data))
+
+    def test_a_pinned_list_passes(self):
+        self.write_list()
         report = self.run_check()
-        self.assertTrue(any("cmake-linux has no cmake-win" in w for w in report.warnings), report.warnings)
+        self.assertEqual((report.errors, report.warnings), ([], []))
+
+    def test_unpinned_downloads(self):
+        for change, said in (
+                ({"program": {"version": "newest"}}, "which is no version"),
+                ({"program": {"places": ["https://example.org/ninja/{name}"]}}, "names no version"),
+                ({"program": {"places": ["https://example.org/v{version}/latest/{name}"]}}, "can change under"),
+                ({"program": {"places": ["https://example.org/v{version}/dev-latest/{name}"]}}, "can change under"),
+                ({"program": {"current_release": "https://example.org/latest/n"}}, "who its maker is"),
+                ({"program": {"places": ["http://example.org/v{version}/{name}"]}}, "no plain https"),
+                ({"program": {"places": ["https://elsewhere.net/v{version}/{name}"]}}, "who runs elsewhere.net"),
+                ({"program": {"files": {"any": {"name": "n", "size": 1, "sha256": ""}}}}, "no SHA-256"),
+                ({"source": {"commit": "main"}}, "no full commit id"),
+                ({"source": {"places": []}}, "no place to come from")):
+            with self.subTest(said):
+                self.write_list(**change)
+                self.assertNamesMissing(self.run_check(), said)
+
+    def test_a_download_in_the_code_instead_of_the_list(self):
+        self.write("COD_3_WAW_Setup-tool/c3w/deps.py", 'NINJA = ("https://example.org/v1.12.1/"\n         "ninja.zip")\n')
+        self.assertNamesMissing(self.run_check(), "https://example.org/v1.12.1/ninja.zip")
+
+    def test_the_list_itself_is_needed(self):
+        self.write("COD_3_WAW_Setup-tool/c3w/dependency_table.py", "")
+        self.assertNamesMissing(self.run_check(), self.LIST)
+
+    def test_program_for_one_platform_only(self):
+        self.write_list(program={"files": {"linux x86_64": {"name": "n", "size": 1, "sha256": "a" * 64}}})
+        report = self.run_check()
+        self.assertTrue(any("ninja is there for linux and not for windows" in w for w in report.warnings),
+                        report.warnings)
 
     def test_patch_numbers_used_twice(self):
         self.write("COD_3_WAW_Setup-tool/patches/0044-hdr.patch")

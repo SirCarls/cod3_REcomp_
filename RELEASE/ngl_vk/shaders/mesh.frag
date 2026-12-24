@@ -146,6 +146,7 @@ layout(location = 0) out vec4 color;
 // a soft draw's gap is its own depth less the opaque one's; 0 (the default): the opaque one's less its own, as before
 layout(constant_id = 1) const int REVERSED_DEPTH = 0;
 #include "depth_band.glsl"  // [frontband-nets] fb1: the depth readers' one remap
+#include "lamp_light.glsl"  // the draw's lamp (ngl_vk.h ngl_vk_set_lamps)
 #ifdef NGL_VK_MSAA_COVERAGE
 // [acct2-bro] 2026-11-22 rn113b: built a second time with NGL_VK_MSAA_COVERAGE for the mesh pipelines' MSAA twins
 // (ngl_vk.c msaa_twin): the samples a pixel (a specialization constant the twins set to MSAA's count), by which a
@@ -251,7 +252,7 @@ vec3 tint_color(uint t)
     return vec3(0.35) + 0.45 * vec3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0;
 }
 
-const uint DRAW_LIGHT_VEC4S = 30u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4 (drawcut: was 20; f1-wind: was 23)
+const uint DRAW_LIGHT_VEC4S = 32u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4 (drawcut: was 20; f1-wind: was 23)
 const uint IRRADIANCE_AT = 4u;              // the irradiance rows' first vec4 in a slot
 // [acct2-bro] 2026-11-21 rn101: row 8's w 1 (with row 0's w 1): the game's own normal map frame (ngl_vk.h
 // game_bump_frame)
@@ -603,6 +604,10 @@ void zprobe_note(uint kind, uint draw_word, uint tint_word, vec3 where)
 }
 #endif
 
+#ifdef NGL_VK_CAMO_PAINT
+#include "camo_paint.glsl"  // [camoconv-1221]: a weapon camo painted on before the light (src/scene/camo_paint.h)
+#endif
+
 void main()
 {
     // [rexglue-native thread2] 2026-12-01 drawcut v4: the draw's tint word (it rode in as the first instance) and its
@@ -629,6 +634,11 @@ void main()
               : strip_frames > 1u      ? strip_frame(base_texture, texture_uv, strip_frames, (tint >> 4) & 15u)
                                        : base_addressed(texture_uv);   // [acct2-bro] 2026-11-29 C11
     // everything that takes derivatives comes before the alpha test's discard
+#ifdef NGL_VK_CAMO_PAINT
+    CamoPaint paint = camo_paint(draw_slot, base.rgb);
+    vec3 paint_light = vec3(0.0), paint_light_around = vec3(0.0);   // what falls on it, set with the scene's lights
+    bool paint_lit = false;
+#endif
     vec4 second = blend_addressed(lightmap_texture_uv);  // the lightmap, or the second texture mixed (blendclamp)
     // [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 2: PAIR_SUM's two fetches as the draw's samplers give them (the base
     // texture as base_addressed read it, before any mode below changes it; the second as blend_addressed read it:
@@ -1118,6 +1128,13 @@ void main()
         light += nearby_light(slot, normal, surface_normal, skin_terminator);
         if ((flags & HELD) != 0u && !k98)   // [acct2-bro] 2026-11-15 rn99a: the K98 shader doesn't hold it
             light = min(light, vec3(1.0));
+#ifdef NGL_VK_CAMO_PAINT
+        paint_light = light;    // (before the gun's own material changes it below)
+        paint_light_around = light_around(slot, first_light, count);
+        if ((flags & HELD) != 0u)
+            paint_light_around = min(paint_light_around, vec3(1.0));
+        paint_lit = true;
+#endif
         if (lens) {     // rn40: FC767C09DBD34C2A's instructions 22-58 (its sun is the pass's own, unshadowed); rn40e:
                         // or 5931940F174EA055's 52-100 (the eyes: opaque, the sun shadowed as the treads')
             uint at = DRAW_LIGHT_VEC4S * (slot - 1u);
@@ -1267,6 +1284,8 @@ void main()
     if (((mode & MODE_MIX) != 0u || shading == SHADE_LIGHTMAP) && (mode & MODE_LIGHTMAP_SUN) == 0u &&
         (flags & SHADOWED) != 0u)
         light *= 0.5 + 0.5 * sun_reaching();
+    if ((flags & LAMP) != 0u)
+        light += lamp_light(draw_slot, normal, second.a);
     if ((mode & MODE_THIRD) != 0u)
         light *= third;
     if ((flags & CORNER_ALPHA) != 0u)       // the world's second layer: mixed in by its corners' weight
@@ -1321,6 +1340,11 @@ void main()
         shine *= k98_numbers.w;
     }
     color = vec4(min(base.rgb * light + shine, vec3(1.0)), alpha);
+#ifdef NGL_VK_CAMO_PAINT
+    if (!paint_lit)     // a draw that isn't in the scene's lights: its own light, the same from all sides
+        paint_light = paint_light_around = light;
+    color.rgb = camo_in_light(paint, draw_slot, metal, normal, paint_light, paint_light_around, shine, color.rgb);
+#endif
     // [rexglue-native thread2 helper oldclasses] 2026-12-08 (BRO effects B3): ngl_vk.c's PUSH_PAIR_SUM (ngl_vk.h pair_sum): two weighted
     // textures summed, the base texture at the texture coordinates and the second one (pair_second, the mixed texture
     // at the lightmap coordinates, as blend_addressed read it) with the weights in the corners' normal x and y, saturated; the alpha
@@ -1425,6 +1449,9 @@ void main()
             color.rgb = min(color.rgb + vec3(float(added & 255u), float((added >> 8) & 255u),
                                              float((added >> 16) & 255u)) / 255.0, vec3(1.0));
     }
+#ifdef NGL_VK_CAMO_PAINT
+    color.rgb = camo_with_glow(paint, color.rgb);
+#endif
     if (shading != SHADE_UNLIT)             // the sky and the background aren't fogged
         color.rgb = mix(color.rgb, fog_rgb, clamp(fog_amount, 0.0, 1.0));
     // [acct2-bro] 2026-11-28 proven1128 (2): dissolved before the far plane (ngl_vk_set_far_fade): a pixel is kept

@@ -38,10 +38,10 @@ extern "C" {
 #include <rex/ui/vulkan/util.h>
 #endif
 
-REXCVAR_DEFINE_BOOL(waw_native_vulkan, false, "waw",
-                    "Draw the game with the native Vulkan renderer (in development): the Xbox 360 GPU emulation is "
-                    "off, and every frame is drawn from the game's own draw lists. Not everything is drawn yet "
-                    "(no 2D, no effects, no shadows yet); a restart applies it")
+REXCVAR_DEFINE_BOOL(waw_native_vulkan, true, "waw",
+                    "Draw the game with the native Vulkan renderer: the Xbox 360 GPU emulation is off, and every "
+                    "frame is drawn from the game's own draw lists. On unless turned off. Not everything is drawn yet "
+                    "(no effects and no sun shadows yet); a restart applies it")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DECLARE(std::string, waw_graphics_api);  // waw_app.cpp
 
@@ -258,7 +258,9 @@ bool StartNativeVulkan(rex::RuntimeConfig& config) {
   return true;
 #else
   (void)config;
-  REXLOG_WARN("waw: native Vulkan: this build has no ngl_vk (Vulkan headers or glslc missing); the emulated GPU "
+  // [waw-decomp] 2026-12-08 native-gaps a0: an error, not a warning (the run counts it): asked for native and
+  // drawn by the emulated GPU must never pass silently (HANDOFF-WAW rule 40)
+  REXLOG_ERROR("waw: native Vulkan: this build has no ngl_vk (Vulkan headers or glslc missing); the emulated GPU "
               "draws");
   return false;
 #endif

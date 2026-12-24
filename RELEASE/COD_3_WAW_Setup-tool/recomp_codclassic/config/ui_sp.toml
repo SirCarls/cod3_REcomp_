@@ -12,3 +12,47 @@
 # invalid or unregistered function at guest address 0x89030B50", right after the module was loaded with its
 # 1537 functions).
 0x89030B50 = {}  # indirect call target (run r11)
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x890310E8 = {}  # in data at 0x89004A78
+0x890319DC = {}  # in data at 0x89005B70
+0x89031A80 = {}  # in data at 0x89005B80
+0x8903B81C = {}  # in data at 0x89004AF0
+0x89043348 = {}  # in data at 0x89004BB8
+0x8904359C = {}  # in data at 0x89004BE0
+0x8904651C = {}  # in data at 0x89004CD0
+0x8904652C = {}  # in data at 0x89004CD8
+0x89048238 = {}  # in data at 0x89004D00
+0x8904992C = {}  # in data at 0x89004D30
+0x89049F1C = {}  # in data at 0x89004D70
+0x8904A664 = {}  # in data at 0x89004D98
+0x8904A7DC = {}  # in data at 0x89004DA8
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x890164F8 = {}
+0x89016508 = {}
+0x89016518 = {}
+0x89016528 = {}
+0x89016538 = {}
+0x89016548 = {}
+0x89016558 = {}
+0x89016568 = {}
+0x89016578 = {}
+0x89016588 = {}
+0x89030498 = {}
+0x890304B8 = {}
+0x890304D8 = {}
+0x89030570 = {}
+0x89030590 = {}
+0x89030608 = {}
+0x89030640 = {}
+0x89030800 = {}
+0x89030870 = {}
+0x89030B70 = {}
+0x89030BA8 = {}
+0x89030C20 = {}
+0x89030C78 = {}
+0x89030D18 = {}
+0x89030DD0 = {}
+0x89030DE8 = {}

@@ -1,0 +1,35 @@
+{
+  "about": [
+    "The weapon finishes (\"skins\") of Counter-Strike: sources/valve/weapon_finishes.py reads this list.",
+    "styles: the numbers a finish's row gives as its \"style\", as Valve's page on weapon finishes explains them (docs/SOURCES.md).",
+    "  uses: \"colour\" = one colour and no pattern; \"mask\" = the pattern says where which of four colours goes; \"picture\" = the pattern is",
+    "  what is seen. left_out: why a finish of this style can't be a camo of another gun.",
+    "  metal, blur: see pictures/finish.py; used when the finish's own material doesn't say it.",
+    "  folder: where CS:GO keeps the patterns of this style, under pattern_folder.",
+    "left_out: also those whose files are called like this."
+  ],
+  "list": "scripts/items/items_game.txt",
+  "names": "resource/csgo_english.txt",
+  "not_a_finish": ["default", "workshop_default"],
+  "gloves": ["glove"],
+  "pattern_folder": "materials/models/weapons/customization/paints",
+  "styles": {
+    "1": {"name": "solid colours", "uses": "colour", "metal": 0.0, "blur": 0.6},
+    "2": {"name": "hydrographic", "uses": "mask", "metal": 0.0, "blur": 0.6, "folder": "hydrographic"},
+    "3": {"name": "spray paint", "uses": "mask", "metal": 0.0, "blur": 0.6, "folder": "spray"},
+    "4": {"name": "anodized", "uses": "colour", "metal": 1.0, "blur": 0.35},
+    "5": {"name": "anodized, several colours", "uses": "mask", "metal": 1.0, "blur": 0.35, "folder": "anodized_multi"},
+    "6": {"name": "anodized, airbrushed", "uses": "mask", "metal": 1.0, "blur": 0.35, "folder": "anodized_air"},
+    "7": {"name": "custom paint job", "left_out": "painted to fit one gun: on any other its parts would lie in the wrong places"},
+    "8": {"name": "patina", "uses": "picture", "metal": 1.0, "blur": 0.3, "folder": "antiqued"},
+    "9": {"name": "gunsmith", "left_out": "painted to fit one gun: on any other its parts would lie in the wrong places"},
+    "10": {"name": "heat treated", "left_out": "coloured by the game while it draws, in a way this tool doesn't know"}
+  },
+  "material": {
+    "pattern": "g_tPattern",
+    "colours": ["g_vColor0", "g_vColor1", "g_vColor2", "g_vColor3"],
+    "scale": "g_flPatternTexCoordScale",
+    "metal": "g_flPaintMetalness",
+    "blur": "g_flPaintRoughness"
+  }
+}

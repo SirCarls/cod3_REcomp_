@@ -5,16 +5,19 @@ from typing import Optional, Tuple
 
 
 class MemoryBlocks:
+    """The blocks a game's memory is divided into, and which of them a pointer means."""
     ELSEWHERE = -1                    # stands for an address in a block where it isn't expected
 
     def __init__(self, count: int, address_bits: int, lists: int, corners: Optional[int] = None,
-                 triangles: Optional[int] = None) -> None:
+                 triangles: Optional[int] = None, late: Optional[int] = None) -> None:
         """count: how many the game has. address_bits: how much of a pointer is the address; above it is the block's
-        number. The others: the blocks that a model's lists, corners and triangles go to."""
+        number. lists, corners, triangles: the blocks that these parts of a model go to. late: the one for what comes
+        at the end of a zone; None in a game that has none."""
         self.count = count
         self.lists = lists
         self.corners = lists if corners is None else corners
         self.triangles = lists if triangles is None else triangles
+        self.late = late
         self._address_bits = address_bits
 
     @property

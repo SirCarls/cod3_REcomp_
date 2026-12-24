@@ -48,3 +48,4 @@ BC7 = PixelFormat(5, "BC7", 4, 16)
 
 ALL_FORMATS = (RGBA8, BC1, BC2, BC3, BC7)
 BY_NUMBER = {pixel_format.number: pixel_format for pixel_format in ALL_FORMATS}
+BY_NAME = {pixel_format.name: pixel_format for pixel_format in ALL_FORMATS}

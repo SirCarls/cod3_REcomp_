@@ -35,13 +35,30 @@ set(WAW_SOURCES
     src/waw_mouse.cpp  # [f2-menus] mouse look through the game's own PC code, the keyboard pad's defaults
     src/waw_keys.cpp  # [f2-menus] keys the PC way: the game's own binds (dev/agents/f2-menus/BINDINGS-PLAN.md)
     src/waw_native.cpp  # [waw-decomp-waw] 2026-11-11 the native renderer's hooks and the struct map's capture
+    src/waw_lighting.cpp  # [waw-lighting-1215] 2026-12-15 waw_lighting: the world lit as the Xbox 360 or the PC copy does
     src/waw_native_side.cpp  # [waw-decomp-waw] 2026-11-11 a frame drawn natively (ngl_vk) beside the game's own
+    src/waw_level_scripts.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    src/waw_view_films.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    src/waw_split_screen_detail.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    src/waw_split_screen_effects.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    src/waw_split_screen_fog.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    src/waw_split_screen_scripts.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/detail_log.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/named_scripts.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/record_per_player.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/script_functions.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/script_question_log.cpp  # [split-detail] 2026-12-22 full detail in split screen
+    ${COD3_RECOMP_SRC}/split_screen/view_places.cpp  # [split-detail] 2026-12-22 each view's place in the picture
+    ${COD3_RECOMP_SRC}/split_screen/view_log.cpp  # [split-detail] 2026-12-22 each view's place in the picture
     src/waw_native_textures.cpp  # [waw-decomp-waw] 2026-11-11 Xbox 360 textures decoded for the native side
+    src/waw_lamp_frame.cpp  # a frame's lamps (place, cone, falloff, shadow map) for the native renderer
+    src/waw_sea_water.cpp  # the sea for the native renderer: the far sheet and the moving tiles
     src/waw_addons.cpp  # [map-compat] 2026-11-11 the Xbox 360 map packs (Map Packs 1-3 known, their zones found)
     src/waw_tu7.cpp  # [map-compat] 2026-11-11 title update 7 redone (the zombie map packs' script builtins)
     src/waw_native_window.cpp  # [waw-decomp-waw] 2026-11-11 round 5 the native picture shown (waw_native_vulkan)
     src/waw_mods.cpp  # [acct2-mods] 2026-11-14 a converted PC mod's zones after a level's (waw_mod; empty, the default: off)
     src/waw_rumble.cpp  # [input-port] 2026-11-24 no vibration on controller 1 while the keyboard and mouse are in use
+    src/waw_effect_limit.cpp  # [nglvk-oop] 2026-12-22 the game's own limit on particle effects starts switched off
     src/waw_ads.cpp  # [input-port] 2026-11-24 the turn while aiming down the sights (monitor distance, a percentage)
     src/waw_zombies_fixes.cpp  # [waw-decomp/waw2] 2026-11-24 round 9: the Wunderwaffe self-hit keeps Juggernog's maximum health
     ${COD3_RECOMP_SRC}/test_input.cpp
@@ -58,6 +75,15 @@ set(WAW_SOURCES
     ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
     ${COD3_RECOMP_SRC}/f2/f2_theme.cpp
     ${COD3_RECOMP_SRC}/f2/f2_window.cpp
+    # [x360-native-gpu-mem] Shared Xbox 360 native GPU commands & Xenos decoders (../recomp/src/x360_native/gpu/).
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_no_hardware.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_gamma.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_queries.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_skip_draws.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_texture.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_vertex.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/native_arena64.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/handle_table64.cpp
 )
 
 # [acct2-decomp] 2026-11-12: the game's memory past the Xbox 360's 512 MB: the zone report and the move test, both
@@ -70,6 +96,15 @@ if(EXISTS "${COD3_RECOMP_SRC}/guest_memory/iw_zone.cpp")
         ${COD3_RECOMP_SRC}/guest_memory/block_arena.cpp
         ${COD3_RECOMP_SRC}/guest_memory/iw_zone.cpp)
 endif()
+
+# [clock-effects-audit] 2026-12-22 the moving water keeps one pace at every frame rate (src/water/README.md). Its tiles
+# live in memory outside the game's own pool (../recomp/src/guest_memory/spare_memory).
+list(APPEND WAW_SOURCES
+    src/water/water_hooks.cpp
+    src/water/tile_store.cpp
+    src/water/round_viewer.cpp
+    src/water/speed_log.cpp
+    ${COD3_RECOMP_SRC}/guest_memory/spare_memory.cpp)
 
 if(WIN32)
     add_executable(waw WIN32 ${WAW_SOURCES})
@@ -100,6 +135,13 @@ if(NOT EXISTS "${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 endif()
 include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
 inputkit_add_library()
+# [pkg-1215] 2026-12-15 xplat's headers (the project's xplat/, next to inputkit/): xplat/game_title.h, the window
+# title every game shares
+get_filename_component(_xplat_include "${INPUTKIT_DIR}/../xplat/include" ABSOLUTE)
+if(NOT EXISTS "${_xplat_include}/xplat/game_title.h")
+    message(FATAL_ERROR "waw: the project's xplat/ folder wasn't found next to inputkit/ (${_xplat_include}).")
+endif()
+target_include_directories(waw PRIVATE "${_xplat_include}")
 target_link_libraries(waw PRIVATE inputkit::inputkit)
 
 # [waw-decomp-waw] 2026-11-11: ngl_vk (the project's ngl_vk/ folder, the Vulkan library Call of Duty 3's, Big Red
@@ -161,4 +203,12 @@ if(UNIX AND NOT APPLE)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:rex::runtime> $<TARGET_FILE_DIR:waw>
         VERBATIM)
+endif()
+
+# [waw-lighting-1215] 2026-12-15 the lighting tables (waw_lighting.cpp) are worked without fused multiply-adds, so
+# every compiler and CPU makes the same numbers (the project's rounding rule)
+if(MSVC)
+    set_source_files_properties(src/waw_lighting.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+else()
+    set_source_files_properties(src/waw_lighting.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()

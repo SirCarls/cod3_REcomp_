@@ -44,6 +44,7 @@ struct DetailPlaces {
   std::span<const ViewPool> pools;
 };
 
+// Writes to the log what detail split screen has and how full the lists behind it get.
 class DetailLog {
  public:
   explicit DetailLog(const DetailPlaces& places) : places_(places), fullest_(places.pools.size()) {}
@@ -55,6 +56,7 @@ class DetailLog {
   void SawObjects(const guest_memory::GuestWords& words, std::string_view whose, const ObjectList& objects) const;
 
  private:
+  // The fullest one of the game's lists has been since the last line.
   struct Fullest {
     uint32_t used = 0;
     uint32_t times_full = 0;

@@ -1,0 +1,20 @@
+# Staged unified patch for Claude review only — NOT applied to recomp/.
+# Extends `0001-recomp-mod-loader-hooks.patch` with Halo 3-style Live Forge Mode:
+#   - Monitor / Soldier Playtest toggle per split-screen player (slots 0..3)
+#   - Fixed 60 Hz FPS-independent Monitor flight, grab beam & object respawn timers
+#   - Export forged map changes directly back to `userdata/addons/<mod>/overrides/<map>.ents`
+
+--- a/COD_3_WAW_Setup-tool/recomp/CMakeLists.txt
++++ b/COD_3_WAW_Setup-tool/recomp/CMakeLists.txt
+@@ -215,6 +215,7 @@
+     # ../../tools/cod3_modtools/staged_recomp/mod_script_vm.cpp
+     # ../../tools/cod3_modtools/staged_recomp/f2_mods_tab.cpp
++    # ../../tools/cod3_modtools/staged_recomp/forge_session.cpp
+ )
+--- a/COD_3_WAW_Setup-tool/recomp/src/game/server_step.cpp
++++ b/COD_3_WAW_Setup-tool/recomp/src/game/server_step.cpp
+@@ -90,6 +90,10 @@
++  // [cod3_modtools] Fixed 60 Hz Forge Monitor & Respawn update:
++  // cod3::mods::ForgeSession::StepRealTime(frame_dt_sec);
++  // For split-screen players in Monitor mode, suppress soldier damage and sync
++  // clientOrigin/clientAngles from ForgeSession::Player(slot).position & yaw/pitch.

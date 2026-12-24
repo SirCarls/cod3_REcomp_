@@ -87,6 +87,11 @@ f2::PortSpec Spec() {
   s.display = [](PageContext& c) { f2::DrawGraphicsApiRow(c, "bo1_graphics_api"); };
   s.video_settings = {"bo1_graphics_api"};
   s.crosshair = false;  // no crosshair hooks in this port yet
+  s.game_numbers = false;  // [f2-function] 2026-12-08 shared-gamerows: no SendGameNumbers (no console hook) here
+  // [bo1-mouse] 2026-12-08 the game's own PC mouse look (bo1_mouse.cpp) is CONTROLS > Mouse's "Mouse aim", as World at
+  // War's; with it the shared "Mouse sensitivity (game)" row (f2_mouse_sens) and the sensitivity scales apply.
+  s.mouse_look_setting = "bo1_mouse_look";
+  s.controls_settings = {"bo1_mouse_look"};
   return s;
 }
 
@@ -135,6 +140,10 @@ void Attach(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window, std::filesyst
     script.Run(overlay, unused);
   };
   g_overlay = std::make_unique<f2::Overlay>(drawer, window, std::move(options));
+  // [bo1-mouse] 2026-12-08 bo1_mouse.cpp applies the acceleration and randomizer, and writes f2_mouse_sens into the
+  // game's sensitivity (a count turns 0.022 degrees x it, m_yaw's default): "Sensitivity as another game counts it".
+  f2::accel::SetSupported(true);
+  f2::accel::SetGameSensitivity("f2_mouse_sens", "f2_mouse_sens_own", 0.022, 0.01, 100.0);
   REXLOG_INFO("f2: ready (F2, or Back + Start held 1 s on a controller)");
 }
 

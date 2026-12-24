@@ -133,15 +133,16 @@ void FirstRefusal(const char* kind, const std::string& detail) {
 }
 // The caller names an ngl_vk texture in the frame being built: only such textures are reused (ngl_vk_texture_used)
 void UsedTexture(uint32_t id) {
+  if (!id) return;
+  HdPictures::Shared().Used(id);
 #if defined(NGL_VK_TEXTURE_FREE)
-  if (id) ngl_vk_texture_used(id);
-#else
-  (void)id;
+  ngl_vk_texture_used(id);
 #endif
 }
 // A number no cache here hands out any more: forgotten here and given back to ngl_vk (alive two frames more there)
 void GiveTextureBack(uint32_t id) {
   if (!id) return;
+  HdPictures::Shared().Gone(id);
   g_cut_out.erase(id);
   g_texture_owner.erase(id);
 #if defined(NGL_VK_TEXTURE_FREE)
@@ -287,6 +288,14 @@ void CutLikeTheGame(std::vector<uint8_t>& top, std::vector<std::vector<uint8_t>>
   for (std::vector<uint8_t>& level : levels) scaled(level);
 }
 
+// What is done to a cut-out texture's alpha for the draw that asks for it.
+AlphaRule AlphaRuleOfDraw(bool blended) {
+  if (blended || t_tree_cut == kTreeMapAsIs) return AlphaRule{};
+  if (t_tree_cut > 0) return AlphaRule{AlphaRule::Kind::kTreeCut, t_tree_cut};
+  return AlphaRule{REXCVAR_GET(cod3_debug_ngl_side_keep_coverage) ? AlphaRule::Kind::kKeepCoverage
+                                                                  : AlphaRule::Kind::kAsItIs};
+}
+
 // side192: each level's mean color against the top level's, for the sky's textures and for any texture whose smaller
 // levels average far from its top level (decoded from the wrong place?); a few lines only
 void LogLevelMeans(uint32_t label, const std::vector<uint8_t>& top, uint32_t width, uint32_t height,
@@ -322,6 +331,8 @@ void LogLevelMeans(uint32_t label, const std::vector<uint8_t>& top, uint32_t wid
 // An ngl_vk texture for the picture a fetch constant names: the game's own (or a pack's in its place) with its
 // smaller levels. label names it in the log (the NGL texture, or the texture's address for a draw's fetch constant).
 // blended: the texture is only ever drawn blended (the effects' quads, the sky's layers), never with the alpha test.
+// When a pack's picture isn't ready yet it is the game's own, and the pack's takes its place a moment later
+// (hd_pictures/hd_pictures.inc).
 uint32_t MakeTexture(uint8_t* base, const uint32_t* fetch, uint32_t label, std::string& why, bool blended = false) {
   struct Timed {  // [rexglue-native] 2026-11-09: counted in g_frame_made, however it returns
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -331,6 +342,14 @@ uint32_t MakeTexture(uint8_t* base, const uint32_t* fetch, uint32_t label, std::
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
   } timed;
+  HdPictures& hd_pictures = HdPictures::Shared();
+  const std::optional<PictureWanted> hd_wanted = hd_pictures.WantedFor(base, fetch, AlphaRuleOfDraw(blended));
+  if (hd_wanted) {
+    if (const HdPictures::Texture ready = hd_pictures.TakeLoadedAhead(*hd_wanted); ready.id) {
+      if (!blended && ready.cut_out) g_cut_out.insert(ready.id);
+      return ready.id;
+    }
+  }
   std::vector<uint8_t> bgra;
   uint32_t width = 0, height = 0;
   if (!DecodeFetch(base, fetch, bgra, width, height, why)) return 0;
@@ -363,32 +382,28 @@ uint32_t MakeTexture(uint8_t* base, const uint32_t* fetch, uint32_t label, std::
     ++keys_shown;
     REXLOG_INFO("cod3: ngl side: texture {:08X} key {:016x} ({}x{} format {})", label, key, width, height, format);
   }
-  std::vector<uint8_t> hd;
-  uint32_t hd_width = 0, hd_height = 0;
-  // the smaller levels: the game's own, or made from a pack's picture (owner: far textures shimmered with the top
-  // level alone); rn63a: a cut-out's are the game's own too (they kept the top level's coverage before)
-  std::vector<std::vector<uint8_t>> levels;
-  if (PackPicture(base, fetch, bgra, width, height, hd, hd_width, hd_height)) {
-    bgra.swap(hd);
-    width = hd_width;
-    height = hd_height;
-    BoxLevels(bgra, width, height, levels);
-  } else {
-    DecodeLevelsFetch(base, fetch, levels);
-    LogLevelMeans(label, bgra, width, height, levels);  // side192
-    const int32_t level_mode = REXCVAR_GET(cod3_debug_ngl_side_texture_levels);
-    if (level_mode == 1) {
-      BoxLevels(bgra, width, height, levels);
-    } else if (level_mode == 2) {
-      levels.clear();
+  OriginalAlpha own_alpha;  // which the pack's picture has to respect
+  if (hd_wanted) {
+    own_alpha = OriginalAlpha(bgra, width, height);
+    if (hd_pictures.IsWaitedFor(*hd_wanted)) {
+      if (const uint32_t made = hd_pictures.MakeNow(*hd_wanted, own_alpha)) {
+        if (cut_out) g_cut_out.insert(made);
+        return made;
+      }
     }
   }
-  if (cut_out && t_tree_cut > 0) {  // [rexglue-native-world] 2026-11-11 w1: a tree's leaf map, cut as the game's
-    CutLikeTheGame(bgra, levels, t_tree_cut);
-  } else if (cut_out && t_tree_cut == 0 &&  // [acct2-bro] 2026-11-22 rn115a: a tree's map as it is (kTreeMapAsIs)
-             REXCVAR_GET(cod3_debug_ngl_side_keep_coverage)) {  // [acct2-bro] 2026-11-13 rn63a
-    KeepCoverage(bgra, levels);
+  // the smaller levels: the game's own (owner: far textures shimmered with the top level alone); rn63a: a cut-out's
+  // are the game's own too (they kept the top level's coverage before)
+  std::vector<std::vector<uint8_t>> levels;
+  DecodeLevelsFetch(base, fetch, levels);
+  LogLevelMeans(label, bgra, width, height, levels);  // side192
+  const int32_t level_mode = REXCVAR_GET(cod3_debug_ngl_side_texture_levels);
+  if (level_mode == 1) {
+    BoxLevels(bgra, width, height, levels);
+  } else if (level_mode == 2) {
+    levels.clear();
   }
+  if (cut_out) AlphaRuleOfDraw(blended).Apply(bgra, levels);
   std::vector<const void*> pictures{bgra.data()};
   for (const std::vector<uint8_t>& level : levels) pictures.push_back(level.data());
   const auto handed_at = std::chrono::steady_clock::now();  // [rexglue-native] 2026-11-09
@@ -418,6 +433,7 @@ uint32_t MakeTexture(uint8_t* base, const uint32_t* fetch, uint32_t label, std::
   }
 #endif
   if (id && cut_out) g_cut_out.insert(id);
+  if (id && hd_wanted) hd_pictures.AskFor(*hd_wanted, std::move(own_alpha), id);
   return id;
 }
 

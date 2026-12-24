@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -148,6 +149,12 @@ int fh_game_player_weapons(int carried[2], int *in_hand, unsigned loaded[2]);
  * number is out of range), -3 when a function isn't in the port. */
 int fh_game_player_give(int weapon);
 
+/* [fh-rocket] 2026-12-22: asks the game to load a weapon the level doesn't have loaded, as the level scripts'
+ * RequestToStreamPlayerWeapon does and as standing on a dropped weapon does. The game reads it from the disc over the
+ * next frames; fh_game_player_give takes it once it is there. On the game's thread only. 0 asked for (or a level
+ * script's own request still waits), -1 with no player, -2 for a number out of range, -3 when the function isn't in the port. */
+int fh_game_player_load_weapon(int weapon);
+
 /* The weapon number the game treats as no gun (32): give next passes over it. */
 int fh_game_weapon_no_gun(void);
 
@@ -159,6 +166,10 @@ int fh_game_weapon_name(int weapon, char *out, size_t size);
  * the difficulty's scale; 0 for a weapon this level's tuning didn't fill or that fires no bullets. 0 done, -1 out of
  * range. */
 int fh_game_weapon_damage(int weapon, float *damage);
+
+/* [fh-rocket] 2026-12-22: the view a weapon in hand is drawn with, apart from the world's: half its width one unit in
+ * front of the camera, for a 4:3 picture (the weapon's data +0x324). 0 done, -1 out of range. */
+int fh_game_weapon_view(int weapon, float *half_width);
 
 /* [acct2-fh] 11-15: the take-a-hit watch (the console's hitcalls; the frame-rate audit). While it is on, every call
  * of the player's class's "take a hit" (0x000C3620) is noted, then run as the game's own, unchanged: one note a call,
@@ -241,6 +252,11 @@ int fh_game_level_most(void);
 int fh_game_level_name(int level, char *out, size_t size);
 int fh_game_level_now(void);
 int fh_game_level_goto(int level);
+
+/* Calls one of the game's functions as its own code does: the arguments pushed last to first, then the return address
+ * of a real call of it, ecx the object (0 for none). Every register is put back after. Call it on the game's thread only.
+ * The function's eax, or ~0 when it isn't in the port. */
+uint32_t fh_game_call(uint32_t function, uint32_t self, uint32_t return_address, int count, const uint32_t *args);
 
 #ifdef __cplusplus
 }

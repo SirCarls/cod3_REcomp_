@@ -11,6 +11,9 @@
 #include <rex/logging.h>
 
 #include "game/guest.h"
+#if defined(COD3_MP)
+#include "game/split_screen/tracer_views.h"
+#endif
 
 REXCVAR_DECLARE(bool, cod3_debug_split_screen_values);  // own_value.cpp
 
@@ -75,6 +78,7 @@ std::string TracerCount::Text(const PerPlayer& counts) {
 namespace {
 using cod3::split_screen::LocalPlayers;
 using cod3::split_screen::TracerCount;
+using cod3::split_screen::TracerViews;
 // The game's own numbers behind its choice (CG_BulletHitEvent, 0x8246A038).
 constexpr uint32_t kTracersOn = 0x82BA0C08;      // the value of a setting
 constexpr uint32_t kWeapons = 0x82BCBF9C;        // points at the list of all weapons
@@ -104,10 +108,9 @@ float Distance(uint8_t* base, uint32_t from, uint32_t to) {  // between two plac
 }  // namespace
 
 // A bullet hit something: r3 names the shooter, r7 the weapon by its number. The game makes a tracer for some of these.
-REX_EXTERN(__imp__sub_8246A038);
 REX_HOOK_RAW(sub_8246A038) {
   if (Counting()) TracerCount::Shared().BulletHit(BulletOf(base, ctx.r3.u32, ctx.r7.u32));
-  __imp__sub_8246A038(ctx, base);
+  TracerViews::Shared().BulletHit(ctx, base);
 }
 
 // Makes a tracer from the place at r3 to the place at r4 for the ammo type r5.
@@ -118,6 +121,7 @@ REX_HOOK_RAW(sub_8244F728) {
     TracerCount::Shared().Made(distance, ctx.r5.u32);
   }
   __imp__sub_8244F728(ctx, base);
+  TracerViews::Shared().TracerMade(base);
 }
 
 // Draws a tracer in the view the game works on.

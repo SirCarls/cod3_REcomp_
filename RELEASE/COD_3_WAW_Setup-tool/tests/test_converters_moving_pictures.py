@@ -157,9 +157,10 @@ class GifCamoTest(unittest.TestCase):
         built = self.build([("a/lava.gif", self.animated()), ("a/lava.camo.txt", settings)])
         self.assertEqual((built.camo.animation.frames_per_second, built.camo.animation.crawl_v), (3.0, 1.0))
 
-    def test_an_all_black_one_is_refused(self):
+    def test_an_all_black_one_is_kept(self):
+        """The player asked for it, and black is a colour a gun can have."""
         gif = TestGif(4, 4, ((0, 0, 0), (0, 0, 0))).add(bytes(16), 4, 4).add(bytes(16), 4, 4)
-        self.assertIn("black colour map", self.build([("a/lava.gif", gif.file())]).error)
+        self.assertEqual(self.build([("a/lava.gif", gif.file())]).camo.animation.frame_count, 2)
 
     def test_a_grid_in_its_name_is_not_used(self):
         built = self.build([("a/lava_2x2.gif", self.animated())])

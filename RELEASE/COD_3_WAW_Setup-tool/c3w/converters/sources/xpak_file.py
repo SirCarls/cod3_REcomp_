@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import BinaryIO, Dict, List, Tuple
 
 from ..errors import ConversionError
+from ..format_tables import FormatTables
 from ..safety_limits import SafetyLimits
 
 
@@ -73,8 +74,9 @@ class XpakRecord:
 
 
 class XpakFile:
+    """Reads a Black Ops III .xpak, in which the PC mod tools keep pictures."""
     MAGIC = b"KAPI"
-    VERSION = 10
+    VERSION = FormatTables.read("pictures")["xpak"]["version"]       # the one this layout was read from
     HEADER_BYTES = 128
     SECTION_HEADER_BYTES = 128
     MOST_BLOCKS_IN_SECTION = 8
@@ -89,7 +91,14 @@ class XpakFile:
         self.refused: List[Tuple[str, str]] = []      # (what, why), for the log
         self._entries: Dict[int, Tuple[int, int]] = {}  # key -> (offset in the data, size)
         self._data_offset = 0
-        self._read_tables()
+        self._version = self.VERSION
+        try:
+            self._read_tables()
+        except ConversionError as error:
+            if self._version == self.VERSION:
+                raise
+            raise ConversionError(f"an .xpak of version {self._version}, which is laid out in a way this tool doesn't "
+                                  f"know ({error})")
 
     def _read_tables(self) -> None:
         if self.path.is_symlink() or not self.path.is_file():
@@ -99,8 +108,8 @@ class XpakFile:
             header = handle.read(self.HEADER_BYTES)
             if len(header) != self.HEADER_BYTES or header[:4] != self.MAGIC:
                 raise ConversionError("not an .xpak file")
-            if struct.unpack_from("<HH", header, 4) != (0, self.VERSION):
-                raise ConversionError("an .xpak of another version")
+            # Another version is read as well when all its numbers fit; the checks below refuse one that is different.
+            self._version = struct.unpack_from("<H", header, 6)[0]
             (one, size_field, entry_count, data_offset, data_size, hash_count, hash_offset, hash_size,
              key_count, key_offset, key_size, index_count, index_offset, index_size) = struct.unpack_from(
                 "<14Q", header, 8)

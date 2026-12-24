@@ -14,7 +14,6 @@
 #include "game/camo/camo_file.h"
 #include "game/camo/camo_limits.h"
 #include "game/camo/camo_loader.h"
-#include "game/camo/picture_preparer.h"
 #include "game/camo/pixel_format.h"
 
 namespace cod3::camo::tests {
@@ -34,47 +33,39 @@ class CamoDescriber {
       *line = "REFUSED: " + why;
       return false;
     }
-    const std::vector<const StoredMap*> frames = ColourFrames(file);
-    const StoredMap& first = *frames.front();
-    char text[512];
-    std::snprintf(text, sizeof text,
-                  "version %u; %s; %u x %u %s, %zu levels stored; crawl %g %g; scale %g; mean %.4f %.4f %.4f (%s); "
-                  "mean of its pixels %s; %zu other maps",
-                  file.version(), FramesText(file).c_str(), first.width, first.height, NameOf(first.format),
-                  first.levels.size(), double(file.crawl_u()), double(file.crawl_v()), double(file.scale()),
-                  double(prepared.mean.red), double(prepared.mean.green), double(prepared.mean.blue),
-                  file.stored_mean() ? "carried by the file" : "worked out by the game", MeanOfPixels(frames).c_str(),
-                  file.maps().size() - frames.size());
-    *line = text;
+    const CamoSpeeds& speeds = file.speeds();
+    char text[160];
+    std::snprintf(text, sizeof text, "version %u; %s; crawl %g %g; scale %g", file.version(), FramesText(file).c_str(),
+                  double(speeds.pattern.u), double(speeds.pattern.v), double(file.scale()));
+    *line = text + MapsText(file);
+    if (file.HasMap(MapKind::Glow)) {
+      std::snprintf(text, sizeof text, "; the glow's copies crawl %g %g and %g %g", double(speeds.glow_first.u),
+                    double(speeds.glow_first.v), double(speeds.glow_second.u), double(speeds.glow_second.v));
+      *line += text;
+    }
     return true;
   }
 
  private:
-  static std::vector<const StoredMap*> ColourFrames(const CamoFile& file) {
-    std::vector<const StoredMap*> frames;
-    for (const StoredMap& map : file.maps())
-      if (map.kind == MapKind::Colour) frames.push_back(&map);
-    return frames;
-  }
-
   static std::string FramesText(const CamoFile& file) {
     if (file.frame_count() == 0) return "a still picture";
     char text[64];
-    std::snprintf(text, sizeof text, "%u frames at %g a second", file.frame_count(), double(file.frames_per_second()));
+    std::snprintf(text, sizeof text, "%u frames at %g a second", file.frame_count(),
+                  double(file.speeds().frames_per_second));
     return text;
   }
 
-  // The full count over every frame: what the game would work out if the file did not carry its mean.
-  static std::string MeanOfPixels(const std::vector<const StoredMap*>& frames) {
-    double red = 0, green = 0, blue = 0;
-    for (const StoredMap* frame : frames) {
-      const MeanColour mean = PicturePreparer::MeanOf(*frame);
-      red += mean.red, green += mean.green, blue += mean.blue;
+  // Every map as it is stored; of a flip book's frames, which are all alike, the first.
+  static std::string MapsText(const CamoFile& file) {
+    std::string all;
+    for (const StoredMap& map : file.maps()) {
+      if (map.frame != 0) continue;
+      char text[120];
+      std::snprintf(text, sizeof text, "; %s %u x %u %s, %zu levels stored", NameOf(map.kind), map.width, map.height,
+                    NameOf(map.format), map.levels.size());
+      all += text;
     }
-    char text[64];
-    const double count = double(frames.size());
-    std::snprintf(text, sizeof text, "%.4f %.4f %.4f", red / count, green / count, blue / count);
-    return text;
+    return all;
   }
 };
 

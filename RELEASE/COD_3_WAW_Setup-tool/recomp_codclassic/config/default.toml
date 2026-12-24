@@ -42,3 +42,41 @@ longjmp_address = 0x821EFF40
 # and 0x8210A8D8 (compile errors "use of undeclared label", 22:00). Its end is set to
 # 0x8210A4C0's, so it holds all of the shared code; 0x8210A4C0 stays a function of its own.
 0x8210A370 = { end = 0x8210A8E8 }
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x820C7E58 = {}  # in data at 0x8200BEF0 0x8200BF0C 0x8200BF28
+0x8212D238 = {}  # in data at 0x8203A230
+0x8212E9BC = {}  # in data at 0x8203A278
+0x8212EB34 = {}  # in data at 0x8203A288
+0x821357A8 = {}  # in data at 0x820105F8 0x82010740 0x820107B8
+0x821357F0 = {}  # in data at 0x820105EC 0x82010734 0x820107AC
+0x8213ADE8 = {}  # in data at 0x82010964 0x820109A0 0x82010A30
+0x8213F9B0 = {}  # in data at 0x820118F8
+0x8213F9D8 = {}  # in data at 0x820118C8
+0x8213FA00 = {}  # in data at 0x820118D0 0x820119D8
+0x82141C80 = {}  # in data at 0x82011938 0x82011A40
+0x82141C88 = {}  # in data at 0x82011A08
+0x82141CA0 = {}  # in data at 0x82011934 0x82011A3C
+0x82141CA8 = {}  # in data at 0x820119C8
+0x821EC430 = {}  # in data at 0x82041FF8
+0x821EC480 = {}  # in data at 0x82042000
+0x821ED1CC = {}  # in data at 0x82042038
+0x821EEE34 = {}  # in data at 0x8203A360
+0x821FA4BC = {}  # in data at 0x8203A530
+0x821FA5C8 = {}  # in data at 0x8203A540
+0x8224F628 = {}  # in data at 0x82043DA0
+0x8224FC30 = {}  # in data at 0x8203A630
+0x8224FC4C = {}  # in data at 0x8203A638
+0x8224FDA8 = {}  # in data at 0x8203A658
+0x82250114 = {}  # in data at 0x8203A670
+0x82250254 = {}  # in data at 0x8203A688
+0x82250914 = {}  # in data at 0x8203A6A0
+# [codclassic] 2026-12-08 more starts reached only through pointers (run mp1: cod_mp 0x82098098, a leaf right after an
+# engine-call stub). Stubs whose mtctr uses r10 (W/codclassic/scripts/stub_starts.py) and code after a stub that no
+# function holds (gap_starts.py).
+0x82167870 = {}
+0x8218552C = {}
+0x82194040 = {}
+0x82194080 = {}
+0x821940C0 = {}
+0x82194104 = {}

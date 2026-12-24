@@ -21,3 +21,6 @@ void ngl_frame_clock_end_frame(void);
 /* What nglAdvanceShaderTime does: NGL's shader time goes up by the frame's time (seconds, a float's bits), and the
  * four words at vector are kept for the shaders. */
 void ngl_frame_clock_advance_shader_time(uint32_t vector, uint32_t seconds_bits);
+/* [waw-decomp/bro1] 2026-12-01 32-bit audit C5 / frame-rate audit B: NGL's shader time in full precision (a double
+ * kept beside the game's float), for the port's own readers (the sky's drift, the ocean's waves) */
+double ngl_frame_clock_shader_seconds(void);

@@ -376,13 +376,14 @@ const std::string& CamoGunKey(uint8_t* base, uint32_t texture) {
   return e.key;
 }
 
-// split screen: the local player a scene's view belongs to, from its part of the screen (SplitPart): two players
-// top 1, bottom 2; more: top left 1, top right 2, bottom left 3, bottom right 4. A whole-screen scene: 1.
+// split screen: the number (1 to 4) of the player a scene's view belongs to, for that player's camo and gloves. The
+// view is found by its part of the screen (SplitPart), its player by the game's own layouts (ViewOwners): the place
+// alone misleads with three players, whose two bottom quarters are players 2 and 3. A whole-screen scene: 1.
 int CamoPlayer(uint8_t* base, uint32_t scene) {
   float part[4];
   if (!SplitPart(base, scene, part)) return 1;
-  const bool bottom = part[1] >= 0.49f, right = part[0] >= 0.49f, whole_width = part[2] - part[0] > 0.75f;
-  return whole_width ? (bottom ? 2 : 1) : 1 + (bottom ? 2 : 0) + (right ? 1 : 0);
+  const int quarter = split_screen::ViewOwners::QuarterOf(part);
+  return std::max(split_screen::ViewOwners::Shared().PlayerIn(quarter), 0) + 1;
 }
 
 // One front rigid draw: the layer chosen for its player and gun (ngl_camo::LayerFor, after this frame's BeginFrame),
@@ -395,24 +396,18 @@ void CamoLayer(uint8_t* base, uint32_t scene, uint64_t frame, uint32_t color, ng
   // one cache for all solid threads, so the renderer's turn is taken before they are asked, not only for the log.
   const RendererTurn turn;
   cod3::ngl_camo::Layer layer;
-  if (!cod3::ngl_camo::LayerFor(player, weapon, &layer) || !layer.color) return;
-  d.camo_texture = layer.color;
-  d.camo_params[0] = layer.scale;
-  d.camo_params[1] = layer.offset[0];
-  d.camo_params[2] = layer.offset[1];
-  d.camo_params[3] = layer.strength;
-  for (int i = 0; i < 3; ++i) d.camo_params[4 + i] = layer.mean[i];
-  d.camo_params[7] = 0.0f;
+  if (!cod3::ngl_camo::LayerFor(player, weapon, &layer)) return;
+  cod3::ngl_camo::PutOn(layer, &d);
   static std::atomic<int> said{0};
   static uint64_t said_frame = 0;  // the first 8, then every 1200 frames or so while a camo is drawn
   const bool first = said.load(std::memory_order_relaxed) < 8;
   if (first || frame >= said_frame + 1200) {
     if (first) said.fetch_add(1, std::memory_order_relaxed);
     said_frame = frame;
-    REXLOG_INFO("cod3: camo: player {} {}: texture {}, scale {:.3f}, mean {:.3f} {:.3f} {:.3f}, strength {:.2f} "
-                "(frame {}; ngl_vk's camo passes so far {})",
-                player, weapon, layer.color, layer.scale, layer.mean[0], layer.mean[1], layer.mean[2], layer.strength,
-                frame, ngl_vk_camo_count());
+    REXLOG_INFO("cod3: camo: player {} {}: textures: colour {}, specular {}, environment {}, glow {}; scale {:.3f}, "
+                "strength {:.2f} (frame {}; draws painted by ngl_vk so far {})",
+                player, weapon, layer.colour, layer.specular, layer.environment, layer.glow, layer.scale,
+                layer.strength, frame, ngl_vk_camo_count());
   }
 }
 #endif

@@ -10,6 +10,8 @@ Vector = Tuple[float, float, float]
 
 
 class Rotation:
+    """A rotation in space, kept as a unit quaternion (x, y, z, w)."""
+
     def __init__(self, x: float, y: float, z: float, w: float) -> None:
         """Any length but 0: it is made a unit quaternion."""
         length = math.sqrt(x * x + y * y + z * z + w * w)

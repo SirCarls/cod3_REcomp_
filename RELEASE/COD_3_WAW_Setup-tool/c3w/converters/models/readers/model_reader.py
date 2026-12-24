@@ -10,11 +10,14 @@ from .xmodel_export_reader import XmodelExportReader
 
 
 class ModelReader:
+    """Picks the right reader for a model file by looking at its first bytes."""
     # File endings worth opening.
     ENDINGS = (".semodel", ".cast", ".xmodel_export")
     # Endings that are models, but not ones this tool reads.
     NOT_READ = {ending: f"a {ending} model (export it as .semodel, .cast or .xmodel_export)"
                 for ending in (".xmodel_bin", ".ma", ".mb", ".fbx", ".obj", ".smd", ".gltf", ".glb")}
+    # What exporters write beside a model: OpenAssetTools' "xmodel/hands.json" says which files the model is in.
+    BESIDE_A_MODEL = (".json",)
 
     def __init__(self) -> None:
         self._readers = (SemodelReader(), CastReader(), XmodelExportReader())

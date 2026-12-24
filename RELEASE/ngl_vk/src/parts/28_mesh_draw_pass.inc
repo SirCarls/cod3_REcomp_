@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 7331-7793 of the one-file version): drawing the frame's meshes. */
+/* Part of ngl_vk.cpp (included there, in order; lines 7331-7793 of the one-file version): drawing the frame's meshes. */
 
 static uint32_t address_code(const struct ngl_vk_mesh_draw *d, int at)
 {
@@ -30,15 +30,92 @@ static int tail_pipelines_now(void)
                            : vk.mesh_blend_pipeline && vk.mesh_blend_depth_pipeline;
 }
 
+/* Sets 4 to 6 of a draw, where the layout has them (mesh.frag declares them, so every draw binds something there). */
+
+/* Set 4: a mask, a scratch map, an overlay, a swatch, a tint map, a table for the highlights or a normal map */
+static VkDescriptorSet special_set_4(const struct ngl_vk_mesh_draw &draw, const Material &material,
+                                     VkDescriptorSet untextured)
+{
+    const TextureStore &textures = renderer.textures;
+
+    if (material.bumped_world)      /* [waw-decomp] 2026-11-11: in the highlights' table's place */
+        return textures.set(draw.world_normal_map);
+    if (material.highlight_table || material.world_highlight_table)     /* [waw-decomp] */
+        return textures.set(draw.specular_lookup);
+    if (material.scratched_metal)   /* rn34 */
+        return textures.set(draw.metal_scratch);
+    if (material.part_overlay)      /* [rexglue-native] rn46m */
+        return textures.set(draw.overlay_map);
+    if (material.woven_skin)        /* rn40x */
+        return textures.set(draw.skin_swatch);
+    if (material.fabric && draw.fabric_mask)
+        return textures.set(draw.fabric_mask);
+    /* [acct2-bro] 2026-11-22 defect E: the scopes' glass's tint map (ngl_vk.h lens_tint_map) */
+    if (material.glass && draw.lens_opaque == 2 && textures.has(draw.lens_tint_map))
+        return textures.set(draw.lens_tint_map);
+    return untextured;
+}
+
+/* Set 5: a swatch or a detail map */
+static VkDescriptorSet special_set_5(const struct ngl_vk_mesh_draw &draw, const Material &material,
+                                     VkDescriptorSet untextured)
+{
+    const TextureStore &textures = renderer.textures;
+
+    if (material.skin)              /* rn32 */
+        return textures.set(draw.noise_swatch);
+    if (material.detail_metal)      /* rn36 */
+        return textures.set(draw.detail_map);
+    if (material.fabric && draw.fabric_mask)
+        return textures.set(draw.normal_swatch);
+    if (material.added_detail)      /* [waw-decomp] */
+        return textures.set(draw.detail_add_map);
+    if (material.world_detail)      /* [acct2-bro] 2026-11-12: Call of Duty 3's world's detail normal map */
+        return textures.set(draw.world_detail_normal_map);
+    return untextured;
+}
+
+/* Set 6: a cube */
+static VkDescriptorSet special_set_6(const struct ngl_vk_mesh_draw &draw, const Material &material)
+{
+    const TextureStore &textures = renderer.textures;
+
+    if (material.gun_metal)         /* rn34 */
+        return textures.set(draw.metal_cube);
+    if (material.glass)             /* rn40 */
+        return textures.set(draw.lens_cube);
+    if (material.water)             /* [waw-decomp] */
+        return textures.set(draw.water_cube);
+    if (material.light_grid)        /* [waw-decomp] */
+        return textures.set(draw.grid_cube);
+    if (material.bumped_world && material.world_highlight_table)        /* [waw-decomp] 2026-11-11: its tables */
+        return textures.set(draw.world_tables);
+    return vk.empty_cube_set;
+}
+
+/* The draw's MESH_MODE_* bits (mesh.frag) */
+static uint32_t mesh_mode_of(const struct ngl_vk_mesh_draw &draw, const Material &material)
+{
+    return (material.mixed ? MESH_MODE_MIX : 0u) | (material.has_blend_light ? MESH_MODE_THIRD : 0u) |
+           (material.shiny ? MESH_MODE_SHINY : 0u) | (material.shiny_masked ? MESH_MODE_MASKED : 0u) |
+           (material.mixed && draw.blend_by_alpha ? MESH_MODE_BY_ALPHA : 0u) |
+           /* [acct2-bro] 2026-11-22 rn111: a shiny draw with its own strength and tint carries the mix's by-alpha bit
+            * too: shiny is never mixed, so no draw had the pair, and mesh.frag reads the slot's last vec4 on that pair
+            * alone */
+           (material.shiny && material.own_shine ? MESH_MODE_BY_ALPHA : 0u) |
+           (material.bumped ? MESH_MODE_BUMPED : 0u) | (material.specular ? MESH_MODE_SPECULAR : 0u) |
+           (material.shading == NGL_VK_SHADE_LIGHTMAP && !material.mixed && draw.lit && draw.lightmap_scale > 0.0f
+                ? MESH_MODE_LIGHTMAP_SUN : 0u);
+}
+
 static void draw_meshes(int part)
 {
-    VkDeviceSize no_offset = 0;
     float floor_now = 0.0f;     /* [acct2-bro] 2026-11-28 proven1128 (5): the depth floor the viewport has now */
     VkDescriptorSet bound[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
     /* [rexglue-native] 2026-11-09: sets 4 and 5, the fabric's mask and swatch (any texture for the other draws); rn34:
      * set 6, the gun metal's cube (the empty cube for the other draws) */
     VkDescriptorSet fabric_bound[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
-    VkDescriptorSet untextured = vk.texture_count ? vk.textures[1].set : vk.set;
+    const VkDescriptorSet untextured = untextured_set();
     /* [rexglue-native] 2026-11-09: the scissor last set here (split screen); the pass starts with the whole target */
     VkRect2D whole = { { 0, 0 }, { vk.width, vk.height } }, scissor = whole;
     /* [rexglue-native thread2] 2026-11-24 split: the set bound in set 3 (a map's set in parts 0 to 2, where each
@@ -53,9 +130,8 @@ static void draw_meshes(int part)
         whole.extent.height = vk.effect_height;
         scissor = whole;
     }
-    vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
-    vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+    renderer.geometry.bind();
+    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                             part == 3 ? &vk.effect_shadow_set : &vk.shadow_set, 0, NULL);
     /* [rexglue-native-fx] 2026-11-11 fx1: part 4 is the heat haze's mask draws (NGL_VK_BLEND_HEAT_MASK), into
      * heat_mask: the layer's size and depth, as part 3 */
@@ -63,7 +139,7 @@ static void draw_meshes(int part)
         whole.extent.width = vk.effect_width;                                       /* [rexglue-native-fx] */
         whole.extent.height = vk.effect_height;                                     /* [rexglue-native-fx] */
         scissor = whole;                                                            /* [rexglue-native-fx] */
-        vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+        vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                                 &vk.effect_shadow_set, 0, NULL);                    /* [rexglue-native-fx] */
     }
     /* [acct2-bro] 2026-11-28 proven1128 (3): this frame's second layers into the multisampled first half (read by the
@@ -79,173 +155,109 @@ static void draw_meshes(int part)
         float decal_slope_now = vk.decal_depth_slope;   /* [acct2-bro] 2026-11-28 bro1128 F4: as last recorded */
 
         if (blended && part == 2 && memcmp(&scissor, &whole, sizeof whole)) {
-            vkCmdSetScissor(vk.commands, 0, 1, &whole);     /* [rexglue-native] the grass on the whole target */
+            vkCmdSetScissor(renderer.commands.buffer(), 0, 1,
+                            &whole);  /* [rexglue-native] the grass on the whole target */
             scissor = whole;
         }
         /* the grass after the opaque meshes, own buffers and sets ([acct2-bro] 2026-11-28 proven1128 (5): with the
          * world's depth floor) */
         if (blended && part == 2 && draw_grass_floored(&floor_now)) {
-            vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
-            vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
-            vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+            renderer.geometry.bind();
+            vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                                     &vk.shadow_set, 0, NULL);
             shadow_bound = vk.shadow_set;   /* [rexglue-native thread2] 2026-11-24 split */
             bound[0] = bound[1] = bound[2] = VK_NULL_HANDLE;
             fabric_bound[0] = fabric_bound[1] = fabric_bound[2] = VK_NULL_HANDLE;
         }
-        vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         /* oldclasses batch 11: the opaque part twice when the tail is drawn: its other draws, then the tail's */
         for (int tail_pass = 0; tail_pass < (!blended && vk.tail_drawn ? 2 : 1); tail_pass++)
         for (uint32_t i = 0; i < vk.draw_count; i++) {
             const struct ngl_vk_mesh_draw *d = &vk.draws[i];
-            int textured = d->texture && d->texture <= vk.texture_count;
-            int lightmapped = d->lightmap && d->lightmap <= vk.texture_count;
-            int mixed = textured && d->blend_texture && d->blend_texture <= vk.texture_count;
-            uint32_t shading = d->shading == NGL_VK_SHADE_LIGHTMAP && !lightmapped ? NGL_VK_SHADE_LIGHT
-                                                                                    : d->shading & 3u;
-            /* a shiny surface: its environment map where the lightmap goes (set 1), its mask in set 2 */
-            int env = textured && !mixed && shading != NGL_VK_SHADE_LIGHTMAP && d->env_texture &&
-                      d->env_texture <= vk.texture_count;
-            int env_masked = env && d->env_mask && d->env_mask <= vk.texture_count;
-            int third = !env && d->blend_light && d->blend_light <= vk.texture_count;
-            /* a per-pixel lit model: its normal map in set 1, its specular map in set 2 */
-            int bumped = textured && !mixed && !env && shading == NGL_VK_SHADE_LIGHT && d->lit && d->normal_map &&
-                         d->normal_map <= vk.texture_count;
-            int specular = bumped && !third && d->specular_map && d->specular_map <= vk.texture_count;
-            uint32_t mode = (mixed ? MESH_MODE_MIX : 0u) | (third ? MESH_MODE_THIRD : 0u) |
-                            (env ? MESH_MODE_SHINY : 0u) | (env_masked ? MESH_MODE_MASKED : 0u) |
-                            (mixed && d->blend_by_alpha ? MESH_MODE_BY_ALPHA : 0u) |
-                            /* [acct2-bro] 2026-11-22 rn111: a shiny draw with its own strength and tint
-                             * (env_scaled_draw) carries the mix's by-alpha bit too: shiny is never mixed, so no draw
-                             * had the pair, and mesh.frag reads the slot's last vec4 on that pair alone */
-                            (env && env_scaled_draw(d) ? MESH_MODE_BY_ALPHA : 0u) |
-                            (bumped ? MESH_MODE_BUMPED : 0u) | (specular ? MESH_MODE_SPECULAR : 0u) |
-                            (shading == NGL_VK_SHADE_LIGHTMAP && !mixed && d->lit && d->lightmap_scale > 0.0f
-                                 ? MESH_MODE_LIGHTMAP_SUN : 0u);
+            const Material material = renderer.material_kinds.material_of(*d);
+            const uint32_t mode = mesh_mode_of(*d, material);
             VkDescriptorSet sets[3] = {
-                textured ? vk.textures[d->texture].set : untextured,
-                mixed ? vk.textures[d->blend_texture].set
-                      : env ? vk.textures[d->env_texture].set
-                            : bumped ? vk.textures[d->normal_map].set
-                                     : lightmapped ? vk.textures[d->lightmap].set : untextured,
-                third ? vk.textures[d->blend_light].set
-                      : env_masked ? vk.textures[d->env_mask].set
-                                   : specular ? vk.textures[d->specular_map].set
-                                   /* [waw-decomp] a world surface with a highlights' lookup: its specular map */
-                                   : world_lookup_draw(d) ? vk.textures[d->specular_map].set : untextured,
+                material.textured ? renderer.textures.set(d->texture) : untextured,
+                material.mixed         ? renderer.textures.set(d->blend_texture)
+                : material.shiny       ? renderer.textures.set(d->env_texture)
+                : material.bumped      ? renderer.textures.set(d->normal_map)
+                : material.lightmapped ? renderer.textures.set(d->lightmap)
+                                       : untextured,
+                material.has_blend_light                              ? renderer.textures.set(d->blend_light)
+                : material.shiny_masked                               ? renderer.textures.set(d->env_mask)
+                : material.specular || material.world_highlight_table ? renderer.textures.set(d->specular_map)
+                                                                      : untextured,
             };
             /* [acct2-bro] 2026-11-28 bro1128 F5: the draw's own filter (ngl_vk.h filter) on its base texture, its
              * lightmap or second texture and its third; any other value leaves the sets as above */
             if (d->sampling_tag == NGL_VK_SAMPLING_TAG) {
                 /* [rexglue-native thread2] 2026-12-01 weapon-p1: the draw's own sampling (ngl_vk.h sampling_tag),
                  * with its own addressing, for the field that fills each of sets 0 to 2 as chosen above */
-                if (textured)
-                    sets[0] = sampled_set(d->texture, d->sampling[NGL_VK_SAMPLING_AT_TEXTURE],
-                                          address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), 1, sets[0]);
-                if (mixed)
-                    sets[1] = sampled_set(d->blend_texture, d->sampling[NGL_VK_SAMPLING_AT_BLEND_TEXTURE],
-                                          address_code(d, NGL_VK_ADDRESS_AT_BLEND_TEXTURE), 0, sets[1]);
-                else if (env)
-                    sets[1] = sampled_set(d->env_texture, d->sampling[NGL_VK_SAMPLING_AT_ENV_TEXTURE],
-                                          address_code(d, NGL_VK_ADDRESS_AT_ENV_TEXTURE), 0, sets[1]);
-                else if (bumped)
-                    sets[1] = sampled_set(d->normal_map, d->sampling[NGL_VK_SAMPLING_AT_NORMAL_MAP],
-                                          address_code(d, NGL_VK_ADDRESS_AT_NORMAL_MAP), 0, sets[1]);
-                else if (lightmapped)
-                    sets[1] = sampled_set(d->lightmap, d->sampling[NGL_VK_SAMPLING_AT_LIGHTMAP],
-                                          address_code(d, NGL_VK_ADDRESS_AT_LIGHTMAP), 0, sets[1]);
-                if (third)
-                    sets[2] = sampled_set(d->blend_light, d->sampling[NGL_VK_SAMPLING_AT_BLEND_LIGHT],
-                                          address_code(d, NGL_VK_ADDRESS_AT_BLEND_LIGHT), 0, sets[2]);
-                else if (env_masked)
-                    sets[2] = sampled_set(d->env_mask, d->sampling[NGL_VK_SAMPLING_AT_ENV_MASK],
-                                          address_code(d, NGL_VK_ADDRESS_AT_ENV_MASK), 0, sets[2]);
-                else if (specular || world_lookup_draw(d))
-                    sets[2] = sampled_set(d->specular_map, d->sampling[NGL_VK_SAMPLING_AT_SPECULAR_MAP],
-                                          address_code(d, NGL_VK_ADDRESS_AT_SPECULAR_MAP), 0, sets[2]);
+                const auto sampled = [d](uint32_t texture, int field, int address_field, bool may_have_border,
+                                         VkDescriptorSet own_set) {
+                    return renderer.draw_sampling.set_for(texture, d->sampling[field], address_code(d, address_field),
+                                                          may_have_border, own_set);
+                };
+
+                if (material.textured)
+                    sets[0] = sampled(d->texture, NGL_VK_SAMPLING_AT_TEXTURE, NGL_VK_ADDRESS_AT_TEXTURE, true, sets[0]);
+                if (material.mixed)
+                    sets[1] = sampled(d->blend_texture, NGL_VK_SAMPLING_AT_BLEND_TEXTURE,
+                                      NGL_VK_ADDRESS_AT_BLEND_TEXTURE, false, sets[1]);
+                else if (material.shiny)
+                    sets[1] = sampled(d->env_texture, NGL_VK_SAMPLING_AT_ENV_TEXTURE, NGL_VK_ADDRESS_AT_ENV_TEXTURE,
+                                      false, sets[1]);
+                else if (material.bumped)
+                    sets[1] = sampled(d->normal_map, NGL_VK_SAMPLING_AT_NORMAL_MAP, NGL_VK_ADDRESS_AT_NORMAL_MAP,
+                                      false, sets[1]);
+                else if (material.lightmapped)
+                    sets[1] = sampled(d->lightmap, NGL_VK_SAMPLING_AT_LIGHTMAP, NGL_VK_ADDRESS_AT_LIGHTMAP, false,
+                                      sets[1]);
+                if (material.has_blend_light)
+                    sets[2] = sampled(d->blend_light, NGL_VK_SAMPLING_AT_BLEND_LIGHT, NGL_VK_ADDRESS_AT_BLEND_LIGHT,
+                                      false, sets[2]);
+                else if (material.shiny_masked)
+                    sets[2] = sampled(d->env_mask, NGL_VK_SAMPLING_AT_ENV_MASK, NGL_VK_ADDRESS_AT_ENV_MASK, false,
+                                      sets[2]);
+                else if (material.specular || material.world_highlight_table)
+                    sets[2] = sampled(d->specular_map, NGL_VK_SAMPLING_AT_SPECULAR_MAP, NGL_VK_ADDRESS_AT_SPECULAR_MAP,
+                                      false, sets[2]);
             } else if (d->filter == NGL_VK_FILTER_POINT || d->filter == NGL_VK_FILTER_BILINEAR) {
-                if (textured)
-                    sets[0] = filtered_set(d->texture, d->filter);
-                if (mixed)
-                    sets[1] = filtered_set(d->blend_texture, d->filter);
-                else if (!env && !bumped && lightmapped)
-                    sets[1] = filtered_set(d->lightmap, d->filter);
-                if (third)
-                    sets[2] = filtered_set(d->blend_light, d->filter);
+                if (material.textured)
+                    sets[0] = renderer.draw_filters.set_for(d->texture, d->filter);
+                if (material.mixed)
+                    sets[1] = renderer.draw_filters.set_for(d->blend_texture, d->filter);
+                else if (!material.shiny && !material.bumped && material.lightmapped)
+                    sets[1] = renderer.draw_filters.set_for(d->lightmap, d->filter);
+                if (material.has_blend_light)
+                    sets[2] = renderer.draw_filters.set_for(d->blend_light, d->filter);
             } else if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG) {
                 /* [acct2-bro] 2026-11-29 audit C11: the draw's own addressing (ngl_vk.h address), for the field
                  * that fills each of sets 0 to 2 as chosen above */
-                if (textured)
-                    sets[0] = addressed_set(d->texture, address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), 1, sets[0]);
-                if (mixed)
-                    sets[1] = addressed_set(d->blend_texture, address_code(d, NGL_VK_ADDRESS_AT_BLEND_TEXTURE), 0,
-                                            sets[1]);
-                else if (env)
-                    sets[1] = addressed_set(d->env_texture, address_code(d, NGL_VK_ADDRESS_AT_ENV_TEXTURE), 0,
-                                            sets[1]);
-                else if (bumped)
-                    sets[1] = addressed_set(d->normal_map, address_code(d, NGL_VK_ADDRESS_AT_NORMAL_MAP), 0, sets[1]);
-                else if (lightmapped)
-                    sets[1] = addressed_set(d->lightmap, address_code(d, NGL_VK_ADDRESS_AT_LIGHTMAP), 0, sets[1]);
-                if (third)
-                    sets[2] = addressed_set(d->blend_light, address_code(d, NGL_VK_ADDRESS_AT_BLEND_LIGHT), 0,
-                                            sets[2]);
-                else if (env_masked)
-                    sets[2] = addressed_set(d->env_mask, address_code(d, NGL_VK_ADDRESS_AT_ENV_MASK), 0, sets[2]);
-                else if (specular || world_lookup_draw(d))
-                    sets[2] = addressed_set(d->specular_map, address_code(d, NGL_VK_ADDRESS_AT_SPECULAR_MAP), 0,
-                                            sets[2]);
+                const auto addressed = [d](uint32_t texture, int field, bool may_have_border, VkDescriptorSet own_set) {
+                    return renderer.draw_addressing.set_for(texture, address_code(d, field), may_have_border, own_set);
+                };
+
+                if (material.textured)
+                    sets[0] = addressed(d->texture, NGL_VK_ADDRESS_AT_TEXTURE, true, sets[0]);
+                if (material.mixed)
+                    sets[1] = addressed(d->blend_texture, NGL_VK_ADDRESS_AT_BLEND_TEXTURE, false, sets[1]);
+                else if (material.shiny)
+                    sets[1] = addressed(d->env_texture, NGL_VK_ADDRESS_AT_ENV_TEXTURE, false, sets[1]);
+                else if (material.bumped)
+                    sets[1] = addressed(d->normal_map, NGL_VK_ADDRESS_AT_NORMAL_MAP, false, sets[1]);
+                else if (material.lightmapped)
+                    sets[1] = addressed(d->lightmap, NGL_VK_ADDRESS_AT_LIGHTMAP, false, sets[1]);
+                if (material.has_blend_light)
+                    sets[2] = addressed(d->blend_light, NGL_VK_ADDRESS_AT_BLEND_LIGHT, false, sets[2]);
+                else if (material.shiny_masked)
+                    sets[2] = addressed(d->env_mask, NGL_VK_ADDRESS_AT_ENV_MASK, false, sets[2]);
+                else if (material.specular || material.world_highlight_table)
+                    sets[2] = addressed(d->specular_map, NGL_VK_ADDRESS_AT_SPECULAR_MAP, false, sets[2]);
             }
-            int fabric = fabric_draw(d);    /* [rexglue-native] the uniforms: the mask in set 4, the swatch in set 5 */
-            int skin = fabric && skin_draw(d);  /* rn32: the soldiers' skin: nothing in set 4 (rn40x: or the woven
-                                                 * swatch, skin_woven), the noise swatch in 5 */
-            /* rn34: the gun metal: its scratch map (when it has one) in set 4, nothing in 5, its cube in 6 */
-            int metal = fabric && !skin && metal_draw(d);
-            /* rn36: the vehicles' detail-mapped metal: nothing in set 4, the detail map in set 5 */
-            int detail = fabric && !skin && !metal && detail_draw(d);
-            /* rn39: the bumped vehicle parts: nothing in sets 4 and 5 */
-            int vehicle = fabric && !skin && !metal && !detail && vehicle_draw(d);
-            /* rn40: the glass: nothing in sets 4 and 5, its cube in 6 */
-            int lens = !fabric && lens_draw(d);
-            int water = !fabric && !lens && water_draw(d);  /* [waw-decomp] the water: its cube in set 6 too */
-            /* [waw-decomp] a model with a highlights' lookup: the lookup in set 4 */
-            int lookup = !fabric && !lens && !water && lookup_draw(d);
-            /* [waw-decomp] a model lit by Call of Duty 2's light grid: the weights' cube in set 6 */
-            int grid = !fabric && !lens && !water && grid_draw(d);
-            /* [waw-decomp] a draw that adds a detail map to its color map: the map in set 5 */
-            int detail_add = !fabric && !lens && !water && detail_add_draw(d);
-            /* [waw-decomp] a world surface with a highlights' lookup: the lookup in set 4 too */
-            int world_lookup = !fabric && !lens && !water && world_lookup_draw(d);
-            /* [waw-decomp] 2026-11-11: a world surface drawn by its normal map: the map in set 4 (in the lookup's
-             * place), its tables' cube in set 6 when it has a highlight */
-            int world_normal = !fabric && !lens && !water && world_normal_draw(d);
-            /* [acct2-bro] 2026-11-12: Call of Duty 3's bumped world with a detail normal map: the map in set 5 */
-            int world_bump_detail = world_normal && world_bump_detail_draw(d);
-            VkDescriptorSet fabric_textures[3] = {
-                world_normal ? vk.textures[d->world_normal_map].set              /* [waw-decomp] 2026-11-11 */
-                : lookup || world_lookup ? vk.textures[d->specular_lookup].set   /* [waw-decomp] */
-                : metal ? (metal_scratched(d) ? vk.textures[d->metal_scratch].set : untextured)
-                      : vehicle && overlay_draw(d) ? vk.textures[d->overlay_map].set  /* [rexglue-native] rn46m */
-                      : fabric && !skin && !detail && !vehicle ? vk.textures[d->fabric_mask].set
-                      : skin && skin_woven(d)                  ? vk.textures[d->skin_swatch].set  /* rn40x */
-                      /* [acct2-bro] 2026-11-22 defect E: the scopes' glass's tint map (ngl_vk.h lens_tint_map) */
-                      : lens && d->lens_opaque == 2 && d->lens_tint_map && d->lens_tint_map <= vk.texture_count
-                          ? vk.textures[d->lens_tint_map].set
-                                                               : untextured,
-                metal || vehicle ? untextured
-                      : skin ? vk.textures[d->noise_swatch].set
-                             : detail ? vk.textures[d->detail_map].set
-                                      : fabric ? vk.textures[d->normal_swatch].set
-                                      : detail_add ? vk.textures[d->detail_add_map].set     /* [waw-decomp] */
-                                      /* [acct2-bro] 2026-11-12: or Call of Duty 3's world's detail normal map */
-                                      : world_bump_detail ? vk.textures[d->world_detail_normal_map].set
-                                                          : untextured,
-                metal ? vk.textures[d->metal_cube].set : lens ? vk.textures[d->lens_cube].set
-                      : water ? vk.textures[d->water_cube].set                       /* [waw-decomp] water */
-                      : grid ? vk.textures[d->grid_cube].set                         /* [waw-decomp] the grid */
-                      : world_normal && world_lookup ? vk.textures[d->world_tables].set /* [waw-decomp] 2026-11-11 */
-                                                     : vk.empty_cube_set,
-            };
+            const VkDescriptorSet special_sets[3] = { special_set_4(*d, material, untextured),
+                                                      special_set_5(*d, material, untextured),
+                                                      special_set_6(*d, material) };
 
             /* [acct2-bro] 2026-11-28 proven1128 (3): a second layer drawn in the multisampled first half, and left
              * out of the blended half that follows */
@@ -253,12 +265,13 @@ static void draw_meshes(int part)
             /* oldclasses batch 11 (ngl_vk.h tail_draw): in the opaque part's tail pass only (with its opaque and
              * second-layer draws), and never in the blended half after it */
             const int tail_water = !blended && tail_pass && tail_water_kind(d);
+            CamoPaint::Paint paint;     /* [camoconv-1221] */
 
             if (!blended && vk.tail_drawn && (d->tail_draw != 0) != (tail_pass != 0))
                 continue;
             if (blended && vk.tail_drawn && tail_water_kind(d))
                 continue;
-            if (!d->mesh || d->mesh > vk.mesh_count ||
+            if (!renderer.meshes.has(d->mesh) ||
                 ((d->alpha == NGL_VK_ALPHA_BLEND) != blended && !layer && !tail_water))
                 continue;
             if (blended && vk.msaa_layers_drawn && msaa_layer_kind(d))
@@ -322,10 +335,11 @@ static void draw_meshes(int part)
 
                 if (wanted != pipeline) {
                     pipeline = wanted;
-                    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                     if (pipeline == vk.mesh_decal_pipeline || pipeline == vk.mesh_decal_alpha_pipeline ||  /* [rexglue-native stlo 2026-11-17] */
                         (pipeline == vk.mesh_decal_depth_pipeline && pipeline))  /* [rexglue-native stlo 2026-11-17] */
-                        vkCmdSetDepthBias(vk.commands, vk.decal_depth_constant, 0.0f, vk.decal_depth_slope);
+                        vkCmdSetDepthBias(renderer.commands.buffer(), vk.decal_depth_constant, 0.0f,
+                                          vk.decal_depth_slope);
                     decal_slope_now = vk.decal_depth_slope;     /* [acct2-bro] 2026-11-28 bro1128 F4: as just set */
                     bound[0] = bound[1] = bound[2] = VK_NULL_HANDLE;
                     fabric_bound[0] = fabric_bound[1] = fabric_bound[2] = VK_NULL_HANDLE;
@@ -338,7 +352,7 @@ static void draw_meshes(int part)
                                                                                       : vk.decal_depth_slope;
 
                     if (slope != decal_slope_now) {
-                        vkCmdSetDepthBias(vk.commands, vk.decal_depth_constant, 0.0f, slope);
+                        vkCmdSetDepthBias(renderer.commands.buffer(), vk.decal_depth_constant, 0.0f, slope);
                         decal_slope_now = slope;
                     }
                 }
@@ -349,25 +363,29 @@ static void draw_meshes(int part)
                                   : d->cull == NGL_VK_CULL_CCW && vk.mesh_cull_pipeline[1] ? vk.mesh_cull_pipeline[1]
                                                                                           : vk.mesh_pipeline;
 
+                if (part != 3 && part != 4 && !layer && !tail_water)    /* [camoconv-1221]: a gun with a camo */
+                    paint = renderer.camo_paint.paint_for(*d, vk.msaa_swapped != 0, vk.draw_light_data +
+                                                          (size_t)i * DRAW_LIGHT_FLOATS + CamoPaint::FLOATS_AT);
+                if (paint.pipeline)
+                    wanted = paint.pipeline;
                 if (wanted != pipeline) {
                     pipeline = wanted;
-                    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                     bound[0] = bound[1] = bound[2] = VK_NULL_HANDLE;
                     fabric_bound[0] = fabric_bound[1] = fabric_bound[2] = VK_NULL_HANDLE;
                 }
             }
             if (sets[0] != bound[0] || sets[1] != bound[1] || sets[2] != bound[2]) {
-                vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0, 3, sets, 0,
-                                        NULL);
+                vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0,
+                                        3, sets, 0, NULL);
                 memcpy(bound, sets, sizeof bound);
             }
             /* [rexglue-native] 2026-11-09: sets 4 and 5 are always bound where the layout has them (mesh.frag declares
              * them); they change only around the uniforms' draws */
-            if (vk.fabric_sets && (fabric_textures[0] != fabric_bound[0] || fabric_textures[1] != fabric_bound[1] ||
-                                   fabric_textures[2] != fabric_bound[2])) {
-                vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 4, 3,
-                                        fabric_textures, 0, NULL);
-                memcpy(fabric_bound, fabric_textures, sizeof fabric_bound);
+            if (renderer.material_kinds.fabric_sets() && memcmp(special_sets, fabric_bound, sizeof fabric_bound)) {
+                vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 4,
+                                        3, special_sets, 0, NULL);
+                memcpy(fabric_bound, special_sets, sizeof fabric_bound);
             }
             /* [rexglue-native thread2] 2026-11-24 split: a shadowed draw reads its own view's map (its set: the map's
              * layer and uniform block; bindings 2 and 3 are the same in every map's set). A draw not shadowed keeps
@@ -378,8 +396,8 @@ static void draw_meshes(int part)
                 VkDescriptorSet wanted = vk.shadow_sets[sun_map_of(d->sun_shadowed)];
 
                 if (wanted != shadow_bound) {
-                    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
-                                            &wanted, 0, NULL);
+                    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout,
+                                            3, 1, &wanted, 0, NULL);
                     shadow_bound = wanted;
                 }
             }
@@ -405,7 +423,7 @@ static void draw_meshes(int part)
                     wanted.extent.height = (bottom + 1u) / 2u - (uint32_t)wanted.offset.y;  /* [rexglue-native-fx] */
                 }
                 if (memcmp(&wanted, &scissor, sizeof wanted)) {
-                    vkCmdSetScissor(vk.commands, 0, 1, &wanted);
+                    vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &wanted);
                     scissor = wanted;
                 }
             }
@@ -416,22 +434,17 @@ static void draw_meshes(int part)
                     VkViewport banded = vk.mesh_view;
 
                     banded.minDepth = wanted;
-                    vkCmdSetViewport(vk.commands, 0, 1, &banded);
+                    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &banded);
                     floor_now = wanted;
                 }
             }
+            if (paint.pipeline)     /* (after the mesh sets, whose binding could let go of a set above them) */
+                renderer.camo_paint.bind_maps(paint);
             push_mesh_draw(d, mode);
             /* [rexglue-native thread2] 2026-12-01 drawcut v4: the draw's slot number (i + 1) rides in as the instance
              * number, a whole word; the tint, the shading, whether to sample the texture and the alpha test (which
              * rode in here before) are in the slot (put_tint, the same word), which mesh.vert reads */
-            vkCmdDrawIndexed(vk.commands,
-                             d->index_count && d->index_count < vk.meshes[d->mesh].index_count
-                                 ? d->index_count : vk.meshes[d->mesh].index_count,
-                             1, vk.meshes[d->mesh].first_index,
-                             (int32_t)(d->corners ? d->corners - 1u : vk.meshes[d->mesh].first_corner), i + 1u);
-            /* [acct2-bro] 2026-11-22 Camo lane: its camo over it (draw_camo); the picture's opaque draws only */
-            if (!blended && part != 3 && part != 4 && d->camo_texture && !layer && !tail_water)
-                draw_camo(d, &pipeline, bound);
+            renderer.meshes.draw(*d, i + 1u);
             if (layer)          /* [acct2-bro] 2026-11-28 proven1128 (3) */
                 vk.msaa_layers_now++;
             if (tail_pass)      /* oldclasses batch 11 */
@@ -439,12 +452,13 @@ static void draw_meshes(int part)
         }
     }
     if (memcmp(&scissor, &whole, sizeof whole))
-        vkCmdSetScissor(vk.commands, 0, 1, &whole);    /* [rexglue-native] what comes after: the whole target */
+        vkCmdSetScissor(renderer.commands.buffer(), 0, 1,
+                        &whole);  /* [rexglue-native] what comes after: the whole target */
     if (floor_now != 0.0f)      /* [acct2-bro] 2026-11-28 proven1128 (5): what comes after: the meshes' viewport */
-        vkCmdSetViewport(vk.commands, 0, 1, &vk.mesh_view);
+        vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &vk.mesh_view);
     if (part == 0) {
         if (vk.msaa_swapped) {  /* [acct2-bro] 2026-11-22 rn113c: with MSAA, after the resolve (msaa_resolve_depth) */
-            if (f1_grass_in_samples())     /* [thread2] tr7 F1: x246's stage 4, the twin here */
+            if (grass_twin_draws())     /* [thread2] tr7 F1: x246's stage 4, the twin here */
                 draw_grass_floored(NULL);
             return;
         }
@@ -458,7 +472,7 @@ static void draw_meshes(int part)
     if (part == 3 && vk.heat_live)  /* [rexglue-native-fx] 2026-11-11 fx1: part 4 follows and needs them too */
         return;
     vk.draw_count = 0;      /* a frame's meshes are drawn once, with that frame's shadow */
-    vk.frame_corners_used = 0;
+    renderer.frame_corners.meshes_drawn();
     vk.shadow_on = 0;
     vk.msaa_layer_count = vk.msaa_layers_now;  /* [acct2-bro] 2026-11-28 proven1128 (3): the frame's, for the log */
     vk.msaa_layers_now = 0;

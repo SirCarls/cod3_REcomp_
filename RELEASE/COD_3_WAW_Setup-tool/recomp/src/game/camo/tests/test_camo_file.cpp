@@ -1,6 +1,5 @@
 // The .c3camo reader: files the setup tool writes are accepted, and every rule of the format refuses a file that
 // breaks it, with a sentence that says which rule.
-#include <cmath>
 #include <limits>
 #include <string>
 
@@ -17,7 +16,7 @@ using RowField = CamoFileBuilder::RowField;
 // A version 1 file with all three maps, as the old importer wrote them.
 CamoFileBuilder ThreeMapFile() {
   CamoFileBuilder builder;
-  builder.crawl_u = 0.25f, builder.crawl_v = -0.5f, builder.scale = 2.0f;
+  builder.speeds.pattern.u = 0.25f, builder.speeds.pattern.v = -0.5f, builder.scale = 2.0f;
   builder.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc1, 64, 32, 7, 1));
   builder.maps.push_back(TestPictures::Map(MapKind::Specular, PixelFormat::Rgba8, 16, 16, 1, 2));
   builder.maps.push_back(TestPictures::Map(MapKind::Environment, PixelFormat::Bc3, 32, 32, 3, 3));
@@ -27,13 +26,23 @@ CamoFileBuilder ThreeMapFile() {
 CamoFileBuilder FlipBookFile(uint32_t frames) {
   CamoFileBuilder builder;
   builder.version = 3;
-  builder.frame_count = frames, builder.frames_per_second = 12.0f;
-  builder.mean = {0.25f, 0.5f, 0.75f};
+  builder.frame_count = frames, builder.speeds.frames_per_second = 12.0f;
   for (uint32_t frame = 0; frame < frames; ++frame) {
     TestMap map = TestPictures::Map(MapKind::Colour, PixelFormat::Bc1, 16, 16, 1, 10 + frame);
     map.frame = frame;
     builder.maps.push_back(std::move(map));
   }
+  return builder;
+}
+
+// A version 4 file: a still colour map, its shine, and a glow whose two copies slide at speeds of their own.
+CamoFileBuilder GlowingFile() {
+  CamoFileBuilder builder;
+  builder.version = 4;
+  builder.speeds.glow_first = {0.02f, 0.12f}, builder.speeds.glow_second = {0.24f, -0.06f};
+  builder.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc3, 32, 32, 6, 20));
+  builder.maps.push_back(TestPictures::Map(MapKind::Specular, PixelFormat::Bc3, 32, 32, 6, 21));
+  builder.maps.push_back(TestPictures::Map(MapKind::Glow, PixelFormat::Bc1, 64, 64, 7, 22));
   return builder;
 }
 
@@ -57,7 +66,7 @@ std::string WithHeaderFloat(std::vector<uint8_t> file, size_t at, float value) {
 }
 
 std::string WithRowField(std::vector<uint8_t> file, size_t row, size_t field, uint32_t value) {
-  CamoFileBuilder::PutU32(&file, Field::kTable + RowField::kRowBytes * row + field, value);
+  CamoFileBuilder::PutU32(&file, CamoFileBuilder::RowAt(file, row) + field, value);
   CamoFileBuilder::SealHeader(&file);
   return RefusalOf(file);
 }
@@ -69,8 +78,10 @@ TEST_CASE(a_version_1_file_is_read_as_written) {
   std::string why;
   CHECK(run, file.Parse(bytes, &why));
   CHECK(run, file.version() == 1 && file.maps().size() == 3);
-  CHECK(run, file.crawl_u() == 0.25f && file.crawl_v() == -0.5f && file.scale() == 2.0f);
-  CHECK(run, file.frame_count() == 0 && file.frames_per_second() == 0.0f && !file.stored_mean());
+  CHECK(run, file.speeds().pattern.u == 0.25f && file.speeds().pattern.v == -0.5f && file.scale() == 2.0f);
+  CHECK(run, file.frame_count() == 0 && file.speeds().frames_per_second == 0.0f);
+  CHECK(run, file.HasMap(MapKind::Colour) && file.HasMap(MapKind::Specular) && file.HasMap(MapKind::Environment));
+  CHECK(run, !file.HasMap(MapKind::Glow));
   if (file.maps().size() != 3) return;
   for (size_t map = 0; map < 3; ++map) {
     const StoredMap& read = file.maps()[map];
@@ -96,14 +107,59 @@ TEST_CASE(a_flip_book_is_read_frame_by_frame) {
   CamoFile file;
   std::string why;
   CHECK(run, file.Parse(bytes, &why));
-  CHECK(run, file.version() == 3 && file.frame_count() == 5 && file.frames_per_second() == 12.0f);
+  CHECK(run, file.version() == 3 && file.frame_count() == 5 && file.speeds().frames_per_second == 12.0f);
   CHECK(run, file.maps().size() == 5);
   for (size_t frame = 0; frame < file.maps().size(); ++frame) CHECK(run, file.maps()[frame].frame == frame);
-  CHECK(run, bool(file.stored_mean()));
-  if (!file.stored_mean()) return;
-  CHECK(run, std::fabs(file.stored_mean()->red - 0.25f) < 1e-4f);
-  CHECK(run, std::fabs(file.stored_mean()->green - 0.5f) < 1e-4f);
-  CHECK(run, std::fabs(file.stored_mean()->blue - 0.75f) < 1e-4f);
+}
+
+TEST_CASE(a_glow_is_read_with_the_speeds_of_its_two_copies) {
+  const CamoFileBuilder builder = GlowingFile();
+  const std::vector<uint8_t> bytes = builder.Bytes();
+  CamoFile file;
+  std::string why;
+  CHECK(run, file.Parse(bytes, &why));
+  CHECK(run, file.version() == 4 && file.maps().size() == 3 && file.HasMap(MapKind::Glow));
+  const CamoSpeeds& speeds = file.speeds();
+  CHECK(run, speeds.glow_first.u == 0.02f && speeds.glow_first.v == 0.12f);
+  CHECK(run, speeds.glow_second.u == 0.24f && speeds.glow_second.v == -0.06f);
+  CHECK(run, speeds.pattern.u == 0.0f && speeds.pattern.v == 0.0f);
+  if (file.maps().size() != 3) return;
+  const StoredMap& glow = file.maps()[2];
+  CHECK(run, glow.kind == MapKind::Glow && glow.width == 64 && glow.levels.size() == 7);
+  CHECK(run, std::vector<uint8_t>(glow.levels[0].begin(), glow.levels[0].end()) == builder.maps[2].levels[0]);
+}
+
+TEST_CASE(a_flip_book_may_glow_too) {
+  CamoFileBuilder builder = FlipBookFile(128);
+  builder.version = 4;
+  for (MapKind kind : {MapKind::Specular, MapKind::Environment, MapKind::Glow})
+    builder.maps.push_back(TestPictures::Map(kind, PixelFormat::Bc1, 4, 4, 1, 9));
+  CHECK(run, RefusalOf(builder.Bytes()) == "accepted");   // the most maps a file may hold
+}
+
+TEST_CASE(the_glow_rules_each_refuse) {
+  const std::vector<uint8_t> good = GlowingFile().Bytes();
+  CHECK(run, RefusalOf(good) == "accepted");
+  // The speeds are a part of the header: its length must say so, and its checksum covers them.
+  CHECK(run, WithHeaderField(good, Field::kHeaderBytes, 64) == "a camo file of another version");
+  std::vector<uint8_t> unsealed = good;
+  CamoFileBuilder::PutF32(&unsealed, Field::kGlowSecondV, 0.5f);
+  CHECK(run, RefusalOf(unsealed) == "its header checksum is wrong");
+  for (size_t speed : {Field::kGlowFirstU, Field::kGlowFirstV, Field::kGlowSecondU, Field::kGlowSecondV}) {
+    CHECK(run, WithHeaderFloat(good, speed, std::numeric_limits<float>::quiet_NaN()) ==
+                        "a motion setting isn't a number");
+    CHECK(run, WithHeaderFloat(good, speed, 16.5f) == "a crawl speed over the limit");
+    CHECK(run, WithHeaderFloat(good, speed, -16.0f) == "accepted");
+  }
+  // No glow in a file that has the speeds, two of them, and one in a file of an older version.
+  CHECK(run, WithRowField(good, 2, RowField::kKind, uint32_t(MapKind::Environment)) ==
+                      "a glow's picture and its speeds belong together");
+  CHECK(run, WithRowField(good, 1, RowField::kKind, uint32_t(MapKind::Glow)) == "two maps of one kind");
+  CHECK(run, WithRowField(good, 2, RowField::kKind, uint32_t(MapKind::Glow) + 1) ==
+                      "a map of an unknown kind or format");
+  CamoFileBuilder older = GlowingFile();
+  older.version = 3;
+  CHECK(run, RefusalOf(older.Bytes()) == "a map of an unknown kind or format");
 }
 
 TEST_CASE(a_version_3_file_may_be_larger_than_older_ones) {
@@ -125,7 +181,8 @@ TEST_CASE(the_header_rules_each_refuse) {
   CHECK(run, RefusalOf(std::vector<uint8_t>(good.begin(), good.begin() + 63)) == "not a camo file");
   CHECK(run, RefusalOf({}) == "not a camo file");
 
-  CHECK(run, WithHeaderField(good, Field::kVersion, 4) == "a newer camo format");
+  CHECK(run, WithHeaderField(good, Field::kVersion, 5) == "a newer camo format");
+  CHECK(run, WithHeaderField(good, Field::kVersion, 4) == "a camo file of another version");   // its header is longer
   CHECK(run, WithHeaderField(good, Field::kVersion, 0) == "a camo file of another version");
   CHECK(run, WithHeaderField(good, Field::kHeaderBytes, 72) == "a camo file of another version");
   CHECK(run, WithHeaderField(good, Field::kFlags, 1) == "a camo file of another version");
@@ -176,8 +233,11 @@ TEST_CASE(the_map_rules_each_refuse) {
   CHECK(run, WithRowField(good, 1, RowField::kOffset, 0) == "a map's place in the file is wrong");
   CHECK(run, WithRowField(good, 2, RowField::kBytes, 4) == "a map's place in the file is wrong");
   // Two maps of one kind.
-  CHECK(run, WithRowField(good, 2, RowField::kKind, uint32_t(MapKind::Specular)) ==
-                      "a map of an unknown kind or format");
+  CHECK(run, WithRowField(good, 2, RowField::kKind, uint32_t(MapKind::Specular)) == "two maps of one kind");
+  CamoFileBuilder two_colours;
+  for (uint32_t seed : {11, 12})
+    two_colours.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Bc1, 16, 16, 1, seed));
+  CHECK(run, RefusalOf(two_colours.Bytes()) == "two maps of one kind");
   // A frame number where there is no flip book.
   CHECK(run, WithRowField(good, 0, RowField::kFrame, 1) == "its frames are out of order");
   CHECK(run, WithRowField(good, 1, RowField::kFrame, 1) == "a frame number on a map that has none");
@@ -186,8 +246,8 @@ TEST_CASE(the_map_rules_each_refuse) {
   CamoFileBuilder small;
   small.maps.push_back(TestPictures::Map(MapKind::Colour, PixelFormat::Rgba8, 4, 4, 1, 6));
   std::vector<uint8_t> huge = small.Bytes();
-  CamoFileBuilder::PutU32(&huge, Field::kTable + RowField::kWidth, 4096);
-  CamoFileBuilder::PutU32(&huge, Field::kTable + RowField::kHeight, 4096);
+  CamoFileBuilder::PutU32(&huge, CamoFileBuilder::RowAt(huge, 0) + RowField::kWidth, 4096);
+  CamoFileBuilder::PutU32(&huge, CamoFileBuilder::RowAt(huge, 0) + RowField::kHeight, 4096);
   CamoFileBuilder::SealHeader(&huge);
   CHECK(run, RefusalOf(huge) == "a map over the caps");
 
@@ -235,11 +295,11 @@ TEST_CASE(the_flip_book_rules_each_refuse) {
 // No bytes at all can make the reader read outside the file or crash: every changed or shortened file is either
 // refused or still a well-formed file. (Run under the address and undefined-behaviour checkers.)
 TEST_CASE(damaged_files_never_crash_the_reader) {
-  const std::vector<uint8_t> good = FlipBookFile(3).Bytes();
+  const std::vector<uint8_t> flip_book = FlipBookFile(3).Bytes(), glowing = GlowingFile().Bytes();
   TestNumbers numbers(77);
   int accepted = 0;
-  for (int round = 0; round < 4000; ++round) {
-    std::vector<uint8_t> damaged = good;
+  for (int round = 0; round < 8000; ++round) {
+    std::vector<uint8_t> damaged = round % 4 < 2 ? flip_book : glowing;
     const int changes = 1 + int(numbers.Next() % 3);
     for (int change = 0; change < changes; ++change) damaged[numbers.Next() % 256 % damaged.size()] = numbers.Byte();
     if (round % 2) CamoFileBuilder::SealHeader(&damaged);   // half get past the checksum, to reach the later rules
@@ -254,9 +314,10 @@ TEST_CASE(damaged_files_never_crash_the_reader) {
       CHECK(run, !why.empty() && file.maps().empty());
     }
   }
-  for (size_t length = 0; length < good.size(); ++length)
-    CHECK(run, RefusalOf(std::vector<uint8_t>(good.begin(), good.begin() + length)) != "accepted");
-  CHECK(run, accepted < 4000);
+  for (const std::vector<uint8_t>* good : {&flip_book, &glowing})
+    for (size_t length = 0; length < good->size(); ++length)
+      CHECK(run, RefusalOf(std::vector<uint8_t>(good->begin(), good->begin() + length)) != "accepted");
+  CHECK(run, accepted < 8000);
 }
 
 }  // namespace

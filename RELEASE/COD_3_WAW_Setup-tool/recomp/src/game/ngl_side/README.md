@@ -22,29 +22,29 @@ Phase 2 (next): each part becomes a real `.cpp`/`.h` pair with small, plainly na
 | `09_debug_show_nodes.inc` | 479 | Debug drawing of surfaces, grass and trees, texture stats. |
 | `10_list_send_and_strings.inc` | 738 | Reading NGL's lists at nglListSend: scenes, lists, string (text) nodes. |
 | `11_textures_and_cubes.inc` | 908 | Making ngl_vk textures from game textures, cube maps, lightmap checks. |
-| `12_depth_order_and_draw_distance.inc` | 1119 | Depth order checks, draw distance, rebasing, quad and pixel centres, depth ties, far clamp/fade, world band. |
+| `12_depth_order_and_draw_distance.inc` | 1089 | Depth order checks, draw distance, rebasing, quad and pixel centres, depth ties, far clamp/fade, world band. |
 | `13_frame_probes.inc` | 1268 | Per-frame probes and traces (depth probe, frame kinds, tr8 checks). |
 | `14_mesh_build.inc` | 656 | Building meshes from the game's vertex and index buffers: formats, geometry, tessellation. |
 | `15_marks_and_world_lights.inc` | 1118 | Impact marks, wheel marks, world lights and their corners. |
 | `odd_light_notes.inc` | 42 | Class OddLightNotes: names moving lights holding a value that isn't a finite number. |
 | `16_surface_corners.inc` | 1009 | Per-surface vertex 'corners' for each old material class (simple, alpha, metal, fog, flag). |
 | `plain_meshes.inc` | 370 | Bullet tracers, lights' squares and beams, and polygons: one mesh class of the game's, read and drawn in each player's view. |
-| `17_skinning_and_pose_watch.inc` | 625 | Skinned surfaces (bones) and the pose watch. |
+| `17_skinning_and_pose_watch.inc` | 597 | Skinned surfaces (bones) and the pose watch. |
 | `tree_view_detail.inc` | 69 | Class TreeViewDetail: how near each tree is to one player's view, which picks its detail. |
 | `18_trees_leaves_grass.inc` | 1694 | Trees, leaves and grass meshes. |
 | `19_tree_draws_and_texture_census.inc` | 818 | Tree draws, tree shadows, material survey and texture census. |
 | `20_lights_and_draw_watch.inc` | 907 | Cull modes, set lights, simple node lights, the draw watch. |
-| `21_water_and_primitive_census.inc` | 1445 | Water, solid-lap logs, primitive census, fade wires. |
+| `21_water_and_primitive_census.inc` | 1448 | Water, solid-lap logs, primitive census, fade wires. |
 | `world_light_gates.inc` | 127 | Class WorldLightGates: which moving lights reach a surface of the world. |
 | `scene_cameras.inc` | 182 | Class SceneCameras: which 3D scene is the world, and each scene's camera. |
 | `front_scene_arms.inc` | 80 | Class FrontSceneArms: the first-person arms' skeleton and poses, read for the gloves (`game/ngl_gloves.h`). |
-| `22_solid_draws.inc` | 3555 | SolidDraws: one 3,600-line function that turns the frame's solid nodes into draws (the first to break up in phase 2). |
+| `22_solid_draws.inc` | 3558 | SolidDraws: one 3,600-line function that turns the frame's solid nodes into draws (the first to break up in phase 2). |
 | `23_shadows_and_painter.inc` | 975 | Aim shadow, shadow lookup, the Painter and showing the picture. |
 | `23b_picture_queue.inc` | 192 | Handing finished pictures to the window: each waits in an image of its own until its show time (`../picture_queue.h`, `../window_pictures.h`). |
 | `24_menu_blur_vulkan_start_post_effects.inc` | 1506 | Menu blur, starting ngl_vk, colour lookup, glow, depth of field, viewport cuts. |
 | `sky_glow_node.inc` | 52 | Class SkyGlowNode: one view's sky glow, kept as the game's render job draws it. |
 | `25_frame_limits_and_flicker.inc` | 1265 | Limits, flicker checks and frame notes. |
-| `26_frame_dump.inc` | 948 | Dump: writing a frame's lists and pictures out for checking. |
+| `26_frame_dump.inc` | 949 | Dump: writing a frame's lists and pictures out for checking. |
 | `27_shader_saves_and_sky_draws.inc` | 1491 | Saving shaders, device textures, mesh probes, the sky. |
 | `28_effect_keep.inc` | 692 | Keeping effect draws: heat haze and effect placement. |
 | `effect_corner_reader.inc` | 32 | Class EffectCornerReader: one effect corner's bytes as plain numbers. |
@@ -72,9 +72,31 @@ threads make them side by side, and the parts are joined in the list's order. Th
 | `draw_notes.inc`, `suns_seen.inc`, `lent_cubes.h` | DrawNotes, SunsSeen, LentCubes | What a solid passes on to later ones, kept for each part and joined. |
 | `draw_list_check.inc` | DrawListCheck | Compares two lists of draws byte by byte (`cod3_debug_solid_threads_check`). |
 | `log_count.h` | LogCount | A total for the log only. |
+| `impact_mark_log.inc` | ImpactMarkLog | The log's line about the impact marks, counted only while it is written. |
 
 A cache that several threads ask must be asked through SolidAnswers. Never hold a RendererTurn while working something
 out: every other thread waits for it.
+
+## hd_pictures/: HD textures without a freeze
+
+Reading and unpacking one HD picture takes 10 to 350 ms. Worker threads do it (`game/texture_loading/`), ahead of need.
+What the player sees: nearly always the HD picture at once; otherwise the game's own texture, for the moment until the HD
+one is ready. Never a wrong or a missing one. A level's first picture waits until all its HD pictures are there.
+
+| File | Class | What it is |
+|---|---|---|
+| `hd_pictures.inc` | HdPictures | The pictures in graphics memory and those on their way. MakeTexture (part 11) asks it. |
+| `pictures_ahead.inc` | PicturesAhead, CopyRoom | Finds out, on a worker, which picture a texture needs when the game has loaded it. |
+| `hd_picture_recipe.inc` | HdPictureRecipe, PackPictureFile, OriginalAlpha, AlphaRule | Turns a pack's file into the picture the renderer takes. |
+| `texture_pack.inc` | TexturePack, PackRules | Which file replaces which texture, and which may be used in a match. |
+| `graphics_memory.inc` | GraphicsMemory | How much of the graphics card's memory HD pictures may fill. |
+
+Beside them: `game_texture_reader.inc` (GameTextureReader) copies a texture out of the game's memory, `game_packed_texture.inc`
+(GamePackedTexture) puts its blocks in order, and `game/texture_announcements.cpp` hears from the game which textures it
+has just loaded or is about to give back.
+
+A step that runs on a worker never reads the game's memory: it gets a copy. A picture that comes as packed blocks needs
+no other change: give its PreparedTexture the layout kBc1, kBc2, kBc3 or kBc7.
 
 ## records/: the game's records as plain values
 
@@ -124,7 +146,7 @@ same in the campaign and in multiplayer:
 So only a generic surface has a shader state and a technique. In all other kinds something else stands there: the start of
 the next record, or what an earlier frame left in the list memory. Read them only through `Solid::NodeWithPass()`
 (`04_xenos_texture_decode.inc`), which gives 0 for every other kind. Reading them from an old kind crashed multiplayer on
-Windows. The records of trees and grass have not been measured.
+Windows: `dev/agents/nglvk-oop/MULTIPLAYER-CRASH.md`. The records of trees and grass have not been measured.
 
 A surface (the record at +0x10) is 0x70 bytes long and ends with the address of its format at +0x60. The format holds a
 vertex's bytes (+0x00) and the address of its elements (+0x04). In most surfaces the format follows at once, at +0x70. In a

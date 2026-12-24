@@ -20,7 +20,10 @@ extern "C" {
 #include "ngl_vk/textures_and_geometry.h"       /* pictures, textures, 2D quads and mesh geometry, and the pools they live in */
 #include "ngl_vk/mesh_draw.h"                   /* one mesh draw (struct ngl_vk_mesh_draw), the frame's list of them, fades and light limits */
 #include "ngl_vk/shadows_and_post_effects.h"    /* sun shadows, depth of field, tint, film, motion blur, glow, bloom, the extra blend modes and the screen warp */
+#include "ngl_vk/lamp_lights.h"                 /* lamps: lights with a place, a reach and a shadow map of their own */
 #include "ngl_vk/grass.h"                       /* Call of Duty 3's grass */
+#include "ngl_vk/sea_water.h"                   /* the sea as World at War draws it: a far sheet and moving tiles */
+#include "ngl_vk/cut_outs.h"                    /* closed shapes that keep the sea out of themselves */
 #include "ngl_vk/readback_and_tuning.h"         /* reading the target back, the upload and wait counters, anisotropic filtering */
 #include "ngl_vk/debug_and_probes.h"            /* proof-only switches and the probes that read depth back */
 

@@ -776,3 +776,50 @@ address = 0x8212D058
 name = "waw_tu7_client_frame_hook"
 registers = ["ctx", "base"]
 # [map-compat] end: title update 7 redone
+
+# ---------------------------------------------------------------------------
+# [split-detail] 2026-12-22: full detail for every player of a split screen (src/waw_split_screen_detail.cpp).
+# Each hook runs right after the game has asked whether the screen is split, or how many players share it, in a place
+# that only decides detail, and changes only the answer.
+
+# a level's settings: models, brushes, glow, blur, particles, streamed textures
+[[midasm_hook]]
+address = 0x822C5F3C
+name = "waw_split_screen_for_detail"
+registers = ["r5"]
+
+# small objects, the player's side (0x8215C2C0)
+[[midasm_hook]]
+address = 0x8215C450
+name = "waw_split_screen_for_detail"
+registers = ["r11"]
+
+# small objects, the server's side (0x821608D8)
+[[midasm_hook]]
+address = 0x8216097C
+name = "waw_split_screen_for_detail"
+registers = ["r11"]
+
+# bodies on the ground
+[[midasm_hook]]
+address = 0x82181FD8
+name = "waw_split_screen_for_detail"
+registers = ["r11"]
+
+# heat haze
+[[midasm_hook]]
+address = 0x82418C2C
+name = "waw_players_for_detail"
+registers = ["r3"]
+
+# bullet and blast marks
+[[midasm_hook]]
+address = 0x82169644
+name = "waw_players_for_detail"
+registers = ["r3"]
+
+# model shadows
+[[midasm_hook]]
+address = 0x8243C1D4
+name = "waw_players_for_detail"
+registers = ["r3"]

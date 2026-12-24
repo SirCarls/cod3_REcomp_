@@ -50,6 +50,7 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/system/xmemory.h>  // [waw-decomp] 2026-12-07 hi4k: PhysicalHostOffset
 
 #include "game/native_capture.h"  // step N1: the census's hooks also feed the capture
 #include "game/native_side.h"     // [waw-decomp] 2026-11-10 step 3: and the 2D side by side
@@ -116,15 +117,18 @@ bool IsGuestData(uint32_t a) {
          (a >= 0xA0000000u && a < 0xFFFF0000u);
 }
 
+// [waw-decomp] 2026-12-07 hi4k: through the SDK's rule (rex/system/xmemory.h PhysicalHostOffset): on Windows the
+// 0xE0000000
+// view sits 4 KB on from base + address, so a plain base + address there read 4 KB early (as native_side.cpp's At).
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
   uint32_t v;
-  std::memcpy(&v, base + addr, 4);
+  std::memcpy(&v, base + addr + rex::memory::detail::PhysicalHostOffset(addr), 4);
   return __builtin_bswap32(v);
 }
 
 uint16_t LoadU16(const uint8_t* base, uint32_t addr) {
   uint16_t v;
-  std::memcpy(&v, base + addr, 2);
+  std::memcpy(&v, base + addr + rex::memory::detail::PhysicalHostOffset(addr), 2);  // [waw-decomp] 2026-12-07 hi4k
   return __builtin_bswap16(v);
 }
 
@@ -216,7 +220,8 @@ std::string Text(const uint8_t* base, uint32_t addr) {
   if (!IsGuestData(addr) || !IsGuestData(addr + 64u)) return "-";
   std::string out;
   for (uint32_t i = 0; i < 63; ++i) {
-    const unsigned char c = base[addr + i];
+    // [waw-decomp] 2026-12-07 hi4k
+    const unsigned char c = base[addr + i + rex::memory::detail::PhysicalHostOffset(addr + i)];
     if (c == 0) return out;
     if (c < 32 || c > 126) return "?";
     out += char(c);

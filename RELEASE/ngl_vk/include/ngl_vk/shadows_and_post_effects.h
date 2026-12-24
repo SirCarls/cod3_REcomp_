@@ -159,11 +159,12 @@ void ngl_vk_set_film(const float first[4], const float gray[3], float scale, con
 /* [rexglue-native] 2026-11-10: the sky's glow for the next ngl_vk_draw_quads (one frame; Call of Duty 3 draws it every
  * frame after its tint: its sky bleeds light over the roofs and trees before it). The picture where nothing is drawn
  * (the opaque depth at its far end) shrunk to 256 x 256 with everything else black, blurred `passes` times (at most
- * 8; pass k: the mean of four taps times gain, the taps in a plus k x tap of the small target's pixels from the
- * middle), then added over the game's screen times strength; after the tint's draw, before the motion blur, post
- * effect 7 and the quads. lean (0..1) moves each blur's taps from the plus onto the line from the pixel to `toward`
- * (a point in the screen's 0..1, x across, y down; it may lie outside): 0, 1, 4 and 8 times k x tap / 256 of the way
- * there (the game's shafts of light toward the sun). tap 0: no blur (the sky alone, softened by its small size).
+ * 8; pass k: the mean of the four taps that lie inside, times gain, taps in a plus k x tap of the small target's
+ * pixels from the middle), then added over the game's screen times strength; after the tint's draw, before the motion
+ * blur, post effect 7 and the quads. lean (0..1) moves each blur's taps from the plus onto the line from the pixel to
+ * `toward` (a point in the screen's 0..1, x across, y down; it may lie outside): 0, 1, 4 and 8 times k x tap / 256 of
+ * the way there (the game's shafts of light toward the sun). tap 0: no blur (the sky alone, softened by its small
+ * size).
  * strength 0 or less: none. Only in a frame with meshes. */
 void ngl_vk_set_glow(float tap, float gain, uint32_t passes, float strength, float lean, const float toward[2]);
 

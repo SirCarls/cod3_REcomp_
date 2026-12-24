@@ -1,5 +1,5 @@
 """What differs between the fast files of the games this tool reads. They all come from one family, so one reader does
-for all; only the sizes and places in these tables are different.
+for all; only the sizes and places in tables/fast_files.json are different.
 
 The names of the structures' parts follow OpenAssetTools' description of the format. The numbers of World at War and
 Black Ops were worked out from the games' own files and checked by reading all their first-person arms with them
@@ -7,20 +7,45 @@ Black Ops were worked out from the games' own files and checked by reading all t
 reading arms and guns out of 20 of the games' own files (2026-12-22)."""
 from __future__ import annotations
 
-from typing import Dict, Optional
+import copy
+import struct
+from functools import lru_cache
+from typing import List, Optional, Type
 
+from ...byte_stream import ByteStream
+from ...format_tables import FormatTables
+from .file_head import FileHead, FileHeads
 from .memory_blocks import MemoryBlocks
+from .packed_numbers import PackedNumbers
 from .struct_layout import StructLayout
 
 
 class ZoneFormat:
-    """The structures of one game's zones."""
+    """The structures of one game's zones.
+
+    Some fields need a word. model: joint_parts are the pointers to the joints' names, parents, turns, places, kinds and
+    rest pose; near_surfaces says how many surfaces the model has up close, and the first of them; distances are its
+    surfaces for each distance: how many, and where they are. picture_row: word says what the picture is for
+    (PictureRowName), kind is the game's number for colours, normals, shine and so on.
+
+    What stands for a picture (image) differs most. On a PC its pixels follow with a head of their own (pixel_head). On
+    an Xbox 360 the image says itself how many bytes there are and how the graphics chip reads them: texture has the
+    chip's six numbers (TextureHead). In the older games these stand in a second structure behind it (chip_head, then
+    chip_texture), and most pixels come at the end of the zone (comes_late); Modern Warfare 2 keeps larger versions in
+    parts outside of the zone (is_in_parts, larger; see FileHead.picture_parts)."""
+    PC, XBOX_360 = "PC", "Xbox 360"
+    BYTE_ORDERS = {"lowest first": ByteStream.LOWEST_BYTE_FIRST, "highest first": ByteStream.HIGHEST_BYTE_FIRST}
 
     def __init__(self, game: str, version: int, blocks: MemoryBlocks, model: StructLayout, surface: StructLayout,
-                 material: StructLayout, picture_row: StructLayout, image: StructLayout, pixel_head: StructLayout,
-                 surface_set: Optional[StructLayout] = None, joint_place_bytes: int = 16,
-                 has_a_date: bool = False) -> None:
+                 material: StructLayout, picture_row: StructLayout, image: StructLayout,
+                 pixel_head: Optional[StructLayout] = None, chip_head: Optional[StructLayout] = None,
+                 chip_texture: Optional[StructLayout] = None, surface_set: Optional[StructLayout] = None,
+                 joint_place_bytes: int = 16, file_head: Type[FileHead] = FileHead,
+                 byte_order: str = ByteStream.LOWEST_BYTE_FIRST, pointer_bytes: int = 4, system: str = PC,
+                 title_number: str = "", directions: str = "bytes") -> None:
         self.game = game
+        self.system = system          # the PC or the console that the files are for
+        self.title_number = title_number      # Microsoft's number of the game, for the Xbox 360's
         self.version = version        # the number in a fast file's head that says which game it is of
         self.blocks = blocks
         self.model = model
@@ -28,93 +53,65 @@ class ZoneFormat:
         self.material = material
         self.picture_row = picture_row  # one of a material's pictures
         self.image = image
-        self.pixel_head = pixel_head  # what stands before an image's pixels when they are in the zone
+        self.pixel_head = pixel_head
+        self.chip_head = chip_head
+        self.chip_texture = chip_texture
         self.surface_set = surface_set  # the surfaces for one distance, in the games that keep these apart
         self.joint_place_bytes = joint_place_bytes
-        self.has_a_date = has_a_date  # whether a fast file's head goes on with the time it was made
+        self.file_head = file_head    # what stands before the packed part of a file
+        self.direction = PackedNumbers.direction_in(directions)      # from a surface's number for one
+        self.byte_order = byte_order
+        self.pointer_bytes = pointer_bytes   # 4 or 8
+
+    @property
+    def pointer(self) -> str:
+        """A pointer, as struct writes it."""
+        return "Q" if self.pointer_bytes == 8 else "I"
+
+    @property
+    def full_name(self) -> str:
+        """ "World at War", "World at War for the Xbox 360" """
+        return self.game if self.system == self.PC else f"{self.game} for the {self.system}"
+
+    @property
+    def is_of_a_console(self) -> bool:
+        """Whether its pictures are kept as the Xbox 360's graphics chip reads them."""
+        return self.image.has("texture") or self.chip_texture is not None
+
+    @property
+    def version_bytes(self) -> bytes:
+        """The version as a file's head has it."""
+        return struct.pack(self.byte_order + "I", self.version)
+
+    @classmethod
+    def from_table(cls, row: dict) -> "ZoneFormat":
+        """One game of tables/fast_files.json."""
+        structures = {name: StructLayout.from_table(layout) for name, layout in row["structures"].items()}
+        return cls(row["game"], row["version"], MemoryBlocks(**row["blocks"]), **structures,
+                   joint_place_bytes=row["joint_place_bytes"], file_head=FileHeads.KINDS[row["file_head"]],
+                   byte_order=cls.BYTE_ORDERS[row["byte_order"]], pointer_bytes=row["pointer_bytes"],
+                   system=row["system"], title_number=row.get("title_number", ""), directions=row["directions"])
+
+    def for_version(self, version_bytes: bytes) -> "ZoneFormat":
+        """The same layout for files with another number in their head."""
+        same = copy.copy(self)
+        (same.version,) = struct.unpack(self.byte_order + "I", version_bytes)
+        return same
 
 
-# joint_parts: the pointers to the joints' names, parents, turns, places, kinds and rest pose. near_surfaces: how many
-# surfaces the model has up close, and the first of them.
-_MODEL_FIELDS = dict(name=(0, "I"), joints=(4, "B"), roots=(5, "B"), surfaces=(6, "B"), joint_parts=(8, "6I"),
-                     surfaces_part=(32, "I"), materials_part=(36, "I"), near_surfaces=(44, "2H"))
-# word: says what the picture is for (PictureRowName). kind: the game's number for colours, normals, shine, ...
-_ROW_FIELDS = dict(word=(0, "I"), kind=(7, "B"))
+class ZoneFormats:
+    """All layouts that this tool knows."""
 
-CALL_OF_DUTY_4 = ZoneFormat(
-    "Call of Duty 4", 5,
-    blocks=MemoryBlocks(9, address_bits=28, lists=4, corners=7, triangles=8),
-    model=StructLayout(220, **_MODEL_FIELDS),
-    surface=StructLayout(56, corners=(2, "H"), triangles=(4, "H"), triangles_part=(12, "I"), tied_corners=(16, "4H"),
-                         ties_part=(24, "I"), corners_part=(28, "I"), groups=(32, "I"), groups_part=(36, "I")),
-    material=StructLayout(80, name=(0, "I"), state_of_each_way=(24, "34B"), pictures=(58, "B"), constants=(59, "B"),
-                          states=(60, "B"), technique=(64, "I"), pictures_part=(68, "I"), constants_part=(72, "I"),
-                          states_part=(76, "I")),
-    picture_row=StructLayout(12, **_ROW_FIELDS, picture=(8, "I")),
-    image=StructLayout(36, pixels_part=(4, "I"), name=(32, "I")),
-    pixel_head=StructLayout(16, pixel_bytes=(12, "I")))
+    @classmethod
+    @lru_cache(maxsize=None)
+    def all(cls) -> List[ZoneFormat]:
+        return [ZoneFormat.from_table(row) for row in FormatTables.read("fast_files")["games"]]
 
-# A model's surfaces for one distance: how many, and where they are.
-_DISTANCE = StructLayout(44, surfaces=(4, "H"), set_part=(8, "I"))
+    @classmethod
+    def with_version(cls, version_bytes: bytes) -> Optional[ZoneFormat]:
+        """version_bytes: the four bytes of a file's head."""
+        return next((form for form in cls.all() if form.version_bytes == version_bytes), None)
 
-MODERN_WARFARE_2 = ZoneFormat(
-    "Modern Warfare 2", 276, has_a_date=True,
-    blocks=MemoryBlocks(8, address_bits=28, lists=3, corners=6, triangles=7),
-    model=StructLayout(304, name=(0, "I"), joints=(4, "B"), roots=(5, "B"), surfaces=(6, "B"), joint_parts=(36, "6I"),
-                       materials_part=(60, "I"), near_surfaces=(68, "2H"), distances=(64, _DISTANCE, 4)),
-    joint_place_bytes=12,
-    surface_set=StructLayout(36, name=(0, "I"), surfaces_part=(4, "I")),
-    surface=StructLayout(64, corners=(2, "H"), triangles=(4, "H"), triangles_part=(12, "I"), tied_corners=(16, "4H"),
-                         ties_part=(24, "I"), corners_part=(28, "I"), groups=(32, "I"), groups_part=(36, "I")),
-    material=StructLayout(96, name=(0, "I"), state_of_each_way=(24, "48B"), pictures=(72, "B"), constants=(73, "B"),
-                          states=(74, "B"), technique=(80, "I"), pictures_part=(84, "I"), constants_part=(88, "I"),
-                          states_part=(92, "I")),
-    picture_row=StructLayout(12, **_ROW_FIELDS, picture=(8, "I")),
-    image=StructLayout(32, pixels_part=(0, "I"), name=(28, "I")),
-    pixel_head=StructLayout(16, pixel_bytes=(12, "I")))
-
-MODERN_WARFARE_3 = ZoneFormat(
-    "Modern Warfare 3", 1, has_a_date=True,
-    blocks=MemoryBlocks(9, address_bits=28, lists=3, corners=6, triangles=7),
-    model=StructLayout(308, name=(0, "I"), joints=(4, "B"), roots=(5, "B"), surfaces=(6, "B"), joint_parts=(36, "6I"),
-                       materials_part=(60, "I"), near_surfaces=(68, "2H"), distances=(64, _DISTANCE, 4)),
-    joint_place_bytes=12,
-    surface_set=StructLayout(36, name=(0, "I"), surfaces_part=(4, "I")),
-    surface=StructLayout(68, corners=(2, "H"), triangles=(4, "H"), triangles_part=(16, "I"), tied_corners=(20, "4H"),
-                         ties_part=(28, "I"), corners_part=(32, "I"), groups=(36, "I"), groups_part=(40, "I")),
-    material=StructLayout(104, name=(0, "I"), state_of_each_way=(24, "54B"), pictures=(78, "B"), constants=(79, "B"),
-                          states=(80, "B"), technique=(84, "I"), pictures_part=(88, "I"), constants_part=(92, "I"),
-                          states_part=(96, "I")),
-    picture_row=StructLayout(12, **_ROW_FIELDS, picture=(8, "I")),
-    image=StructLayout(32, pixels_part=(0, "I"), name=(28, "I")),
-    pixel_head=StructLayout(16, pixel_bytes=(12, "I")))
-
-WORLD_AT_WAR = ZoneFormat(
-    "World at War", 387,
-    blocks=MemoryBlocks(7, address_bits=29, lists=4),
-    model=StructLayout(228, **_MODEL_FIELDS),
-    surface=StructLayout(64, corners=(2, "H"), triangles=(4, "H"), triangles_part=(12, "I"), tied_corners=(16, "4H"),
-                         ties_part=(24, "I"), corners_part=(28, "I"), groups=(36, "I"), groups_part=(40, "I")),
-    material=StructLayout(112, name=(0, "I"), state_of_each_way=(32, "59B"), pictures=(91, "B"), constants=(92, "B"),
-                          states=(93, "B"), technique=(96, "I"), pictures_part=(100, "I"), constants_part=(104, "I"),
-                          states_part=(108, "I")),
-    picture_row=StructLayout(16, **_ROW_FIELDS, picture=(12, "I")),
-    image=StructLayout(36, pixels_part=(4, "I"), name=(32, "I")),
-    pixel_head=StructLayout(16, pixel_bytes=(12, "I")))
-
-BLACK_OPS = ZoneFormat(
-    "Black Ops", 473,
-    blocks=MemoryBlocks(7, address_bits=29, lists=4),
-    model=StructLayout(252, **_MODEL_FIELDS),
-    surface=StructLayout(68, corners=(4, "H"), triangles=(6, "H"), triangles_part=(12, "I"), tied_corners=(16, "4H"),
-                         ties_part=(24, "I"), stretch_part=(28, "I"), corners_part=(32, "I"), groups=(1, "B"),
-                         groups_part=(40, "I")),
-    material=StructLayout(192, name=(0, "I"), state_of_each_way=(40, "130B"), pictures=(170, "B"),
-                          constants=(171, "B"), states=(172, "B"), technique=(176, "I"), pictures_part=(180, "I"),
-                          constants_part=(184, "I"), states_part=(188, "I")),
-    picture_row=StructLayout(16, **_ROW_FIELDS, picture=(12, "I")),
-    image=StructLayout(52, pixels_part=(0, "I"), name=(44, "I")),
-    pixel_head=StructLayout(12, pixel_bytes=(8, "I")))
-
-FORMATS: Dict[int, ZoneFormat] = {one.version: one for one in (
-    CALL_OF_DUTY_4, WORLD_AT_WAR, MODERN_WARFARE_2, BLACK_OPS, MODERN_WARFARE_3)}
+    @classmethod
+    def of_game(cls, game: str, system: str = ZoneFormat.PC) -> ZoneFormat:
+        return next(form for form in cls.all() if (form.game, form.system) == (game, system))

@@ -12,6 +12,7 @@
 
 namespace timing {
 
+// A clock at real speed for the player to read (a match clock, a countdown), whatever the game's own time does.
 class RealPaceClock {
  public:
   // Starts a frame. `world_ms` is the time that the game's steps have reached; it moves on during the frame. Returns

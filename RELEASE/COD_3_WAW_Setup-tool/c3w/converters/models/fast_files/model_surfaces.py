@@ -40,6 +40,7 @@ class ModelSurfaces:
     def __init__(self, zone: Zone, walk: ModelWalk, head) -> None:
         self._zone = zone
         self._joint_count = head.joints
+        self._near_part: Optional[SharedPart] = None
         self._near = self._walk_over_all(walk, head)
 
     def _walk_over_all(self, walk: ModelWalk, head) -> List[ZoneSurface]:
@@ -92,14 +93,23 @@ class ModelSurfaces:
     @property
     def sizes(self) -> tuple:
         """(corners, triangles) of every surface."""
+        if self._near_part is not None:
+            if self._near_part.value is None:
+                return ()
+            return tuple((surface.head.corners, surface.head.triangles) for surface in self._near_part.value)
         return tuple((surface.head.corners, surface.head.triangles) for surface in self._near)
 
     @property
     def parts(self) -> List[SharedPart]:
+        if self._near_part is not None:
+            inner = ([part for _head, *lists in self._near_part.value for part in lists if part is not None]
+                     if self._near_part.value is not None else [])
+            return [self._near_part] + inner
         return [part for _head, *lists in self._near for part in lists if part is not None]
 
     def meshes(self) -> List[Mesh]:
-        return [self._mesh(surface, number) for number, surface in enumerate(self._near)]
+        near = self._near_part.known() if self._near_part is not None else self._near
+        return [self._mesh(surface, number) for number, surface in enumerate(near)]
 
     def _mesh(self, surface: ZoneSurface, material: int) -> Mesh:
         ties = self._ties(surface)
@@ -136,5 +146,5 @@ class ModelSurfaces:
         x, y, z, side, _colour, uv, normal, _direction = numbers
         if not (max(abs(x), abs(y), abs(z)) < self.FARTHEST and math.isfinite(side) and side):
             raise ConversionError("a corner that is nowhere")
-        return Vertex((x, y, z), PackedNumbers.direction(normal), PackedNumbers.place_on_picture(uv),
+        return Vertex((x, y, z), self._zone.format.direction(normal), PackedNumbers.place_on_picture(uv),
                       Vertex.shares(ties))

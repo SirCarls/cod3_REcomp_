@@ -2,7 +2,7 @@
 #version 450
 
 // [rexglue-native thread2] 2026-12-01 weapon-p1: cross-pass invariance (helpers/weapon/WEAPON.md section 1). The
-// camo pass (camo.vert), the second layers and the MSAA twins draw these corners again in other pipelines and test
+// second layers, the MSAA twins and the guns painted with a camo draw these corners again in other pipelines and test
 // them nearer-or-level against this pass's depth. Without `invariant` Vulkan doesn't promise two pipelines the same
 // position bits (a driver may fuse the matrix's multiply-adds differently in each module), so a second pass lost
 // pixels where the two depths differed by an ulp. `precise` keeps those multiply-adds unfused (SPIR-V NoContraction)
@@ -71,9 +71,10 @@ layout(set = 3, binding = 1) uniform Shadow {
 layout(std430, set = 3, binding = 3) readonly buffer DrawLights {
     vec4 draw_lights[];
 };
-const uint DRAW_LIGHT_VEC4S = 30u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4 ([thread2 f1-wind]: was 23)
+const uint DRAW_LIGHT_VEC4S = 32u;          // ngl_vk.c's DRAW_LIGHT_FLOATS / 4 ([thread2 f1-wind]: was 23)
 const uint TINT_AT = 22u;                   // ngl_vk.c's TINT_FLOATS_AT / 4
 const uint WIND_AT = 23u;                   // [thread2 f1-wind] ngl_vk.c's WIND_FLOATS_AT / 4 (vec4s 23 to 29)
+const uint FOG_HEIGHT_AT = 30u;             // ngl_vk.c's FOG_HEIGHT_FLOATS_AT / 4 (vec4s 30 and 31)
 
 // [thread2 f1-wind] 2026-12-01: the game's foliage sway (vertex shader 45949C0D5F0EB710, instructions 8-18; read in
 // rexglue-native/stlo/dump24): the corner's world place p (c16..c18 there; here the slot's world columns), then each
@@ -99,6 +100,30 @@ vec3 swayed(vec3 corner, uint slot)
     vec3 back = vec3(dot(draw_lights[at + 3u].xyz, move), dot(draw_lights[at + 4u].xyz, move),
                      dot(draw_lights[at + 5u].xyz, move));
     return corner + back;
+}
+
+// The distance the exponential fog is taken from, for a draw whose fog thins with height (ngl_vk.h fog_thinning,
+// fog_distance), as World at War's vertex shaders make it (PC vs_3_0_1bf3bd57; the sky's, vs_3_0_298e6ace):
+// h = thinning x (height above the eye) + 0.000001, the distance x (1 - 2^-h) / h. A sky takes every corner as
+// that far in its direction. Other draws: the distance as it is.
+float distance_in_fog(float eye_distance, vec3 corner, uint slot)
+{
+    if (slot == 0u)
+        return eye_distance;
+    uint at = DRAW_LIGHT_VEC4S * (slot - 1u) + FOG_HEIGHT_AT;
+    vec4 numbers = draw_lights[at + 1u];     // thinning, sky distance, used
+    if (numbers.z == 0.0)
+        return eye_distance;
+    vec4 row = draw_lights[at];
+    float height = dot(row.xyz, corner) + row.w;
+    if (numbers.y > 0.0) {
+        height *= eye_distance > 0.0 ? numbers.y / eye_distance : 0.0;
+        eye_distance = numbers.y;
+    }
+    if (numbers.x <= 0.0 || abs(height) <= 0.01)
+        return eye_distance;
+    float halvings = numbers.x * height + 0.000001;
+    return eye_distance * (1.0 - exp2(-halvings)) / halvings;
 }
 
 void main()
@@ -195,6 +220,7 @@ void main()
         // [waw-decomp] 2026-11-23: from fog[1] on (NGL_VK_FOG_START): the amount at the end x
         // (1 - 2^(start x max(the distance - fog[1], 0))); fog[1] 0, as Call of Duty 2 passes, is the old curve,
         // amount x (1 - 2^(start x the distance)), exactly
+        eye_distance = distance_in_fog(eye_distance, position, uint(gl_InstanceIndex));
         fog_amount = draw.fog.z * (1.0 - exp2(draw.fog.x * max(eye_distance - draw.fog.y, 0.0)));
     }
     fog_rgb = vec3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) / 255.0;

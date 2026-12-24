@@ -288,28 +288,26 @@ bool PartOfProjection(float p8, float p9, float p11, float part[4]) {
 // A view is told by its part of the picture (PartOfProjection, the game's own identity of a view, as P16's ViewSlot
 // and ssview's split cameras), and a part's player by the game's layout of each local client (cod3mp 0x82C7A31C +
 // client x 3208, as ultrawide.cpp's MpLayout: 3 / 4 the top / bottom half, 5-8 the quarters top left, top right,
-// bottom left, bottom right; hud_area.h LayoutRect). Every layout is a half or a quarter, so the latch keeps one scale
-// per quarter of the picture (a half gives both its quarters its player's), and the same table gives ngl_vk the
-// models' fade by quarter (ngl_vk_set_far_fade_models_quarters): each view's camera and fade come from one number.
+// bottom left, bottom right; hud_area.h LayoutRect). Every layout is a half or a quarter, so split_screen::ViewOwners
+// keeps one player per quarter of the picture (a half gives both its quarters its player), and the same table gives
+// ngl_vk the models' fade by quarter (ngl_vk_set_far_fade_models_quarters): each view's camera and fade come from one
+// number.
 // A whole-screen view (one player, the campaign) is player 1's. Nothing the game reads is changed: the layouts and the
 // local player count are only read.
 namespace drawdist {
 #if defined(COD3_MP)
 constexpr uint32_t kFrameFar = 0x825D68B8;  // limits::kZFar, cod3mp's twin
-constexpr uint32_t kLocalPlayers = 0x82BCC878;  // local players in the match (ultrawide.cpp kMpLocalPlayers)
-constexpr uint32_t kClientLayout = 0x82C7A31C, kClientLayoutStride = 3208;  // ultrawide.cpp kMpClientLayout
 #else
 constexpr uint32_t kFrameFar = 0x825CDA6C;  // limits::kZFar: the frame's far plane (0x82430210: r_zfar, 8192 when 0)
 #endif
-constexpr int kPlayers = 4, kQuarters = 4;  // the quarters: 0 top left, 1 top right, 2 bottom left, 3 bottom right
-// This frame's (Latch), read by every thread that makes a camera: each player's scale, each quarter's player (-1:
-// none, player 1's scale) and layout, whether the frame is split and whether any scale is above 1. One field at a
-// time: a reader that meets a change mid-way gets one frame of a mix, as part 1's latch could (rebase::Note's memcmp
-// then skips that camera's rebase for that frame, by its own guard).
+constexpr int kPlayers = split_screen::kMostPlayers;
+constexpr int kQuarters = split_screen::ViewOwners::kQuarters;
+// This frame's (Latch), read by every thread that makes a camera: each player's scale and whether any scale is above 1.
+// Which player a view belongs to is split_screen::ViewOwners', latched beside this. One field at a time: a reader that
+// meets a change mid-way gets one frame of a mix, as part 1's latch could (rebase::Note's memcmp then skips that
+// camera's rebase for that frame, by its own guard).
 std::atomic<float> g_player_scale[kPlayers] = {1.0f, 1.0f, 1.0f, 1.0f};
-std::atomic<int> g_quarter_player[kQuarters] = {-1, -1, -1, -1};
-std::atomic<uint32_t> g_quarter_layout[kQuarters] = {0, 0, 0, 0};
-std::atomic<bool> g_split{false}, g_any{false};
+std::atomic<bool> g_any{false};
 std::atomic<int> g_view_lines{0};
 constexpr int kMostViewLines = 400;
 std::atomic<uint64_t> g_view_logged[kQuarters + 1] = {};  // cod3_debug_draw_distance: each view's last line (0: none)
@@ -321,13 +319,9 @@ float PlayerScale(int player) {
 }
 // The scale of a quarter of the picture (its player's; player 1's when no local client's layout has it)
 float QuarterScale(int quarter) {
-  const int player = quarter >= 0 && quarter < kQuarters ? g_quarter_player[quarter].load(std::memory_order_relaxed)
-                                                         : -1;
-  return PlayerScale(player >= 0 ? player : 0);
+  return PlayerScale(std::max(split_screen::ViewOwners::Shared().PlayerIn(quarter), 0));
 }
-bool Split() { return g_split.load(std::memory_order_relaxed); }
-// The quarter a split view's part starts in (its top-left corner): a half's first quarter, a quarter's own
-int QuarterOf(const float part[4]) { return (part[0] >= 0.25f ? 1 : 0) + (part[1] >= 0.25f ? 2 : 0); }
+bool Split() { return split_screen::ViewOwners::Shared().Split(); }
 
 float ScaleOfText(const std::string& asked, float otherwise) {
   if (asked.empty()) return otherwise;  // players 2 to 4: empty is player 1's
@@ -335,7 +329,7 @@ float ScaleOfText(const std::string& asked, float otherwise) {
   return percent > 100 && percent <= 400 ? static_cast<float>(percent) / 100.0f : 1.0f;
 }
 
-void Latch(uint8_t* base) {
+void Latch() {
   float scale[kPlayers];
   scale[0] = ScaleOfText(REXCVAR_GET(cod3_native_draw_distance), 1.0f);  // (never empty: not an allowed value)
 #if defined(COD3_MP)
@@ -345,36 +339,11 @@ void Latch(uint8_t* base) {
 #else
   scale[1] = scale[2] = scale[3] = scale[0];  // the campaign has one player
 #endif
-  int quarter_player[kQuarters] = {-1, -1, -1, -1};
-  uint32_t quarter_layout[kQuarters] = {0, 0, 0, 0};
-  bool split = false;
-#if defined(COD3_MP)
-  const uint32_t players = g::ReadU32(base, kLocalPlayers);
-  for (uint32_t client = 0; players >= 2 && players <= 4 && client < players; ++client) {
-    const uint32_t layout = g::ReadU32(base, kClientLayout + client * kClientLayoutStride);
-    // the quarters a layout covers (bit q: quarter q)
-    const uint32_t covers = layout == 3 ? 0x3u : layout == 4 ? 0xCu : layout >= 5 && layout <= 8 ? 1u << (layout - 5)
-                                                                                                  : 0u;
-    for (int q = 0; q < kQuarters; ++q) {
-      if (!(covers & (1u << q))) continue;
-      quarter_player[q] = static_cast<int>(client);
-      quarter_layout[q] = layout;
-      split = true;
-    }
-  }
-#else
-  (void)base;
-#endif
   bool any = false;
   for (int p = 0; p < kPlayers; ++p) {
     g_player_scale[p].store(scale[p], std::memory_order_relaxed);
     any |= scale[p] > 1.0f;
   }
-  for (int q = 0; q < kQuarters; ++q) {
-    g_quarter_player[q].store(quarter_player[q], std::memory_order_relaxed);
-    g_quarter_layout[q].store(quarter_layout[q], std::memory_order_relaxed);
-  }
-  g_split.store(split, std::memory_order_relaxed);
   g_any.store(any, std::memory_order_relaxed);
 }
 
@@ -407,9 +376,10 @@ Remap For(uint8_t* base, const float projection[16]) {
   uint32_t layout = 0;
   float part[4];
   if (Split() && PartOfProjection(projection[8], projection[9], projection[11], part)) {
-    view = QuarterOf(part);
-    player = std::max(g_quarter_player[view].load(std::memory_order_relaxed), 0);
-    layout = g_quarter_layout[view].load(std::memory_order_relaxed);
+    const split_screen::ViewOwners& owners = split_screen::ViewOwners::Shared();
+    view = split_screen::ViewOwners::QuarterOf(part);
+    player = std::max(owners.PlayerIn(view), 0);
+    layout = owners.LayoutIn(view);
   }
   const double scale = PlayerScale(player);
   const double p10 = projection[10], p14 = projection[14], p11 = projection[11], p15 = projection[15];

@@ -86,6 +86,7 @@ int SceneView();  // [rexglue-native thread2] 2026-11-24 post_effects.cpp: whose
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <source_location>  // [rexglue-native-mem] 2026-11-11: Readable()'s caller line
 #include <string>
 #include <system_error>
@@ -117,17 +118,23 @@ int SceneView();  // [rexglue-native thread2] 2026-11-24 post_effects.cpp: whose
 #include "game/guest.h"
 #include "game/hd_textures.h"
 #include "game/shadows.h"  // [rexglue-native thread2] 2026-12-07 lowspec: DynamicShadowsOff (ShadowFor)
+#include "game/texture_loading/texture_loader.h"  // HD pictures made on worker threads
+#include "game/texture_loading/texture_memory.h"
 #include "game/native_memory.h"  // [memory-360] 2026-11-11, taken by [rexglue-native-render] rn48n: CheckGpuRead
 #include "util.h"  // [rexglue-native-render] 2026-11-11 rn48h (from rexglue-native-settings): Utf8ToPath
 #include "user_root.h"  // [rexglue-native-io] 2026-11-16: DataRoot (ScreenshotFolder)
 #include "game/render_resolution.h"  // [rexglue-native] 2026-11-09: the native picture's size (ChooseTargetSize)
 #include "game/ultrawide.h"  // [rexglue-native thread2] 2026-11-24: ShapeRatio, the picture's shape for the presenter
 #include "game/screenshot.h"
+#include "game/split_screen/upright_picture.h"  // [online-tests] 2026-12-22: CutToPart
+#include "game/split_screen/view_owners.h"  // whose view each quarter of the picture is
 #include "game/hud_area.h"  // [thread2 hudarea, land] MenuFit for the movie
 #include "render/native_compare.h"  // [rexglue-native] 2026-11-09 rn33: the live A/B compare
 #include "game/build_address.h"  // [waw-decomp] 2026-11-23: A(), this build's address of a USA address (discmap)
 #include "game/slot_trace.h"  // [rexglue-native thread2] 2026-12-01 P16: the shared slots' debug lane
+#include "game/menu_blur_watch.h"  // counts frames that lost a menu's blur
 #include "game/post_effects.h"  // [rexglue-native thread2] 2026-12-01 P16 #10: ScaleQueuedEffect
+#include "game/game_time.h"  // [forced-blur] the frame's time (ScreenEchoRate)
 #include "game/anim_clock.h"  // [thread2 clockalign] 2026-12-07 debug: LastSceneMoment (cod3_debug_sway_trace)
 #include "game/console_budgets.h"  // [rexglue-native thread2] 2026-12-01 tr8: the level's grass patch count
 // [rexglue-native thread2] 2026-12-01 tr8: in both programs (cod3mp's addresses: model_light.h kMultiplayer,
@@ -179,6 +186,13 @@ extern "C" {
 #include "ngl_side/02_settings_switches_2.inc"
 #include "ngl_side/03_guest_memory_reads.inc"
 #include "ngl_side/04_xenos_texture_decode.inc"
+#include "ngl_side/game_texture_reader.inc"
+#include "ngl_side/game_packed_texture.inc"
+#include "ngl_side/hd_pictures/texture_pack.inc"
+#include "ngl_side/hd_pictures/hd_picture_recipe.inc"
+#include "ngl_side/hd_pictures/pictures_ahead.inc"
+#include "ngl_side/hd_pictures/graphics_memory.inc"
+#include "ngl_side/hd_pictures/hd_pictures.inc"
 #include "ngl_side/solid_threads/draw_notes.inc"
 #include "ngl_side/records/game_texture.inc"
 #include "ngl_side/records/text_answers.inc"
@@ -203,6 +217,7 @@ extern "C" {
 #include "ngl_side/odd_light_notes.inc"
 #include "ngl_side/16_surface_corners.inc"
 #include "ngl_side/plain_meshes.inc"
+#include "ngl_side/solid_threads/impact_mark_log.inc"
 #include "ngl_side/17_skinning_and_pose_watch.inc"
 #include "ngl_side/tree_view_detail.inc"
 #include "ngl_side/18_trees_leaves_grass.inc"
@@ -532,6 +547,14 @@ bool NativeWindowRect(uint32_t width, uint32_t height, uint32_t out_width, uint3
 
 bool NativeDrawnSize(uint32_t* width, uint32_t* height) {
   // (the size itself is a plain read: it changes only between frames, and F2 shows it again each frame)
+  if (!cod3::ngl_side::g_target_chosen.load(std::memory_order_acquire)) return false;
+  *width = cod3::ngl_side::g_shown_width;
+  *height = cod3::ngl_side::g_shown_height;
+  return true;
+}
+
+bool NativeSceneSize(uint32_t* width, uint32_t* height) {
+  // (a plain read, as above)
   if (!cod3::ngl_side::g_target_chosen.load(std::memory_order_acquire)) return false;
   *width = cod3::ngl_side::g_target_width;
   *height = cod3::ngl_side::g_target_height;

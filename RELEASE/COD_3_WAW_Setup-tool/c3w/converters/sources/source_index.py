@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import posixpath
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple
 
+from ..errors import Fault
+from .archive_opener import ArchiveOpener
+from .nearest_file import NearestFile
 from .source_file import SourceFile
 from .source_finder import SourceFinder
 
+if TYPE_CHECKING:
+    from ..rippers.locked_games import LockedGames
+
 
 class SourceIndex:
+    """Every wanted file in the folders the player picked, found again by its place or its name."""
+
     def __init__(self, picked: Iterable[Path], wants: Callable[[str], bool],
-                 wants_beside: Optional[Callable[[str], bool]] = None) -> None:
-        """wants, wants_beside: see SourceFinder."""
+                 wants_beside: Optional[Callable[[str], bool]] = None,
+                 archives: Optional[ArchiveOpener] = None, locked_games: Optional["LockedGames"] = None) -> None:
+        """wants, wants_beside, archives, locked_games: see SourceFinder."""
         self.files: List[SourceFile] = []
         self.refused: List[Tuple[str, str]] = []     # (what, why), for the log
         self.cut_short = False                       # True when the file limit stopped the search
@@ -22,13 +31,14 @@ class SourceIndex:
         self._by_folder: Dict[str, List[SourceFile]] = {}            # by the name of the folder they are in
         self._order: Dict[int, int] = {}                             # id of a file -> its place in self.files
         for folder in picked:
-            finder = SourceFinder(folder, wants, wants_beside)
-            for file in finder.files():
-                self._add(file)
+            finder = SourceFinder(folder, wants, wants_beside, archives=archives, locked_games=locked_games)
+            for file in Fault.guard(finder.files(), lambda why: self.refused.append((folder.name, why))):
+                self.add(file)
             self.refused.extend(finder.refused)
             self.cut_short = self.cut_short or finder.cut_short
 
-    def _add(self, file: SourceFile) -> None:
+    def add(self, file: SourceFile) -> None:
+        """Takes in a file that was only found in one of the others."""
         self._order[id(file)] = len(self.files)
         self.files.append(file)
         self._by_path[file.picked, file.path.lower()] = file
@@ -53,17 +63,14 @@ class SourceIndex:
         candidates = [file for stem in {name, posixpath.splitext(name)[0]} for file in self.named(stem)
                       if posixpath.basename(file.folder).lower() == folder
                       and name in (file.name.lower(), file.stem.lower())]
-        return sorted(candidates, key=lambda file: (self._distance(near, file), -self._order[id(file)]))
+        return sorted(candidates, key=lambda file: (NearestFile.distance(near, file), -self._order[id(file)]))
+
+    def nearest(self, near: SourceFile, name: str) -> Optional[SourceFile]:
+        """See NearestFile."""
+        return NearestFile.of(self.named(posixpath.splitext(name)[0]), near, name)
 
     def folder_of_game(self, near: SourceFile, folder: str) -> List[SourceFile]:
         """Every file in the folders of this kind of the game that `near` belongs to."""
         files = self._by_folder.get(folder, [])
-        nearest = min((self._distance(near, file) for file in files), default=None)
-        return [file for file in files if self._distance(near, file) == nearest]
-
-    @staticmethod
-    def _distance(near: SourceFile, file: SourceFile) -> tuple:
-        """Sorts files by how near their game folder is to that of `near`: the more of its path they share, the
-        nearer."""
-        shared = posixpath.commonprefix([near.game_folder.lower().split("/"), file.game_folder.lower().split("/")])
-        return file.picked != near.picked, -len(shared)
+        nearest = min((NearestFile.distance(near, file) for file in files), default=None)
+        return [file for file in files if NearestFile.distance(near, file) == nearest]

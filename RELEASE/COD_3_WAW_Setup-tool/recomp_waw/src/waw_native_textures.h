@@ -38,4 +38,11 @@ bool DecodeFetch(const uint8_t* base, const std::array<uint32_t, 6>& fetch, std:
 void DecodeLevelsFetch(const uint8_t* base, const std::array<uint32_t, 6>& fetch,
                        std::vector<std::vector<uint8_t>>& levels);
 
+// [waw-decomp] 2026-12-14 movies: a one-byte texture's top level (k_8: a Bink plane) as its bytes, `stride` a row (the
+// width rounded up to 8). Eight texels of a row lie together in the tiled surface, so it is read eight at a time;
+// DecodeFetch's way (each texel, four bytes out) took 17 to 32 ms for a movie's four planes. False when it isn't such
+// a texture (then DecodeFetch).
+bool ReadBytePlane(const uint8_t* base, const std::array<uint32_t, 6>& fetch, std::vector<uint8_t>& bytes,
+                   uint32_t& width, uint32_t& height, uint32_t& stride);
+
 }  // namespace waw::native

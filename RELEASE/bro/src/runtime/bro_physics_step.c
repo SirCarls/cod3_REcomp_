@@ -29,6 +29,8 @@
  *     is put back on the bones the animation set this frame. Without it the picture would alternate between a falling
  *     body and its last animation (Call of Duty 3's "ghost", the owner 2026-10-23).
  *   - The physics objects keep where the last step put them, so above 60 they move in 60 Hz steps on screen.
+ *     [waw-decomp/bro1] 2026-12-01 (audit F, PROOF-jitter.md J6) no longer: the server step draws those moved in the
+ *     last update between updates (BRO_PHYSICS_DRAWN_BETWEEN=0: as before).
  *   - The vehicles are put where their bodies are every frame, as the game does once a frame.
  * BRO_PHYSICS_HZ=0: one step a frame with the frame's time, as the game does. */
 #include <stdint.h>
@@ -68,7 +70,12 @@ static void physics_step(float seconds)
 {
     call_with_seconds(RAGDOLL_FROM_ENTITIES, seconds);
     call_with_seconds(PHYS_RUN_FRAME, seconds);
+    /* [waw-decomp/bro1] 2026-12-01 jitter F3: PhysObj_UpdateAll writes each moving object's pose through
+     * G_SetPoseFromPhysics (0x002DDF80), which makes it TR_STATIONARY; what it moved is noted around the call so the
+     * server step draws those between updates too (BRO_PHYSICS_DRAWN_BETWEEN, bro_server_step.c) */
+    bro_server_step_physics_objects(0);
     ngl_call_game(PHYS_OBJECTS_UPDATE, 0, 0);
+    bro_server_step_physics_objects(1);
     call_with_seconds(RAGDOLL_UPDATE_ALL, seconds);
 }
 

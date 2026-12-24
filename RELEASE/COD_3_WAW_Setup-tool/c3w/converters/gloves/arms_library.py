@@ -6,15 +6,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Set
 
 from ..asset_library import AssetLibrary
 from ..camos.camo_file import Camo, CamoFile
+from ..errors import ConversionError
 from .arms import Arms
 from .arms_file import ArmsFile
 
 
 class ArmsLibrary(AssetLibrary):
+    """The game's folder of first-person arms with their pictures, and the list of them."""
     FOLDER_PARTS = ("data", "cod3", "arms")
     INDEX_HEADING = "# first-person arms made from the player's own files: id, name, corners, triangles, pictures\n"
 
@@ -39,14 +41,27 @@ class ArmsLibrary(AssetLibrary):
             self._check_id(key)
             picture_data[key] = camo_file.write(picture)
             camo_file.read(picture_data[key])
+        if self._picture_folder(arms_id).is_symlink():
+            raise ConversionError(f"the folder {self._picture_folder(arms_id)} is a link, and nothing is written there")
+        self._check_room(len(arms_data) + sum(map(len, picture_data.values())))
         for path in self.files_of(arms_id)[1:]:
             if path.stem not in picture_data and not path.is_symlink():
                 path.unlink()                                  # a picture an earlier import had and this one doesn't
         for key, data in picture_data.items():
-            self._write_whole(self._picture_folder(arms_id) / (key + CamoFile.ENDING), data)
-        self._write_whole(self.files_of(arms_id)[0], arms_data)
+            self.write_whole(self._picture_folder(arms_id) / (key + CamoFile.ENDING), data)
+        self.write_whole(self.files_of(arms_id)[0], arms_data)
         self._list(arms_id, name, str(arms.corner_count), str(arms.triangle_count), str(len(pictures)))
         return len(arms_data) + sum(map(len, picture_data.values()))
+
+    def picture_names(self, arms_id: str) -> Set[str]:
+        return {path.stem for path in self.files_of(arms_id)[1:]}
+
+    def read(self, arms_id: str) -> Arms:
+        """Raises ConversionError or OSError when its file is gone or damaged."""
+        return ArmsFile().read(self.files_of(arms_id)[0].read_bytes())
+
+    def read_picture(self, arms_id: str, name: str) -> Camo:
+        return CamoFile().read((self._picture_folder(arms_id) / (name + CamoFile.ENDING)).read_bytes())
 
     def remove(self, arms_id: str) -> None:
         super().remove(arms_id)

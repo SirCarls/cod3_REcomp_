@@ -42,6 +42,9 @@ finally:
     # import gets them with the real Tk.
     for _name in set(sys.modules) - _modules_before:
         sys.modules.pop(_name, None)
+        _package, _dot, _last = _name.rpartition(".")
+        if _package in sys.modules:           # or "from package import" still finds it
+            sys.modules[_package].__dict__.pop(_last, None)
     sys.modules.update(_tk_before)
 
 

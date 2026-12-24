@@ -1,0 +1,47 @@
+# Staged unified patch for Claude review only — NOT applied to recomp/.
+# Shows the exact minimal non-invasive hook points in recomp/ to wire:
+#   1. ModLoader startup scan & load order before FS_Startup / map_packs_mp
+#   2. `.ents` / `.c3sir` / `mp/dlmaps.txt` runtime mod injection
+#   3. F2 > Mods tab (shared between SP cod3 and MP cod3mp)
+#   4. 60 Hz fixed-step ModScriptVm tick in the server update loop
+
+--- a/COD_3_WAW_Setup-tool/recomp/CMakeLists.txt
++++ b/COD_3_WAW_Setup-tool/recomp/CMakeLists.txt
+@@ -210,6 +210,11 @@
+     src/ui/hud_overlay.cpp
++    # [cod3_modtools] Runtime mod loader & F2 > Mods tab (staged in tools/cod3_modtools/staged_recomp/)
++    # ../../tools/cod3_modtools/staged_recomp/mod_manifest.cpp
++    # ../../tools/cod3_modtools/staged_recomp/mod_loader.cpp
++    # ../../tools/cod3_modtools/staged_recomp/mod_script_vm.cpp
++    # ../../tools/cod3_modtools/staged_recomp/f2_mods_tab.cpp
+ )
+--- a/COD_3_WAW_Setup-tool/recomp/mp/CMakeLists.txt
++++ b/COD_3_WAW_Setup-tool/recomp/mp/CMakeLists.txt
+@@ -165,6 +165,11 @@
+     ../src/ui/hud_overlay.cpp
++    # [cod3_modtools] Shared MP runtime mod loader, custom dlmaps, and lobby handshake parity
++    # ../../../tools/cod3_modtools/staged_recomp/mod_manifest.cpp
++    # ../../../tools/cod3_modtools/staged_recomp/mod_loader.cpp
++    # ../../../tools/cod3_modtools/staged_recomp/mod_script_vm.cpp
++    # ../../../tools/cod3_modtools/staged_recomp/f2_mods_tab.cpp
+ )
+--- a/COD_3_WAW_Setup-tool/recomp/src/game/mp/map_packs_mp.cpp
++++ b/COD_3_WAW_Setup-tool/recomp/mp/map_packs_mp.cpp
+@@ -190,6 +190,12 @@
+   // Existing addons.json map_pack scanner...
++  // [cod3_modtools] Merge enabled custom map rows from `cod3::mods::ModLoader::BuildMergedDlmapsText()`
++  // into `userdata/content/mp/dlmaps.txt` (appending cleanly after disc + STFS map packs) before
++  // FUN_82397430 reads `mp\dlmaps.txt`, expose `ModLoader::BuildLobbyHandshakeDigest(true)`
++  // to the MP server browser / join parity check, and mount variants via
++  // `ModLoader::FindPlayableMapVariant(map_id, assets_root)` so stock `base_cod_path` (`mp_merv`,
++  // `ederdam`) stays untouched while overlay `.cod` / `.ents` / `.c3world` load as separate maps.
++  // Custom SP levels are likewise collected via `ModLoader::CollectSpCustomLevels()`.
+--- a/COD_3_WAW_Setup-tool/recomp/src/ui/hud_overlay.cpp
++++ b/COD_3_WAW_Setup-tool/recomp/src/ui/hud_overlay.cpp
+@@ -4625,6 +4625,11 @@
+   if (Has("user_name") && ImGui::BeginTabItem(game::kPlayer)) { ... }
++  // [cod3_modtools] F2 > Mods tab via ImGuiModsUiDrawer wrapping F2ModsTab:
++  // if (ImGui::BeginTabItem("Mods")) {
++  //     mods_tab.Draw(imgui_drawer, local_players::ActiveCount());
++  //     ImGui::EndTabItem();
++  // }

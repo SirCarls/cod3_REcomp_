@@ -1,6 +1,7 @@
 # xplat_find_ngl_vk(<PREFIX> TARGET <target> [DEFINE <macro>] [REQUIRE] [BINARY_DIR <dir>] [HINTS <dir>...])
 # xplat_find_glslc(<out-var> [PREFIX <PREFIX>])
 # xplat_rex_renderdoc_include(<target> <PREFIX>)
+# xplat_load_vulkan_on_first_call(<target>)
 # [rexglue-native-platform-fix] 2026-11-23. One way for every game to build ngl_vk (the native renderer's Vulkan
 # library) into itself: lifted from Call of Duty 3's recomp/CMakeLists.txt (its 11-22 version, acct2-bro), so the
 # other ports get what CoD3 got (finding B1 of the 11-23 platform audit).
@@ -261,5 +262,21 @@ function(xplat_rex_renderdoc_include target prefix)
     else()
         string(TOLOWER "${prefix}" name)
         message(WARNING "${name}: the SDK's renderdoc_app.h wasn't found; the native side's window code won't build")
+    endif()
+endfunction()
+
+# [missing-deps] 2026-12-23 Windows, for a program that links vulkan-1.dll: the DLL is loaded at the program's first
+# call into it, not as the program starts. It comes with the graphics driver, so on a PC without one Windows stopped
+# the program before a line of ours ran, with "vulkan-1.dll was not found" and advice to reinstall the program. Now
+# the program starts, ngl_vk's own load of the DLL fails and the game says what to install. Nothing on Linux.
+function(xplat_load_vulkan_on_first_call target)
+    if(NOT WIN32)
+        return()
+    endif()
+    if(MSVC)
+        target_link_options(${target} PRIVATE "/DELAYLOAD:vulkan-1.dll")
+        target_link_libraries(${target} PRIVATE delayimp)
+    else()
+        target_link_options(${target} PRIVATE "LINKER:--delayload=vulkan-1.dll")
     endif()
 endfunction()

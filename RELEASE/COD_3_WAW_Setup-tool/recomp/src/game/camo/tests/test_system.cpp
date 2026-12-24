@@ -16,11 +16,23 @@ namespace {
 
 const std::string kTiger = "camo_111111111111", kGold = "camo_222222222222";
 
-std::vector<uint8_t> FlatCamo(uint8_t red, uint8_t green, uint8_t blue, float crawl_u, float scale) {
+TestMap FlatMap(MapKind kind, uint8_t red, uint8_t green, uint8_t blue) {
+  return TestPictures::MapOf(kind, PixelFormat::Rgba8, TestPictures::Flat(16, 16, red, green, blue), 16, 16, 1);
+}
+
+// Stripes without a shine of their own, crawling.
+std::vector<uint8_t> TigerCamo() {
   CamoFileBuilder builder;
-  builder.crawl_u = crawl_u, builder.scale = scale;
-  builder.maps.push_back(TestPictures::MapOf(MapKind::Colour, PixelFormat::Rgba8,
-                                             TestPictures::Flat(16, 16, red, green, blue), 16, 16, 1));
+  builder.speeds.pattern.u = 0.5f, builder.scale = 2.0f;
+  builder.maps.push_back(FlatMap(MapKind::Colour, 255, 102, 0));
+  return builder.Bytes();
+}
+
+// Gold as Black Ops makes it: black, and all in the shine.
+std::vector<uint8_t> GoldCamo() {
+  CamoFileBuilder builder;
+  builder.maps.push_back(FlatMap(MapKind::Colour, 0, 0, 0));
+  builder.maps.push_back(FlatMap(MapKind::Specular, 255, 186, 82));
   return builder.Bytes();
 }
 
@@ -33,15 +45,15 @@ struct SystemUnderTest {
   std::unique_ptr<CamoSystem> system;
 
   SystemUnderTest() {
-    folder.WriteCamo(kTiger, FlatCamo(255, 102, 0, 0.5f, 2.0f));
-    folder.WriteCamo(kGold, FlatCamo(204, 204, 51, 0.0f, 1.0f));
+    folder.WriteCamo(kTiger, TigerCamo());
+    folder.WriteCamo(kGold, GoldCamo());
     folder.WriteText("index.tsv", kTiger + "\tTiger\n" + kGold + "\tGold\n");
     system = std::make_unique<CamoSystem>(&maker, folder.path(), [this](const std::string& line) { log.push_back(line); });
     settings.store.cache_bytes = 64 << 20;
   }
 
   // Frames of a sixtieth of a second, the gun asked for in each, until its layer comes (a few seconds at most).
-  bool FramesUntilLayer(int player, const std::string& weapon, GunLayer* layer) {
+  bool FramesUntilLayer(int player, const std::string& weapon, CamoLayer* layer) {
     for (int frame = 0; frame < 5000; ++frame) {
       system->BeginFrame(settings, 1.0 / 60.0);
       if (system->LayerFor(player, weapon, layer)) return true;
@@ -55,26 +67,27 @@ TEST_CASE(a_gun_gets_the_layer_of_its_chosen_camo) {
   SystemUnderTest test;
   test.settings.choices_text = "p1 springfield=" + kTiger + "; p1 *=" + kGold;
   test.settings.strength = 0.75f;
-  GunLayer layer;
+  CamoLayer layer;
   CHECK(run, test.FramesUntilLayer(1, "springfield", &layer));
-  CHECK(run, layer.colour_texture != 0 && test.maker.live().count(layer.colour_texture) == 1);
-  CHECK(run, std::fabs(layer.mean.red - 1.0f) < 1e-5f && std::fabs(layer.mean.green - 0.4f) < 1e-5f &&
-                      layer.mean.blue == 0.0f);
+  CHECK(run, layer.colour != 0 && test.maker.live().count(layer.colour) == 1);
   CHECK(run, layer.scale == 2.0f && layer.strength == 0.75f);
+  // It has a colour map alone: it is paint, and the gun's own shine shows through it.
+  CHECK(run, layer.is_paint && layer.specular == 0 && layer.environment == 0 && layer.glow == 0);
 
   // The crawl follows real time: half a pattern width a second.
-  const float offset_before = layer.offset_u;
+  const float right_before = layer.pattern.right;
   for (int frame = 0; frame < 30; ++frame) test.system->BeginFrame(test.settings, 0.01);
   CHECK(run, test.system->LayerFor(1, "springfield", &layer));
-  CHECK(run, std::fabs((layer.offset_u - offset_before) - 0.15f) < 1e-4f);
+  CHECK(run, std::fabs((layer.pattern.right - right_before) - 0.15f) < 1e-4f);
 
   // Another gun of the same player wears the every-gun choice; another player has no choice.
-  GunLayer other;
+  CamoLayer other;
   CHECK(run, test.FramesUntilLayer(1, "garand", &other));
-  CHECK(run, other.colour_texture != layer.colour_texture && other.scale == 1.0f);
+  CHECK(run, other.colour != layer.colour && other.scale == 1.0f);
+  CHECK(run, !other.is_paint && test.maker.live().count(other.specular) == 1 && other.specular != other.colour);
   test.system->BeginFrame(test.settings, 1.0 / 60.0);
   CHECK(run, !test.system->LayerFor(2, "garand", &other));
-  CHECK(run, test.maker.made_count() == 2);
+  CHECK(run, test.maker.made_count() == 3);   // one map of the one, two of the other
 
   // The log says once which gun wears which camo, however many frames draw it.
   auto lines_saying = [&](const std::string& words) {
@@ -90,7 +103,7 @@ TEST_CASE(a_gun_gets_the_layer_of_its_chosen_camo) {
 
 TEST_CASE(without_a_choice_nothing_is_read_or_drawn) {
   SystemUnderTest test;
-  GunLayer layer;
+  CamoLayer layer;
   for (int frame = 0; frame < 100; ++frame) {
     test.system->BeginFrame(test.settings, 1.0 / 60.0);
     CHECK(run, !test.system->LayerFor(1, "springfield", &layer));
@@ -101,7 +114,7 @@ TEST_CASE(without_a_choice_nothing_is_read_or_drawn) {
 TEST_CASE(the_switch_and_the_strength_turn_the_layer_off) {
   SystemUnderTest test;
   test.settings.choices_text = "p1 *=" + kTiger;
-  GunLayer layer;
+  CamoLayer layer;
   test.settings.on = false;
   for (int frame = 0; frame < 50; ++frame) {
     test.system->BeginFrame(test.settings, 1.0 / 60.0);
@@ -121,22 +134,22 @@ TEST_CASE(the_switch_and_the_strength_turn_the_layer_off) {
 TEST_CASE(a_choice_changes_only_at_the_start_of_a_frame) {
   SystemUnderTest test;
   test.settings.choices_text = "p1 *=" + kTiger;
-  GunLayer tiger, gold, layer;
+  CamoLayer tiger, gold, layer;
   CHECK(run, test.FramesUntilLayer(1, "springfield", &tiger));
   test.settings.choices_text = "p1 *=" + kGold;   // the menu's thread writes the setting ...
-  CHECK(run, test.system->LayerFor(1, "springfield", &layer) && layer.colour_texture == tiger.colour_texture);
+  CHECK(run, test.system->LayerFor(1, "springfield", &layer) && layer.colour == tiger.colour);
   CHECK(run, test.FramesUntilLayer(1, "springfield", &gold));   // ... and the next frames see it
-  CHECK(run, gold.colour_texture != tiger.colour_texture);
+  CHECK(run, gold.colour != tiger.colour);
   // Switching back is instant while the first camo is still cached.
   test.settings.choices_text = "p1 *=" + kTiger;
   test.system->BeginFrame(test.settings, 1.0 / 60.0);
-  CHECK(run, test.system->LayerFor(1, "springfield", &layer) && layer.colour_texture == tiger.colour_texture);
+  CHECK(run, test.system->LayerFor(1, "springfield", &layer) && layer.colour == tiger.colour);
 }
 
 TEST_CASE(wrong_questions_get_no_layer) {
   SystemUnderTest test;
   test.settings.choices_text = "p1 *=" + kTiger;
-  GunLayer layer;
+  CamoLayer layer;
   CHECK(run, test.FramesUntilLayer(1, "springfield", &layer));
   CHECK(run, !test.system->LayerFor(0, "springfield", &layer));
   CHECK(run, !test.system->LayerFor(5, "springfield", &layer));
@@ -150,7 +163,7 @@ TEST_CASE(wrong_questions_get_no_layer) {
 TEST_CASE(the_menu_sees_the_list_and_the_guns_drawn) {
   SystemUnderTest test;
   CHECK(run, test.system->List()->size() == 2 && test.system->List()->at(1).name == "Gold");
-  GunLayer layer;
+  CamoLayer layer;
   test.system->BeginFrame(test.settings, 1.0 / 60.0);
   test.system->LayerFor(1, "springfield", &layer);
   test.system->LayerFor(2, "bar", &layer);
@@ -167,6 +180,29 @@ TEST_CASE(the_menu_sees_the_list_and_the_guns_drawn) {
   CHECK(run, test.system->folder() == test.folder.path());
 }
 
+// The threads that draw a picture can come in any order: the gun in hand is the last picture's, and doesn't depend on it.
+TEST_CASE(the_gun_in_hand_is_the_same_all_through_a_picture) {
+  SystemUnderTest test;
+  CamoLayer layer;
+  const auto next_picture = [&] { test.system->BeginFrame(test.settings, 1.0 / 60.0); };
+  next_picture();
+  test.system->LayerFor(1, "thompson", &layer);
+  test.system->LayerFor(1, "thompson_clip", &layer);
+  test.system->LayerFor(2, "bar", &layer);
+  CHECK(run, test.system->GunInHand(1).empty());
+  next_picture();
+  CHECK(run, test.system->GunInHand(1) == "thompson" && test.system->GunInHand(2) == "bar");
+  test.system->LayerFor(1, "thompson_clip", &layer);   // the other way round
+  test.system->LayerFor(1, "thompson", &layer);
+  CHECK(run, test.system->GunInHand(1) == "thompson");
+  next_picture();
+  CHECK(run, test.system->GunInHand(1) == "thompson" && test.system->GunInHand(2) == "bar");   // 2 showed no gun
+  test.system->LayerFor(1, "springfield", &layer);
+  CHECK(run, test.system->GunInHand(1) == "thompson");   // the new gun counts from the next picture
+  next_picture();
+  CHECK(run, test.system->GunInHand(1) == "springfield" && test.system->GunInHand(3).empty());
+}
+
 // The menu's thread and the drawing thread use the system at the same time.
 TEST_CASE(the_menu_can_ask_while_frames_are_drawn) {
   SystemUnderTest test;
@@ -179,7 +215,7 @@ TEST_CASE(the_menu_can_ask_while_frames_are_drawn) {
       test.system->Rescan();
     }
   });
-  GunLayer layer;
+  CamoLayer layer;
   bool both = false;
   for (int frame = 0; frame < 3000 && !both; ++frame) {
     test.system->BeginFrame(test.settings, 1.0 / 144.0);

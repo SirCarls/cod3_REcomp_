@@ -624,19 +624,36 @@ struct ngl_vk_mesh_draw {
     uint32_t lens_tint_map;
     float lens_color_scale;
     float lens_out_scale[3];
-    /* [acct2-bro] 2026-11-22 Camo lane (CAMO-PACK-PLAN.md: the player's own camo pack on the first-person guns): an
-     * opaque draw (alpha NGL_VK_ALPHA_OPAQUE) with camo_texture set (a 2D texture from ngl_vk_texture or
-     * ngl_vk_texture_levels) is drawn as before and then once more by the camo pass (src/ngl_vk.c draw_camo, its own
-     * pipeline; nothing else's is changed): what the draw left is multiplied by mix(1, the camo's color / its mean
-     * color, strength), so the gun keeps its own light, highlights and shadow and takes the pattern's colors. The
-     * camo is read at the base texture's coordinates x scale + (offset u, offset v), wrapped. camo_params: scale
-     * (above 0, at most 64), offset u, offset v, strength (0 to 1), the mean red, green and blue (0 to 1), unused.
-     * Drawn where its pipeline was made (and its multisampled twin with MSAA), else not at all. camo_texture 0
-     * (memset draws): as before, nothing more is drawn. NGL_VK_CAMO tells a caller that this header has the fields
-     * and ngl_vk_camo_count. */
+    /* A weapon camo painted onto the draw before the light falls on it ([camoconv-1221] 2026-12-22; until then the
+     * finished pixel was multiplied by the camo's pattern, which lost its colors and its shine). For an opaque draw
+     * (alpha NGL_VK_ALPHA_OPAQUE) that doesn't sway (wind); camo_texture 0 (memset draws): no camo.
+     *
+     * The camo's maps are 2D textures of ngl_vk_texture, ngl_vk_texture_levels or ngl_vk_texture_blocks, 0 for one it
+     * doesn't have. They mean what they mean in Black Ops:
+     *   camo_texture              the colors; the alpha says how solid the camo is (1) in front of its glow (0);
+     *   camo_specular_texture     the color of its shine; the alpha how even (1) or mirrorlike (0) the shine is. With
+     *                             it the camo's shine takes the place of the draw's own highlights and reflection;
+     *   camo_environment_texture  how much of the shine shows; the alpha how much light reaches the colors;
+     *   camo_glow_texture         a light of its own behind the camo: two copies of it, multiplied.
+     * All are read at the base texture's coordinates x camo_scale (above 0, at most 64), repeated. What moves is given
+     * as how far it has slid by now, in widths of the picture, to the right and down: camo_slide for the first three
+     * maps, camo_glow_slides for the glow's two copies (the first's right and down, the second's right and down).
+     * camo_strength: how much of the camo shows, above 0 and at most 1. camo_is_paint 1: the draw's own fine detail
+     * (its base texture's scratches and seams) shows through the colors.
+     * A draw whose numbers are outside these is drawn without its camo, and so is every draw on a GPU that binds fewer
+     * than eight descriptor sets. NGL_VK_CAMO tells a caller that this header has ngl_vk_camo_count, NGL_VK_CAMO_PAINT
+     * that it has these fields. */
 #define NGL_VK_CAMO 1
+#define NGL_VK_CAMO_PAINT 1
     uint32_t camo_texture;
-    float camo_params[8];
+    uint32_t camo_specular_texture;
+    uint32_t camo_environment_texture;
+    uint32_t camo_glow_texture;
+    float camo_scale;
+    float camo_slide[2];
+    float camo_glow_slides[4];
+    float camo_strength;
+    uint32_t camo_is_paint;
     /* [acct2-bro] 2026-11-28 proven1128: two marks a port may set on its world's draws, read only while the frame's
      * matching choice below is on (ngl_vk_set_far_fade, ngl_vk_set_world_depth_floor); 0 (memset draws, and every
      * draw of a port that never makes those choices): as before. far_fade 1: dissolved before the far plane.
@@ -914,15 +931,43 @@ struct ngl_vk_mesh_draw {
      * ngl_vk_tail_ready() says so, the first half (draw_meshes' opaque part) draws every draw so marked after all its
      * other draws, in the order given: the NGL_VK_TAIL_WATER ones (with their MSAA twins under MSAA, never written by
      * coverage: their alpha test is the one-sample test), the opaque NGL_VK_TAIL_AFTER ones (as ever: their culling,
-     * their camo after them, their MSAA twins, casting the sun's shadow as before), and the NGL_VK_TAIL_AFTER second
+     * their camo, their MSAA twins, casting the sun's shadow as before), and the NGL_VK_TAIL_AFTER second
      * layers when ngl_vk_set_msaa_layers puts those in the first half; the blended half then leaves out the
      * NGL_VK_TAIL_WATER ones. Every other NGL_VK_TAIL_AFTER blended draw stays in the blended half, after the water as
-     * in the game. 0 (memset draws, every other draw): as before. Last in the struct. NGL_VK_TAIL_DRAW: the field is
-     * here. */
+     * in the game. 0 (memset draws, every other draw): as before. NGL_VK_TAIL_DRAW: the field is here. */
 #define NGL_VK_TAIL_DRAW 1
 #define NGL_VK_TAIL_AFTER 1u
 #define NGL_VK_TAIL_WATER 2u
     uint32_t tail_draw;
+    /* Fog that thins with height, as World at War's vertex shaders make it (read only with a fog start below 0,
+     * the exponential fog). Height is the world's third axis. With fog_thinning above 0 the distance the fog is
+     * taken from is multiplied by (1 - 2^-h) / h, h = fog_thinning x (the corner's height - fog_eye_height) +
+     * 0.000001 (by 1 when that height is within 0.01 of the eye's). fog_distance above 0 fogs every corner as if
+     * it were that far in its direction (a sky). All 0 (memset draws, every other draw): as before. Last in the
+     * struct. NGL_VK_FOG_HEIGHT: the fields are here. */
+#define NGL_VK_FOG_HEIGHT 1
+    float fog_thinning;
+    float fog_eye_height;
+    float fog_distance;
+    /* The draw's lamp for this frame (ngl_vk_set_lamps), from 1; its light is added to the draw's other light. 0
+     * (memset draws, every other draw): no lamp, and drawn as before. Last in the struct. NGL_VK_LAMP_DRAW: the fields
+     * are here.
+     * lamp_share says where the share of the lamp that the game worked out beforehand is, and how it meets the shadow
+     * map: in the lightmap's alpha (NGL_VK_LAMP_SHARE_LIGHTMAP) or by the way n the surface faces, from lamp_baked
+     * (NGL_VK_LAMP_SHARE_NORMAL: lamp_baked[0] + [1..3] . n + [4] n.x n.y + [5] n.y n.z + [6] n.z n.x + [7] n.x n.y n.z,
+     * n the normal along the world's axes divided by its largest part, so on the side of a cube around it: eight
+     * corners blended): with either, the shadow map takes that share's place as far as its strength says. With
+     * NGL_VK_LAMP_SHARE_CONE there is no such share, and it counts as 1 (a pass that adds a lamp's light to a surface
+     * already drawn). The lamp's cone counts with all three. */
+#define NGL_VK_LAMP_DRAW 1
+#define NGL_VK_LAMP_SHARE_LIGHTMAP 0u
+#define NGL_VK_LAMP_SHARE_NORMAL 1u
+#define NGL_VK_LAMP_SHARE_CONE 2u
+    uint32_t lamp;
+    uint32_t lamp_share;
+    float lamp_baked[8];
+    /* Set by ngl_vk itself for a caster of a lamp's shadow map. */
+    uint32_t lamp_caster;
 };
 /* [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 11: ngl_vk_tail_ready: 1 when the pipelines the tail
  * needs exist (with MSAA made: the NGL_VK_TAIL_WATER twins too), so the draws marked tail_draw will be drawn in the
@@ -930,7 +975,7 @@ struct ngl_vk_mesh_draw {
  * drawn in the tail in the last frame. */
 int ngl_vk_tail_ready(void);
 uint32_t ngl_vk_tail_count(void);
-/* [acct2-bro] 2026-11-22 Camo lane: how many camo passes have been drawn since ngl_vk started (for logs and tests) */
+/* How many draws were painted with a camo since ngl_vk started (for logs and tests) */
 uint32_t ngl_vk_camo_count(void);
 /* [acct2-bro] 2026-11-28 proven1128: four choices for the frames to come, each 0 until a port makes it, and 0 is
  * exactly the picture before them (so the other games, which never call these, draw as before).

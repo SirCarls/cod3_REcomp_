@@ -98,7 +98,10 @@ void DumpSunShadowmap(const uint8_t* base, const std::string& file) {
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
   FILE* f = std::fopen(file.c_str(), "wb");
-  const bool ok = f && std::fwrite(base + memory, 1, size, f) == size;
+  // [waw-decomp] 2026-12-07 hi4k: through At (waw_native_layout.h), as LoadGuestWord above: a map in the 0xE0000000
+  // view was
+  // saved from 4 KB early on Windows
+  const bool ok = f && std::fwrite(waw::native::At(base, memory), 1, size, f) == size;
   if (f) std::fclose(f);
   REXLOG_INFO("waw: sun shadow map dump: {:08X} ({} bytes) to {}: {}", memory, size, file, ok ? "saved" : "failed");
 }

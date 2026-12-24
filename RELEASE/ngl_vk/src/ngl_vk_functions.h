@@ -58,7 +58,7 @@
     F(vkDestroyInstance) \
     F(vkEnumeratePhysicalDevices) \
     F(vkGetPhysicalDeviceProperties) \
-    F(vkGetPhysicalDeviceFeatures)  /* [acct2-bro] 2026-11-12: has the GPU samplerAnisotropy (make_device) */ \
+    F(vkGetPhysicalDeviceFeatures)  /* [acct2-bro] 2026-11-12: has the GPU samplerAnisotropy (GpuDevice) */ \
     F(vkGetPhysicalDeviceQueueFamilyProperties) \
     F(vkGetPhysicalDeviceMemoryProperties) \
     F(vkGetPhysicalDeviceFormatProperties) \
@@ -159,6 +159,7 @@
     F(vkCmdResetQueryPool) \
     F(vkCmdBeginQuery) \
     F(vkCmdEndQuery) \
+    F(vkCmdWriteTimestamp) \
     F(vkGetQueryPoolResults)
 
 /* [rexglue-native thread2] 2026-12-07 vkcache: the pipeline cache (core Vulkan; a device without them only goes

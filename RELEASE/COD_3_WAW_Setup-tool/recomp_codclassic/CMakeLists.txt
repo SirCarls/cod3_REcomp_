@@ -28,6 +28,9 @@ if(REXGLUE_CODEGEN)
         IMPORTED_LOCATION_RELEASE "${REXGLUE_CODEGEN}")
 endif()
 
+# [f2-function] 2026-12-08 Call of Duty 3's recomp/src: the shared F2 window (f2/) is built from its own folder.
+set(COD3_RECOMP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/src" CACHE PATH "Call of Duty 3's recomp/src (f2/)")
+
 set(CODCLASSIC_SOURCES
     src/main.cpp
     src/codclassic_app.cpp
@@ -35,9 +38,38 @@ set(CODCLASSIC_SOURCES
     src/game/diagnostics.cpp  # the game's errors (Com_Error) in the port's log
     src/game/film_log.cpp  # a log line per film: its speed against its own frame rate (step 6)
     src/game/frame_rate.cpp  # the frame limit (codclassic_max_fps) before each Com_Frame
+    src/game/codclassic_mouse.cpp  # [bo1-mouse] 2026-12-08 the game's own PC mouse look (raw counts, any frame rate)
     src/game/port_defaults.cpp  # the keyboard pad and the guest vblank rate (SDK settings' defaults)
     src/game/test_start.cpp  # tests: a console command after the first frames (codclassic_debug_start_*)
+    src/game/test_pad.cpp  # tests: controller buttons at set times (codclassic_debug_pad)
+    src/game/test_watch.cpp  # tests: who writes a guest word (codclassic_debug_watch)
+    src/game/test_track.cpp  # tests: the player's position each frame (codclassic_debug_track)
+    src/game/native_census.cpp  # native renderer step 1: back-end census (codclassic_debug_census)
     src/game/x360shared_imports.cpp  # the x360shared.xdl imports: to the module once loaded (PLAN 2c)
+    # [f2-function] 2026-12-08 the F2 settings window shared by every game's port (../recomp/src/f2/), built from its
+    # own folder, the same list as Black Ops'.
+    src/codclassic_f2.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_common.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_accel.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_crosshair_cs2.cpp
+    ${COD3_RECOMP_SRC}/f2/crosshair_cs2_code.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_render_size.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_console.cpp
+    ${COD3_RECOMP_SRC}/ui/problem_log.cpp  # CONSOLE > Problems (an SDK log sink; f2_console.cpp)
+    ${COD3_RECOMP_SRC}/f2/f2_screenshot.cpp  # CONSOLE > Logs > Take a screenshot
+    ${COD3_RECOMP_SRC}/f2/f2_pad.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_rows.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_theme.cpp
+    ${COD3_RECOMP_SRC}/f2/f2_window.cpp
+    # [x360-native-gpu-mem] Shared Xbox 360 native GPU commands & Xenos decoders (../recomp/src/x360_native/gpu/).
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_no_hardware.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_gamma.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_queries.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/d3d_skip_draws.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_texture.cpp
+    ${COD3_RECOMP_SRC}/x360_native/gpu/xenos_vertex.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/native_arena64.cpp
+    ${COD3_RECOMP_SRC}/x360_native/mem/handle_table64.cpp
 )
 
 if(WIN32)
@@ -46,17 +78,45 @@ else()
     add_executable(codclassic ${CODCLASSIC_SOURCES})
 endif()
 
-target_include_directories(codclassic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(codclassic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${COD3_RECOMP_SRC})
 
 # GPU_PLUGINS stages librexgpu-xenos next to the program; it is loaded at start
 # (CodClassicApp::OnPreSetup).
 rexglue_setup_target(codclassic GPU_PLUGINS xenos)
+
+# [f2-function] 2026-12-08 inputkit (the project's inputkit/ folder, the input code every game shares), which the
+# shared F2 window's sensitivity scales use (recomp/src/f2/f2_accel.cpp: inputkit/sens_scale.h), found as Black Ops'
+# project finds it: INPUTKIT_DIR when given; otherwise next to COD3_RECOMP_SRC's COD_3_WAW_Setup-tool/, or 2 up from
+# this folder (a build in place).
+if(NOT INPUTKIT_DIR)
+    foreach(_ik IN ITEMS "${COD3_RECOMP_SRC}/../../../inputkit" "${CMAKE_CURRENT_SOURCE_DIR}/../../inputkit")
+        if(NOT INPUTKIT_DIR AND EXISTS "${_ik}/cmake/Inputkit.cmake")
+            get_filename_component(INPUTKIT_DIR "${_ik}" ABSOLUTE)
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${INPUTKIT_DIR}/cmake/Inputkit.cmake")
+    message(FATAL_ERROR "codclassic: the project's inputkit/ folder wasn't found (INPUTKIT_DIR, next to "
+        "COD3_RECOMP_SRC's tool folder, or 2 up). Configure with -DINPUTKIT_DIR=<project>/inputkit.")
+endif()
+include("${INPUTKIT_DIR}/cmake/Inputkit.cmake")
+inputkit_add_library()
+# [pkg-1215] 2026-12-15 xplat's headers (the project's xplat/, next to inputkit/): xplat/game_title.h, the window
+# title every game shares
+get_filename_component(_xplat_include "${INPUTKIT_DIR}/../xplat/include" ABSOLUTE)
+if(NOT EXISTS "${_xplat_include}/xplat/game_title.h")
+    message(FATAL_ERROR "codclassic: the project's xplat/ folder wasn't found next to inputkit/ (${_xplat_include}).")
+endif()
+target_include_directories(codclassic PRIVATE "${_xplat_include}")
 
 # MinGW: the SDK's entry point is wWinMain, which MinGW's C runtime calls only when the program
 # links with -municode.
 if(MINGW)
     target_link_options(codclassic PRIVATE -municode)
 endif()
+
+# [bo1-mouse] 2026-12-08 the mouse look uses inputkit too (the motion queue and the pointer hold).
+target_link_libraries(codclassic PRIVATE inputkit::inputkit)
 
 # Linux: the SDK links librexruntime.so with an $ORIGIN rpath but doesn't put it next to the
 # program, so copy it there.

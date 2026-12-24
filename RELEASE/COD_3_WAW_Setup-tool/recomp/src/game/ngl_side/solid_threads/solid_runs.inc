@@ -73,7 +73,7 @@ class SolidRuns {
   // game's render job ("old") depend on the solids before. Frames with any of them are made on one thread.
   static bool NeedsOneThread(const SolidFrame& in) {
     return !in.from_game || !g_quiet || g_live_shot || in.flicker_log || in.laps_on || primcensus::On() ||
-           fadewire::Any() || tr8::dual::On() || tr8::n1::On() || tr8::cube::On() || REXCVAR_GET(cod3_debug_ngl_side) ||
+           fadewire::Any() || tr8::dual::On() || tr8::n1::On() || tr8::cube::On() || in.debug_log ||
            REXCVAR_GET(cod3_debug_ngl_side_shadow_game) || REXCVAR_GET(cod3_debug_sway_trace) != 0 ||
            REXCVAR_GET(cod3_debug_sway_continuity) || REXCVAR_GET(cod3_debug_corona_trace) ||
            REXCVAR_GET(cod3_debug_ngl_side_decal_trace) > 0 || REXCVAR_GET(cod3_debug_ngl_side_texture_census) ||

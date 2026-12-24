@@ -260,3 +260,20 @@ registers = ["ctx", "base"]
 address = 0x82142BB0
 name = "cod4_native_tess"
 registers = ["ctx", "base"]
+
+# ---------------------------------------------------------------------------
+# [split-detail] 2026-12-22: full detail for every player of a split screen (../src/cod4_split_screen_detail.cpp).
+# Each hook runs right after the game has asked whether the screen is split, or how many players share it, in a place
+# that only decides detail, and changes only the answer.
+
+# heat haze
+[[midasm_hook]]
+address = 0x8216BE08
+name = "cod4_players_for_detail"
+registers = ["r3"]
+
+# model shadows
+[[midasm_hook]]
+address = 0x82139B34
+name = "cod4_players_for_detail"
+registers = ["r9"]

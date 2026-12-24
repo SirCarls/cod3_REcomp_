@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 6464-6852 of the one-file version): what one mesh draw pushes to the shader; the shadow, camo and grass draws. */
+/* Part of ngl_vk.cpp (included there, in order; lines 6464-6852 of the one-file version): what one mesh draw pushes to the shader; the shadow and grass draws. */
 
 /* The flags word of a mesh draw's push constants (mesh.frag's SCENE_LIGHT and the rest) */
 #define PUSH_SCENE_LIGHT        1u      /* lit by the scene's lights, not the fixed one */
@@ -25,9 +25,10 @@
 #define PUSH_METAL_SUM          0x00800000u /* batch 9: CoD3's cdAirplaneMetal (ngl_vk.h metal_sum); read by mesh.frag */
 #define PUSH_SIMPLE_FOG         0x01000000u /* [rexglue-native thread2 helper oldclasses] 2026-12-08 batch 10: CoD3's
                                              * cdSimple (ngl_vk.h simple_fog); read by mesh.frag */
+#define PUSH_LAMP               0x02000000u /* lit by a lamp too (ngl_vk.h ngl_vk_set_lamps); read by mesh.frag */
 /* [waw-decomp] 2026-11-24 (proposal): the slot took bits 16-28 (then corner_alpha 2 bit 29, proven1128's far fade bit
  * 30). [rexglue-native thread2] 2026-12-01 drawcut v4: the slot's number is the draw's first instance (a whole word),
- * corner_alpha 2 and the far fade are marks in the slot: bits 16-30 are free. */
+ * corner_alpha 2 and the far fade are marks in the slot: bits 26-30 are free. */
 #define PUSH_BILLBOARD          0x80000000u /* [rexglue-native-world] 2026-11-11 w1: a card turned to face the view
                                              * (ngl_vk.h billboard); read by mesh.vert, which clears it before
                                              * handing the flags on (drawcut v4: kept here, the flags' only
@@ -163,10 +164,10 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
      * second texture's CLAMP in the second light word's top two bits (packed_toward leaves them 0, unpacked_toward
      * never reads them), only where that texture fills set 1 (draw_meshes' `mixed`) and only for CLAMP, so every
      * other draw's push words are as before; mesh.frag's blend_addressed then reads it unwrapped. The set itself
-     * needs no change: addressed_set and sampled_set give CLAMP the texture's edge-clamping set already. */
+     * needs no change: DrawAddressing and DrawSampling give CLAMP the texture's edge-clamping set already. */
     if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG &&
-        ((d->address >> NGL_VK_ADDRESS_AT_BLEND_TEXTURE) & 3u) == NGL_VK_ADDRESS_CLAMP && d->texture &&
-        d->texture <= vk.texture_count && d->blend_texture && d->blend_texture <= vk.texture_count)
+        ((d->address >> NGL_VK_ADDRESS_AT_BLEND_TEXTURE) & 3u) == NGL_VK_ADDRESS_CLAMP &&
+        renderer.textures.has(d->texture) && renderer.textures.has(d->blend_texture))
         push[25] |= NGL_VK_ADDRESS_CLAMP << 30;
     if (d->lit)
         flags |= PUSH_SCENE_LIGHT | more << PUSH_MORE_LIGHTS_SHIFT | (d->light_saturate ? PUSH_HELD : 0u);
@@ -190,7 +191,9 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
         flags |= PUSH_SIMPLE_FOG;
     if (d->wheel_mark)      /* oldclasses batch 5 (ngl_vk.h wheel_mark) */
         flags |= PUSH_WHEEL_MARK;
-    if (d->blended_cull && d->alpha == NGL_VK_ALPHA_BLEND)  /* oldclasses batch 7 (ngl_vk.h blended_cull) */
+    if (d->lamp)
+        flags |= PUSH_LAMP;
+    if (d->blended_cull && (d->alpha == NGL_VK_ALPHA_BLEND || d->lamp_caster))  /* (ngl_vk.h blended_cull) */
         flags |= d->cull == NGL_VK_CULL_CW ? PUSH_DROP_CW : d->cull == NGL_VK_CULL_CCW ? PUSH_DROP_CCW : 0u;
     /* [waw-decomp] 2026-11-24 (proposal) corner_alpha 2 and [acct2-bro] proven1128 (2) far_fade: [rexglue-native
      * thread2] 2026-12-01 drawcut: in the draw's slot (put_tests, DRAW_MARK_*) */
@@ -200,7 +203,7 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
      * alpha_test_func) are in its slot (resolve_tests, put_tests), no longer in the fourth light's color, which a
      * fourth light filled; mesh.frag takes the far fade only while the far is set (shadow.fades.y), as this did */
     push[23] = flags;
-    vkCmdPushConstants(vk.commands, vk.mesh_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, push);
+    vkCmdPushConstants(renderer.commands.buffer(), vk.mesh_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, push);
 }
 
 /* The sun's shadow map, before the main pass: cleared to the far end, then (with a sun's shadow this frame) every
@@ -219,13 +222,28 @@ static void push_mesh_draw(const struct ngl_vk_mesh_draw *d, uint32_t mode)
  * reads it (its addressing and its game's filter); 0 (proof switch, ngl_vk_debug_shadow_addressing): every caster
  * wrapped by shadow.frag through the texture's own set, as before */
 static int shadow_addressing_on = 1;
-static VkDescriptorSet sampled_set(uint32_t n, uint32_t byte, uint32_t code, int border, VkDescriptorSet fallback);
-static VkDescriptorSet addressed_set(uint32_t n, uint32_t code, int border, VkDescriptorSet fallback);
 static uint32_t address_code(const struct ngl_vk_mesh_draw *d, int at);
 
 void ngl_vk_debug_shadow_addressing(int on)
 {
     shadow_addressing_on = on != 0;
+}
+
+/* A shadow caster's base texture's set as draw_meshes gives it (the draw's own addressing and filter), so a clamped or
+ * bordered cut-out casts the shape it shows; shadow.frag wraps only what the color pass wraps ([rexglue-native
+ * thread2] 2026-12-01 weapon-p1, F4c). untextured: the set of a caster without a texture. */
+static VkDescriptorSet caster_texture_set(const struct ngl_vk_mesh_draw *d, VkDescriptorSet untextured)
+{
+    const VkDescriptorSet plain = renderer.textures.has(d->texture) ? renderer.textures.set(d->texture) : untextured;
+
+    if (!shadow_addressing_on || !renderer.textures.has(d->texture))
+        return plain;
+    if (d->sampling_tag == NGL_VK_SAMPLING_TAG)
+        return renderer.draw_sampling.set_for(d->texture, d->sampling[NGL_VK_SAMPLING_AT_TEXTURE],
+                                              address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), true, plain);
+    if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG)
+        return renderer.draw_addressing.set_for(d->texture, address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), true, plain);
+    return plain;
 }
 
 static void draw_shadow(void)
@@ -234,8 +252,7 @@ static void draw_shadow(void)
     VkClearValue clear;
     VkViewport view = { 0.0f, 0.0f, (float)SHADOW_SIZE, (float)SHADOW_SIZE, 0.0f, 1.0f };
     VkRect2D whole = { { 0, 0 }, { SHADOW_SIZE, SHADOW_SIZE } };
-    VkDeviceSize no_offset = 0;
-    VkDescriptorSet untextured = vk.texture_count ? vk.textures[1].set : vk.set;
+    const VkDescriptorSet untextured = untextured_set();
 
     clear.depthStencil.depth = 1.0f;
     clear.depthStencil.stencil = 0;
@@ -250,37 +267,27 @@ static void draw_shadow(void)
         if (!live && (vk.shadow_cleared >> map & 1u))
             continue;
         pass.framebuffer = vk.shadow_framebuffers[map];
-        vkCmdBeginRenderPass(vk.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBeginRenderPass(renderer.commands.buffer(), &pass, VK_SUBPASS_CONTENTS_INLINE);
         if (live && vk.draw_count) {
-            vkCmdSetViewport(vk.commands, 0, 1, &view);
-            vkCmdSetScissor(vk.commands, 0, 1, &whole);
-            vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_shadow_pipeline);
-            vkCmdBindVertexBuffers(vk.commands, 0, 1, &vk.mesh_corners, &no_offset);
-            vkCmdBindIndexBuffer(vk.commands, vk.mesh_indices, 0, VK_INDEX_TYPE_UINT16);
-            vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
+            vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &view);
+            vkCmdSetScissor(renderer.commands.buffer(), 0, 1, &whole);
+            vkCmdBindPipeline(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_shadow_pipeline);
+            vkCmdSetDepthBias(renderer.commands.buffer(), SUN_CASTER_BIAS, 0.0f, SUN_CASTER_SLOPE_BIAS);
+            renderer.geometry.bind();
+            vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 3, 1,
                                     &vk.shadow_set, 0, NULL);
             for (uint32_t i = 0; i < vk.draw_count; i++) {
                 const struct ngl_vk_mesh_draw *d = &vk.draws[i];
-                int textured = d->texture && d->texture <= vk.texture_count;
-                VkDescriptorSet set = textured ? vk.textures[d->texture].set : untextured;
+                VkDescriptorSet set;
                 struct ngl_vk_mesh_draw caster;
 
-                if (!d->shadow_caster || sun_map_of(d->shadow_caster) != map || !d->mesh || d->mesh > vk.mesh_count ||
+                if (!d->shadow_caster || sun_map_of(d->shadow_caster) != map || !renderer.meshes.has(d->mesh) ||
                     d->alpha == NGL_VK_ALPHA_BLEND)
                     continue;
-                /* [rexglue-native thread2] 2026-12-01 weapon-p1 (F4c): the base texture's set as draw_meshes gives
-                 * it (the draw's own addressing and filter), so a clamped or bordered cut-out casts the shape it
-                 * shows; shadow.frag wraps only what the color pass wraps (the address bits pushed below) */
-                if (shadow_addressing_on && textured) {
-                    if (d->sampling_tag == NGL_VK_SAMPLING_TAG)
-                        set = sampled_set(d->texture, d->sampling[NGL_VK_SAMPLING_AT_TEXTURE],
-                                          address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), 1, set);
-                    else if ((d->address & 0xFFFF0000u) == NGL_VK_ADDRESS_TAG)
-                        set = addressed_set(d->texture, address_code(d, NGL_VK_ADDRESS_AT_TEXTURE), 1, set);
-                }
+                set = caster_texture_set(d, untextured);
                 if (set != bound) {
-                    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0, 1, &set,
-                                            0, NULL);
+                    vkCmdBindDescriptorSets(renderer.commands.buffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout,
+                                            0, 1, &set, 0, NULL);
                     bound = set;
                 }
                 caster = *d;
@@ -289,15 +296,10 @@ static void draw_shadow(void)
                 if (!shadow_addressing_on)
                     caster.address = 0;     /* [thread2 weapon-p1] proof: no address bits, shadow.frag wraps */
                 push_mesh_draw(&caster, 0);
-                vkCmdDrawIndexed(vk.commands,
-                                 d->index_count && d->index_count < vk.meshes[d->mesh].index_count
-                                     ? d->index_count : vk.meshes[d->mesh].index_count,
-                                 1, vk.meshes[d->mesh].first_index,
-                                 (int32_t)(d->corners ? d->corners - 1u : vk.meshes[d->mesh].first_corner),
-                                 i + 1u);  /* drawcut v4: its slot (its shadow bits there: put_tint) */
+                renderer.meshes.draw(*d, i + 1u);   /* drawcut v4: its slot (its shadow bits there: put_tint) */
             }
         }
-        vkCmdEndRenderPass(vk.commands);
+        vkCmdEndRenderPass(renderer.commands.buffer());
         vk.shadow_cleared |= 1u << map;
     }
 }
@@ -316,58 +318,12 @@ static VkRect2D draw_scissor(const struct ngl_vk_mesh_draw *d)
     return scissor_within(d->scissor_x, d->scissor_y, d->scissor_width, d->scissor_height);
 }
 
-/* [acct2-bro] 2026-11-22 Camo lane: the camo pass over the opaque draw d (ngl_vk.h camo_texture), right after d was
- * drawn in draw_meshes' opaque loop: the pipeline for d's culling (its MSAA twin while the twins are in the
- * pipelines' places), the camo in set 0, its numbers in the push constants after d's matrix (push_mesh_draw has just
- * pushed d's; camo.vert reads the matrix and these), d's own indices and corners. Nothing is drawn for a camo that
- * isn't a 2D texture of this frame's, for numbers that aren't sane (scale above 0 and at most 64, strength above 0)
- * or without the pipeline. Then *pipeline is emptied and set 0 marked unbound, so the next draw binds its own again
- * (the other sets keep theirs: the same layout). */
-static void draw_camo(const struct ngl_vk_mesh_draw *d, VkPipeline *pipeline, VkDescriptorSet *bound)
-{
-    const int k = d->cull == NGL_VK_CULL_CW ? 1 : d->cull == NGL_VK_CULL_CCW ? 2 : 0;
-    const VkPipeline camo = vk.msaa_swapped ? vk.camo_msaa_pipeline[k] : vk.camo_pipeline[k];
-    float params[8];
-
-    if (d->alpha != NGL_VK_ALPHA_OPAQUE || !d->camo_texture || d->camo_texture > vk.texture_count ||
-        vk.textures[d->camo_texture].cube || !camo || !d->mesh || d->mesh > vk.mesh_count)
-        return;
-    for (int i = 0; i < 8; i++) {   /* finite and in range, or not drawn (no math.h here: NaN fails x == x) */
-        const float x = d->camo_params[i];
-
-        if (!(x == x) || x < -1e4f || x > 1e4f)
-            return;
-        params[i] = x;
-    }
-    if (!(params[0] > 0.0f) || params[0] > 64.0f || !(params[3] > 0.0f))
-        return;
-    params[3] = params[3] > 1.0f ? 1.0f : params[3];
-    for (int i = 4; i < 7; i++)
-        params[i] = params[i] < 1.0f / 255.0f ? 1.0f / 255.0f : params[i] > 1.0f ? 1.0f : params[i];
-    params[7] = 0.0f;
-    vkCmdBindPipeline(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, camo);
-    /* [rexglue-native thread2] 2026-12-01 weapon-p1: none (0), or the old step toward the eye (proof switch) */
-    vkCmdSetDepthBias(vk.commands, camo_bias_on ? toward_eye_bias() : 0.0f, 0.0f, 0.0f);
-    vkCmdBindDescriptorSets(vk.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.mesh_layout, 0, 1,
-                            &vk.textures[d->camo_texture].set, 0, NULL);
-    vkCmdPushConstants(vk.commands, vk.mesh_layout, VK_SHADER_STAGE_VERTEX_BIT, 16 * sizeof(float), sizeof params,
-                       params);
-    vkCmdDrawIndexed(vk.commands,
-                     d->index_count && d->index_count < vk.meshes[d->mesh].index_count
-                         ? d->index_count : vk.meshes[d->mesh].index_count,
-                     1, vk.meshes[d->mesh].first_index,
-                     (int32_t)(d->corners ? d->corners - 1u : vk.meshes[d->mesh].first_corner), 0);
-    *pipeline = VK_NULL_HANDLE;
-    bound[0] = VK_NULL_HANDLE;
-    vk.camo_count++;
-}
-
 /* [acct2-bro] 2026-11-28 proven1128 (5): the meshes' viewport for the pass being recorded, set and kept (so a draw
  * of the world can take it with its depth floor, ngl_vk_set_world_depth_floor) */
 static void mesh_viewport(const VkViewport *view)
 {
     vk.mesh_view = *view;
-    vkCmdSetViewport(vk.commands, 0, 1, view);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, view);
 }
 
 /* [acct2-bro] 2026-11-28 proven1128 (5): the grass is the world's: with a world depth floor it is drawn through the
@@ -381,9 +337,9 @@ static int draw_grass_floored(float *floor_now)
     if (!(vk.world_floor > 0.0f))
         return draw_grass();
     banded.minDepth = vk.world_floor;
-    vkCmdSetViewport(vk.commands, 0, 1, &banded);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &banded);
     drew = draw_grass();
-    vkCmdSetViewport(vk.commands, 0, 1, &vk.mesh_view);
+    vkCmdSetViewport(renderer.commands.buffer(), 0, 1, &vk.mesh_view);
     if (floor_now)
         *floor_now = 0.0f;
     return drew;

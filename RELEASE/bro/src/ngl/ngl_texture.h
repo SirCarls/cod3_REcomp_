@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 /* nglTexture_Lock's part the game depends on: fills the texture's locked rectangle (pitch and pixel pointer). */
+/* [waw-decomp/bro1] 2026-12-01 a buffer per locked texture, sized to it; the "last lock" below is the last picture
+ * (a texture of 320 x 240 or more). BRO_TEXLOCK_LEGACY=1: one 8 MB buffer, any lock. */
 void ngl_texture_lock(uint32_t texture);
 
 /* The guest buffer, size and pitch the last lock handed out, for showing what the game wrote there. 0 before the

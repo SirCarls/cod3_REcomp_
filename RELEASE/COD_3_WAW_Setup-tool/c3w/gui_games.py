@@ -378,6 +378,8 @@ class Games:
         self.v_bro_hd_build = tk.BooleanVar(value=s.get("bro_hd_build") is True)
         self.v_bro_hd_status = tk.StringVar(value="")
         self.v_bro_language = tk.StringVar()   # [setup-layout] 2026-11-25 (bro.LANGUAGES)
+        if not hasattr(self, "v_clear_lift_cache"):
+            self.v_clear_lift_cache = tk.BooleanVar(value=False)   # shared by Big Red One's and Finest Hour's tabs
         self._bro_set_play(play)
         self.v_bro_status = tk.StringVar(value="")
         self.v_bro_play_reason = tk.StringVar(value="")

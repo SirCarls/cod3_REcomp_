@@ -9,32 +9,28 @@
 #include <vector>
 
 #include "game/camo/camo_file.h"
+#include "game/camo/camo_maps.h"
+#include "game/camo/camo_speeds.h"
 #include "game/camo/gpu_picture.h"
 #include "game/camo/picture_preparer.h"
 
 namespace cod3::camo {
 
-// One camo ready for the drawing thread to turn into textures. Only the colour map is here: the renderer's camo pass
-// draws the pattern's colour over the gun and nothing else, so a file's specular and environment maps are checked
-// with the rest of the file but not loaded.
+// One camo ready for the drawing thread to turn into textures. A map it has not is a picture without levels.
 struct PreparedCamo {
-  std::vector<GpuPicture> colour_frames;   // one picture, or a flip book's frames in order
-  MeanColour mean;                         // of the colour map (of all frames together for a flip book)
-  float crawl_u = 0, crawl_v = 0, scale = 1;
-  float frames_per_second = 0;
+  CamoMaps<GpuPicture> maps;
+  CamoSpeeds speeds;
+  float scale = 1;
 
   uint64_t Bytes() const;
-  // One line for the log: the size and form the renderer gets, e.g. "2048 x 2048 as BC1 blocks, 12 levels, 2.7 MB".
+  // One line for the log: the size and form in which the renderer gets each map, the colour map first, such as
+  // "2048 x 2048 as BC1 blocks, 12 levels, 2.7 MB; specular 1024 x 1024 as BC3 blocks, 11 levels, 1.3 MB".
   std::string Description() const;
 };
 
-// What a file's picture is for. The camo layer is weighed by the pattern's mean colour, so a camo's picture may not
-// be black. A glove's picture is drawn as it is and may be as dark as it likes.
-enum class PictureUse { GunPattern, GlovePicture };
-
 class CamoLoader {
  public:
-  explicit CamoLoader(const PrepareRules& rules, PictureUse use = PictureUse::GunPattern) : rules_(rules), use_(use) {}
+  explicit CamoLoader(const PrepareRules& rules) : rules_(rules) {}
 
   // False, with one short sentence in `why`, when the file can't be used.
   bool LoadFile(const std::filesystem::path& path, PreparedCamo* camo, std::string* why) const;
@@ -45,9 +41,7 @@ class CamoLoader {
                             std::string* why);
 
  private:
-  static MeanColour MeanOfColourMaps(const CamoFile& file);
   const PrepareRules rules_;
-  const PictureUse use_;
 };
 
 }  // namespace cod3::camo

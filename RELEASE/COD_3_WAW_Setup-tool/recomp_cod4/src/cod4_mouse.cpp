@@ -60,6 +60,10 @@ REXCVAR_DEFINE_BOOL(cod4_mouse_resample, true, "cod4",
 
 REXCVAR_DECLARE(bool, mnk_mode);
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the 8 kHz proof's log (MouseAudit below; console or toml only, no F2 row)
+REXCVAR_DEFINE_BOOL(cod4_debug_mouse_audit, false, "cod4",
+                    "Debug: log the mouse counts added, taken and handed to the game once a second (no F2 row)");
+
 namespace cod4::mouse {
 
 namespace {
@@ -72,10 +76,69 @@ constexpr int64_t kInGameWindowNs = 1'500'000'000;
 std::atomic<int64_t> g_last_read_ns{0};
 // Motion not yet handed to the game (window thread -> the game's reads). [input-port] 2026-11-24
 inputkit::mouse::MotionQueue g_motion;
+// [overnight-1215] 2026-12-15 A menu has the keys (the game's key catchers, read by the game's thread at each mouse
+// read below). The PC game gives the mouse to the menu then and adds nothing to the counts; here the pointer stayed
+// held and the view turned behind the pause menu, since the game goes on reading the mouse there. As World at War's
+// port asks waw::keys::MenuTakesKeys.
+std::atomic<const uint8_t*> g_base{nullptr};  // [overnight-1215] guest memory, set at the first read
+bool MenuHasKeys();  // below, with the addresses
 
 int64_t NowNs() { return Clock::now().time_since_epoch().count(); }
 
+// [waw-decomp] 2026-12-08 mouse8k m1: the mouse's counts in and out, for the 8 kHz proof (console or toml only, no
+// F2 row): added (each event, after f2_accel, into the queue), taken (what the queue gave each read), written (whole
+// counts handed to the game, the test mouse's included) and the carry; once a second while anything moves. Sum in,
+// sum out: added = taken + what the queue still holds, taken = written + carry.
+namespace {
+struct MouseAudit {
+  std::mutex lock;
+  double added_x = 0.0, added_y = 0.0, taken_x = 0.0, taken_y = 0.0, carry_x = 0.0, carry_y = 0.0;
+  int64_t written_x = 0, written_y = 0, events = 0, reads = 0, last_log_ns = 0, logged_events = -1;
+};
+MouseAudit g_audit;
+void AuditAdd(float dx, float dy) {
+  if (!REXCVAR_GET(cod4_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.added_x += dx;
+  g_audit.added_y += dy;
+  ++g_audit.events;
+}
+void AuditTake(float fx, float fy, float carry_x, float carry_y) {
+  if (!REXCVAR_GET(cod4_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  g_audit.taken_x += fx;
+  g_audit.taken_y += fy;
+  g_audit.carry_x = carry_x;
+  g_audit.carry_y = carry_y;
+  ++g_audit.reads;
+}
+void AuditWritten(int32_t dx, int32_t dy, int64_t now_ns) {
+  if (!REXCVAR_GET(cod4_debug_mouse_audit)) return;
+  std::lock_guard<std::mutex> hold(g_audit.lock);
+  MouseAudit& a = g_audit;
+  a.written_x += dx;
+  a.written_y += dy;
+  if (now_ns - a.last_log_ns < 1000000000 || a.events == a.logged_events) return;
+  a.last_log_ns = now_ns;
+  a.logged_events = a.events;
+  // [waw-decomp] 2026-12-14 and the queue's own totals, in its units: in = taken + cleared + waiting (cleared: dropped
+  // on purpose by ClearMotion when the mouse is taken or let go; runs cod4-w144k8 and w20k8r lost 88 and 189 counts)
+  const auto q = g_motion.GetStats();
+  REXLOG_INFO("cod4: mouse queue: in {},{} taken {},{} cleared {},{} dropped {},{}", q.in_x, q.in_y, q.taken_x,
+              q.taken_y, q.cleared_x, q.cleared_y, q.dropped_x, q.dropped_y);
+  REXLOG_INFO("cod4: mouse audit: added {:.3f},{:.3f} ({} events) taken {:.3f},{:.3f} written {},{} carry "
+              "{:.3f},{:.3f} reads {}", a.added_x, a.added_y, a.events, a.taken_x, a.taken_y, a.written_x,
+              a.written_y, a.carry_x, a.carry_y, a.reads);
+}
+}  // namespace
+
+void ClearMotion() { g_motion.Clear(); }
+
 void AddMotion(float dx, float dy) {
+  if (MenuHasKeys()) {  // [overnight-1215] the menu's motion, never the view's
+    ClearMotion();
+    return;
+  }
   // [f2-menus] 2026-11-11 03:20 mouse acceleration and the sensitivity randomizer inside the game (f2_accel,
   // f2_sens_random; both off by default, and then this changes nothing): each mouse event's counts with the time
   // since the event before it, so a flick comes out the same at any frame rate. Mouse events come on one thread.
@@ -86,6 +149,7 @@ void AddMotion(float dx, float dy) {
     last_ns = now;
     f2::accel::Apply(&dx, &dy, ms);
   }
+  AuditAdd(dx, dy);  // [waw-decomp] 2026-12-08 mouse8k m1
   g_motion.Add(dx, dy, NowNs(), REXCVAR_GET(cod4_mouse_resample));
 }
 
@@ -110,8 +174,6 @@ void StartTestMouseOnce() {
   }).detach();
 }
 
-void ClearMotion() { g_motion.Clear(); }
-
 bool InGame() { return NowNs() - g_last_read_ns.load(std::memory_order_relaxed) < kInGameWindowNs; }
 
 }  // namespace
@@ -135,7 +197,8 @@ void Listener::OnMouseDown(rex::ui::MouseEvent& e) {
 
 void Listener::UpdateCapture() {
   if (!window) return;
-  const bool want = Enabled() && InGame() && window->HasFocus() &&
+  const bool want = Enabled() && InGame() && !MenuHasKeys() &&
+                    window->HasFocus() &&
                     cod4::f2ui::GameGetsInput();  // [f2-menus] not while the F2 window (or an SDK window) is in use
   // Motion from before the switch belongs to the menu, not to the view.
   if (capture_.Update(window, want, "cod4")) ClearMotion();
@@ -155,12 +218,19 @@ constexpr uint32_t kMouseDx = 152768;
 constexpr uint32_t kMouseDy = 152776;
 constexpr uint32_t kMouseIndex = 152784;
 constexpr uint32_t kFrameMsec = 0x82435738u;
+// [overnight-1215] 2026-12-15 clientUIActive of local client 0, its key catchers (36 bytes a local client). Read in
+// cod4mp's own code: CL_KeyEvent 0x822D61C0 tests (&0x82435778)[local client x 9] & 0x10 before the menus get a key.
+constexpr uint32_t kKeyCatchers = 0x82435778u;
 #else
 constexpr uint32_t kMouseDx = 51520;
 constexpr uint32_t kMouseDy = 51528;
 constexpr uint32_t kMouseIndex = 51536;
 constexpr uint32_t kFrameMsec = 0x824A436Cu;
+// [overnight-1215] 2026-12-15 the key catchers. Read in the campaign's own code: CL_KeyEvent 0x822CE630 tests
+// 0x824EA224 & 0x10 before the menus get a key, and opening a menu sets it ("& 1 | 0x10", twice in 0x822C....).
+constexpr uint32_t kKeyCatchers = 0x824EA224u;
 #endif
+constexpr uint32_t kCatcherMenu = 0x10;  // a menu has the keys (World at War's has the same bit, waw_keys.h)
 // The turn test compares 64 KB of clientActive_t around the mouse slots before and after CL_MouseMove (once a
 // usercmd): the view angles come just after the slots (+84 in the campaign), and cod4mp's slots are past the first
 // 64 KB of its larger clientActive_t, so the window starts 32 KB before them.
@@ -218,6 +288,18 @@ bool NearStack(uint32_t pointer, uint32_t sp) { return pointer >= sp && pointer 
 
 }  // namespace
 
+namespace cod4::mouse {
+namespace {
+// [overnight-1215] 2026-12-15 Asked live, at every mouse event. A paused campaign stops reading the mouse, so a flag
+// set at the reads stayed clear, and the counts waited behind the menu and turned the view when it closed (Call of
+// Duty 4's killhouse: 10 s of a 1000 Hz test mouse came out as one turn of about 1100 degrees).
+bool MenuHasKeys() {
+  const uint8_t* base = g_base.load(std::memory_order_acquire);
+  return base && (LoadBe32(base, kKeyCatchers) & kCatcherMenu) != 0;
+}
+}  // namespace
+}  // namespace cod4::mouse
+
 namespace {
 
 // CL_GetMouseMovement(cl, &mx, &my): the host's counts go into the current slot first; `game` runs the game's own.
@@ -231,6 +313,14 @@ void GetMouseMovement(Ctx& ctx, uint8_t* base, Game game) {
     return;
   }
   g_client_active.store(cl, std::memory_order_relaxed);
+  // [overnight-1215] 2026-12-15 a menu has the keys: the mouse is the menu's. Nothing is added to the game's counts,
+  // and nothing waits in the queue to turn the view when the menu closes.
+  g_base.store(base, std::memory_order_release);
+  if (MenuHasKeys() || !cod4::f2ui::GameGetsInput()) {  // nor while the F2 window is in use
+    ClearMotion();
+    game();
+    return;
+  }
   const uint32_t mx_ptr = ctx.r4.u32;
   const uint32_t my_ptr = ctx.r5.u32;
   const uint32_t sp = ctx.r1.u32;
@@ -243,12 +333,14 @@ void GetMouseMovement(Ctx& ctx, uint8_t* base, Game game) {
     static float carry_x = 0.0f, carry_y = 0.0f;  // the game's thread only
     float fx = 0.0f, fy = 0.0f;
     g_motion.Take(NowNs(), &fx, &fy);
+    const float taken_x = fx, taken_y = fy;  // [waw-decomp] 2026-12-08 mouse8k m1
     fx += carry_x;
     fy += carry_y;
     dx = static_cast<int32_t>(std::trunc(fx));
     dy = static_cast<int32_t>(std::trunc(fy));
     carry_x = fx - float(dx);
     carry_y = fy - float(dy);
+    AuditTake(taken_x, taken_y, carry_x, carry_y);
   }
   const DebugCounts debug = ReadDebugCounts();
   if (debug.on) {
@@ -277,6 +369,7 @@ void GetMouseMovement(Ctx& ctx, uint8_t* base, Game game) {
     const uint32_t slot = (LoadBe32(base, cl + kMouseIndex) & 1u) * 4u;
     StoreBe32(base, cl + kMouseDx + slot, LoadBe32(base, cl + kMouseDx + slot) + uint32_t(dx));
     StoreBe32(base, cl + kMouseDy + slot, LoadBe32(base, cl + kMouseDy + slot) + uint32_t(dy));
+    AuditWritten(dx, dy, NowNs());  // [waw-decomp] 2026-12-08 mouse8k m1
   }
 
   // [f2-menus] 04:00 the test mouse: the counts handed to the game each second (the same at any frame rate).

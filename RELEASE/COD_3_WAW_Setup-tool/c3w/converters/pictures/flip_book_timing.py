@@ -11,6 +11,7 @@ from ..safety_limits import SafetyLimits
 
 
 class FlipBookTiming:
+    """Turns frames that are each shown for a time of their own into evenly timed ones."""
     TICKS_A_SECOND = 100     # a .gif counts in hundredths of a second
 
     def __init__(self, durations: List[int], most_frames: int) -> None:

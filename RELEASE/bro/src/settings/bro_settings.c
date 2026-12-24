@@ -24,6 +24,7 @@
  * comments kept (bro_settings_save). The known keys below also get the ones bro/config/bro.toml has had since
  * 11-08 (they were left out when read from the file) and the window's own [interface] keys. */
 #include "bro_settings.h"
+#include "bro_path.h"       /* UTF-8 paths, the save's one-step replace [waw-decomp/bro1] 2026-12-07 */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -38,8 +39,8 @@
 
 #define MAX_SETTINGS   512     /* [f2-menus] 128 -> 512: [cvars] (the game's own, as the F2 window keeps them) */
 #define KEY_CHARS      64
-#define VALUE_CHARS    256
-#define LINE_CHARS     512
+#define VALUE_CHARS    1024    /* [waw-decomp/bro1] 2026-12-07 was 256: crosshair.player1 */
+#define LINE_CHARS     1280    /* [waw-decomp/bro1] 2026-12-07 was 512: its line */
 #define FILE_VERSION   1
 
 /* Every key the port reads; the others are reported once. Keep in step with bro/config/bro.toml. */
@@ -50,6 +51,7 @@ static const char *const known_keys[] = {
     "display.monitor",      /* [rexglue-native-monitor] 2026-11-16: the display the window opens on (ngl_present.c) */
     "input.dead_zone", "input.raw_mouse", "input.mouse_sensitivity", "input.mouse_scale_x", "input.mouse_scale_y",
     "input.invert_y", "input.mouse_speed",
+    "input.m_yaw", "input.m_pitch",         /* [waw-decomp/bro1] 2026-12-08 f2live: bro_pad.c, degrees a count */
     /* the controller's button for each of the pad's inputs (bro_pad.c) */
     "pad.up", "pad.down", "pad.left", "pad.right", "pad.start", "pad.back", "pad.lthumb", "pad.rthumb",
     "pad.a", "pad.b", "pad.x", "pad.y", "pad.black", "pad.white", "pad.lt", "pad.rt",
@@ -73,11 +75,26 @@ static const char *const known_keys[] = {
     "display.fov_scale_others", "display.gun_fov_kept",     /* [waw-decomp/bro1] bro_view.c, ngl_present.c */
     "input.aim_assist", "display.skip_intro", "input.sprint_seconds",    /* [waw-decomp/bro1] bro_tweaks.c */
     "display.widescreen",                                   /* [waw-decomp/bro1] ngl_present.c */
+    "display.smooth_pacing",            /* [waw-decomp/bro1] 2026-12-01 ngl_frame_clock.c (PROOF-jitter.md) */
     "display.brightness", "display.hd_textures", "input.trigger_threshold",     /* [waw-decomp/bro1] */
     "sound.master_volume", "sound.effects_volume", "sound.music_volume",       /* [waw-decomp/bro1] bro_sound.c */
+    "sound.speakers",                                                    /* [waw-decomp/bro1] 2026-12-08 surround */
     "display.pc_wording",                                                       /* [waw-decomp/bro1] ngl_font.c */
     "input.menu_mouse",                                                         /* [waw-decomp/bro1] bro_menu_mouse.c */
     "display.widescreen_fixes", "display.fill_edges",                           /* [waw-decomp/bro1] 2026-11-30 */
+    "interface.glyph_suite", "interface.glyph_family", "interface.glyph_shape",
+    "input.look_speed_top",                                 /* [waw-decomp/bro1] 2026-12-07 bro_game_options.c */ /* [waw-decomp/bro1] 2026-12-01 f2glyph */
+    "input.key_prompts",                            /* [waw-decomp/bro1] 2026-12-01 bro_key_prompts.c, ngl_font.c */
+    /* [waw-decomp/bro1] 2026-12-01 true widescreen (bro_view.c, ngl_present.c) */
+    "display.widescreen_anamorphic", "display.hud_safe_area", "display.hud_layout",
+    "display.aspect", "display.refresh",    /* [waw-decomp/bro1] 2026-12-07 bro_view.c, ngl_present.c */
+    /* [menus-native] 2026-11-30 the game's own Options page's settings (bro_game_options.c) */
+    "game.invert_look", "game.vibration", "game.look_speed_x", "game.look_speed_y", "game.crosshair",
+    "game.friendly_names", "game.music", "game.subtitles", "game.tank_controls", "game.aim_toggle",
+    "game.controller_layout",
+    "display.shadows",      /* [waw-decomp/bro1] 2026-12-07 add23: ngl_present.c (shadow quality: original, off) */
+    "crosshair.player1",    /* [waw-decomp/bro1] 2026-12-07 add23: bro_xhair.cpp (the shared crosshair's text) */
+    "debug.stall_watchdog", /* [waw-decomp/bro1] 2026-12-07 bro_debug.c: the stall watchdog (off) */
 };
 
 static struct {
@@ -180,7 +197,7 @@ static void keep(const char *section, const char *name, const char *value, const
 
 static int read_file(const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = bro_fopen_utf8(path, "r");    /* UTF-8 (fopen: ANSI) [waw-decomp/bro1] 2026-12-07 */
     char line[LINE_CHARS], section[KEY_CHARS] = "";
     int number = 0, version;
     const char *text;
@@ -239,30 +256,10 @@ static void program_folder(char *out, size_t size)
 {
     char *slash;
 
-    out[0] = '\0';
-#if defined(_WIN32)
-    {
-        DWORD n = GetModuleFileNameA(NULL, out, (DWORD)size);
-
-        if (n == 0 || n >= size) {
-            out[0] = '\0';
-            return;
-        }
-    }
-    for (slash = out; *slash; slash++)
-        if (*slash == '\\')
-            *slash = '/';
-#else
-    {
-        ssize_t n = readlink("/proc/self/exe", out, size - 1);
-
-        if (n <= 0) {
-            out[0] = '\0';
-            return;
-        }
-        out[n] = '\0';
-    }
-#endif
+    /* UTF-8 on Windows too (GetModuleFileNameA gave ANSI: a folder named [waw-decomp/bro1] 2026-12-07
+     * with characters outside the code page came back as '?') */                    /* [waw-decomp/bro1] 2026-12-07 */
+    if (bro_program_path_utf8(out, size) != 0)                                       /* [waw-decomp/bro1] 2026-12-07 */
+        return;                                                                      /* [waw-decomp/bro1] 2026-12-07 */
     slash = strrchr(out, '/');
     if (slash)
         slash[1] = '\0';
@@ -270,15 +267,36 @@ static void program_folder(char *out, size_t size)
         out[0] = '\0';
 }
 
+static void load_file(void);
+
+/* [waw-decomp/bro1] 2026-12-07 values older files may hold, as the current ones: display.monitor "" or "0" (the
+ * system's choice, as window_display reads them) is "auto", the F2 row's first choice (f2::Choice would show "Other:
+ * 0"). Changed in memory only; the file gets it at the next save. */
+static void migrate_old_values(void)
+{
+    const char *monitor = bro_setting_text("display.monitor", NULL);
+
+    if (monitor && (!monitor[0] || !strcmp(monitor, "0"))) {
+        bro_settings_set("display.monitor", "auto");
+        fprintf(stderr, "[settings] display.monitor \"%s\" read as \"auto\" (the system's choice)\n", monitor);
+    }
+}
+
 void bro_settings_load(void)
+{
+    if (loaded)
+        return;
+    loaded = 1;
+    load_file();
+    migrate_old_values();
+}
+
+static void load_file(void)
 {
     const char *given;
     char folder[4096], path[4200];
 
-    if (loaded)
-        return;
-    loaded = 1;
-    given = getenv("BRO_SETTINGS");
+    given = bro_getenv_utf8("BRO_SETTINGS");    /* a path: UTF-8 on Windows too [waw-decomp/bro1] 2026-12-07 */
     if (given && given[0]) {
         if (!read_file(given))
             fprintf(stderr, "[settings] BRO_SETTINGS: can't read %s; every setting at its default\n", given);
@@ -303,7 +321,8 @@ const char *bro_setting_text(const char *key, const char *env_name)
     for (i = 0; i < change_count; i++)       /* [f2-menus] set in the F2 window */
         if (strcmp(changes[i].key, key) == 0)
             return changes[i].value;
-    if (env_name && (value = getenv(env_name)) != NULL && value[0])
+    /* paths among them: UTF-8 on Windows too (getenv gave ANSI) [waw-decomp/bro1] 2026-12-07 */
+    if (env_name && (value = bro_getenv_utf8(env_name)) != NULL && value[0])         /* [waw-decomp/bro1] 2026-12-07 */
         return value;
     for (i = 0; i < setting_count; i++)
         if (strcmp(settings[i].key, key) == 0)
@@ -442,8 +461,8 @@ int bro_settings_save(void)
 {
     static char lines[MAX_LINES][LINE_CHARS];
     char path[4200], tmp[4300], folder[4096];
-    const char *given = getenv("BRO_SETTINGS");
-    int count = 0, c, i;
+    const char *given = bro_getenv_utf8("BRO_SETTINGS");  /* as load_file [waw-decomp/bro1] 2026-12-07 */
+    int count = 0, c, i, failed;                                                     /* [waw-decomp/bro1] 2026-12-07 */
     FILE *f;
 
     bro_settings_load();
@@ -457,7 +476,7 @@ int bro_settings_save(void)
             return -1;
         snprintf(path, sizeof path, "%s../bro.toml", folder);   /* an installed game's place */
     }
-    if ((f = fopen(path, "r")) != NULL) {
+    if ((f = bro_fopen_utf8(path, "r")) != NULL) {                                   /* [waw-decomp/bro1] 2026-12-07 */
         while (count < MAX_LINES && fgets(lines[count], LINE_CHARS, f))
             count++;
         fclose(f);
@@ -539,21 +558,32 @@ int bro_settings_save(void)
             count++;
         }
     }
+    /* The new text goes to <path>.f2tmp, is put on the disk (fsync; _commit on [waw-decomp/bro1] 2026-12-07
+     * Windows), then takes bro.toml's place in one step (bro_rename_replace: [waw-decomp/bro1] 2026-12-07
+     * rename; MoveFileExW REPLACE_EXISTING | WRITE_THROUGH on Windows). Before, [waw-decomp/bro1] 2026-12-07
+     * Windows removed bro.toml first and, when the rename then failed, the [waw-decomp/bro1] 2026-12-07
+     * temporary file too: the player's settings were gone. Now a failure at [waw-decomp/bro1] 2026-12-07
+     * any step leaves bro.toml as it was and keeps the temporary file (the [waw-decomp/bro1] 2026-12-07
+     * settings that were to be saved), and says so. */                              /* [waw-decomp/bro1] 2026-12-07 */
     snprintf(tmp, sizeof tmp, "%s.f2tmp", path);
-    if (!(f = fopen(tmp, "w")))
+    if (!(f = bro_fopen_utf8(tmp, "w"))) {                                           /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[settings] can't write %s (%s); %s left as it was\n", tmp,  /* [waw-decomp/bro1] 2026-12-07 */
+                bro_path_error(), path);                                             /* [waw-decomp/bro1] 2026-12-07 */
         return -1;
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
     for (i = 0; i < count; i++)
         fputs(lines[i], f);
-#if defined(_WIN32)
-    if (fclose(f) == 0)
-        remove(path);       /* Windows' rename doesn't replace a file */
-    else
-        f = NULL;
-    if (!f || rename(tmp, path) != 0) {
-#else
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
-#endif
-        remove(tmp);
+    failed = ferror(f) || bro_file_sync(f) != 0;                                     /* [waw-decomp/bro1] 2026-12-07 */
+    if (fclose(f) != 0)                                                              /* [waw-decomp/bro1] 2026-12-07 */
+        failed = 1;                                                                  /* [waw-decomp/bro1] 2026-12-07 */
+    if (failed) {                                                                    /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[settings] can't write %s to the end (%s); %s left as it "  /* [waw-decomp/bro1] 2026-12-07 */
+                "was, %s kept\n", tmp, bro_path_error(), path, tmp);                 /* [waw-decomp/bro1] 2026-12-07 */
+        return -1;                                                                   /* [waw-decomp/bro1] 2026-12-07 */
+    }                                                                                /* [waw-decomp/bro1] 2026-12-07 */
+    if (bro_rename_replace(tmp, path) != 0) {                                        /* [waw-decomp/bro1] 2026-12-07 */
+        fprintf(stderr, "[settings] can't replace %s (%s); it is left as it was, "   /* [waw-decomp/bro1] 2026-12-07 */
+                "the new settings are in %s\n", path, bro_path_error(), tmp);        /* [waw-decomp/bro1] 2026-12-07 */
         return -1;
     }
     snprintf(loaded_path, sizeof loaded_path, "%s", path);

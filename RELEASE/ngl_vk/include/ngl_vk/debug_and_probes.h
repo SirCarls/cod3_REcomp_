@@ -1,13 +1,11 @@
 /* Part of ngl_vk.h: proof-only switches and the probes that read depth back. Include ngl_vk.h, not this file (lines 1960-2063 of the one-file header). */
 /* [rexglue-native thread2] 2026-12-01 weapon-p1, PROOF ONLY (removed at landing, with the shaders' loose builds):
- * ngl_vk_debug_loose_positions(1) draws the meshes, the grass and the camo with the vertex shaders built without
- * `invariant gl_Position` (as before weapon-p1), 0 (the default) with it; ngl_vk_debug_camo_bias(1) pulls the camo
- * pass one depth step toward the eye (as before), 0 (the default) draws it at its draw's own depth. The positions
- * take effect at the next draw (its pipelines are made again, as ngl_vk_set_reversed_depth's are), the bias at once.
+ * ngl_vk_debug_loose_positions(1) draws the meshes and the grass with the vertex shaders built without
+ * `invariant gl_Position` (as before weapon-p1), 0 (the default) with it, from the next draw (its pipelines are made
+ * again, as ngl_vk_set_reversed_depth's are).
  * NGL_VK_WEAPON_P1_PROOF tells a caller that this header has them. */
 #define NGL_VK_WEAPON_P1_PROOF 1
 void ngl_vk_debug_loose_positions(int on);
-void ngl_vk_debug_camo_bias(int on);
 /* [rexglue-native thread2] 2026-12-01 tr8, PROOF ONLY (flicker1130/PATTERNS.md P13b F1-F3; removed at landing):
  * ngl_vk_debug_grass_plain_multiply(1) draws the grass with grass.vert's three multiplies after an IEEE rsq/rcp (the
  * game's 32, 33 and 42) as plain IEEE products, as before tr8; 0 (the default) as Xenos multiplies (zero times
@@ -21,15 +19,15 @@ void ngl_vk_debug_grass_plain_multiply(int on);
 void ngl_vk_debug_shadow_addressing(int on);
 
 /* [rexglue-native thread2] 2026-12-01 weapon-p1: the one-pixel depth probe (debug; helpers/weapon/WEAPON.md 1.3).
- * ngl_vk_debug_zprobe(on, x, y, device_stores): with on, from the next draw every mesh, MSAA and camo fragment that
+ * ngl_vk_debug_zprobe(on, x, y, device_stores): with on, from the next draw every mesh and MSAA fragment (a gun painted with a camo left out) that
  * lands on target pixel (x, y) is noted by the pipelines' probe builds (made again, as for reversed depth; off makes
  * the everyday ones again), up to NGL_VK_ZPROBE_RECORDS a frame. device_stores: a borrowed device has
  * fragmentStoresAndAtomics on (ngl_vk's own device turns it on when the GPU has it once this was called with on
  * before ngl_vk_init); without it the probe stays off (said once on stderr). ngl_vk_zprobe_results: the records of
  * the newest frame whose GPU work is done (read in finish_frame, which waits for that frame's fence anyway), in the
- * order the GPU noted them, each: kind (0 a one-sample mesh pipeline, 1 a multisampled one, 2 the camo pass), the
- * samples covered (bit i: sample i), the draw's push flags and tint words (0 for the camo), the fragment's depth and
- * 1/w as the rasterizer gave them (gl_FragCoord.z, .w), and its place in the mesh's own space (the camo: its u, v).
+ * order the GPU noted them, each: kind (0 a one-sample mesh pipeline, 1 a multisampled one), the
+ * samples covered (bit i: sample i), the draw's push flags and tint words, the fragment's depth and
+ * 1/w as the rasterizer gave them (gl_FragCoord.z, .w), and its place in the mesh's own space.
  * Returns how many are copied (up to max); *total (unless NULL) is how many fragments the GPU counted, more than
  * NGL_VK_ZPROBE_RECORDS when some weren't kept; *frame that frame's number (as ngl_vk_probe_results numbers them).
  * NGL_VK_ZPROBE tells a caller that this header has them. */

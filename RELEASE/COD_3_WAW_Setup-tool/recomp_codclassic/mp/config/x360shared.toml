@@ -1,2 +1,20 @@
 # Codegen overrides for CoD Classic's x360shared.xdl (the multiplayer program's copy) (from its Xbox Live Arcade package). [acct2-uo]
 # How each one was found: dev/agents/acct2-uo/NOTES.md.
+
+[functions]
+# [codclassic] 2026-12-08 functions held only in data tables, each right after a b/blr/bctr (run r9: default
+# 0x820C7E58 at the pathfinder load). Found by W/codclassic/scripts/data_starts.py.
+0x8A0126E0 = {}  # in data at 0x8A002D88
+0x8A012A70 = {}  # in data at 0x8A003578
+0x8A01607C = {}  # in data at 0x8A002E30
+0x8A01831C = {}  # in data at 0x8A002EB8
+0x8A027530 = {}  # in data at 0x8A002F98
+0x8A02929C = {}  # in data at 0x8A002FB8
+0x8A0292AC = {}  # in data at 0x8A002FC0
+0x8A02AFB8 = {}  # in data at 0x8A002FE8
+0x8A02C6AC = {}  # in data at 0x8A003018
+0x8A02CC9C = {}  # in data at 0x8A003058
+0x8A02D3E4 = {}  # in data at 0x8A003080
+0x8A02D55C = {}  # in data at 0x8A003090
+0x8A03B4D0 = {}  # in data at 0x8A003168
+0x8A03B724 = {}  # in data at 0x8A003190

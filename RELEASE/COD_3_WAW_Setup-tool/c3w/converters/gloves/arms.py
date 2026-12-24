@@ -19,6 +19,8 @@ class ArmsSurface:
 
 
 class Arms:
+    """A pair of first-person arms the way our arms file keeps it: joints, and the surfaces they move."""
+
     def __init__(self, name: str, joints: List[Optional[Vector]], surfaces: List[ArmsSurface]) -> None:
         self.name = name
         self.joints = joints              # where each joint is at rest, by its number; None for one it doesn't have

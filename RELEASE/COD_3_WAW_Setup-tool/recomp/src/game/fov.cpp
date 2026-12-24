@@ -31,6 +31,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <rex/cvar.h>
@@ -64,6 +65,12 @@ REXCVAR_DEFINE_DOUBLE(cod3_vehicle_fov_scale, 1.0, "cod3/View",
 REXCVAR_DEFINE_BOOL(cod3_debug_vehicle_fov_step, false, "cod3",
                     "Test: the vehicle FOV scale follows the riding test on every call (the old way), instead of "
                     "being decided per view at each seat change");
+
+// 2026-12-23 Proof switch: the vehicle view's old limit of 170 and the look speed measured against player 1's cg_fov
+// without the scales (fov.h ScaledViewFov, ViewReference).
+REXCVAR_DEFINE_BOOL(cod3_debug_fov_old_rules, false, "cod3",
+                    "Test: a scaled view stops at 170 instead of 165, and look speed ignores the FOV scales (the old "
+                    "way)");
 
 REXCVAR_DEFINE_BOOL(cod3_debug_fov, false, "cod3",
                     "Log the FOV state (the player's values, the dvars, cgame's copy, the view) every 5 s");
@@ -284,27 +291,35 @@ void FollowDvarInCgame(uint8_t* base, const char* when) {
                 BitsToFloat(dvar_bits));
 }
 
-// A dvar changed and none of the port's own writes or a level script did it:
-// the console, an exec'd config, set / seta / reset. That is the player's
-// choice: limited to the allowed range, saved, and written back if limited.
-void PlayerChangedDvar(PPCContext& ctx, uint8_t* base, bool is_fov, float value) {
-  const Changed what = is_fov ? Changed::kFov : Changed::kScale;
-  const Settings now = ChangePlayer(what, {value, value}, /*both=*/false, /*save=*/true);
-  const float got = is_fov ? now.fov : now.scale;
-  if (!(std::fabs(value - got) <= 1e-4f)) {
-    NoteLimited(is_fov ? kFovDvar : kScaleDvar, value, got,
-                is_fov ? DescribeFovRange(now.scale) : DescribeScaleRange(now.fov));
+// What a dvar was limited to, or that it was taken as asked: one console and log line.
+void ReportTaken(const char* dvar, float asked, float got, const std::string& rule, const Settings& now) {
+  if (!(std::fabs(asked - got) <= 1e-4f)) {
+    NoteLimited(dvar, asked, got, rule);
   } else {
-    REXLOG_INFO("cod3: FOV: {} {:g} (effective {:g}), saved", is_fov ? kFovDvar : kScaleDvar, got,
-                now.fov * now.scale);
+    REXLOG_INFO("cod3: FOV: {} {:g} (effective {:g}), saved", dvar, got, now.fov * now.scale);
   }
+}
+
+// cg_fov, cg_fovScale or both changed and none of the port's own writes or a level script did it: the console, an
+// exec'd config, set / seta / reset. That is the player's choice: limited to the allowed range, saved, and written
+// back if limited.
+void PlayerChangedDvars(PPCContext& ctx, uint8_t* base, std::optional<float> fov, std::optional<float> scale) {
+  const Settings before = Player();
+  const Settings asked{fov.value_or(before.fov), scale.value_or(before.scale)};
+  const Settings now = ChangePlayer(fov ? Changed::kFov : Changed::kScale, asked,
+                                    /*both=*/fov.has_value() && scale.has_value(), /*save=*/true);
+  if (fov) ReportTaken(kFovDvar, *fov, now.fov, DescribeFovRange(now.scale), now);
+  if (scale) ReportTaken(kScaleDvar, *scale, now.scale, DescribeScaleRange(now.fov), now);
   ApplyPlayer(ctx, base);
   FollowDvarInCgame(base, nullptr);  // cgame may have copied the asked-for value already
 }
 
-void CheckDvar(PPCContext& ctx, uint8_t* base, TrackedDvar& t, bool is_fov) {
+// The value a dvar was changed to since the last look, when that is a change of the player's to take; nothing when it
+// didn't change or already holds the player's value.
+std::optional<float> PlayersNewValue(uint8_t* base, TrackedDvar& t, bool is_fov) {
+  if (!t.cvar) return std::nullopt;
   const uint32_t bits = ReadU32(base, t.cvar + a::cvar::kValue);
-  if (t.seen && bits == t.seen_bits) return;  // the usual case: nothing to do
+  if (t.seen && bits == t.seen_bits) return std::nullopt;  // the usual case: nothing to do
   t.seen = true;
   t.seen_bits = bits;
   const float value = BitsToFloat(bits);
@@ -313,9 +328,17 @@ void CheckDvar(PPCContext& ctx, uint8_t* base, TrackedDvar& t, bool is_fov) {
     // Already the player's (the first look, or the console typed it again).
     t.scripted = false;
     UpdateScriptedFlag();
-    return;
+    return std::nullopt;
   }
-  PlayerChangedDvar(ctx, base, is_fov, value);
+  return value;
+}
+
+// Both dvars are looked at before either is taken. Two changes can come in one frame (an exec'd config, a bound line
+// "cg_fovScale 1; cg_fov 120"), and taking one writes both dvars back: the other's old value would replace the new one.
+void CheckDvars(PPCContext& ctx, uint8_t* base) {
+  const std::optional<float> fov = PlayersNewValue(base, g_fov, /*is_fov=*/true);
+  const std::optional<float> scale = PlayersNewValue(base, g_scale, /*is_fov=*/false);
+  if (fov || scale) PlayerChangedDvars(ctx, base, fov, scale);
 }
 
 // cod3_test_fov_script / cod3_test_fov_cgame (see their definitions): each
@@ -349,8 +372,7 @@ void SyncNow(PPCContext& ctx, uint8_t* base, bool from_view) {
     if (!g_fov.cvar && (g_frames % 30) == 1) g_fov.cvar = Engine::CvarFind(ctx, base, kFovDvar);
     if (!g_scale.cvar) g_scale.cvar = Engine::Get().fov_scale_cvar();
   }
-  if (g_fov.cvar) CheckDvar(ctx, base, g_fov, /*is_fov=*/true);
-  if (g_scale.cvar) CheckDvar(ctx, base, g_scale, /*is_fov=*/false);
+  CheckDvars(ctx, base);
   if (g_fov.cvar) FollowDvarInCgame(base, "with no interaction running");
   if (!from_view) RunTests(ctx, base);
   if (!from_view && REXCVAR_GET(cod3_debug_fov)) {
@@ -475,6 +497,40 @@ std::string DescribeScaleRange(float fov) {
                 "to %.2f.",
                 kMinEffective, kMaxEffective, fov, r.min, r.max);
   return buf;
+}
+
+double ScaledViewFov(double game_fov, double scale) {
+  if (scale == 1.0) return game_fov;
+  constexpr double kGameMinFov = 1.0;    // CG_GetViewFov's own lowest cg_fov
+  constexpr double kOldMaxFov = 170.0;   // cod3_debug_fov_old_rules
+  const double max_fov = REXCVAR_GET(cod3_debug_fov_old_rules) ? kOldMaxFov : double(kMaxEffective);
+  // Rounded to a float, as every angle the game's own CG_GetViewFov returns.
+  return static_cast<float>(std::clamp(game_fov * scale, kGameMinFov, max_fov));
+}
+
+// --- what a view is compared with (fov.h ViewReference) ------------------------------
+ViewReference* ViewReference::running_ = nullptr;
+
+ViewReference::ViewReference(uint8_t* base)
+    : base_(base), game_value_(guest::ReadF32(base, a::kCgFovVmCvar + a::kVmCvarValue)) {
+  running_ = this;
+}
+
+ViewReference::~ViewReference() {
+  running_ = nullptr;
+  if (replaced_) guest::WriteF32(base_, a::kCgFovVmCvar + a::kVmCvarValue, game_value_);
+}
+
+void ViewReference::Use(float unzoomed_fov) {
+  if (running_ && !REXCVAR_GET(cod3_debug_fov_old_rules)) running_->Hold(unzoomed_fov);
+}
+
+void ViewReference::Hold(float unzoomed_fov) {
+  // Read again: the hook lets cgame's copy follow the player's choice right before the view is computed.
+  if (!replaced_) game_value_ = guest::ReadF32(base_, a::kCgFovVmCvar + a::kVmCvarValue);
+  if (unzoomed_fov == game_value_ || !(unzoomed_fov > kLookSpeedZeroFov)) return;
+  guest::WriteF32(base_, a::kCgFovVmCvar + a::kVmCvarValue, unzoomed_fov);
+  replaced_ = true;
 }
 
 bool ScriptedViewActive() { return g_scripted_view.load(); }
@@ -800,7 +856,13 @@ REX_HOOK_RAW(CG_GetViewFov) {
   const double vehicle = cod3::fov::VehicleScale(other_player ? int(view_client) : 0);
   if (vehicle_view::ScaleApplies(base, ride_client) && std::isfinite(vehicle) && vehicle != 1.0)
     scale *= static_cast<float>(std::clamp(vehicle, 0.5, 2.0));
-  if (scale != 1.0f) ctx.f1.f64 = std::clamp(ctx.f1.f64 * scale, 1.0, 170.0);
+  ctx.f1.f64 = cod3::fov::ScaledViewFov(ctx.f1.f64, scale);
+
+  // 2026-12-23 The same view un-zoomed, by the same rule: what the controller's look speed, the models' detail and
+  // the mouse's zoom ratio below are measured against (fov.h ViewReference).
+  const float view_cg_fov = swap_fov ? own.fov : copy_before;
+  const float unzoomed_fov = static_cast<float>(cod3::fov::ScaledViewFov(view_cg_fov, scale));
+  cod3::fov::ViewReference::Use(unzoomed_fov);
 
   // Zoom ratio for mouse sensitivity while aiming down sights (WaW style):
   // current FOV over the un-zoomed FOV.
@@ -813,9 +875,7 @@ REX_HOOK_RAW(CG_GetViewFov) {
   if (other_player) return;
 #endif
   cod3::fov::g_last_view_fov = static_cast<float>(ctx.f1.f64);
-  float cg_fov = cod3::guest::ReadF32(base, cod3::addr::kCgFovVmCvar + cod3::addr::kVmCvarValue);
-  if (own_view) cg_fov = own.fov;  // [acct2-ocr]
-  cod3::MouseLook::Get().SetViewFov(static_cast<float>(ctx.f1.f64), cg_fov * scale);
+  cod3::MouseLook::Get().SetViewFov(static_cast<float>(ctx.f1.f64), unzoomed_fov);
 }
 
 // Interaction end (interaction, restore_view): the game writes the FOV it

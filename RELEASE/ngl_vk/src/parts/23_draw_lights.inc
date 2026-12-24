@@ -1,4 +1,4 @@
-/* Part of ngl_vk.c (included there, in order; lines 5383-5954 of the one-file version): each draw's lights, tint, wind and alpha tests written for the shader. */
+/* Part of ngl_vk.cpp (included there, in order; lines 5383-5954 of the one-file version): each draw's lights, tint, wind and alpha tests written for the shader. */
 
 /* [rexglue-native thread2] 2026-12-01 drawcut: one test (func, ref, flags) checked: func one of NGL_VK_CUT_NEVER to
  * _ALWAYS with a finite ref, else none (0): a ref that isn't a number would keep nothing or everything by accident */
@@ -59,11 +59,11 @@ static uint32_t draw_marks(const struct ngl_vk_mesh_draw *d)
  * alpha mesh.frag makes, where the shadow pass can make it too (the base texture's, the corners', both multiplied: as
  * mesh.frag's corner_alpha, vertex-colored and unlit branches have it); none where only the picture's shading makes it
  * (the glass, the waters) */
-static uint32_t shadow_alpha_of(const struct ngl_vk_mesh_draw *d)
+static uint32_t shadow_alpha_of(const struct ngl_vk_mesh_draw *d, const Material &material)
 {
     const uint32_t shading = d->shading & 3u;
 
-    if (lens_draw(d) || water_draw(d))
+    if (material.glass || material.water)
         return SHADOW_ALPHA_NONE;
     if (d->corner_alpha == NGL_VK_CORNER_TIMES_MAP)
         return SHADOW_ALPHA_TEXTURE_CORNERS;
@@ -79,7 +79,7 @@ static uint32_t shadow_alpha_of(const struct ngl_vk_mesh_draw *d)
 
 /* [rexglue-native thread2] 2026-12-01 drawcut: the draw's tests and marks into a slot's last two vec4s, whole (a slot's
  * vec4s from an earlier frame are written over; zeros: none) */
-static void put_tests(float *slot, const struct ngl_vk_mesh_draw *d)
+static void put_tests(float *slot, const struct ngl_vk_mesh_draw *d, const Material &material)
 {
     slot[CUT_FLOATS_AT] = d->cut_func ? d->cut_ref : 0.0f;
     slot[CUT_FLOATS_AT + 1] = (float)d->cut_func;
@@ -88,7 +88,7 @@ static void put_tests(float *slot, const struct ngl_vk_mesh_draw *d)
     slot[TEST_FLOATS_AT] = d->alpha_test_func ? d->alpha_test_ref : 0.0f;
     slot[TEST_FLOATS_AT + 1] = (float)d->alpha_test_func;
     slot[TEST_FLOATS_AT + 2] = (float)d->alpha_test_flags;
-    slot[TEST_FLOATS_AT + 3] = d->alpha_test_func ? (float)shadow_alpha_of(d) : 0.0f;
+    slot[TEST_FLOATS_AT + 3] = d->alpha_test_func ? (float)shadow_alpha_of(d, material) : 0.0f;
 }
 
 /* [rexglue-native thread2] 2026-12-01 drawcut: binding 3 of every set that has it (each map's shadow set, the effect
@@ -114,12 +114,20 @@ static void point_draw_lights(void)
         writes[count++] = write;
     }
     if (count)
-        vkUpdateDescriptorSets(vk.device, count, writes, 0, NULL);
+        vkUpdateDescriptorSets(renderer.gpu.device(), count, writes, 0, NULL);
+}
+
+/* The lamps' two bindings of every set that has them, after one of the things they can show was made anew. */
+static void point_every_lamp_set(void)
+{
+    for (uint32_t map = 0; map < NGL_VK_SUN_SHADOWS; map++)
+        point_lamp_lights(vk.shadow_sets[map]);
+    point_lamp_lights(vk.effect_shadow_set);
 }
 
 /* [rexglue-native thread2] 2026-12-01 drawcut v4: the slots' buffer made large enough for `wanted` slots (doubling),
- * all zero, every set's binding 3 pointed at it. Called only from ngl_vk_set_meshes after finish_frame and before any
- * slot of the frame is written: the GPU has finished with the old buffer and no command buffer is being recorded
+ * all zero, every set's binding 3 pointed at it. Called only from ngl_vk_set_meshes with the last frame finished, before
+ * any slot of the frame is written: the GPU has finished with the old buffer and no command buffer is being recorded
  * (each recording function begins, ends and submits its own), so the old one can go and the sets can be written. 0
  * when made (or already large enough). */
 static int grow_draw_slots(uint32_t wanted)
@@ -137,15 +145,15 @@ static int grow_draw_slots(uint32_t wanted)
     written = (uint8_t *)calloc(capacity, 1);
     if (!written)
         return -1;
-    if (make_host_buffer((VkDeviceSize)capacity * DRAW_LIGHT_FLOATS * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                         &buffer, &memory, (void **)&data)) {
+    if (renderer.gpu.make_host_buffer((VkDeviceSize)capacity * DRAW_LIGHT_FLOATS * sizeof(float),
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &buffer, &memory, (void **)&data)) {
         free(written);
         return -1;
     }
     memset(data, 0, (size_t)capacity * DRAW_LIGHT_FLOATS * sizeof(float));
-    vkUnmapMemory(vk.device, vk.draw_light_memory);
-    vkDestroyBuffer(vk.device, vk.draw_lights, NULL);
-    vkFreeMemory(vk.device, vk.draw_light_memory, NULL);
+    vkUnmapMemory(renderer.gpu.device(), vk.draw_light_memory);
+    vkDestroyBuffer(renderer.gpu.device(), vk.draw_lights, NULL);
+    vkFreeMemory(renderer.gpu.device(), vk.draw_light_memory, NULL);
     free(vk.slot_lights_written);
     vk.draw_lights = buffer;
     vk.draw_light_memory = memory;
@@ -153,6 +161,7 @@ static int grow_draw_slots(uint32_t wanted)
     vk.slot_lights_written = written;
     vk.draw_slot_capacity = capacity;
     point_draw_lights();
+    point_every_lamp_set();     /* (they show this buffer while there are no lamps) */
     fprintf(stderr, "[ngl_vk] the draws' slots grew to %u (%u KiB)\n", capacity,
             (unsigned)((uint64_t)capacity * DRAW_LIGHT_FLOATS * sizeof(float) >> 10));
     return 0;
@@ -160,14 +169,9 @@ static int grow_draw_slots(uint32_t wanted)
 
 /* [rexglue-native thread2] 2026-12-01 drawcut v4: the tint word a draw's first instance carried (draw_meshes' former
  * expression, unchanged): its tint, shading, whether it samples its texture, its alpha test, its light once */
-static uint32_t mesh_tint_word(const struct ngl_vk_mesh_draw *d)
+static uint32_t mesh_tint_word(const struct ngl_vk_mesh_draw *d, const Material &material)
 {
-    const int textured = d->texture && d->texture <= vk.texture_count;
-    const int lightmapped = d->lightmap && d->lightmap <= vk.texture_count;
-    const uint32_t shading = d->shading == NGL_VK_SHADE_LIGHTMAP && !lightmapped ? NGL_VK_SHADE_LIGHT
-                                                                                 : d->shading & 3u;
-
-    return (d->tint & MESH_TINT) | shading << MESH_SHADING_SHIFT | (textured ? MESH_TEXTURED : 0u) |
+    return (d->tint & MESH_TINT) | material.shading << MESH_SHADING_SHIFT | (material.textured ? MESH_TEXTURED : 0u) |
            (d->alpha == NGL_VK_ALPHA_TEST ? MESH_ALPHA_TEST : 0u) |
            /* [rexglue-native stlo 2026-11-16] a decal list's cut-out surface */
            (d->blend == NGL_VK_BLEND_DECAL && d->decal_alpha == NGL_VK_ALPHA_TEST ? MESH_ALPHA_TEST : 0u) |
@@ -178,14 +182,13 @@ static uint32_t mesh_tint_word(const struct ngl_vk_mesh_draw *d)
 
 /* [rexglue-native thread2] 2026-12-01 drawcut v4: the draw's tint word and the shadow pass's bits (draw_shadow's
  * former first instance: textured, and alpha-tested by its alpha mode alone) into its slot's vec4 22 */
-static void put_tint(float *slot, const struct ngl_vk_mesh_draw *d)
+static void put_tint(float *slot, const struct ngl_vk_mesh_draw *d, const Material &material)
 {
-    const uint32_t word = mesh_tint_word(d);
-    const int textured = d->texture && d->texture <= vk.texture_count;
+    const uint32_t word = mesh_tint_word(d, material);
 
     slot[TINT_FLOATS_AT] = (float)(word >> 16);
     slot[TINT_FLOATS_AT + 1] = (float)(word & 0xFFFFu);
-    slot[TINT_FLOATS_AT + 2] = (float)((textured ? SHADOW_TINT_TEXTURED : 0u) |
+    slot[TINT_FLOATS_AT + 2] = (float)((material.textured ? SHADOW_TINT_TEXTURED : 0u) |
                                        (d->alpha == NGL_VK_ALPHA_TEST ? SHADOW_TINT_ALPHA_TEST : 0u));
     /* [rexglue-native thread2 useglow] 2026-12-07: the draw's added color (ngl_vk.h add_color) in vec4 22's w, unused
      * until now (mesh.vert and shadow.frag read .x to .z): red, green and blue as 8 bits each, exact as a float (under
@@ -235,28 +238,17 @@ static void put_wind(float *slot, const struct ngl_vk_mesh_draw *d)
  * space (the world matrix's inverse; the world's meshes are rigid, so the range needs no scaling), then its irradiance
  * rows (already in the mesh's space), then (rexglue-native) the fabric's numbers, or (rn34) the gun metal's; the slot's
  * number (1 up) goes to the draw's push flags, 0: none. */
-static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
+static int place_draw_lights(const struct ngl_vk_mesh_draw *d, const Material &material, float *slot)
 {
     double inverse[16];
     uint32_t count = (d->point_light_count & 0xFFFFu) < 2 ? (d->point_light_count & 0xFFFFu) : 2;
     int rows = d->irradiance_rows == 9;
-    int fabric = fabric_draw(d);
-    int lens = !fabric && lens_draw(d);     /* rn40 */
-    int water = !fabric && !lens && water_draw(d);  /* [waw-decomp] */
-    int lookup = !fabric && !lens && !water && lookup_draw(d);  /* [waw-decomp] */
-    int grid = !fabric && !lens && !water && grid_draw(d);      /* [waw-decomp] */
-    int detail_add = !fabric && !lens && !water && detail_add_draw(d);  /* [waw-decomp] */
-    int world_lookup = !fabric && !lens && !water && world_lookup_draw(d);  /* [waw-decomp] */
-    int world_normal = !fabric && !lens && !water && world_normal_draw(d);  /* [waw-decomp] 2026-11-11 */
-    int env_scaled = env_scaled_draw(d);    /* [acct2-bro] 2026-11-22 rn111 */
 
     if (!slot || c12_lights_placed >= draw_light_limit)     /* C12's A/B; drawcut v4: draw i's own slot */
         return 0;
     if (count && !inverted(d->world, inverse))
         count = 0;
-    /* [waw-decomp] water, lookup, grid, detail_add, world_lookup */
-    if (!count && !rows && !fabric && !lens && !water && !lookup && !grid && !detail_add && !world_lookup &&
-        !world_normal && !env_scaled)   /* [waw-decomp] 2026-11-11; [acct2-bro] 2026-11-22 rn111 */
+    if (!count && !rows && !material.is_special() && !material.own_shine)
         return 0;
     memset(slot, 0, CUT_FLOATS_AT * sizeof(float));    /* drawcut v4: the lights' part (the rest: set_meshes) */
     for (uint32_t k = 0; k < count; k++) {
@@ -284,7 +276,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[16 + 4 * 8 + 3] = 1.0f;
     /* [waw-decomp] the rows' third-degree term (ngl_vk.h irradiance_cubic): row 1's w 1, and at METAL_FLOATS_AT its
      * three axes, each with one part of its color as its w. Not for the draws whose own numbers are there. */
-    if (rows && !fabric && !lens && !water && !grid &&
+    if (rows && !material.fabric && !material.glass && !material.water && !material.light_grid &&
         (d->irradiance_cubic_axes[0][0] != 0.0f || d->irradiance_cubic_axes[0][1] != 0.0f ||
          d->irradiance_cubic_axes[0][2] != 0.0f)) {
         slot[16 + 4 + 3] = 1.0f;
@@ -295,16 +287,18 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
             slot[METAL_FLOATS_AT + 4 * axis + 3] = d->irradiance_cubic[axis];
         }
     }
-    if (detail_add) {   /* [waw-decomp] the detail map's numbers (ngl_vk.h detail_add_map): the second fabric vec4's
-                         * y, z and w (its repeat and its offset; a lookup draw has its x), the third's w 2 (1 is
-                         * the fabric's detail kind and the scratched metal) */
+    if (material.added_detail) {
+        /* [waw-decomp] the detail map's numbers (ngl_vk.h detail_add_map): the second fabric vec4's y, z and w (its
+         * repeat and its offset; a lookup draw has its x), the third's w 2 (1 is the fabric's detail kind and the
+         * scratched metal) */
         slot[FABRIC_FLOATS_AT + 5] = d->detail_add_repeat[0];
         slot[FABRIC_FLOATS_AT + 6] = d->detail_add_repeat[1];
         slot[FABRIC_FLOATS_AT + 7] = d->detail_add_offset;
         slot[FABRIC_FLOATS_AT + 11] = 2.0f;
     }
-    if (grid) {     /* [waw-decomp] the light grid (ngl_vk.h grid_cube) in the rows' place: vec4s 4 to 6 the turn's
-                     * three rows, vec4 6's w 1 (vec4 4's w 0: no rows), vec4s 7 to 12 the six sets of four colors */
+    if (material.light_grid) {
+        /* [waw-decomp] the light grid (ngl_vk.h grid_cube) in the rows' place: vec4s 4 to 6 the turn's three rows,
+         * vec4 6's w 1 (vec4 4's w 0: no rows), vec4s 7 to 12 the six sets of four colors */
         memset(slot + 16, 0, 9 * 4 * sizeof(float));
         for (int row = 0; row < 3; row++)
             for (int part = 0; part < 3; part++)
@@ -312,7 +306,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[16 + 4 * 2 + 3] = 1.0f;
         memcpy(slot + 16 + 4 * 3, d->grid_colors, 6 * 4 * sizeof(float));
     }
-    if (fabric && metal_draw(d)) {  /* rn34: the gun metal (METAL_FLOATS_AT's comment) */
+    if (material.gun_metal) {   /* rn34: the gun metal (METAL_FLOATS_AT's comment) */
         const float *w = d->world;
 
         slot[FABRIC_FLOATS_AT] = d->metal_brightness;
@@ -325,7 +319,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[FABRIC_FLOATS_AT + 7] = d->metal_rim_edge;
         slot[FABRIC_FLOATS_AT + 8] = d->metal_rim_scale;
         slot[FABRIC_FLOATS_AT + 10] = 1.0f;                 /* metal */
-        slot[FABRIC_FLOATS_AT + 11] = metal_scratched(d) ? 1.0f : 0.0f;
+        slot[FABRIC_FLOATS_AT + 11] = material.scratched_metal ? 1.0f : 0.0f;
         /* [rexglue-native-guns] 2026-11-11: the game's blur of the reflection (0: none) */
         slot[FABRIC_FLOATS_AT + 9] = d->metal_cube_blur;
         /* [acct2-bro] 2026-11-21 rn102: below 0, the game's own gradients (ngl_vk.h metal_cube_game_gradients) */
@@ -347,7 +341,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         /* [acct2-bro] 2026-11-12: the normal map's depth (ngl_vk.h metal_normal_depth; 0: none), in the w beside the
          * world matrix's second column */
         slot[METAL_FLOATS_AT + 11] = d->metal_normal_depth;
-    } else if (fabric && detail_draw(d)) {  /* rn36: the vehicles' detail-mapped metal (METAL_FLOATS_AT's comment) */
+    } else if (material.detail_metal) {     /* rn36: the vehicles' detail-mapped metal (METAL_FLOATS_AT's comment) */
         slot[FABRIC_FLOATS_AT] = d->detail_repeat;
         slot[FABRIC_FLOATS_AT + 1] = 1.0f;                  /* the base as it is */
         slot[FABRIC_FLOATS_AT + 2] = d->detail_specular_power;
@@ -360,8 +354,9 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[FABRIC_FLOATS_AT + 11] = 1.0f;                 /* detail */
         slot[METAL_FLOATS_AT] = d->detail_normal_scale;
         slot[METAL_FLOATS_AT + 1] = d->detail_scale;
-    } else if (fabric && vehicle_draw(d)) { /* rn39: the bumped vehicle parts, as a fabric draw with no sheen (the base
-                                             * as it is); at METAL_FLOATS_AT the normal map's scale, its w 1 */
+    } else if (material.vehicle_part) {
+        /* rn39: the bumped vehicle parts, as a fabric draw with no sheen (the base as it is); at METAL_FLOATS_AT the
+         * normal map's scale, its w 1 */
         slot[FABRIC_FLOATS_AT] = 1.0f;
         slot[FABRIC_FLOATS_AT + 1] = 1.0f;                  /* the base as it is */
         slot[FABRIC_FLOATS_AT + 2] = d->vehicle_specular_power;
@@ -373,8 +368,9 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[FABRIC_FLOATS_AT + 8] = d->fabric_shadow_fade;
         slot[METAL_FLOATS_AT] = d->vehicle_normal_scale;
         slot[METAL_FLOATS_AT + 3] = 1.0f;                   /* a vehicle part */
-        if (overlay_draw(d)) {  /* [rexglue-native] 2026-11-10 rn46m: the props' overlay: its scale (0: none) and
-                                 * angle beside the normal's scale, its key color in the next vec4 */
+        if (material.part_overlay) {
+            /* [rexglue-native] 2026-11-10 rn46m: the props' overlay: its scale (0: none) and angle beside the
+             * normal's scale, its key color in the next vec4 */
             slot[METAL_FLOATS_AT + 1] = d->overlay_scale;
             slot[METAL_FLOATS_AT + 2] = d->overlay_angle;
             slot[METAL_FLOATS_AT + 4] = d->overlay_key[0];
@@ -393,7 +389,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
             slot[METAL_FLOATS_AT + 14] = d->k98_specular[2];
             slot[METAL_FLOATS_AT + 15] = 1.0f;
         }
-    } else if (fabric) {       /* [rexglue-native] vec4s 13 and 14 (mesh.frag's FABRIC_AT) */
+    } else if (material.fabric) {   /* [rexglue-native] vec4s 13 and 14 (mesh.frag's FABRIC_AT) */
         slot[FABRIC_FLOATS_AT] = d->fabric_swatch_repeat;
         slot[FABRIC_FLOATS_AT + 1] = d->fabric_diffuse_scale;
         slot[FABRIC_FLOATS_AT + 2] = d->fabric_specular_power;
@@ -403,14 +399,14 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[FABRIC_FLOATS_AT + 6] = d->fabric_sheen[2];
         slot[FABRIC_FLOATS_AT + 7] = d->fabric_shadow_floor;   /* rn30: the third-person uniforms (21168F53BCF9D156) */
         slot[FABRIC_FLOATS_AT + 8] = d->fabric_shadow_fade;
-        if (skin_draw(d)) {     /* rn32: the soldiers' skin (3949D29E09A78AA1), in the sheen's place */
+        if (material.skin) {    /* rn32: the soldiers' skin (3949D29E09A78AA1), in the sheen's place */
             slot[FABRIC_FLOATS_AT + 4] = d->skin_edge_lift;
             slot[FABRIC_FLOATS_AT + 5] = d->skin_specular_scale;
             slot[FABRIC_FLOATS_AT + 6] = d->skin_noise_mix;
             slot[FABRIC_FLOATS_AT + 9] = 1.0f;
             /* rn40x: the woven swatch's repeat (vec4 15's z, which only the metal and the glass read otherwise, and
              * they aren't fabric draws), 0: none */
-            slot[FABRIC_FLOATS_AT + 10] = skin_woven(d) ? d->skin_swatch_repeat : 0.0f;
+            slot[FABRIC_FLOATS_AT + 10] = material.woven_skin ? d->skin_swatch_repeat : 0.0f;
             /* rn40y: the terminator's bias and scale at METAL_FLOATS_AT (the metal's, the detail's and the vehicles'
              * place; a skin draw is none of those), 0: none */
             slot[METAL_FLOATS_AT] = d->skin_terminator_bias;
@@ -421,11 +417,11 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
             slot[METAL_FLOATS_AT + 5] = d->skin_tint[1];
             slot[METAL_FLOATS_AT + 6] = d->skin_tint[2];
         }
-    } else if (lens) {  /* rn40: the glass (ngl_vk.h lens_cube): at FABRIC_FLOATS_AT (rn40e: 1 for the opaque eyes,
-                         * the reflection's scale, the highlights' power, 0: not fabric), (the sun's color, rn40e: the
-                         * shadow's floor), (rn40e: the shadow's fade, 0, 1: a cube, 0); at METAL_FLOATS_AT the sun's
-                         * place in the mesh's own space and the cube's bias, then the world matrix's three columns as
-                         * the gun metal's, rn40e: their w's lens_tint */
+    } else if (material.glass) {
+        /* rn40: the glass (ngl_vk.h lens_cube): at FABRIC_FLOATS_AT (rn40e: 1 for the opaque eyes, the reflection's
+         * scale, the highlights' power, 0: not fabric), (the sun's color, rn40e: the shadow's floor), (rn40e: the
+         * shadow's fade, 0, 1: a cube, 0); at METAL_FLOATS_AT the sun's place in the mesh's own space and the cube's
+         * bias, then the world matrix's three columns as the gun metal's, rn40e: their w's lens_tint */
         double to_mesh[16];
         const float *w = d->world;
         const float *place = d->lens_sun_place;
@@ -455,7 +451,7 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
                                      * lens_color_scale in the w; no shadow's floor; lens_out_scale in the third
                                      * vec4's x, y and w (the fade's place, and the water's two, which a glass leaves
                                      * unread; its z stays 1: a cube) */
-            int mapped = d->lens_tint_map && d->lens_tint_map <= vk.texture_count;
+            int mapped = renderer.textures.has(d->lens_tint_map);
 
             slot[FABRIC_FLOATS_AT] = mapped ? 2.0f : 3.0f;
             slot[FABRIC_FLOATS_AT + 3] = d->lens_color_scale;
@@ -464,12 +460,11 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
             slot[FABRIC_FLOATS_AT + 9] = d->lens_out_scale[1];
             slot[FABRIC_FLOATS_AT + 11] = d->lens_out_scale[2];
         }
-    } else if (water && d->cod3_water) {    /* [acct2-bro] 2026-11-13 rn86a: Call of Duty 3's water (ngl_vk.h
-                                             * cod3_water): at FABRIC_FLOATS_AT (its color, 0), (the reflection's
-                                             * color, 0), (0, 1: water, 0: not a lens, -1: Call of Duty 3's); at
-                                             * METAL_FLOATS_AT the two ripple layers (scale, offset u, offset v; the
-                                             * bump's scale after the first, the cube's bias after the second), (the
-                                             * Fresnel numbers, the opacity), (the highlights' power, 0, 0, 0) */
+    } else if (material.water && d->cod3_water) {
+        /* [acct2-bro] 2026-11-13 rn86a: Call of Duty 3's water (ngl_vk.h cod3_water): at FABRIC_FLOATS_AT (its
+         * color, 0), (the reflection's color, 0), (0, 1: water, 0: not a lens, -1: Call of Duty 3's); at
+         * METAL_FLOATS_AT the two ripple layers (scale, offset u, offset v; the bump's scale after the first, the
+         * cube's bias after the second), (the Fresnel numbers, the opacity), (the highlights' power, 0, 0, 0) */
         for (int part = 0; part < 3; part++) {
             slot[FABRIC_FLOATS_AT + part] = d->cod3_water_color[part];
             slot[FABRIC_FLOATS_AT + 4 + part] = d->cod3_water_reflection[part];
@@ -483,45 +478,49 @@ static int place_draw_lights(const struct ngl_vk_mesh_draw *d, float *slot)
         slot[METAL_FLOATS_AT + 12] = d->cod3_water_power;
         slot[FABRIC_FLOATS_AT + 9] = 1.0f;
         slot[FABRIC_FLOATS_AT + 11] = -1.0f;
-    } else if (water) { /* [waw-decomp] the water (ngl_vk.h water_cube): at FABRIC_FLOATS_AT (its color, 0: not
-                         * fabric), (the sun's color, 0), (0, 1: water, 0: not a lens, 0); at METAL_FLOATS_AT the
-                         * way toward the sun */
+    } else if (material.water) {
+        /* [waw-decomp] the water (ngl_vk.h water_cube): at FABRIC_FLOATS_AT (its color, 0: not fabric), (the sun's
+         * color, 0), (0, 1: water, 0: not a lens, 0); at METAL_FLOATS_AT the way toward the sun */
         for (int part = 0; part < 3; part++) {
             slot[FABRIC_FLOATS_AT + part] = d->water_color[part];
             slot[FABRIC_FLOATS_AT + 4 + part] = d->water_sun_color[part];
             slot[METAL_FLOATS_AT + part] = d->water_sun_toward[part];
         }
         slot[FABRIC_FLOATS_AT + 9] = 1.0f;
-    } else if (lookup) {    /* [waw-decomp] a model with a highlights' lookup (ngl_vk.h specular_lookup): at
-                             * FABRIC_FLOATS_AT (the highlights' color, 0: not fabric), (a shadowed highlight's share,
-                             * 0, 0, 0), (0, 1: a lookup, 0: not metal, 0) */
+    } else if (material.highlight_table) {
+        /* [waw-decomp] a model with a highlights' lookup (ngl_vk.h specular_lookup): at FABRIC_FLOATS_AT (the
+         * highlights' color, 0: not fabric), (a shadowed highlight's share, 0, 0, 0), (0, 1: a lookup, 0: not metal,
+         * 0) */
         for (int part = 0; part < 3; part++)
             slot[FABRIC_FLOATS_AT + part] = d->specular_lookup_color[part];
         slot[FABRIC_FLOATS_AT + 4] = d->specular_lookup_shadowed;
         slot[FABRIC_FLOATS_AT + 9] = 1.0f;
-    } else if (world_lookup) {  /* [waw-decomp] a world surface with a highlights' lookup: the same places as a
-                                 * model's (the highlights' color; a shadowed highlight's share), its mark the third
-                                 * fabric vec4's x 1 (y stays 0: in a lightmapped draw's slot y 1 is the water's) */
+    } else if (material.world_highlight_table) {
+        /* [waw-decomp] a world surface with a highlights' lookup: the same places as a model's (the highlights'
+         * color; a shadowed highlight's share), its mark the third fabric vec4's x 1 (y stays 0: in a lightmapped
+         * draw's slot y 1 is the water's) */
         for (int part = 0; part < 3; part++)
             slot[FABRIC_FLOATS_AT + part] = d->specular_lookup_color[part];
         slot[FABRIC_FLOATS_AT + 4] = d->specular_lookup_shadowed;
         slot[FABRIC_FLOATS_AT + 8] = 1.0f;
     }
-    if (world_normal)   /* [waw-decomp] 2026-11-11: a world surface drawn by its normal map (ngl_vk.h
-                         * world_normal_map): that mark 2 with a highlight, -1 without one */
-        slot[FABRIC_FLOATS_AT + 8] = world_lookup ? 2.0f : -1.0f;
-    if (world_normal && world_bump_draw(d)) {   /* [acct2-bro] 2026-11-12: Call of Duty 3's way (ngl_vk.h
-                                                 * world_bump_scale): that mark -2, and in the first fabric vec4
-                                                 * the map's scale, the detail's scale, its repeat (0: no detail
-                                                 * map) and the frame's test bits */
+    if (material.bumped_world) {
+        /* [waw-decomp] 2026-11-11: a world surface drawn by its normal map (ngl_vk.h world_normal_map): that mark 2
+         * with a highlight, -1 without one */
+        slot[FABRIC_FLOATS_AT + 8] = material.world_highlight_table ? 2.0f : -1.0f;
+    }
+    if (material.cod3_bumped_world) {
+        /* [acct2-bro] 2026-11-12: Call of Duty 3's way (ngl_vk.h world_bump_scale): that mark -2, and in the first
+         * fabric vec4 the map's scale, the detail's scale, its repeat (0: no detail map) and the frame's test bits */
         slot[FABRIC_FLOATS_AT + 8] = -2.0f;
         slot[FABRIC_FLOATS_AT + 0] = d->world_bump_scale;
         slot[FABRIC_FLOATS_AT + 1] = d->world_detail_scale;
-        slot[FABRIC_FLOATS_AT + 2] = world_bump_detail_draw(d) ? d->world_detail_repeat : 0.0f;
+        slot[FABRIC_FLOATS_AT + 2] = material.world_detail ? d->world_detail_repeat : 0.0f;
         slot[FABRIC_FLOATS_AT + 3] = (float)(d->world_bump_frame & 7u);
     }
-    if (env_scaled) {   /* [acct2-bro] 2026-11-22 rn111: the slot's last vec4 (no other kind of this draw's writes
-                         * there): the tint, and the strength in w (above 0 says the vec4 is in use) */
+    if (material.own_shine) {
+        /* [acct2-bro] 2026-11-22 rn111: the slot's last vec4 (no other kind of this draw's writes there): the tint,
+         * and the strength in w (above 0 says the vec4 is in use) */
         slot[METAL_FLOATS_AT + 12] = d->env_tint[0];
         slot[METAL_FLOATS_AT + 13] = d->env_tint[1];
         slot[METAL_FLOATS_AT + 14] = d->env_tint[2];

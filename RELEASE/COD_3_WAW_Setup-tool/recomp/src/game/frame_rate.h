@@ -51,6 +51,7 @@ void SetUpHostTiming();
 // player's log says why the frame rate is where it is.
 void LogFramePacingOnce(rex::ui::Window* window);
 
+// What the frame rate counter shows: the figures of the last period.
 struct FrameStats {
   float fps = 0.0f;       // frames per second over the last update period
   float frame_ms = 0.0f;  // average frame time
@@ -62,6 +63,7 @@ struct FrameStats {
   bool valid = false;     // false until the game has run a full period
 };
 
+// Holds the frame rate limit and measures the frames.
 class FrameRate {
  public:
   static FrameRate& Get();

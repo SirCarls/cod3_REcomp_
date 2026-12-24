@@ -343,6 +343,8 @@ class Ports:
             lbl.configure(style=style)
 
     def _port_build_reason(self, pid: str) -> str:
+        if self.worker and self.worker.is_alive():
+            return "Busy: wait for the job running now, or cancel it."
         if self._out_path() is None:
             return "Choose an output folder on Set up."
         if not (self.v_linux.get() or self.v_windows.get()):
